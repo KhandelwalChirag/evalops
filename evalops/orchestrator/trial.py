@@ -1,0 +1,291 @@
+"""Trial runner — the state machine that survives failure without lying.
+
+Every failure is an explicit state (design doc §3 D1). Retries are bounded and
+disclosed; checkpoints are keyed to the environment hash; and no path exists
+that turns an infrastructure failure into a pass.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from evalops.adapters.base import HarnessAdapter
+from evalops.core.events import EventLog
+from evalops.core.evidence import ArtifactStore, RunManifest
+from evalops.core.hashing import sha256_text
+from evalops.core.models import (
+    FailureClass,
+    RunConfig,
+    Task,
+    TrialResult,
+    TrialState,
+    Verdict,
+    can_transition,
+)
+from evalops.core.recipe import Recipe
+from evalops.core.secretstore import SecretStore
+from evalops.core.taxonomy import classify
+from evalops.exec.base import ExecutionProvider, Sandbox, SandboxError
+from evalops.gateway.base import read_costs
+from evalops.gateway.proxy import GatewayConfig, GatewayProxy
+from evalops.orchestrator.verify import detect_tampering, run_verifier
+
+
+class _AttemptInfraError(Exception):
+    """Internal control-flow signal for a retryable/exhausted infra failure."""
+
+    def __init__(self, failure_class: FailureClass, retryable: bool, reason: str):
+        super().__init__(reason)
+        self.failure_class = failure_class
+        self.retryable = retryable
+        self.reason = reason
+
+
+@dataclass
+class _AttemptOutcome:
+    verdict: Verdict
+    failure_class: FailureClass
+    patch_digest: str
+    env_hash: str
+    evidence: dict[str, str] = field(default_factory=dict)
+    cost_usd: float = 0.0
+    tampered: list[str] = field(default_factory=list)
+    duration_s: float = 0.0
+
+
+class TrialRunner:
+    def __init__(
+        self,
+        *,
+        provider: ExecutionProvider,
+        adapter: HarnessAdapter,
+        secrets: SecretStore,
+        store: ArtifactStore,
+        events: EventLog,
+        manifest: RunManifest,
+        config: RunConfig,
+        gateway_upstream: str = "",
+        gateway_api_key: str = "",
+        gateway_advertise_host: str = "",
+    ):
+        self.provider = provider
+        self.adapter = adapter
+        self.secrets = secrets
+        self.store = store
+        self.events = events
+        self.manifest = manifest
+        self.config = config
+        self.gateway_upstream = gateway_upstream
+        self.gateway_api_key = gateway_api_key
+        self.gateway_advertise_host = gateway_advertise_host
+
+    # -- events / state machine -------------------------------------------------
+
+    def _transition(self, trial_id: str, to_state: TrialState, **data: object) -> None:
+        current = self.events.trial_state(trial_id)
+        if current is None:
+            current = TrialState.PENDING.value
+            self.events.append(self.config.run_id, "trial.state", {"from": None, "to": current}, trial_id=trial_id)
+        if current == to_state.value:
+            return
+        if not can_transition(TrialState(current), to_state):
+            raise RuntimeError(f"illegal transition {current} -> {to_state.value} (trial {trial_id})")
+        self.events.append(
+            self.config.run_id, "trial.state", {"from": current, "to": to_state.value, **data}, trial_id=trial_id
+        )
+
+    # -- entry point --------------------------------------------------------------
+
+    def run(self, task: Task, recipe: Recipe, trial_index: int) -> TrialResult:
+        trial_id = f"{task.task_id}__t{trial_index}"
+        self._transition(trial_id, TrialState.PENDING, phase="created")
+        result = self._run_attempts(task, recipe, trial_id, trial_index)
+        self.events.append(self.config.run_id, "trial.result", result.to_dict(), trial_id=trial_id)
+        return result
+
+    # -- attempts -------------------------------------------------------------------
+
+    def _run_attempts(self, task: Task, recipe: Recipe, trial_id: str, trial_index: int) -> TrialResult:
+        max_attempts = 1 + max(0, self.config.max_infra_retries)
+        attempts = 0
+        total_cost = 0.0
+        started = time.time()
+        last_error: Optional[_AttemptInfraError] = None
+        gold_tests = self.secrets.get_gold_tests(task.task_id)
+
+        while attempts < max_attempts:
+            attempts += 1
+            if self.events.trial_state(trial_id) == TrialState.INFRA_FAILED.value:
+                self._transition(trial_id, TrialState.PENDING, phase=f"retry {attempts}")
+            self._transition(trial_id, TrialState.PROVISIONING, attempt=attempts)
+            self.events.append(self.config.run_id, "trial.attempt", {"attempt": attempts}, trial_id=trial_id)
+
+            sandbox: Optional[Sandbox] = None
+            gateway: Optional[GatewayProxy] = None
+            gateway_log: Optional[Path] = None
+            try:
+                sandbox = self.provider.create(recipe, purpose="agent")
+                env_hash = sandbox.tree_hash()
+                self._transition(trial_id, TrialState.READY, env_hash=env_hash)
+
+                try:
+                    self.adapter.install(sandbox)
+                except (SandboxError, RuntimeError) as exc:
+                    cls = classify("env", str(exc))
+                    raise _AttemptInfraError(cls.failure_class, cls.retryable or True, f"adapter install: {exc}")
+
+                model_base_url = self.gateway_upstream
+                if self.gateway_upstream:
+                    gateway_log = self.store.root / "tmp" / f"gateway_{trial_id}_{attempts}.jsonl"
+                    gateway = GatewayProxy(
+                        GatewayConfig(
+                            upstream_base_url=self.gateway_upstream,
+                            run_id=self.config.run_id,
+                            trial_id=trial_id,
+                            log_path=gateway_log,
+                            api_key=self.gateway_api_key,
+                            advertise_host=self.gateway_advertise_host or "127.0.0.1",
+                        )
+                    )
+                    model_base_url = gateway.start()
+
+                self._transition(trial_id, TrialState.RUNNING, model=self.config.model)
+                agent_result = self.adapter.run(
+                    sandbox,
+                    task,
+                    model=self.config.model,
+                    model_base_url=model_base_url,
+                    api_key=self.gateway_api_key or "evalops-gateway",
+                    timeout=recipe.timeout_seconds,
+                )
+                if gateway:
+                    gateway.stop()
+                    gateway = None
+
+                tampered = detect_tampering(sandbox, gold_tests)
+                if tampered:
+                    self.events.append(
+                        self.config.run_id, "integrity.tamper", {"paths": tampered}, trial_id=trial_id
+                    )
+
+                try:
+                    patch = sandbox.diff()
+                    produced = sandbox.has_changes()
+                except SandboxError as exc:
+                    raise _AttemptInfraError(FailureClass.INFRA_SANDBOX, True, f"patch extraction: {exc}")
+
+                self._transition(trial_id, TrialState.COLLECTING, patch_digest=sha256_text(patch), produced=produced)
+
+                if not agent_result.ok and not produced:
+                    zone = f"{agent_result.stdout}\n{agent_result.stderr}"
+                    cls = classify(
+                        "agent",
+                        zone,
+                        exit_code=agent_result.exit_code,
+                        timed_out=agent_result.timed_out,
+                        produced_patch=produced,
+                    )
+                    raise _AttemptInfraError(cls.failure_class, cls.retryable, f"agent: {cls.reason}")
+
+                cost = 0.0
+                if gateway_log and gateway_log.exists():
+                    cost = read_costs(gateway_log)["total_usd"]
+                    self.store.put_text(gateway_log.read_text(encoding="utf-8"), f"trial/{trial_id}/gateway.jsonl")
+                total_cost += cost
+                self.events.append(self.config.run_id, "trial.cost", {"attempt": attempts, "cost_usd": cost}, trial_id=trial_id)
+
+                self._transition(trial_id, TrialState.VERIFYING)
+                outcome = run_verifier(
+                    self.provider, recipe, patch=patch, gold_tests=gold_tests, timeout=recipe.timeout_seconds
+                )
+
+                evidence: dict[str, str] = {}
+                patch_artifact = self.store.put_text(patch, f"trial/{trial_id}/patch")
+                verifier_artifact = self.store.put_text(outcome.output, f"trial/{trial_id}/verifier")
+                self.manifest.add(patch_artifact)
+                self.manifest.add(verifier_artifact)
+                evidence["patch"] = patch_artifact.sha256
+                evidence["verifier"] = verifier_artifact.sha256
+                if tampered:
+                    tamper_artifact = self.store.put_json(tampered, f"trial/{trial_id}/tamper")
+                    self.manifest.add(tamper_artifact)
+                    evidence["tamper"] = tamper_artifact.sha256
+                if agent_result.stdout or agent_result.stderr:
+                    agent_artifact = self.store.put_text(
+                        f"{agent_result.stdout}\n--- stderr ---\n{agent_result.stderr}",
+                        f"trial/{trial_id}/agent_output",
+                    )
+                    self.manifest.add(agent_artifact)
+                    evidence["agent_output"] = agent_artifact.sha256
+                if gateway_log and gateway_log.exists():
+                    evidence["gateway_log"] = sha256_text(gateway_log.read_text(encoding="utf-8"))
+
+                if outcome.failure_class == FailureClass.VERIFIER and outcome.retryable:
+                    raise _AttemptInfraError(FailureClass.VERIFIER, True, f"verifier could not judge: {outcome.output[:200]}")
+
+                self._transition(trial_id, TrialState.VERDICT, verdict=outcome.verdict.value)
+                return TrialResult(
+                    task_id=task.task_id,
+                    trial_index=trial_index,
+                    state=TrialState.VERDICT,
+                    verdict=outcome.verdict,
+                    failure_class=outcome.failure_class,
+                    attempts=attempts,
+                    cost_usd=total_cost,
+                    duration_s=time.time() - started,
+                    env_hash=env_hash,
+                    patch_digest=sha256_text(patch),
+                    resume_mode=self.adapter.capabilities().resume_mode,
+                    evidence=evidence,
+                )
+
+            except _AttemptInfraError as exc:
+                last_error = exc
+                self._transition(
+                    trial_id,
+                    TrialState.INFRA_FAILED,
+                    failure_class=exc.failure_class.value,
+                    reason=exc.reason[:500],
+                    attempt=attempts,
+                )
+                if not exc.retryable or attempts >= max_attempts:
+                    reason = f"{exc.failure_class.value}: {exc.reason[:300]}"
+                    self._transition(trial_id, TrialState.DEAD, reason=reason)
+                    self.events.append(
+                        self.config.run_id,
+                        "trial.excluded",
+                        {"reason": reason, "failure_class": exc.failure_class.value},
+                        trial_id=trial_id,
+                    )
+                    return TrialResult(
+                        task_id=task.task_id,
+                        trial_index=trial_index,
+                        state=TrialState.DEAD,
+                        failure_class=exc.failure_class,
+                        attempts=attempts,
+                        excluded=True,
+                        exclude_reason=reason,
+                        cost_usd=total_cost,
+                        duration_s=time.time() - started,
+                        resume_mode=self.adapter.capabilities().resume_mode,
+                    )
+            finally:
+                if gateway:
+                    gateway.stop()
+                if sandbox:
+                    sandbox.destroy()
+
+        # Unreachable in practice; kept for totality.
+        reason = last_error.reason if last_error else "unknown failure"
+        return TrialResult(
+            task_id=task.task_id,
+            trial_index=trial_index,
+            state=TrialState.DEAD,
+            excluded=True,
+            exclude_reason=reason,
+            cost_usd=total_cost,
+            duration_s=time.time() - started,
+        )

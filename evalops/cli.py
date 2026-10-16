@@ -1,0 +1,335 @@
+"""evalops CLI.
+
+Commands:
+    demo     full offline demonstration (fake provider; no Docker, no keys)
+    health   run the deterministic health gates for one task
+    run      execute a benchmark run (docker provider)
+    verify   verify an evidence bundle by recomputing every hash
+    report   print a run's report
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from evalops import __version__
+from evalops.adapters.fake import FakeAdapter
+from evalops.adapters.mini_swe_agent import MiniSweAgentAdapter
+from evalops.core.evidence import verify_bundle
+from evalops.core.models import RunConfig
+from evalops.core.recipe import Recipe
+from evalops.core.secretstore import SecretStore
+from evalops.exec.base import ExecutionProvider
+from evalops.exec.fake import FakeProvider
+from evalops.exec.local_docker import DockerProvider
+from evalops.health.gates import run_task_health
+from evalops.orchestrator.run import RunOrchestrator
+from evalops.report.audit import render_automation_audit
+from evalops.tasks.demo import build_demo
+from evalops.tasks.local import install_gold, load_gold_file, load_task_file
+
+
+def _provider(name: str) -> ExecutionProvider:
+    if name == "fake":
+        return FakeProvider()
+    if name == "docker":
+        return DockerProvider()
+    raise ValueError(f"unknown provider: {name}")
+
+
+def _check_provider(provider: ExecutionProvider) -> int | None:
+    error = provider.startup_check()
+    if error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    return None
+
+
+# --------------------------------------------------------------------------- demo
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    setup = build_demo(args.root)
+    provider = FakeProvider()
+
+    print("== Task health (deterministic gates; zero agent tokens spent) ==\n")
+    reports = {}
+    for task_id, task in setup.tasks.items():
+        report = run_task_health(provider, task, setup.recipes[task_id], setup.secrets, gold_runs=2)
+        reports[task_id] = report
+        print(report.render())
+        print()
+
+    runnable = [task_id for task_id in setup.tasks if reports[task_id].ok]
+    broken = [task_id for task_id in setup.tasks if not reports[task_id].ok]
+    print(f"runnable: {len(runnable)}/{len(setup.tasks)} tasks; broken: {broken}\n")
+
+    print("== Run (fake provider, scripted agent) ==\n")
+    adapter = FakeAdapter(scripts=setup.scripts, flaky=setup.flaky)
+    config = RunConfig(
+        run_id=args.run_id,
+        tasks=runnable,
+        harness="fake",
+        harness_commit="demo",
+        model="fake-model",
+        trials_per_task=1,
+        max_infra_retries=2,
+        budget_usd=5.0,
+        provider="fake",
+    )
+
+    # A demo must be re-runnable; real runs are immutable and refuse collision.
+    stale = setup.root / "runs" / args.run_id
+    if stale.exists():
+        shutil.rmtree(stale)
+
+    orchestrator = RunOrchestrator(
+        provider=provider,
+        adapter=adapter,
+        secrets=setup.secrets,
+        root_dir=setup.root / "runs",
+        config=config,
+        tasks=setup.tasks,
+        recipes=setup.recipes,
+    )
+    result = orchestrator.execute()
+
+    print(f"run: {result.run_id}")
+    print(
+        f"  {result.summary['passed']} passed / {result.summary['scored']} scored · "
+        f"excluded={result.summary['excluded']}"
+    )
+    print(f"  evidence bundle verification: {'OK' if result.bundle_ok else 'FAILED'}")
+    print()
+    print("== Trials ==")
+    for r in result.results:
+        line = f"  {r.task_id:<16} t{r.trial_index}  {r.state.value:<9}"
+        if r.verdict:
+            line += f" {r.verdict.value:<4}"
+        if r.excluded:
+            line += f" EXCLUDED ({r.exclude_reason})"
+        if r.attempts > 1:
+            line += f"  attempts={r.attempts}"
+        print(line)
+    print()
+    print(render_automation_audit(result.audit))
+    print()
+    print(f"report:  {result.report_md}")
+    print(f"bundle:  {result.bundle_dir}")
+    print(f"verify:  uv run python -m evalops verify {result.bundle_dir}")
+    return 0
+
+
+# ------------------------------------------------------------------------- health
+
+
+def cmd_health(args: argparse.Namespace) -> int:
+    provider = _provider(args.provider)
+    failed = _check_provider(provider)
+    if failed is not None:
+        return failed
+
+    task = load_task_file(args.task)
+    secrets = SecretStore(args.secrets)
+    if not secrets.has_gold(task.task_id):
+        if not args.gold:
+            print(
+                f"error: no gold data for {task.task_id!r} in {args.secrets}; pass --gold GOLD.json",
+                file=sys.stderr,
+            )
+            return 2
+        install_gold(secrets, task.task_id, load_gold_file(args.gold))
+
+    recipe = Recipe.from_task(
+        task,
+        adapter=args.provider,
+        baseline_files=dict(task.files) if args.provider == "fake" else None,
+    )
+    report = run_task_health(provider, task, recipe, secrets, gold_runs=args.gold_runs)
+    print(report.render())
+
+    report_path = Path(args.secrets) / f"{task.task_id}.health.json"
+    report_path.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+    print(f"\nhealth report: {report_path}")
+    return 0 if report.ok else 1
+
+
+# ---------------------------------------------------------------------------- run
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    provider = _provider(args.provider)
+    failed = _check_provider(provider)
+    if failed is not None:
+        return failed
+
+    tasks = {}
+    for task_path in args.task:
+        task = load_task_file(task_path)
+        tasks[task.task_id] = task
+
+    secrets = SecretStore(args.secrets)
+    for gold_path in args.gold:
+        data = json.loads(Path(gold_path).read_text(encoding="utf-8"))
+        task_id = data.get("task_id") or Path(gold_path).stem.replace(".gold", "")
+        install_gold(secrets, task_id, {"gold_patch": data["gold_patch"], "gold_tests": data["gold_tests"]})
+
+    adapter = FakeAdapter() if args.harness == "fake" else MiniSweAgentAdapter()
+    recipes = {
+        task_id: Recipe.from_task(
+            task,
+            adapter=adapter.name,
+            baseline_files=dict(task.files) if args.harness == "fake" else None,
+        )
+        for task_id, task in tasks.items()
+    }
+
+    if not args.skip_health:
+        print("== Task health ==\n")
+        unhealthy = []
+        for task_id, task in sorted(tasks.items()):
+            if not secrets.has_gold(task_id):
+                print(f"  {task_id}: skipped (no gold data installed)")
+                continue
+            report = run_task_health(provider, task, recipes[task_id], secrets, gold_runs=2)
+            print(report.render())
+            print()
+            if not report.ok:
+                unhealthy.append(task_id)
+        if unhealthy and not args.force:
+            print(f"refusing to run broken tasks: {unhealthy} (use --force to override)", file=sys.stderr)
+            return 1
+
+    run_id = args.run_id or f"run-{time.strftime('%Y%m%d-%H%M%S')}"
+    config = RunConfig(
+        run_id=run_id,
+        tasks=list(tasks),
+        harness=adapter.name,
+        harness_commit=args.harness_commit,
+        model=args.model,
+        model_base_url=args.base_url,
+        trials_per_task=args.trials,
+        max_infra_retries=args.retries,
+        budget_usd=args.budget,
+        provider=args.provider,
+    )
+    orchestrator = RunOrchestrator(
+        provider=provider,
+        adapter=adapter,
+        secrets=secrets,
+        root_dir=args.run_dir,
+        config=config,
+        tasks=tasks,
+        recipes=recipes,
+        gateway_upstream=args.base_url,
+        gateway_api_key=args.api_key,
+        gateway_advertise_host="host.docker.internal" if args.provider == "docker" else "",
+    )
+    result = orchestrator.execute()
+
+    print(f"run complete: {result.run_id}")
+    print(
+        f"  {result.summary['passed']} passed / {result.summary['scored']} scored · "
+        f"excluded={result.summary['excluded']} · cost=${result.summary['cost_usd']:.4f}"
+    )
+    print(f"  bundle verification: {'OK' if result.bundle_ok else 'FAILED'}")
+    print(f"  report: {result.report_md}")
+    return 0 if result.bundle_ok else 1
+
+
+# ------------------------------------------------------------------------- verify
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    ok, errors, manifest = verify_bundle(args.bundle)
+    if ok:
+        artifacts = len((manifest or {}).get("artifacts", []))
+        digest = (manifest or {}).get("digest", "")[:16]
+        print(f"OK: {args.bundle} verified ({artifacts} artifacts, digest {digest}…)")
+        return 0
+    print(f"FAILED: {args.bundle}", file=sys.stderr)
+    for error in errors:
+        print(f"  - {error}", file=sys.stderr)
+    return 1
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    report_path = Path(args.run) / "report.md"
+    if not report_path.exists():
+        print(f"error: no report at {report_path}", file=sys.stderr)
+        return 2
+    print(report_path.read_text(encoding="utf-8"))
+    return 0
+
+
+# --------------------------------------------------------------------------- main
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="evalops", description="Trustworthy benchmark ops for coding agents")
+    parser.add_argument("--version", action="version", version=f"evalops {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_demo = sub.add_parser("demo", help="full offline demonstration (fake provider)")
+    p_demo.add_argument("--root", default="runs-demo")
+    p_demo.add_argument("--run-id", default="demo")
+    p_demo.set_defaults(func=cmd_demo)
+
+    p_health = sub.add_parser("health", help="run task health gates")
+    p_health.add_argument("--task", required=True, help="task JSON file")
+    p_health.add_argument("--gold", help="gold JSON file (installed into the secret store if missing)")
+    p_health.add_argument("--provider", default="fake", choices=["fake", "docker"])
+    p_health.add_argument("--secrets", default=".evalops/secrets")
+    p_health.add_argument("--gold-runs", type=int, default=2)
+    p_health.set_defaults(func=cmd_health)
+
+    p_run = sub.add_parser("run", help="execute a benchmark run")
+    p_run.add_argument("--task", action="append", required=True, help="task JSON file (repeatable)")
+    p_run.add_argument("--gold", action="append", default=[], help="gold JSON file (repeatable)")
+    p_run.add_argument("--provider", default="docker", choices=["fake", "docker"])
+    p_run.add_argument("--harness", default="mini-swe-agent", choices=["fake", "mini-swe-agent"])
+    p_run.add_argument("--harness-commit", default="unknown")
+    p_run.add_argument("--model", default="unknown")
+    p_run.add_argument("--base-url", default="", help="upstream OpenAI-compatible URL the gateway proxies to")
+    p_run.add_argument("--api-key", default="")
+    p_run.add_argument("--trials", type=int, default=1)
+    p_run.add_argument("--retries", type=int, default=2)
+    p_run.add_argument("--budget", type=float, default=5.0)
+    p_run.add_argument("--run-dir", default="runs")
+    p_run.add_argument("--run-id", default="")
+    p_run.add_argument("--secrets", default=".evalops/secrets")
+    p_run.add_argument("--skip-health", action="store_true")
+    p_run.add_argument("--force", action="store_true", help="run even if health gates fail")
+    p_run.set_defaults(func=cmd_run)
+
+    p_verify = sub.add_parser("verify", help="verify an evidence bundle")
+    p_verify.add_argument("bundle")
+    p_verify.set_defaults(func=cmd_verify)
+
+    p_report = sub.add_parser("report", help="print a run report")
+    p_report.add_argument("--run", required=True, help="run directory")
+    p_report.set_defaults(func=cmd_report)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    except Exception as exc:  # surface a clean message; tracebacks stay in tests
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

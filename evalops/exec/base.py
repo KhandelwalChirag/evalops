@@ -1,0 +1,89 @@
+"""Execution provider interface."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Optional
+
+from evalops.core.recipe import Recipe
+
+
+@dataclass
+class ExecResult:
+    exit_code: int
+    stdout: str = ""
+    stderr: str = ""
+    duration_s: float = 0.0
+    timed_out: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0 and not self.timed_out
+
+    def combined_output(self) -> str:
+        return f"{self.stdout}\n{self.stderr}".strip()
+
+
+class SandboxError(RuntimeError):
+    """Raised for execution-layer faults (provisioning, exec transport, patch)."""
+
+
+class Sandbox(ABC):
+    """A single isolated environment. Destroyed after use; never reused across
+    trials or purposes (agent sandboxes and verifier sandboxes are distinct)."""
+
+    sandbox_id: str
+
+    @abstractmethod
+    def exec(self, cmd: str, timeout: int = 300, cwd: Optional[str] = None) -> ExecResult: ...
+
+    @abstractmethod
+    def put_text(self, path: str, content: str) -> None: ...
+
+    @abstractmethod
+    def get_text(self, path: str) -> str: ...
+
+    @abstractmethod
+    def exists(self, path: str) -> bool: ...
+
+    @abstractmethod
+    def tree_hash(self, path: Optional[str] = None) -> str:
+        """Canonical fingerprint of the workspace file tree (design doc §7 S2)."""
+
+    @abstractmethod
+    def diff(self) -> str:
+        """Opaque patch representing workspace changes since provisioning."""
+
+    @abstractmethod
+    def has_changes(self) -> bool:
+        """True if the workspace differs from its provisioned baseline.
+
+        Exists so callers never have to parse patches (they are opaque); this
+        is the only supported way to ask "did anything change?".
+        """
+
+    @abstractmethod
+    def apply_patch(self, patch: str) -> None: ...
+
+    @abstractmethod
+    def destroy(self) -> None: ...
+
+    def __enter__(self) -> "Sandbox":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.destroy()
+
+
+class ExecutionProvider(ABC):
+    name: str
+
+    @abstractmethod
+    def create(self, recipe: Recipe, purpose: str) -> Sandbox:
+        """Provision a fresh sandbox. `purpose` is for labels/telemetry
+        ("agent", "verify", "gate")."""
+
+    def startup_check(self) -> Optional[str]:
+        """Return an error string if the provider is not usable, else None."""
+        return None

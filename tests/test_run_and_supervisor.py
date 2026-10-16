@@ -1,0 +1,207 @@
+"""Run orchestration + supervision: retries, exclusions, quarantine, audit."""
+
+from __future__ import annotations
+
+import pytest
+
+from evalops.adapters.fake import FakeAdapter
+from evalops.core.evidence import verify_bundle
+from evalops.core.models import FailureClass, RunConfig, TrialResult, TrialState, Verdict
+from evalops.exec.fake import FakeProvider
+from evalops.orchestrator.run import RunOrchestrator
+from evalops.supervisor.actions import Action, ActionType, PROPOSAL_ONLY, validate
+from evalops.supervisor.digest import build_digest
+from evalops.supervisor.sentinel import Sentinel, SentinelConfig
+from evalops.tasks.demo import build_demo
+
+
+def _run(tmp_path, demo, adapter, *, run_id="t1", tasks=None, trials=1, retries=2, budget=5.0, secrets=None):
+    config = RunConfig(
+        run_id=run_id,
+        tasks=tasks if tasks is not None else list(demo.tasks),
+        harness="fake",
+        model="fake-model",
+        provider="fake",
+        trials_per_task=trials,
+        max_infra_retries=retries,
+        budget_usd=budget,
+    )
+    orchestrator = RunOrchestrator(
+        provider=FakeProvider(),
+        adapter=adapter,
+        secrets=secrets or demo.secrets,
+        root_dir=tmp_path / "runs",
+        config=config,
+        tasks=demo.tasks,
+        recipes=demo.recipes,
+    )
+    return orchestrator.execute()
+
+
+# ------------------------------------------------------------------- happy path
+
+
+def test_happy_path_passes_and_bundles(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts, flaky=demo.flaky)
+    result = _run(tmp_path, demo, adapter, tasks=["write-hello", "fix-greeting"])
+
+    assert result.summary["passed"] == 2
+    assert result.summary["scored"] == 2
+    assert result.summary["excluded"] == 0
+    assert result.bundle_ok, result.bundle_errors
+
+    ok, errors, _ = verify_bundle(result.bundle_dir)
+    assert ok, errors
+
+    from pathlib import Path
+
+    report = Path(result.report_md).read_text(encoding="utf-8")
+    assert "denominator integrity" in report
+    assert result.manifest_digest[:8] in report
+
+
+def test_tamper_forensics_surface_in_audit(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts, flaky=demo.flaky)
+    result = _run(tmp_path, demo, adapter, tasks=["tamper-attempt"])
+
+    trial = result.results[0]
+    assert trial.verdict == Verdict.FAIL  # isolation held
+    assert "tamper" in trial.evidence
+    assert result.audit["tamper_events"] == 1
+    assert "test_solution.py" in result.audit["tamper_paths"]
+    assert result.audit["semantic_mutations"] == 0
+
+
+def test_retry_is_bounded_and_disclosed(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts, flaky=demo.flaky)
+    result = _run(tmp_path, demo, adapter, tasks=["flaky-infra"])
+
+    trial = result.results[0]
+    assert trial.verdict == Verdict.PASS
+    assert trial.attempts == 2
+    assert result.audit["infra_retry_attempts"] == 1
+    assert result.audit["trials_with_retries"] == 1
+    assert result.audit["trials_retried_then_completed"] == 1
+
+
+# ------------------------------------------------------------------ exclusions
+
+
+def test_task_failing_every_attempt_is_excluded_not_scored(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts, fail_tasks={"write-hello"})
+    result = _run(tmp_path, demo, adapter, tasks=["write-hello"], retries=0)
+
+    trial = result.results[0]
+    assert trial.excluded
+    assert not trial.verdict
+    assert result.summary["scored"] == 0
+    assert result.summary["excluded"] == 1
+    assert result.audit["excluded_by_class"] == {"HARNESS_CRASH": 1}
+    # the exclusion is visible with a reason in the report
+    from pathlib import Path
+
+    report = Path(result.report_md).read_text(encoding="utf-8")
+    assert "HARNESS_CRASH" in report
+
+
+def test_quarantine_after_repeated_infra_failures(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts, fail_tasks={"write-hello"})
+    result = _run(tmp_path, demo, adapter, tasks=["write-hello"], trials=3, retries=0)
+
+    quarantined = [r for r in result.results if "quarantined" in r.exclude_reason]
+    assert quarantined, [r.to_dict() for r in result.results]
+    assert result.audit["quarantined_tasks"] == ["write-hello"]
+
+
+def test_budget_kill_excludes_remaining_trials(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts)
+    result = _run(tmp_path, demo, adapter, tasks=["write-hello", "fix-greeting"], budget=0.0)
+
+    assert result.summary["excluded"] == 2
+    assert result.audit["budget_kills"] == 1
+    assert all(r.excluded for r in result.results)
+
+
+def test_missing_gold_prevents_trial(tmp_path):
+    from evalops.core.secretstore import SecretStore
+
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts)
+    empty_secrets = SecretStore(tmp_path / "runs" / "no-gold-secrets")
+    with pytest.raises(KeyError):
+        _run(tmp_path, demo, adapter, tasks=["write-hello"], run_id="needs-gold", secrets=empty_secrets)
+
+
+def test_duplicate_run_id_refused(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts)
+    _run(tmp_path, demo, adapter, tasks=["write-hello"], run_id="same")
+    with pytest.raises(ValueError, match="already exists"):
+        _run(tmp_path, demo, adapter, tasks=["write-hello"], run_id="same")
+
+
+# ------------------------------------------------------------------ supervisor
+
+
+def _result(task_id, *, excluded=False, fclass=FailureClass.NONE, verdict=None, cost=0.0):
+    return TrialResult(
+        task_id=task_id,
+        trial_index=0,
+        state=TrialState.DEAD if excluded else TrialState.VERDICT,
+        verdict=verdict,
+        failure_class=fclass,
+        excluded=excluded,
+        exclude_reason=f"{fclass.value}: boom" if excluded else "",
+        cost_usd=cost,
+    )
+
+
+def test_sentinel_budget_kill():
+    digest = build_digest(run_id="r", results=[_result("a", cost=6.0)], budget=5.0, trials_total=10)
+    actions = Sentinel().evaluate(digest)
+    assert any(a.type == ActionType.KILL for a in actions)
+
+
+def test_sentinel_escalates_recurring_infra_cluster():
+    results = [
+        _result(f"task-{i}", excluded=True, fclass=FailureClass.INFRA_ENV) for i in range(3)
+    ]
+    digest = build_digest(run_id="r", results=results, budget=5.0, trials_total=10)
+    actions = Sentinel().evaluate(digest)
+    assert any(a.type == ActionType.ESCALATE for a in actions)
+
+
+def test_sentinel_quarantines_repeated_task_failures():
+    results = [
+        _result("flaky-task", excluded=True, fclass=FailureClass.INFRA_ENV),
+        _result("flaky-task", excluded=True, fclass=FailureClass.INFRA_ENV),
+    ]
+    digest = build_digest(run_id="r", results=results, budget=5.0, trials_total=10)
+    actions = Sentinel().evaluate(digest)
+    quarantine = [a for a in actions if a.type == ActionType.QUARANTINE_TASK]
+    assert quarantine and quarantine[0].task_id == "flaky-task"
+
+
+def test_digest_detects_all_fail_suspect_task():
+    results = [_result("sus", verdict=Verdict.FAIL) for _ in range(5)]
+    digest = build_digest(run_id="r", results=results, budget=5.0, trials_total=10)
+    assert any("suspect task" in a for a in digest.anomalies)
+
+
+def test_capability_lattice_has_no_mutation_verbs():
+    verbs = {a.value for a in ActionType}
+    forbidden = {"EDIT_TEST", "EDIT_VERIFIER", "EDIT_TASK", "RETRY_UNTIL_PASS", "SHELL"}
+    assert not (verbs & forbidden)
+    assert ActionType.PROPOSE_RECIPE_PATCH in PROPOSAL_ONLY
+
+
+def test_action_validation_requires_reason():
+    with pytest.raises(ValueError):
+        validate(Action(ActionType.ESCALATE, reason=""))
+    validate(Action(ActionType.ESCALATE, reason="ok"))

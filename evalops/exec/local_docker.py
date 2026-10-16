@@ -1,0 +1,189 @@
+"""Docker execution provider (CLI-based, no SDK dependency).
+
+Assumptions, stated plainly:
+- Docker is installed and the daemon is reachable.
+- Task images contain `bash` and `git` (required for diff/apply of the
+  workspace patch). Multi-container compose-based tasks need a richer provider;
+  this one targets single-container tasks (like the design doc's spike).
+- Snapshots are not used in v0; every sandbox is fresh (design doc §3 D2).
+
+The workspace diff is produced with `git add -A && git diff --cached`, so the
+workdir must be a git repository.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import time
+import uuid
+from typing import Optional
+
+from evalops.core.recipe import Recipe
+from evalops.exec.base import ExecResult, ExecutionProvider, Sandbox, SandboxError
+
+
+def _run(cmd: list[str], timeout: Optional[int] = None, input_text: Optional[str] = None) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, input=input_text, check=False
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxError(f"command timed out after {timeout}s: {' '.join(cmd[:3])}…") from exc
+    except FileNotFoundError as exc:
+        raise SandboxError("docker CLI not found on PATH") from exc
+
+
+class DockerSandbox(Sandbox):
+    def __init__(self, container_id: str, recipe: Recipe, sandbox_id: str):
+        self.container_id = container_id
+        self.recipe = recipe
+        self.sandbox_id = sandbox_id
+        self._destroyed = False
+
+    def exec(self, cmd: str, timeout: int = 300, cwd: Optional[str] = None) -> ExecResult:
+        self._assert_alive()
+        started = time.time()
+        workdir = cwd or self.recipe.workdir
+        full = f"cd {workdir} && {cmd}"
+        try:
+            proc = subprocess.run(
+                ["docker", "exec", self.container_id, "bash", "-lc", full],
+                capture_output=True, text=True, timeout=timeout, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            # Kills the exec client; the in-container process may linger.
+            # Acceptable for v0 (documented); snapshots/cleanup land later.
+            return ExecResult(124, "", f"timeout after {timeout}s", time.time() - started, timed_out=True)
+        return ExecResult(proc.returncode, proc.stdout, proc.stderr, time.time() - started)
+
+    def put_text(self, path: str, content: str) -> None:
+        self._assert_alive()
+        remote = path if path.startswith("/") else f"{self.recipe.workdir}/{path}"
+        with tempfile.NamedTemporaryFile("w", suffix=".put", delete=False) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+        try:
+            proc = _run(["docker", "cp", tmp_path, f"{self.container_id}:{remote}"])
+            if proc.returncode != 0:
+                raise SandboxError(f"docker cp failed: {proc.stderr.strip()}")
+        finally:
+            os.unlink(tmp_path)
+
+    def get_text(self, path: str) -> str:
+        self._assert_alive()
+        remote = path if path.startswith("/") else f"{self.recipe.workdir}/{path}"
+        proc = _run(["docker", "exec", self.container_id, "cat", remote])
+        if proc.returncode != 0:
+            raise SandboxError(f"read failed: {remote}: {proc.stderr.strip()}")
+        return proc.stdout
+
+    def exists(self, path: str) -> bool:
+        self._assert_alive()
+        remote = path if path.startswith("/") else f"{self.recipe.workdir}/{path}"
+        proc = _run(["docker", "exec", self.container_id, "test", "-e", remote])
+        return proc.returncode == 0
+
+    def tree_hash(self, path: Optional[str] = None) -> str:
+        self._assert_alive()
+        target = path or "."
+        cmd = (
+            f"cd {self.recipe.workdir} && find {target} -type f -not -path '*/.git/*' "
+            f"-not -name '*.pyc' -print0 | sort -z | xargs -0 -r sha256sum"
+        )
+        proc = _run(["docker", "exec", self.container_id, "bash", "-lc", cmd], timeout=120)
+        if proc.returncode != 0:
+            raise SandboxError(f"tree_hash failed: {proc.stderr.strip()}")
+        from evalops.core.hashing import sha256_text
+
+        return sha256_text(proc.stdout)
+
+    def has_changes(self) -> bool:
+        self._assert_alive()
+        cmd = "git add -A >/dev/null 2>&1 && git status --porcelain"
+        proc = _run(["docker", "exec", self.container_id, "bash", "-lc", f"cd {self.recipe.workdir} && {cmd}"], timeout=60)
+        if proc.returncode != 0:
+            raise SandboxError(f"git status failed: {proc.stderr.strip()}")
+        return bool(proc.stdout.strip())
+
+    def diff(self) -> str:
+        self._assert_alive()
+        cmd = "git add -A >/dev/null 2>&1 && git diff --cached --no-color"
+        proc = _run(["docker", "exec", self.container_id, "bash", "-lc", f"cd {self.recipe.workdir} && {cmd}"], timeout=120)
+        if proc.returncode != 0:
+            raise SandboxError(f"git diff failed (is the workdir a git repo?): {proc.stderr.strip()}")
+        return proc.stdout
+
+    def apply_patch(self, patch: str) -> None:
+        self._assert_alive()
+        with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False) as tmp:
+            tmp.write(patch)
+            tmp_path = tmp.name
+        try:
+            copied = _run(["docker", "cp", tmp_path, f"{self.container_id}:/tmp/evalops.patch"])
+            if copied.returncode != 0:
+                raise SandboxError(f"docker cp patch failed: {copied.stderr.strip()}")
+            proc = _run(
+                ["docker", "exec", self.container_id, "bash", "-lc",
+                 f"cd {self.recipe.workdir} && git apply --whitespace=nowarn /tmp/evalops.patch"],
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                raise SandboxError(f"git apply failed: {proc.stderr.strip()}")
+        finally:
+            os.unlink(tmp_path)
+
+    def _assert_alive(self) -> None:
+        if self._destroyed:
+            raise SandboxError(f"sandbox already destroyed: {self.sandbox_id}")
+
+    def destroy(self) -> None:
+        if self._destroyed:
+            return
+        self._destroyed = True
+        _run(["docker", "rm", "-f", self.container_id])
+
+
+class DockerProvider(ExecutionProvider):
+    name = "docker"
+
+    def startup_check(self) -> Optional[str]:
+        try:
+            proc = _run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=30)
+        except SandboxError as exc:
+            return str(exc)
+        if proc.returncode != 0:
+            return f"docker daemon unreachable: {proc.stderr.strip()}"
+        return None
+
+    def create(self, recipe: Recipe, purpose: str) -> DockerSandbox:
+        sandbox_id = f"evalops-{purpose}-{uuid.uuid4().hex[:10]}"
+        run_cmd = ["docker", "run", "-d", "--name", sandbox_id]
+        if not recipe.network:
+            run_cmd += ["--network", "none"]
+        else:
+            # Let the container reach a gateway bound on the host.
+            run_cmd += ["--add-host", "host.docker.internal:host-gateway"]
+        run_cmd += [recipe.base_image, "sleep", "infinity"]
+
+        proc = _run(run_cmd, timeout=300)
+        if proc.returncode != 0:
+            raise SandboxError(f"container start failed: {proc.stderr.strip()}")
+        container_id = proc.stdout.strip()
+
+        sandbox = DockerSandbox(container_id, recipe, sandbox_id)
+        try:
+            mkdir = sandbox.exec(f"mkdir -p {recipe.workdir}", timeout=60)
+            if not mkdir.ok:
+                raise SandboxError(f"workdir creation failed: {mkdir.stderr.strip()}")
+            for step in recipe.setup:
+                result = sandbox.exec(step, timeout=recipe.timeout_seconds)
+                if not result.ok:
+                    raise SandboxError(
+                        f"setup step failed ({result.exit_code}): {step}\n{result.combined_output()[:2000]}"
+                    )
+        except SandboxError:
+            sandbox.destroy()
+            raise
+        return sandbox
