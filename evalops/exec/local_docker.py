@@ -36,11 +36,20 @@ def _run(cmd: list[str], timeout: Optional[int] = None, input_text: Optional[str
 
 
 class DockerSandbox(Sandbox):
-    def __init__(self, container_id: str, recipe: Recipe, sandbox_id: str):
+    def __init__(self, container_id: str, recipe: Recipe, sandbox_id: str, has_git: bool = True):
         self.container_id = container_id
         self.recipe = recipe
         self.sandbox_id = sandbox_id
+        self.has_git = has_git
         self._destroyed = False
+
+    def _require_git(self, operation: str) -> None:
+        if not self.has_git:
+            raise SandboxError(
+                f"cannot {operation}: git is not available in this image. "
+                f"Patch collection/application requires git — add it to the setup steps "
+                f"or use an image that ships it."
+            )
 
     def exec(self, cmd: str, timeout: int = 300, cwd: Optional[str] = None) -> ExecResult:
         self._assert_alive()
@@ -101,6 +110,7 @@ class DockerSandbox(Sandbox):
 
     def has_changes(self) -> bool:
         self._assert_alive()
+        self._require_git("check for changes")
         cmd = "git add -A >/dev/null 2>&1 && git status --porcelain"
         proc = _run(["docker", "exec", self.container_id, "bash", "-lc", f"cd {self.recipe.workdir} && {cmd}"], timeout=60)
         if proc.returncode != 0:
@@ -109,6 +119,7 @@ class DockerSandbox(Sandbox):
 
     def diff(self) -> str:
         self._assert_alive()
+        self._require_git("collect a patch")
         cmd = "git add -A >/dev/null 2>&1 && git diff --cached --no-color"
         proc = _run(["docker", "exec", self.container_id, "bash", "-lc", f"cd {self.recipe.workdir} && {cmd}"], timeout=120)
         if proc.returncode != 0:
@@ -117,6 +128,7 @@ class DockerSandbox(Sandbox):
 
     def apply_patch(self, patch: str) -> None:
         self._assert_alive()
+        self._require_git("apply a patch")
         with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False) as tmp:
             tmp.write(patch)
             tmp_path = tmp.name
@@ -174,8 +186,10 @@ class DockerProvider(ExecutionProvider):
 
         sandbox = DockerSandbox(container_id, recipe, sandbox_id)
         try:
-            mkdir = sandbox.exec(f"mkdir -p {recipe.workdir}", timeout=60)
-            if not mkdir.ok:
+            # Raw exec: sandbox.exec() wraps commands with `cd workdir`, which
+            # cannot work before the directory exists.
+            mkdir = _run(["docker", "exec", container_id, "mkdir", "-p", recipe.workdir], timeout=60)
+            if mkdir.returncode != 0:
                 raise SandboxError(f"workdir creation failed: {mkdir.stderr.strip()}")
             for step in recipe.setup:
                 result = sandbox.exec(step, timeout=recipe.timeout_seconds)
@@ -183,7 +197,33 @@ class DockerProvider(ExecutionProvider):
                     raise SandboxError(
                         f"setup step failed ({result.exit_code}): {step}\n{result.combined_output()[:2000]}"
                     )
+            sandbox.has_git = self._try_git_baseline(sandbox, recipe)
         except SandboxError:
             sandbox.destroy()
             raise
         return sandbox
+
+    @staticmethod
+    def _try_git_baseline(sandbox: DockerSandbox, recipe: Recipe) -> bool:
+        """Best-effort: end provisioning with a committed baseline.
+
+        Diff/has_changes/apply all operate against this commit. If the image
+        has no git, we do NOT fail provisioning (health gates like the
+        reproducibility check don't need git) — instead the patch operations
+        fail later with a clear message, and trials get classified as infra
+        failures rather than producing wrong patches.
+        """
+        check = sandbox.exec("command -v git", timeout=30)
+        if not check.ok:
+            return False
+        script = (
+            f"git config --global --add safe.directory {recipe.workdir} >/dev/null 2>&1 || true; "
+            f"git -C {recipe.workdir} rev-parse --git-dir >/dev/null 2>&1 || git -C {recipe.workdir} init -q; "
+            f"git -C {recipe.workdir} add -A; "
+            f"git -C {recipe.workdir} -c user.email=evalops@local -c user.name=evalops "
+            f"commit -q -m evalops-baseline --allow-empty"
+        )
+        result = sandbox.exec(script, timeout=300)
+        if not result.ok:
+            raise SandboxError(f"baseline commit failed: {result.combined_output()[:1000]}")
+        return True
