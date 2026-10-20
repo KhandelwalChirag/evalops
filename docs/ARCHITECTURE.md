@@ -79,7 +79,16 @@
 | `orchestrator/run.py` | scheduling, sentinel actions, finalization |
 | `supervisor/` | capability lattice, digest, sentinel, episodes, LLM seam |
 | `report/` | summary, exclusions, audit, Markdown/JSON/HTML |
+| `site/` | static dashboard generator + local server |
 | `tasks/` | local JSON tasks, demo fixture, Terminal-Bench loader |
+
+## Dashboard
+
+`evalops site --runs runs --out site` renders every run into a static,
+dependency-free website: aggregate KPIs, per-run reports with denominator
+integrity, trials and verdicts, exclusions, integrity signals, automation audit,
+the full event log, and every evidence artifact (rendered and downloadable).
+`evalops serve` builds it and serves it locally. See `evalops/site.py`.
 
 ## Design lineage
 

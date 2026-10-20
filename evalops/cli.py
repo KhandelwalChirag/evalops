@@ -11,10 +11,13 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import shutil
 import sys
 import time
+import webbrowser
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from evalops import __version__
@@ -32,6 +35,7 @@ from evalops.health.gates import run_task_health
 from evalops.orchestrator.artifact_verify import agent_recipe_for
 from evalops.orchestrator.run import RunOrchestrator
 from evalops.report.audit import render_automation_audit
+from evalops.site import build_site
 from evalops.tasks.demo import build_demo
 from evalops.tasks.local import install_gold, load_gold_file, load_task_file
 from evalops.tasks.terminal_bench import load_terminal_bench
@@ -140,6 +144,9 @@ def cmd_demo(args: argparse.Namespace) -> int:
     print(f"report:  {result.report_md}")
     print(f"html:    {result.report_html}")
     print(f"bundle:  {result.bundle_dir}")
+    site_dir = build_site(setup.root / "runs", setup.root / "site")
+    print(f"site:    {site_dir}/index.html")
+    print(f"view:    uv run python -m evalops serve --runs {setup.root / 'runs'} --open")
     print(f"verify:  uv run python -m evalops verify {result.bundle_dir}")
     return 0
 
@@ -356,6 +363,34 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
     return 0 if result.bundle_ok and result.summary["passed"] == 1 else 1
 
 
+# ------------------------------------------------------------------------- site
+
+
+def cmd_site(args: argparse.Namespace) -> int:
+    out = build_site(args.runs, args.out, title=args.title)
+    print(f"site:   {out / 'index.html'}")
+    print(f"open:   file://{Path(out).resolve() / 'index.html'}")
+    print(f"serve:  uv run python -m evalops serve --runs {args.runs} --out {args.out}")
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    out = build_site(args.runs, args.out, title=args.title)
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(out))
+    server = ThreadingHTTPServer((args.host, args.port), handler)
+    url = f"http://{args.host}:{args.port}/"
+    print(f"serving {out} at {url}  (Ctrl+C to stop)")
+    if args.open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+    finally:
+        server.server_close()
+    return 0
+
+
 # ------------------------------------------------------------------------- verify
 
 
@@ -428,6 +463,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify", help="verify an evidence bundle")
     p_verify.add_argument("bundle")
     p_verify.set_defaults(func=cmd_verify)
+
+    p_site = sub.add_parser("site", help="build the static run dashboard")
+    p_site.add_argument("--runs", default="runs")
+    p_site.add_argument("--out", default="site")
+    p_site.add_argument("--title", default="evalops")
+    p_site.set_defaults(func=cmd_site)
+
+    p_serve = sub.add_parser("serve", help="build and serve the dashboard locally")
+    p_serve.add_argument("--runs", default="runs")
+    p_serve.add_argument("--out", default=".evalops/site")
+    p_serve.add_argument("--title", default="evalops")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8000)
+    p_serve.add_argument("--open", action="store_true", help="open the dashboard in a browser")
+    p_serve.set_defaults(func=cmd_serve)
 
     p_report = sub.add_parser("report", help="print a run report")
     p_report.add_argument("--run", required=True, help="run directory")

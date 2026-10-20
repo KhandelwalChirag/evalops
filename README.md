@@ -62,11 +62,25 @@ uv run python -m evalops demo
 The demo runs the entire pipeline against a faithful in-memory provider:
 health gates (including a deliberately broken task), a pass, a failure, a
 tamper attempt that isolation defeats, a flake that is retried and disclosed,
-an evidence bundle, and a verified HTML/Markdown report.
+an evidence bundle, and a verified HTML/Markdown report **plus a local
+dashboard** at `runs-demo/site/index.html`.
 
 ```bash
-uv run pytest -q          # 80 offline tests (+ 3 Docker integration when available)
+uv run pytest -q          # 85 offline tests (+ 3 Docker integration when available)
 ```
+
+## View everything
+
+```bash
+uv run python -m evalops site --runs runs --out site     # static dashboard
+uv run python -m evalops serve --runs runs --port 8000 --open
+```
+
+The dashboard is dependency-free and generated from run artifacts: aggregate
+KPIs, filterable run table, per-run score with denominator integrity, every
+trial and verdict, exclusions with reasons, integrity/tamper signals, the
+automation audit, the full event log, and every evidence artifact rendered and
+downloadable. See [progress.md](progress.md) for current state.
 
 ## Real Terminal-Bench task
 
@@ -86,7 +100,9 @@ cost, budget kill-switch).
 ## CLI
 
 ```
-evalops demo                      # full offline demonstration
+evalops demo                      # full offline demonstration (+ dashboard)
+evalops site    --runs runs       # build the static dashboard
+evalops serve   --runs runs       # build + serve the dashboard locally
 evalops health  --task TASK.json  # health gates for a local task
 evalops run     --task TASK.json  # benchmark run (docker + adapter)
 evalops tb-health --task-dir DIR  # Terminal-Bench health gates
@@ -126,14 +142,14 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Real-task engineering log: [docs/FINDINGS.md](docs/FINDINGS.md) — including a
 genuine verifier flake the platform surfaced rather than retried away.
 
-## Status: v1.0.0
+## Status: v1.1.0
 
 Complete for its stated scope: a CLI engine for trustworthy coding-agent
-benchmark runs, with two verification modes, reproducible evidence,
-deterministic supervision, and a proposal-only LLM diagnosis layer. Deliberately
-**not** included: web UI, multi-tenancy, billing, BYOC, mid-trial resume. Those
-are documented in [docs/LIMITS.md](docs/LIMITS.md) — read it before trusting any
-claim.
+benchmark runs, two verification modes, reproducible evidence, deterministic
+supervision, a proposal-only LLM diagnosis layer, and a zero-dependency
+dashboard. Deliberately **not** included: web app, multi-tenancy, billing,
+BYOC, mid-trial resume. See [progress.md](progress.md) for the live status and
+[docs/LIMITS.md](docs/LIMITS.md) before trusting any claim.
 
 ## License
 

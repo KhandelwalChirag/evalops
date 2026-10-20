@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented here.
 
+## 1.1.0 — 2026-10-20
+
+Dashboard, real-task fidelity, and the first Terminal-Bench validation.
+
+### Dashboard
+- `evalops site` — dependency-free static dashboard generated from runs:
+  aggregate KPIs, filterable run table, per-run score with denominator
+  integrity, trial/verdict detail, exclusions, integrity signals, automation
+  audit, full event log, and every evidence artifact (rendered + raw download).
+- `evalops serve` — builds and serves the dashboard locally.
+- `evalops demo` now generates the dashboard automatically.
+
+### Real-task fidelity
+- Declared `cpus` / `memory_mb` from Terminal-Bench `[environment]` are applied
+  to agent and verifier containers.
+- Gold solutions use Harbor's `/solution` mount convention (outside artifact
+  trees); regression test added.
+- `tb-health` samples gold twice by default to surface flaky tasks early.
+- `docs/FINDINGS.md` — six findings from the first real benchmark run.
+
+### Documentation
+- `progress.md` — central project status.
+- README/architecture/limits updated; version 1.1.0.
+
+### Tests
+- 85 offline tests plus 3 Docker integration tests.
+
 ## 1.0.0 — 2026-10-20
 
 First complete release: a trustworthy benchmark-ops engine for coding agents.
