@@ -1,0 +1,94 @@
+"""Terminal-Bench loader: format mapping and gold-placement invariants."""
+
+from __future__ import annotations
+
+import pytest
+
+from evalops.tasks.terminal_bench import load_terminal_bench
+
+
+def make_task_dir(root, *, with_verifier=True):
+    d = root / "synthetic-tb-task"
+    (d / "environment").mkdir(parents=True)
+    (d / "tests").mkdir()
+    (d / "solution" / "files").mkdir(parents=True)
+
+    (d / "environment" / "Dockerfile").write_text(
+        "FROM python:3.13-slim\nWORKDIR /srv/app\nCOPY app/ /srv/app/\n", encoding="utf-8"
+    )
+    if with_verifier:
+        (d / "tests" / "Dockerfile").write_text(
+            "FROM python:3.13-slim\nCOPY . /tests/\nRUN mkdir -p /srv/app\n", encoding="utf-8"
+        )
+        (d / "tests" / "test.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8")
+    (d / "instruction.md").write_text("Repair the thing.", encoding="utf-8")
+    (d / "task.toml").write_text(
+        'schema_version = "2.0"\n'
+        'artifacts = ["/srv/app/", "/srv/app/out.json"]\n'
+        '[task]\nname = "synthetic/task"\nversion = "2.0.7"\n'
+        '[verifier]\ntimeout_sec = 123.0\nenvironment_mode = "separate"\n'
+        '[environment]\ncpus = 1\n',
+        encoding="utf-8",
+    )
+    (d / "solution" / "solve.sh").write_text("#!/usr/bin/env bash\necho solved\n", encoding="utf-8")
+    (d / "solution" / "files" / "patch.py").write_text("VALUE = 1\n", encoding="utf-8")
+    return d
+
+
+def test_loader_maps_separate_verifier_task(tmp_path):
+    task_dir = make_task_dir(tmp_path)
+    task, gold = load_terminal_bench(task_dir)
+
+    assert task.task_id == "synthetic-tb-task"
+    assert task.benchmark == "terminal-bench"
+    assert task.version == "2.0.7"
+    assert task.verification_mode == "artifact"
+    assert task.workdir == "/srv/app"
+    assert task.verification["copy_paths"] == ["/srv/app/", "/srv/app/out.json"]
+    assert task.verification["verify_command"] == "bash /tests/test.sh"
+    assert task.verification["verdict_file"] == "/logs/verifier/reward.txt"
+    assert task.verification["timeout_seconds"] == 123
+    assert task.verification["agent"]["image_tag"].startswith("evalops-tb-")
+    assert task.verification["verifier"]["image_tag"].startswith("evalops-tb-verify-")
+    assert task.verification["agent"]["build_context"].endswith("environment")
+    assert task.verification["verifier"]["build_context"].endswith("tests")
+
+
+def test_image_tags_are_content_addressed(tmp_path):
+    task_dir = make_task_dir(tmp_path)
+    task_a, _ = load_terminal_bench(task_dir)
+    task_b, _ = load_terminal_bench(task_dir)
+    assert task_a.verification["agent"]["image_tag"] == task_b.verification["agent"]["image_tag"]
+
+    # changing the environment changes the tag
+    (task_dir / "environment" / "Dockerfile").write_text(
+        "FROM python:3.13-slim\nWORKDIR /srv/app\nRUN echo changed\n", encoding="utf-8"
+    )
+    task_c, _ = load_terminal_bench(task_dir)
+    assert task_c.verification["agent"]["image_tag"] != task_a.verification["agent"]["image_tag"]
+
+
+def test_gold_never_lands_inside_the_artifact_tree(tmp_path):
+    """Regression: placing gold inside /app poisons verifier structural gates."""
+    task_dir = make_task_dir(tmp_path)
+    task, gold = load_terminal_bench(task_dir)
+
+    assert gold["gold_command"] == "bash /tmp/evalops-gold/solve.sh"
+    assert gold["gold_files"], "synthetic solution should be packaged"
+    for path in gold["gold_files"]:
+        assert path.startswith("/tmp/evalops-gold/"), path
+        for artifact in task.verification["copy_paths"]:
+            assert not path.startswith(artifact.rstrip("/") + "/"), (
+                f"gold file {path} is inside artifact tree {artifact}"
+            )
+
+
+def test_shared_verifier_tasks_are_rejected(tmp_path):
+    task_dir = make_task_dir(tmp_path, with_verifier=False)
+    with pytest.raises(NotImplementedError, match="shared-verifier"):
+        load_terminal_bench(task_dir)
+
+
+def test_missing_task_toml_rejected(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_terminal_bench(tmp_path / "nope")

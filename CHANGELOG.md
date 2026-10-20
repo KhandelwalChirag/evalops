@@ -48,7 +48,7 @@ First complete release: a trustworthy benchmark-ops engine for coding agents.
 
 ### Packaging
 - Python 3.11+ (3.12 recommended), zero runtime dependencies, uv-managed env.
-- 68 offline tests plus 3 Docker integration tests (skipped without a daemon).
+- 79 offline tests plus 3 Docker integration tests (skipped without a daemon).
 
 ## 0.1.0 — 2026-10-16
 

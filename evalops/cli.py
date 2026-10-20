@@ -351,6 +351,7 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
     )
     print(f"  bundle verification: {'OK' if result.bundle_ok else 'FAILED'}")
     print(f"  report: {result.report_md}")
+    print(f"  html:   {result.report_html}")
     print(f"  bundle: {result.bundle_dir}")
     return 0 if result.bundle_ok and result.summary["passed"] == 1 else 1
 

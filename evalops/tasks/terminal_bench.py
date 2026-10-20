@@ -57,8 +57,12 @@ def _load_solution(task_dir: Path) -> dict[str, Any]:
         except UnicodeDecodeError:
             continue  # v0: text-only gold payloads
         rel = file.relative_to(solution_dir).as_posix()
-        files[f".evalops/solution/{rel}"] = content
-    command = "bash .evalops/solution/solve.sh" if (solution_dir / "solve.sh").exists() else ""
+        # CRITICAL: gold must live OUTSIDE the task's workspace/artifact tree.
+        # Terminal-Bench tasks often declare the whole workdir (e.g. "/app/") as
+        # an artifact; anything we place inside it is copied into the verifier
+        # and can trip the verifier's own structural gates.
+        files[f"/tmp/evalops-gold/{rel}"] = content
+    command = "bash /tmp/evalops-gold/solve.sh" if (solution_dir / "solve.sh").exists() else ""
     return {"gold_files": files, "gold_command": command}
 
 
