@@ -27,7 +27,7 @@ def make_task_dir(root, *, with_verifier=True):
         'artifacts = ["/srv/app/", "/srv/app/out.json"]\n'
         '[task]\nname = "synthetic/task"\nversion = "2.0.7"\n'
         '[verifier]\ntimeout_sec = 123.0\nenvironment_mode = "separate"\n'
-        '[environment]\ncpus = 1\n',
+        '[environment]\ncpus = 2\nmemory_mb = 4096\n',
         encoding="utf-8",
     )
     (d / "solution" / "solve.sh").write_text("#!/usr/bin/env bash\necho solved\n", encoding="utf-8")
@@ -54,6 +54,19 @@ def test_loader_maps_separate_verifier_task(tmp_path):
     assert task.verification["verifier"]["build_context"].endswith("tests")
 
 
+def test_declared_resources_are_carried_into_recipes(tmp_path):
+    from evalops.orchestrator.artifact_verify import agent_recipe_for, verifier_recipe_for
+
+    task_dir = make_task_dir(tmp_path)
+    task, _ = load_terminal_bench(task_dir)
+
+    expected = {"cpus": 2, "memory_mb": 4096}
+    assert task.verification["agent"]["resources"] == expected
+    assert task.verification["verifier"]["resources"] == expected
+    assert agent_recipe_for(task).resources == expected
+    assert verifier_recipe_for(task).resources == expected
+
+
 def test_image_tags_are_content_addressed(tmp_path):
     task_dir = make_task_dir(tmp_path)
     task_a, _ = load_terminal_bench(task_dir)
@@ -73,10 +86,10 @@ def test_gold_never_lands_inside_the_artifact_tree(tmp_path):
     task_dir = make_task_dir(tmp_path)
     task, gold = load_terminal_bench(task_dir)
 
-    assert gold["gold_command"] == "bash /tmp/evalops-gold/solve.sh"
+    assert gold["gold_command"] == "bash /solution/solve.sh"
     assert gold["gold_files"], "synthetic solution should be packaged"
     for path in gold["gold_files"]:
-        assert path.startswith("/tmp/evalops-gold/"), path
+        assert path.startswith("/solution/"), path
         for artifact in task.verification["copy_paths"]:
             assert not path.startswith(artifact.rstrip("/") + "/"), (
                 f"gold file {path} is inside artifact tree {artifact}"

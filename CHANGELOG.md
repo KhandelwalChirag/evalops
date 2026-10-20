@@ -48,7 +48,10 @@ First complete release: a trustworthy benchmark-ops engine for coding agents.
 
 ### Packaging
 - Python 3.11+ (3.12 recommended), zero runtime dependencies, uv-managed env.
-- 79 offline tests plus 3 Docker integration tests (skipped without a daemon).
+- 80 offline tests plus 3 Docker integration tests (skipped without a daemon).
+- Real Terminal-Bench task validated (`wal-recovery-ordering` v2.0.3): health
+  gates + gold artifact verification (`reward=1`, 97/97 tests). Verifier
+  flakiness in the task was surfaced, not retried away.
 
 ## 0.1.0 — 2026-10-16
 

@@ -436,7 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbh = sub.add_parser("tb-health", help="health gates for a Terminal-Bench task directory")
     p_tbh.add_argument("--task-dir", required=True)
     p_tbh.add_argument("--provider", default="docker", choices=["fake", "docker"])
-    p_tbh.add_argument("--gold-runs", type=int, default=1)
+    p_tbh.add_argument("--gold-runs", type=int, default=2)
     p_tbh.add_argument("--secrets", default=".evalops/secrets")
     p_tbh.set_defaults(func=cmd_tb_health)
 

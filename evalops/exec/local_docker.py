@@ -210,6 +210,11 @@ class DockerProvider(ExecutionProvider):
         sandbox_id = f"evalops-{purpose}-{uuid.uuid4().hex[:10]}"
         image = self._ensure_image(recipe)
         run_cmd = ["docker", "run", "-d", "--name", sandbox_id]
+        resources = recipe.resources or {}
+        if resources.get("cpus"):
+            run_cmd += ["--cpus", str(resources["cpus"])]
+        if resources.get("memory_mb"):
+            run_cmd += ["--memory", f"{int(resources['memory_mb'])}m"]
         if not recipe.network:
             run_cmd += ["--network", "none"]
         else:

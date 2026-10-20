@@ -57,6 +57,7 @@ def agent_recipe_for(task: Task, *, adapter: str = "oracle") -> Recipe:
         dockerfile=build.get("dockerfile"),
         image_tag=build.get("image_tag"),
         manage_git=task.verification_mode != "artifact",
+        resources=dict(build.get("resources") or {}),
     )
 
 
@@ -82,6 +83,7 @@ def verifier_recipe_for(task: Task) -> Recipe:
         dockerfile=verifier.get("dockerfile"),
         image_tag=verifier.get("image_tag"),
         manage_git=False,
+        resources=dict(verifier.get("resources") or {}),
     )
 
 

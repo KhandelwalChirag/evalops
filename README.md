@@ -65,7 +65,7 @@ tamper attempt that isolation defeats, a flake that is retried and disclosed,
 an evidence bundle, and a verified HTML/Markdown report.
 
 ```bash
-uv run pytest -q          # 79 offline tests (+ 3 Docker integration when available)
+uv run pytest -q          # 80 offline tests (+ 3 Docker integration when available)
 ```
 
 ## Real Terminal-Bench task
@@ -123,6 +123,8 @@ tasks/       local JSON tasks · demo fixture · Terminal-Bench 2.x loader
 ```
 
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Real-task engineering log: [docs/FINDINGS.md](docs/FINDINGS.md) — including a
+genuine verifier flake the platform surfaced rather than retried away.
 
 ## Status: v1.0.0
 

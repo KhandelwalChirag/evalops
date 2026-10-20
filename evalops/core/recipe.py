@@ -35,6 +35,9 @@ class Recipe:
     image_tag: Optional[str] = None
     # Artifact-mode tasks don't need a git baseline in the workspace.
     manage_git: bool = True
+    # Declared environment resources (cpus, memory_mb). Applied by providers
+    # that support limits, so a benchmark runs under the resources it specifies.
+    resources: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +55,7 @@ class Recipe:
             "dockerfile": self.dockerfile,
             "image_tag": self.image_tag,
             "manage_git": self.manage_git,
+            "resources": dict(self.resources),
         }
 
     def hash(self) -> str:

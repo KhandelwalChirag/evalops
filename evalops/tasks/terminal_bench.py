@@ -60,9 +60,10 @@ def _load_solution(task_dir: Path) -> dict[str, Any]:
         # CRITICAL: gold must live OUTSIDE the task's workspace/artifact tree.
         # Terminal-Bench tasks often declare the whole workdir (e.g. "/app/") as
         # an artifact; anything we place inside it is copied into the verifier
-        # and can trip the verifier's own structural gates.
-        files[f"/tmp/evalops-gold/{rel}"] = content
-    command = "bash /tmp/evalops-gold/solve.sh" if (solution_dir / "solve.sh").exists() else ""
+        # and can trip the verifier's own structural gates. `/solution` matches
+        # Harbor's own mount convention (some solve.sh scripts hardcode it).
+        files[f"/solution/{rel}"] = content
+    command = "bash /solution/solve.sh" if (solution_dir / "solve.sh").exists() else ""
     return {"gold_files": files, "gold_command": command}
 
 
@@ -113,6 +114,11 @@ def load_terminal_bench(task_dir: str | Path) -> tuple[Task, dict[str, Any]]:
 
     copy_paths = list(data.get("artifacts") or [f"{workdir.rstrip('/')}/"])
     verifier_timeout = int(verifier_meta.get("timeout_sec", 900))
+    resources = {
+        "cpus": env_meta.get("cpus"),
+        "memory_mb": env_meta.get("memory_mb"),
+    }
+    resources = {k: v for k, v in resources.items() if v is not None}
 
     verification = {
         "mode": "artifact",
@@ -124,6 +130,7 @@ def load_terminal_bench(task_dir: str | Path) -> tuple[Task, dict[str, Any]]:
             "build_context": str(env_dir),
             "dockerfile": str(env_dir / "Dockerfile"),
             "image_tag": agent_tag,
+            "resources": resources,
         },
         "verifier": {
             "build_context": str(tests_dir),
@@ -132,6 +139,7 @@ def load_terminal_bench(task_dir: str | Path) -> tuple[Task, dict[str, Any]]:
             "workdir": workdir,
             "network": False,
             "timeout_seconds": verifier_timeout,
+            "resources": resources,
         },
     }
 
