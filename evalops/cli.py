@@ -20,6 +20,7 @@ from pathlib import Path
 from evalops import __version__
 from evalops.adapters.fake import FakeAdapter
 from evalops.adapters.mini_swe_agent import MiniSweAgentAdapter
+from evalops.adapters.oracle import OracleAdapter
 from evalops.core.evidence import verify_bundle
 from evalops.core.models import RunConfig
 from evalops.core.recipe import Recipe
@@ -28,10 +29,12 @@ from evalops.exec.base import ExecutionProvider
 from evalops.exec.fake import FakeProvider
 from evalops.exec.local_docker import DockerProvider
 from evalops.health.gates import run_task_health
+from evalops.orchestrator.artifact_verify import agent_recipe_for
 from evalops.orchestrator.run import RunOrchestrator
 from evalops.report.audit import render_automation_audit
 from evalops.tasks.demo import build_demo
 from evalops.tasks.local import install_gold, load_gold_file, load_task_file
+from evalops.tasks.terminal_bench import load_terminal_bench
 
 
 def _provider(name: str) -> ExecutionProvider:
@@ -120,6 +123,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
     print(render_automation_audit(result.audit))
     print()
     print(f"report:  {result.report_md}")
+    print(f"html:    {result.report_html}")
     print(f"bundle:  {result.bundle_dir}")
     print(f"verify:  uv run python -m evalops verify {result.bundle_dir}")
     return 0
@@ -242,6 +246,98 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if result.bundle_ok else 1
 
 
+# ---------------------------------------------------------------------------- tb
+
+
+def cmd_tb_health(args: argparse.Namespace) -> int:
+    task, gold = load_terminal_bench(args.task_dir)
+    if not gold["gold_command"]:
+        print(f"error: no solution/solve.sh in {args.task_dir}", file=sys.stderr)
+        return 2
+
+    provider = _provider(args.provider)
+    failed = _check_provider(provider)
+    if failed is not None:
+        return failed
+
+    secrets = SecretStore(args.secrets)
+    secrets.put_gold_script(task.task_id, files=gold["gold_files"], command=gold["gold_command"])
+    recipe = agent_recipe_for(task, adapter="oracle")
+
+    print(f"terminal-bench task: {task.task_id} v{task.version} ({task.benchmark})")
+    print(f"  verification: artifact · copy {task.verification['copy_paths']}")
+    print(f"  agent image:  {task.verification['agent']['image_tag']}")
+    print(f"  verifier img: {task.verification['verifier']['image_tag']}")
+    print(f"  gold:         {task.metadata.get('task_dir')}/solution\n")
+
+    report = run_task_health(provider, task, recipe, secrets, gold_runs=args.gold_runs)
+    print(report.render())
+    report_path = Path(args.secrets) / f"{task.task_id}.health.json"
+    report_path.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+    print(f"\nhealth report: {report_path}")
+    return 0 if report.ok else 1
+
+
+def cmd_tb_run(args: argparse.Namespace) -> int:
+    task, gold = load_terminal_bench(args.task_dir)
+    provider = _provider(args.provider)
+    failed = _check_provider(provider)
+    if failed is not None:
+        return failed
+
+    secrets = SecretStore(args.secrets)
+    secrets.put_gold_script(task.task_id, files=gold["gold_files"], command=gold["gold_command"])
+
+    if args.harness == "oracle":
+        adapter = OracleAdapter(gold["gold_files"], gold["gold_command"])
+    elif args.harness == "mini-swe-agent":
+        if not args.base_url:
+            print("error: --harness mini-swe-agent requires --base-url (OpenAI-compatible endpoint)", file=sys.stderr)
+            return 2
+        adapter = MiniSweAgentAdapter()
+    else:
+        print(f"error: unknown harness {args.harness}", file=sys.stderr)
+        return 2
+
+    recipe = agent_recipe_for(task, adapter=adapter.name)
+    run_id = args.run_id or f"tb-{task.task_id}-{time.strftime('%Y%m%d-%H%M%S')}"
+    config = RunConfig(
+        run_id=run_id,
+        tasks=[task.task_id],
+        harness=adapter.name,
+        harness_commit=args.harness_commit,
+        model=args.model,
+        model_base_url=args.base_url,
+        trials_per_task=1,
+        max_infra_retries=args.retries,
+        budget_usd=args.budget,
+        provider=args.provider,
+    )
+    orchestrator = RunOrchestrator(
+        provider=provider,
+        adapter=adapter,
+        secrets=secrets,
+        root_dir=args.run_dir,
+        config=config,
+        tasks={task.task_id: task},
+        recipes={task.task_id: recipe},
+        gateway_upstream=args.base_url,
+        gateway_api_key=args.api_key,
+        gateway_advertise_host="host.docker.internal" if args.provider == "docker" else "",
+    )
+    result = orchestrator.execute()
+
+    print(f"run complete: {result.run_id}")
+    print(
+        f"  {result.summary['passed']} passed / {result.summary['scored']} scored · "
+        f"excluded={result.summary['excluded']} · cost=${result.summary['cost_usd']:.4f}"
+    )
+    print(f"  bundle verification: {'OK' if result.bundle_ok else 'FAILED'}")
+    print(f"  report: {result.report_md}")
+    print(f"  bundle: {result.bundle_dir}")
+    return 0 if result.bundle_ok and result.summary["passed"] == 1 else 1
+
+
 # ------------------------------------------------------------------------- verify
 
 
@@ -314,6 +410,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_report = sub.add_parser("report", help="print a run report")
     p_report.add_argument("--run", required=True, help="run directory")
     p_report.set_defaults(func=cmd_report)
+
+    p_tbh = sub.add_parser("tb-health", help="health gates for a Terminal-Bench task directory")
+    p_tbh.add_argument("--task-dir", required=True)
+    p_tbh.add_argument("--provider", default="docker", choices=["fake", "docker"])
+    p_tbh.add_argument("--gold-runs", type=int, default=1)
+    p_tbh.add_argument("--secrets", default=".evalops/secrets")
+    p_tbh.set_defaults(func=cmd_tb_health)
+
+    p_tbr = sub.add_parser("tb-run", help="run a Terminal-Bench task directory")
+    p_tbr.add_argument("--task-dir", required=True)
+    p_tbr.add_argument("--provider", default="docker", choices=["fake", "docker"])
+    p_tbr.add_argument("--harness", default="oracle", choices=["oracle", "mini-swe-agent"])
+    p_tbr.add_argument("--harness-commit", default="unknown")
+    p_tbr.add_argument("--model", default="unknown")
+    p_tbr.add_argument("--base-url", default="")
+    p_tbr.add_argument("--api-key", default="")
+    p_tbr.add_argument("--retries", type=int, default=1)
+    p_tbr.add_argument("--budget", type=float, default=5.0)
+    p_tbr.add_argument("--run-dir", default="runs")
+    p_tbr.add_argument("--run-id", default="")
+    p_tbr.add_argument("--secrets", default=".evalops/secrets")
+    p_tbr.set_defaults(func=cmd_tb_run)
 
     return parser
 

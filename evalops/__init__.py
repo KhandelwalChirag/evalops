@@ -1,6 +1,6 @@
 """evalops — trustworthy benchmark ops for coding agents.
 
-Design doc: ../benchmark-product-doc/
+Design docs: ../benchmark-product-doc/
 """
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"

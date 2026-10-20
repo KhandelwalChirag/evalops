@@ -112,6 +112,20 @@ class Task:
     network: bool = False
     timeout_seconds: int = 600
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Artifact-verification mode (Terminal-Bench / Harbor style):
+    # verification = {
+    #   "mode": "artifact",
+    #   "copy_paths": ["/app/"],            # copied from agent env to verifier env
+    #   "verify_command": "bash /tests/test.sh",
+    #   "verdict_file": "/logs/verifier/reward.txt",
+    #   "verifier": {"build_context": ..., "dockerfile": ..., "image_tag": ...,
+    #                "workdir": "/app", "network": False},
+    # }
+    verification: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def verification_mode(self) -> str:
+        return str(self.verification.get("mode", "patch"))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +141,7 @@ class Task:
             "network": self.network,
             "timeout_seconds": self.timeout_seconds,
             "metadata": dict(self.metadata),
+            "verification": dict(self.verification),
         }
 
     @classmethod
@@ -144,6 +159,7 @@ class Task:
             "network",
             "timeout_seconds",
             "metadata",
+            "verification",
         }
         unknown = set(data) - known
         if unknown:

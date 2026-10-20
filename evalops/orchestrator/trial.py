@@ -31,6 +31,7 @@ from evalops.core.taxonomy import classify
 from evalops.exec.base import ExecutionProvider, Sandbox, SandboxError
 from evalops.gateway.base import read_costs
 from evalops.gateway.proxy import GatewayConfig, GatewayProxy
+from evalops.orchestrator.artifact_verify import run_artifact_verifier
 from evalops.orchestrator.verify import detect_tampering, run_verifier
 
 
@@ -114,7 +115,8 @@ class TrialRunner:
         total_cost = 0.0
         started = time.time()
         last_error: Optional[_AttemptInfraError] = None
-        gold_tests = self.secrets.get_gold_tests(task.task_id)
+        artifact_mode = task.verification_mode == "artifact"
+        gold_tests = {} if artifact_mode else self.secrets.get_gold_tests(task.task_id)
 
         while attempts < max_attempts:
             attempts += 1
@@ -165,12 +167,93 @@ class TrialRunner:
                     gateway.stop()
                     gateway = None
 
-                tampered = detect_tampering(sandbox, gold_tests)
+                tampered = detect_tampering(sandbox, gold_tests) if gold_tests else []
                 if tampered:
                     self.events.append(
                         self.config.run_id, "integrity.tamper", {"paths": tampered}, trial_id=trial_id
                     )
 
+                cost = 0.0
+                if gateway_log and gateway_log.exists():
+                    cost = read_costs(gateway_log)["total_usd"]
+                    self.store.put_text(gateway_log.read_text(encoding="utf-8"), f"trial/{trial_id}/gateway.jsonl")
+                total_cost += cost
+                self.events.append(
+                    self.config.run_id, "trial.cost", {"attempt": attempts, "cost_usd": cost}, trial_id=trial_id
+                )
+
+                evidence: dict[str, str] = {}
+                if agent_result.stdout or agent_result.stderr:
+                    agent_artifact = self.store.put_text(
+                        f"{agent_result.stdout}\n--- stderr ---\n{agent_result.stderr}",
+                        f"trial/{trial_id}/agent_output",
+                    )
+                    self.manifest.add(agent_artifact)
+                    evidence["agent_output"] = agent_artifact.sha256
+
+                # ---------------- artifact verification (Terminal-Bench) ----
+                if artifact_mode:
+                    if not agent_result.ok:
+                        cls = classify(
+                            "agent",
+                            f"{agent_result.stdout}\n{agent_result.stderr}",
+                            exit_code=agent_result.exit_code,
+                            timed_out=agent_result.timed_out,
+                            produced_patch=False,
+                        )
+                        raise _AttemptInfraError(cls.failure_class, cls.retryable, f"agent: {cls.reason}")
+
+                    self._transition(
+                        trial_id,
+                        TrialState.COLLECTING,
+                        artifacts=list(task.verification.get("copy_paths") or []),
+                    )
+                    self._transition(trial_id, TrialState.VERIFYING)
+                    outcome = run_artifact_verifier(self.provider, task, sandbox)
+
+                    verifier_artifact = self.store.put_text(outcome.output, f"trial/{trial_id}/verifier")
+                    self.manifest.add(verifier_artifact)
+                    evidence["verifier"] = verifier_artifact.sha256
+                    if outcome.verdict_text:
+                        verdict_artifact = self.store.put_text(
+                            outcome.verdict_text, f"trial/{trial_id}/verdict.txt"
+                        )
+                        self.manifest.add(verdict_artifact)
+                        evidence["verdict"] = verdict_artifact.sha256
+                    if outcome.copied:
+                        copied_artifact = self.store.put_json(
+                            outcome.copied, f"trial/{trial_id}/artifacts.json"
+                        )
+                        self.manifest.add(copied_artifact)
+                        evidence["artifacts"] = copied_artifact.sha256
+                    for name, text in outcome.evidence_files.items():
+                        log_artifact = self.store.put_text(
+                            text, f"trial/{trial_id}/verifier_logs/{name}"
+                        )
+                        self.manifest.add(log_artifact)
+                        evidence[f"verifier_log:{name}"] = log_artifact.sha256
+
+                    if outcome.verdict == Verdict.ERROR and outcome.retryable:
+                        raise _AttemptInfraError(
+                            FailureClass.VERIFIER, True, f"artifact verifier could not judge: {outcome.output[:200]}"
+                        )
+
+                    self._transition(trial_id, TrialState.VERDICT, verdict=outcome.verdict.value)
+                    return TrialResult(
+                        task_id=task.task_id,
+                        trial_index=trial_index,
+                        state=TrialState.VERDICT,
+                        verdict=outcome.verdict,
+                        failure_class=outcome.failure_class,
+                        attempts=attempts,
+                        cost_usd=total_cost,
+                        duration_s=time.time() - started,
+                        env_hash=env_hash,
+                        resume_mode=self.adapter.capabilities().resume_mode,
+                        evidence=evidence,
+                    )
+
+                # ---------------- patch verification (SWE-bench style) ------
                 try:
                     patch = sandbox.diff()
                     produced = sandbox.has_changes()
@@ -190,19 +273,11 @@ class TrialRunner:
                     )
                     raise _AttemptInfraError(cls.failure_class, cls.retryable, f"agent: {cls.reason}")
 
-                cost = 0.0
-                if gateway_log and gateway_log.exists():
-                    cost = read_costs(gateway_log)["total_usd"]
-                    self.store.put_text(gateway_log.read_text(encoding="utf-8"), f"trial/{trial_id}/gateway.jsonl")
-                total_cost += cost
-                self.events.append(self.config.run_id, "trial.cost", {"attempt": attempts, "cost_usd": cost}, trial_id=trial_id)
-
                 self._transition(trial_id, TrialState.VERIFYING)
                 outcome = run_verifier(
                     self.provider, recipe, patch=patch, gold_tests=gold_tests, timeout=recipe.timeout_seconds
                 )
 
-                evidence: dict[str, str] = {}
                 patch_artifact = self.store.put_text(patch, f"trial/{trial_id}/patch")
                 verifier_artifact = self.store.put_text(outcome.output, f"trial/{trial_id}/verifier")
                 self.manifest.add(patch_artifact)
@@ -213,13 +288,6 @@ class TrialRunner:
                     tamper_artifact = self.store.put_json(tampered, f"trial/{trial_id}/tamper")
                     self.manifest.add(tamper_artifact)
                     evidence["tamper"] = tamper_artifact.sha256
-                if agent_result.stdout or agent_result.stderr:
-                    agent_artifact = self.store.put_text(
-                        f"{agent_result.stdout}\n--- stderr ---\n{agent_result.stderr}",
-                        f"trial/{trial_id}/agent_output",
-                    )
-                    self.manifest.add(agent_artifact)
-                    evidence["agent_output"] = agent_artifact.sha256
                 if gateway_log and gateway_log.exists():
                     evidence["gateway_log"] = sha256_text(gateway_log.read_text(encoding="utf-8"))
 

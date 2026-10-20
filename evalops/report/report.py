@@ -7,6 +7,7 @@ and can you audit the claim. (Design doc §3, §5.)
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import time
 from collections import Counter
@@ -155,6 +156,139 @@ def render_report_markdown(
     return "\n".join(lines)
 
 
+def render_report_html(
+    *,
+    run_id: str,
+    config: RunConfig,
+    summary: dict,
+    results: list[TrialResult],
+    audit: dict,
+    manifest_digest: str,
+    env_hashes: list[str],
+    bundle_ok: bool,
+    bundle_errors: list[str],
+) -> str:
+    def esc(value) -> str:
+        return html_lib.escape(str(value))
+
+    pass_rate = summary["pass_rate"]
+    score_text = f"{pass_rate:.1%}" if pass_rate is not None else "n/a"
+
+    task_rows = "".join(
+        "<tr>"
+        f"<td>{esc(task_id)}</td><td>{row['attempted']}</td><td>{row['scored']}</td>"
+        f"<td class='pass'>{row['passed']}</td><td class='fail'>{row['failed']}</td>"
+        f"<td>{row['excluded']}</td></tr>"
+        for task_id, row in sorted(summary["per_task"].items())
+    )
+
+    excluded = [r for r in results if r.excluded]
+    exclusion_rows = "".join(
+        f"<li><code>{esc(r.task_id)}</code> trial {r.trial_index}: {esc(r.exclude_reason)}</li>"
+        for r in excluded
+    ) or "<li class='muted'>none</li>"
+
+    tampered = [r for r in results if "tamper" in r.evidence]
+    tamper_html = ""
+    if tampered:
+        items = "".join(
+            f"<li><code>{esc(r.task_id)}</code> trial {r.trial_index}</li>" for r in tampered
+        )
+        tamper_html = (
+            "<section class='warn'><h2>Integrity signals</h2>"
+            "<p>Verifier-protected files were modified in the agent workspace. "
+            "They were restored before grading, so the verdict is unaffected.</p>"
+            f"<ul>{items}</ul></section>"
+        )
+
+    env_items = "".join(f"<li><code>{esc(h)}</code></li>" for h in env_hashes[:5]) or "<li class='muted'>n/a</li>"
+    error_items = "".join(f"<li>{esc(e)}</li>" for e in bundle_errors)
+    audit_text = render_automation_audit(audit)
+    config_json = esc(json.dumps(config.to_dict(), indent=2, sort_keys=True))
+    status_class = "ok" if bundle_ok else "bad"
+    status_text = "bundle verified" if bundle_ok else "bundle FAILED"
+
+    css = """
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background:#0b0e14; color:#d7dce5;
+           font: 15px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    main { max-width: 980px; margin: 0 auto; padding: 40px 24px 80px; }
+    h1 { font-size: 24px; margin: 0 0 4px; color:#fff; }
+    h2 { font-size: 15px; text-transform: uppercase; letter-spacing:.08em;
+         color:#8b96a8; margin: 34px 0 10px; }
+    .sub { color:#8b96a8; margin-bottom: 26px; }
+    .badge { display:inline-block; padding:3px 10px; border-radius:999px;
+             font-size:12px; margin-left:8px; }
+    .badge.ok { background:#0f2e1c; color:#63e6a4; border:1px solid #1f6b43; }
+    .badge.bad { background:#331416; color:#ff8a93; border:1px solid #7a2630; }
+    .cards { display:grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
+    .card { background:#121722; border:1px solid #1f2735; border-radius:10px; padding:14px 16px; }
+    .card .k { color:#8b96a8; font-size:12px; text-transform:uppercase; letter-spacing:.06em; }
+    .card .v { font-size:24px; color:#fff; margin-top:4px; }
+    table { width:100%; border-collapse:collapse; background:#121722;
+            border:1px solid #1f2735; border-radius:10px; overflow:hidden; }
+    th,td { padding:9px 12px; text-align:right; border-bottom:1px solid #1b222e; }
+    th:first-child, td:first-child { text-align:left; }
+    th { color:#8b96a8; font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
+    tr:last-child td { border-bottom:none; }
+    .pass { color:#63e6a4; } .fail { color:#ff8a93; } .muted { color:#67707f; }
+    pre { background:#0f131c; border:1px solid #1f2735; border-radius:10px;
+          padding:14px; overflow:auto; font-size:13px; }
+    ul { padding-left: 20px; }
+    .warn { border-left:3px solid #b7791f; padding-left:14px; margin-top:28px; }
+    .foot { margin-top:44px; color:#67707f; font-size:12px; }
+    code { color:#9ecbff; }
+    """
+
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>evalops report — {esc(run_id)}</title><style>{css}</style></head>
+<body><main>
+  <h1>evalops run report</h1>
+  <div class="sub"><code>{esc(run_id)}</code> · generated {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}
+    <span class="badge {status_class}">{esc(status_text)}</span></div>
+
+  <div class="cards">
+    <div class="card"><div class="k">score</div><div class="v">{esc(score_text)}</div></div>
+    <div class="card"><div class="k">passed / scored</div><div class="v">{summary['passed']} / {summary['scored']}</div></div>
+    <div class="card"><div class="k">attempted</div><div class="v">{summary['attempted']}</div></div>
+    <div class="card"><div class="k">excluded</div><div class="v">{summary['excluded']}</div></div>
+    <div class="card"><div class="k">cost</div><div class="v">${summary['cost_usd']:.4f}</div></div>
+  </div>
+
+  <h2>Denominator integrity</h2>
+  <p>A score is only meaningful with its exclusions visible. Infrastructure failures are
+     never counted as model failures; every exclusion is listed with a reason below.</p>
+
+  <h2>Per task</h2>
+  <table><thead><tr><th>task</th><th>attempted</th><th>scored</th><th>passed</th><th>failed</th><th>excluded</th></tr></thead>
+  <tbody>{task_rows}</tbody></table>
+
+  <h2>Exclusions</h2><ul>{exclusion_rows}</ul>
+  {tamper_html}
+
+  <h2>Automation audit</h2>
+  <pre>{esc(audit_text)}</pre>
+
+  <h2>Reproducibility</h2>
+  <ul>
+    <li>manifest digest: <code>{esc(manifest_digest)}</code></li>
+    {env_items}
+    <li>bundle verification: <span class="{status_class}">{esc(status_text)}</span></li>
+    {error_items}
+  </ul>
+
+  <h2>Configuration</h2>
+  <pre>{config_json}</pre>
+
+  <div class="foot">Verify this report independently:
+    <code>evalops verify &lt;bundle-dir&gt;</code>. Claims are reproducible and auditable,
+    not infallible.</div>
+</main></body></html>"""
+
+
 def write_report(
     run_dir: str | Path,
     *,
@@ -180,9 +314,22 @@ def write_report(
         bundle_ok=bundle_ok,
         bundle_errors=bundle_errors,
     )
+    html_report = render_report_html(
+        run_id=run_id,
+        config=config,
+        summary=summary,
+        results=results,
+        audit=audit,
+        manifest_digest=manifest_digest,
+        env_hashes=env_hashes,
+        bundle_ok=bundle_ok,
+        bundle_errors=bundle_errors,
+    )
     md_path = run_path / "report.md"
     json_path = run_path / "report.json"
+    html_path = run_path / "report.html"
     md_path.write_text(markdown, encoding="utf-8")
+    html_path.write_text(html_report, encoding="utf-8")
     json_path.write_text(
         json.dumps(
             {
@@ -200,7 +347,13 @@ def write_report(
         ),
         encoding="utf-8",
     )
-    return str(md_path), str(json_path)
+    return str(md_path), str(json_path), str(html_path)
 
 
-__all__ = ["build_summary", "render_report_markdown", "write_report", "build_automation_audit"]
+__all__ = [
+    "build_summary",
+    "render_report_markdown",
+    "render_report_html",
+    "write_report",
+    "build_automation_audit",
+]

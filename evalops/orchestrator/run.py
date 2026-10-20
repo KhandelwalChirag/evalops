@@ -35,6 +35,7 @@ class RunResult:
     bundle_dir: str
     report_md: str
     report_json: str
+    report_html: str
     manifest_digest: str
     bundle_ok: bool
     bundle_errors: list[str]
@@ -195,7 +196,7 @@ class RunOrchestrator:
         export_bundle(manifest, store, events.path, bundle_dir)
         bundle_ok, bundle_errors, _ = verify_bundle(bundle_dir)
 
-        report_md, report_json = write_report(
+        report_md, report_json, report_html = write_report(
             run_dir,
             run_id=run_id,
             config=config,
@@ -220,6 +221,7 @@ class RunOrchestrator:
             bundle_dir=str(bundle_dir),
             report_md=report_md,
             report_json=report_json,
+            report_html=report_html,
             manifest_digest=manifest_digest,
             bundle_ok=bundle_ok,
             bundle_errors=bundle_errors,

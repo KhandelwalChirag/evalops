@@ -27,6 +27,14 @@ class Recipe:
     adapter: str = "generic"
     adapter_version: str = "0"
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Optional image build (Terminal-Bench / Harbor style). When set, the image
+    # is built from `dockerfile` + `build_context` and `image_tag` is its
+    # content-addressed cache key.
+    build_context: Optional[str] = None
+    dockerfile: Optional[str] = None
+    image_tag: Optional[str] = None
+    # Artifact-mode tasks don't need a git baseline in the workspace.
+    manage_git: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -40,6 +48,10 @@ class Recipe:
             "adapter": self.adapter,
             "adapter_version": self.adapter_version,
             "metadata": dict(self.metadata),
+            "build_context": self.build_context,
+            "dockerfile": self.dockerfile,
+            "image_tag": self.image_tag,
+            "manage_git": self.manage_git,
         }
 
     def hash(self) -> str:

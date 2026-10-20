@@ -1,0 +1,47 @@
+# Trust guarantees — and the tests that enforce them
+
+A benchmark number is only as good as its weakest link. These are the claims
+evalops makes, how each is enforced in code, and the test that would fail if
+the enforcement broke. Run `uv run pytest -q` to check all of them.
+
+| # | Claim | Enforcement | Test |
+|---|---|---|---|
+| 1 | The agent's workspace cannot influence a patch-mode verdict | Verifier runs in a **fresh** sandbox; the agent patch is applied, then gold test files are restored from the secret store **after** the patch | `test_trust.py::test_tampered_tests_are_neutralized_by_isolation` and `::test_tamper_would_have_succeeded_without_isolation` |
+| 2 | Tampering with protected files is detected even though it can't change the verdict | `detect_tampering()` compares protected files against gold, including **deleted** files; result is an evidence artifact and an `integrity.tamper` event | `test_trust.py::test_detect_tampering_flags_modified_protected_files`, `::test_deleted_test_file_counts_as_tampering` |
+| 3 | Artifact-mode (Terminal-Bench) verdicts are isolated too | Agent artifacts are copied out; the verifier runs in a fresh image built from `tests/Dockerfile`; only declared paths cross the boundary; verdict comes from `/logs/verifier/reward.txt` | `test_artifact_mode.py` + real-task run |
+| 4 | A broken task is caught before spend | Task health gates: reproducible tree hash, deterministic baseline, gold passes (N runs), untouched env fails | `test_trust.py::test_health_ok_for_healthy_task`, `::test_health_catches_broken_gold`, `test_artifact_mode.py::test_artifact_health_catches_broken_gold` |
+| 5 | Infrastructure failures are never counted as model failures | Rules-first taxonomy; infra classes are retried, then excluded and **reported with a reason**; `MODEL_FAIL` is the only class that counts against the subject | `test_core.py::test_classify_verifier_failures`, `test_run_and_supervisor.py::test_task_failing_every_attempt_is_excluded_not_scored` |
+| 6 | Retries are bounded and disclosed | `max_infra_retries`; every attempt is an event; recovered trials record `attempts=N`; retry-until-green has no code path | `test_run_and_supervisor.py::test_retry_is_bounded_and_disclosed` |
+| 7 | Evidence is tamper-evident | Content-addressed artifacts; manifest digest over sorted artifact hashes; `verify_bundle` recomputes and fails loudly | `test_core.py::test_bundle_detects_artifact_tampering`, `::test_bundle_detects_manifest_tampering` |
+| 8 | The supervisor cannot mutate the measurement | The action enum contains no verb for editing tasks, tests, verifiers, or "retry until pass"; actions are validated and recorded as episodes | `test_run_and_supervisor.py::test_capability_lattice_has_no_mutation_verbs` |
+| 9 | Run identity is immutable | Re-using a `run_id` in an existing run directory is refused | `test_run_and_supervisor.py::test_duplicate_run_id_refused` |
+| 10 | Environments are reproducible fingerprints | Canonical tree hash over sorted paths + content hashes; mtimes/inodes excluded | `test_core.py::test_hash_tree_ignores_volatile_metadata`, `test_docker_integration.py::test_basic_ops_and_tree_hash_reproducibility` |
+
+## What "reproducible" does and does not mean
+
+- **Does:** the environment fingerprint, task definition, harness commit, model
+  id, and every artifact are pinned in the manifest; a bundle can be verified
+  independently; the score's denominator and exclusions are explicit.
+- **Does not:** it does not claim the model is deterministic, that the
+  benchmark's verifier is perfect, or that the score is ground truth. The
+  platform's claim is *auditable execution*, not omniscience.
+
+## The automation audit
+
+Every report ends with a block generated from the event log, not from any
+agent's self-report:
+
+```
+Automation audit (from the event log, not self-report)
+  infra retry attempts:          ...
+  trials with retries:           ...
+  quarantined tasks:             ...
+  escalations / budget kills:    ...
+  tamper events / paths:         ...
+  semantic mutations detected:   0   (structurally impossible)
+  excluded trials:               ... (by class)
+  agent spend:                   $...
+```
+
+If `semantic mutations detected` is ever nonzero, the system has been
+compromised; there is no action type capable of producing one.

@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from pathlib import Path
 from typing import Optional
 
 from evalops.core.recipe import Recipe
@@ -146,6 +147,38 @@ class DockerSandbox(Sandbox):
         finally:
             os.unlink(tmp_path)
 
+    def copy_out(self, path: str, host_dir: str) -> list[str]:
+        self._assert_alive()
+        dest = Path(host_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        clean = path.rstrip("/") or "/"
+        proc = _run(["docker", "cp", f"{self.container_id}:{clean}", str(dest)], timeout=600)
+        if proc.returncode != 0:
+            raise SandboxError(f"docker cp out failed for {path}: {proc.stderr.strip()}")
+        staged = dest / Path(clean).name if clean != "/" else dest
+        copied: list[str] = []
+        if staged.is_file():
+            copied.append(staged.name)
+        elif staged.exists():
+            copied = [p.relative_to(dest).as_posix() for p in sorted(staged.rglob("*")) if p.is_file()]
+        return copied
+
+    def copy_in(self, path: str, host_path: str) -> None:
+        self._assert_alive()
+        src = Path(host_path)
+        if not src.exists():
+            raise SandboxError(f"staged artifact missing on host: {host_path}")
+        parent = os.path.dirname(path.rstrip("/")) or "/"
+        mkdir = _run(["docker", "exec", self.container_id, "mkdir", "-p", parent], timeout=60)
+        if mkdir.returncode != 0:
+            raise SandboxError(f"verifier parent dir creation failed: {mkdir.stderr.strip()}")
+        if src.is_dir():
+            proc = _run(["docker", "cp", str(src) + "/.", f"{self.container_id}:{path.rstrip('/')}"], timeout=600)
+        else:
+            proc = _run(["docker", "cp", str(src), f"{self.container_id}:{parent}/"], timeout=600)
+        if proc.returncode != 0:
+            raise SandboxError(f"docker cp in failed for {path}: {proc.stderr.strip()}")
+
     def _assert_alive(self) -> None:
         if self._destroyed:
             raise SandboxError(f"sandbox already destroyed: {self.sandbox_id}")
@@ -171,13 +204,14 @@ class DockerProvider(ExecutionProvider):
 
     def create(self, recipe: Recipe, purpose: str) -> DockerSandbox:
         sandbox_id = f"evalops-{purpose}-{uuid.uuid4().hex[:10]}"
+        image = self._ensure_image(recipe)
         run_cmd = ["docker", "run", "-d", "--name", sandbox_id]
         if not recipe.network:
             run_cmd += ["--network", "none"]
         else:
             # Let the container reach a gateway bound on the host.
             run_cmd += ["--add-host", "host.docker.internal:host-gateway"]
-        run_cmd += [recipe.base_image, "sleep", "infinity"]
+        run_cmd += [image, "sleep", "infinity"]
 
         proc = _run(run_cmd, timeout=300)
         if proc.returncode != 0:
@@ -197,11 +231,37 @@ class DockerProvider(ExecutionProvider):
                     raise SandboxError(
                         f"setup step failed ({result.exit_code}): {step}\n{result.combined_output()[:2000]}"
                     )
-            sandbox.has_git = self._try_git_baseline(sandbox, recipe)
+            sandbox.has_git = self._try_git_baseline(sandbox, recipe) if recipe.manage_git else False
         except SandboxError:
             sandbox.destroy()
             raise
         return sandbox
+
+    @staticmethod
+    def _image_exists(tag: str) -> bool:
+        proc = _run(["docker", "image", "inspect", tag], timeout=30)
+        return proc.returncode == 0
+
+    def _ensure_image(self, recipe: Recipe) -> str:
+        """Resolve the image for a recipe, building it when the recipe carries
+        a Dockerfile. Builds are cached by `image_tag` (content-addressed by the
+        loader), so a benchmark's image is built once, not per trial."""
+        if not (recipe.build_context and recipe.dockerfile):
+            return recipe.base_image
+
+        tag = recipe.image_tag or f"evalops-task-{recipe.hash()[:16]}"
+        if self._image_exists(tag):
+            return tag
+        proc = _run(
+            ["docker", "build", "-t", tag, "-f", recipe.dockerfile, recipe.build_context],
+            timeout=3600,
+        )
+        if proc.returncode != 0:
+            raise SandboxError(
+                f"image build failed for {recipe.recipe_id}: "
+                f"{(proc.stderr or proc.stdout)[-3000:]}"
+            )
+        return tag
 
     @staticmethod
     def _try_git_baseline(sandbox: DockerSandbox, recipe: Recipe) -> bool:

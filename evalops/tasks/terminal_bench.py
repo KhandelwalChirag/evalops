@@ -1,72 +1,161 @@
-"""Terminal-Bench task loader — SCAFFOLD (Phase 1.5).
+"""Terminal-Bench 2.x / Harbor task loader.
 
-This is deliberately incomplete and honest about it. Mapping Terminal-Bench /
-Harbor task directories to evalops recipes requires the Harbor format in front
-of you (design doc §7 D0: the spike starts by reading one task end to end and
-writing down every undocumented step).
+Supports the **separate verifier** layout used by current Terminal-Bench tasks:
 
-Today this loader:
-- reads `instruction.md` or the `instruction` key from `task.yaml` (PyYAML)
-- takes the test command from `task.yaml` / `tests` if present
-- refuses loudly rather than guessing at container/compose wiring
+    task_dir/
+      task.toml              # artifacts, [task], [verifier], [environment], ...
+      instruction.md
+      environment/Dockerfile # agent environment (build context: environment/)
+      tests/Dockerfile       # verifier environment (build context: tests/)
+      tests/test.sh          # writes /logs/verifier/reward.txt
+      solution/solve.sh      # oracle solution (gold; never shipped to the agent)
 
-Install the optional parser with `uv pip install pyyaml` when you're ready to
-do the real mapping work.
+The resulting Task uses artifact verification (see
+`evalops.orchestrator.artifact_verify`). Shared-verifier tasks (no
+tests/Dockerfile) are deliberately rejected rather than silently run in a
+weaker isolation mode.
 """
 
 from __future__ import annotations
 
-import json
+import re
+import tomllib
 from pathlib import Path
+from typing import Any
 
+from evalops.core.hashing import hash_tree, sha256_text
 from evalops.core.models import Task
 
+_WORKDIR_RE = re.compile(r"^\s*WORKDIR\s+(.+?)\s*$", re.IGNORECASE)
 
-def load_terminal_bench_task(task_dir: str | Path) -> Task:
-    directory = Path(task_dir)
-    if not directory.is_dir():
-        raise NotADirectoryError(f"not a task directory: {directory}")
 
-    try:
-        import yaml  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError(
-            "Terminal-Bench loading needs PyYAML: `uv pip install pyyaml`. "
-            "This loader is a scaffold — see the module docstring for the plan."
-        ) from exc
+def _parse_workdir(dockerfile: Path, default: str = "/app") -> str:
+    if not dockerfile.exists():
+        return default
+    workdir = default
+    for line in dockerfile.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = _WORKDIR_RE.match(line)
+        if match:
+            workdir = match.group(1).strip().strip('"').strip("'")
+    return workdir
 
-    task_yaml = directory / "task.yaml"
-    metadata: dict = {}
-    instruction = ""
-    test_command = "python -m pytest -q"
 
-    if task_yaml.exists():
-        metadata = yaml.safe_load(task_yaml.read_text(encoding="utf-8")) or {}
-        instruction = str(metadata.get("instruction", "") or "")
-        if not instruction and (directory / "instruction.md").exists():
-            instruction = (directory / "instruction.md").read_text(encoding="utf-8")
-        test_command = str(metadata.get("test_command") or metadata.get("tests") or test_command)
-    elif (directory / "instruction.md").exists():
-        instruction = (directory / "instruction.md").read_text(encoding="utf-8")
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
 
-    if not instruction.strip():
-        raise ValueError(f"no instruction found in {directory}")
 
-    return Task(
-        task_id=directory.name,
-        benchmark="terminal-bench",
-        version=str(metadata.get("version", "unknown")),
-        instruction=instruction,
-        base_image=str(metadata.get("base_image", "python:3.11-slim")),
-        setup=list(metadata.get("setup", []) or []),
-        test_command=test_command,
-        workdir=str(metadata.get("workdir", "/workspace")),
-        files={},
-        network=bool(metadata.get("network", False)),
-        timeout_seconds=int(metadata.get("timeout_seconds", 900)),
-        metadata={
-            "source": "terminal-bench-scaffold",
-            "task_dir": str(directory),
-            "raw_keys": sorted(metadata.keys()),
+def _load_solution(task_dir: Path) -> dict[str, Any]:
+    solution_dir = task_dir / "solution"
+    if not solution_dir.exists():
+        return {"gold_files": {}, "gold_command": ""}
+    files: dict[str, str] = {}
+    for file in sorted(solution_dir.rglob("*")):
+        if not file.is_file():
+            continue
+        try:
+            content = file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue  # v0: text-only gold payloads
+        rel = file.relative_to(solution_dir).as_posix()
+        files[f".evalops/solution/{rel}"] = content
+    command = "bash .evalops/solution/solve.sh" if (solution_dir / "solve.sh").exists() else ""
+    return {"gold_files": files, "gold_command": command}
+
+
+def load_terminal_bench(task_dir: str | Path) -> tuple[Task, dict[str, Any]]:
+    """Load a Terminal-Bench task directory.
+
+    Returns (task, gold) where gold is `{"gold_files": ..., "gold_command": ...}`
+    suitable for `SecretStore.put_gold_script`.
+    """
+    directory = Path(task_dir).resolve()
+    toml_path = directory / "task.toml"
+    if not toml_path.exists():
+        raise FileNotFoundError(f"not a Terminal-Bench task (no task.toml): {directory}")
+
+    data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    task_meta = data.get("task", {})
+    verifier_meta = data.get("verifier", {})
+    env_meta = data.get("environment", {})
+
+    env_dir = directory / "environment"
+    tests_dir = directory / "tests"
+    if not (env_dir / "Dockerfile").exists():
+        raise FileNotFoundError(f"missing environment/Dockerfile in {directory}")
+    if not (tests_dir / "Dockerfile").exists():
+        raise NotImplementedError(
+            f"{directory.name}: shared-verifier Terminal-Bench tasks are not supported. "
+            f"Convert to separate-verifier mode (tests/Dockerfile) — see the upstream "
+            f"SEPARATE_VERIFIER_CONVERSION.md."
+        )
+
+    instruction_path = directory / "instruction.md"
+    if not instruction_path.exists():
+        raise FileNotFoundError(f"missing instruction.md in {directory}")
+    instruction = _read_text(instruction_path)
+
+    version = str(task_meta.get("version", "unknown"))
+    task_id = directory.name
+    workdir = _parse_workdir(env_dir / "Dockerfile")
+
+    # Content-addressed image tags: a task's image is built once per content
+    # version, not once per trial (design doc §5 economics).
+    agent_tag = "evalops-tb-" + sha256_text(
+        f"{task_id}:{version}:{hash_tree(env_dir)}"
+    )[:16]
+    verifier_tag = "evalops-tb-verify-" + sha256_text(
+        f"{task_id}:{version}:{hash_tree(tests_dir)}"
+    )[:16]
+
+    copy_paths = list(data.get("artifacts") or [f"{workdir.rstrip('/')}/"])
+    verifier_timeout = int(verifier_meta.get("timeout_sec", 900))
+
+    verification = {
+        "mode": "artifact",
+        "copy_paths": copy_paths,
+        "verify_command": "bash /tests/test.sh",
+        "verdict_file": "/logs/verifier/reward.txt",
+        "timeout_seconds": verifier_timeout,
+        "agent": {
+            "build_context": str(env_dir),
+            "dockerfile": str(env_dir / "Dockerfile"),
+            "image_tag": agent_tag,
         },
+        "verifier": {
+            "build_context": str(tests_dir),
+            "dockerfile": str(tests_dir / "Dockerfile"),
+            "image_tag": verifier_tag,
+            "workdir": workdir,
+            "network": False,
+            "timeout_seconds": verifier_timeout,
+        },
+    }
+
+    metadata = {
+        "source": "terminal-bench",
+        "task_dir": str(directory),
+        "category": data.get("metadata", {}).get("category"),
+        "subcategory": data.get("metadata", {}).get("subcategory"),
+        "tags": list(data.get("metadata", {}).get("tags", []) or []),
+        "author": data.get("metadata", {}).get("author_name"),
+        "expert_time_estimate_hours": data.get("metadata", {}).get("expert_time_estimate_hours"),
+        "environment_mode": verifier_meta.get("environment_mode", "unknown"),
+        "schema_version": data.get("schema_version"),
+    }
+
+    task = Task(
+        task_id=task_id,
+        benchmark="terminal-bench",
+        version=version,
+        instruction=instruction,
+        base_image="(built)",
+        setup=[],
+        test_command="",
+        workdir=workdir,
+        files={},
+        network=bool(env_meta.get("network", True)),
+        timeout_seconds=int(data.get("agent", {}).get("timeout_sec", 900)),
+        metadata=metadata,
+        verification=verification,
     )
+    return task, _load_solution(directory)

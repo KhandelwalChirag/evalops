@@ -1,72 +1,138 @@
 # evalops
 
-**Trustworthy benchmark ops for coding agents.** Not another benchmark — the infrastructure that makes a benchmark run *reproducible, auditable, and statistically honest*.
+**Trustworthy benchmark ops for coding agents.** Not another benchmark — the
+infrastructure that makes a benchmark run *reproducible, auditable, and
+statistically honest*.
 
-Design docs live in `../benchmark-product-doc/` (sections 01–07). This repo implements them.
+Most harness runners sell runs. evalops sells **numbers you can defend**: an
+evidence bundle you can hand to someone who doesn't trust you, and a report
+that shows exactly what was attempted, what was excluded and why, what an
+agent tampered with, and what it all cost.
 
-## Status
+Design corpus: [`../benchmark-product-doc/`](../benchmark-product-doc/)
+(product definition, domain research, architecture, supervision, spike spec).
 
-- **Phase 1 (trust core): implemented** — recipes, canonical env hashing, task health gates, verifier isolation, evidence store + hash-chained manifests, signed bundle export/verify.
-- **Phase 2 (control plane): core implemented** — event-sourced trial state machine, bounded retries with rules-first failure classification, budget enforcement, run orchestration, reports, automation audit.
-- **Phase 2.5 (gateway): implemented** — OpenAI-compatible logging proxy with usage capture + cost accounting (stdlib only).
-- **Phase 3 (surfaces): CLI implemented**; Docker execution provider implemented (needs Docker); mini-swe-agent adapter scaffolded.
-- **Phase 4 (agentic supervision): deterministic sentinel + digests + episodes implemented**; LLM supervisor is a documented seam, not yet wired.
+---
 
-Zero runtime dependencies. Python 3.10+. Uses only the standard library. Tests use `unittest`.
+## What it does
 
-## Quickstart (no Docker, no API keys)
+```
+Bring:   a harness (repo/SDK) or a model endpoint
+Pick:    a benchmark (public or your own suite)
+Get:     environment provisioning → task health gates → paired sweeps with
+         checkpoints and bounded retries → isolated verification → evidence
+         bundle → report
+```
+
+**Two verification modes, both isolated:**
+
+| Mode | Benchmark family | How it grades |
+|---|---|---|
+| `patch` | SWE-bench style | Agent patch extracted, applied in a **fresh** sandbox, gold tests restored *after* the patch, test command run |
+| `artifact` | Terminal-Bench / Harbor | Declared artifacts copied into a fresh verifier image built from `tests/Dockerfile`, `test.sh` run, `reward.txt` read |
+
+The verifier never grades inside the agent's workspace. That one decision is
+the product.
+
+## Trust guarantees (each enforced by a test — see [docs/TRUST.md](docs/TRUST.md))
+
+- **Verifier isolation** — tampered test files cannot change a verdict. Proven
+  by a test where sabotage would pass a naive runner and fails here.
+- **Tamper forensics** — modified *or deleted* protected files are detected,
+  reported, and cannot influence grading.
+- **Task health gates** — reproducible tree hash, deterministic baseline, gold
+  passes, untouched env fails. Broken tasks are caught before spending tokens.
+- **Denominator integrity** — every exclusion is reported with a reason;
+  infrastructure failures are never counted as model failures.
+- **Bounded, disclosed retries** — retry-until-green is structurally impossible.
+- **Tamper-evident evidence** — content-addressed artifacts, hash-chained
+  manifests, portable bundles verified by recomputation.
+- **Typed supervision** — the supervisor's action enum has no verb for editing
+  tasks, tests, or verifiers. Automation is auditable from the event log.
+
+## Quickstart (offline; no Docker, no API keys)
 
 ```bash
 cd evalops
-uv venv                       # first time only
-uv pip install -e ".[dev]"    # first time only
+uv venv --python 3.12
+uv pip install -e ".[dev]"
 uv run python -m evalops demo
 ```
 
-This runs the full pipeline against a faithful in-memory fake provider: task health gate → run (pass/fail/flaky/tamper cases) → verifier isolation → evidence bundle → report → bundle verification. Everything lands in `./runs-demo/`.
+The demo runs the entire pipeline against a faithful in-memory provider:
+health gates (including a deliberately broken task), a pass, a failure, a
+tamper attempt that isolation defeats, a flake that is retried and disclosed,
+an evidence bundle, and a verified HTML/Markdown report.
+
+```bash
+uv run pytest -q          # 68 offline tests (+ 3 Docker integration when available)
+```
+
+## Real Terminal-Bench task
+
+```bash
+uv run python -m evalops tb-health \
+    --task-dir /path/to/terminal-bench/tasks/wal-recovery-ordering
+
+uv run python -m evalops tb-run \
+    --task-dir /path/to/terminal-bench/tasks/wal-recovery-ordering \
+    --harness oracle            # validation only: replays the task's gold solution
+```
+
+`tb-run` with `--harness mini-swe-agent --base-url <OpenAI-compatible endpoint>
+--model <id>` runs a real agent through the evalops gateway (transcripts, usage,
+cost, budget kill-switch).
 
 ## CLI
 
 ```
-uv run python -m evalops demo                      # full offline demonstration
-uv run python -m evalops health --task TASK.json   # task health gate (provider: fake|docker)
-uv run python -m evalops run    --task TASK.json   # run a benchmark (docker provider)
-uv run python -m evalops verify BUNDLE_DIR         # verify an evidence bundle
-uv run python -m evalops report --run RUN_DIR      # print a run report
+evalops demo                      # full offline demonstration
+evalops health  --task TASK.json  # health gates for a local task
+evalops run     --task TASK.json  # benchmark run (docker + adapter)
+evalops tb-health --task-dir DIR  # Terminal-Bench health gates
+evalops tb-run    --task-dir DIR  # Terminal-Bench run
+evalops verify  BUNDLE_DIR        # recompute every hash in an evidence bundle
+evalops report  --run RUN_DIR     # print the Markdown report
 ```
 
-## Tests
+## What a report contains
 
-```bash
-uv run pytest -v
+- Score with **denominator integrity**: attempted / scored / passed / failed /
+  excluded, with every exclusion and its reason.
+- Per-task table and per-trial states.
+- Integrity signals (protected-file tampering, restored before grading).
+- **Automation audit**: retries, quarantines, escalations, budget kills,
+  tamper events, `semantic mutations detected (must be 0)`, agent spend.
+- Reproducibility block: manifest digest, environment tree hashes, bundle
+  verification status.
+- Self-contained **HTML** for human review, **JSON** for machines, **evidence
+  bundle** for auditors.
+
+## Architecture in one screen
+
+```
+core/        models · events · hashing · recipes · evidence · secrets · taxonomy
+exec/        Sandbox + provider contracts · fake (in-memory) · docker
+adapters/    harness contract · mini-swe-agent · oracle (validation) · fake
+gateway/     OpenAI-compatible logging proxy · usage · cost · budget stop
+health/      task health gates (patch and artifact modes)
+orchestrator/trial state machine · patch verifier · artifact verifier · run
+supervisor/  capability lattice · digest · deterministic sentinel · episodes
+report/      summary · exclusions · automation audit · md/json/html
+tasks/       local JSON tasks · demo fixture · Terminal-Bench 2.x loader
 ```
 
-## Architecture (maps to the design docs)
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-```
-core/        models, events, hashing, recipes, evidence, secrets, taxonomy   (§3)
-exec/        execution provider abstraction; fake (in-memory) + docker       (§3 D2, §7)
-adapters/    harness adapter contract; mini-swe-agent, fake                  (§3 D7)
-gateway/     OpenAI-compatible proxy: transcripts, usage, cost, budget       (§3 D3)
-health/      task health gates: gold passes, empty fails, flakiness          (§3, §7 S1)
-orchestrator/trial state machine, bounded retries, verifier isolation        (§3 D1/D2/D9)
-supervisor/  deterministic sentinel, heartbeat digests, episodes, audit      (§4, §5)
-report/      run report + automation audit                                   (§3, §5)
-tasks/       task loaders (local JSON format; terminal-bench scaffold)       (§7)
-```
+## Status: v1.0.0
 
-## The trust claims this code makes
+Complete for its stated scope: a CLI engine for trustworthy coding-agent
+benchmark runs, with two verification modes, reproducible evidence, and
+deterministic supervision. Deliberately **not** included: web UI,
+multi-tenancy, billing, BYOC, mid-trial resume, LLM supervisor. Those are
+documented in [docs/LIMITS.md](docs/LIMITS.md) — read it before trusting any
+claim.
 
-1. **Verifier isolation** — verdicts are computed in a fresh sandbox with tests restored from the secret store; the agent's workspace cannot influence them. (Tested: `test_health_and_verify.py::TamperTest`.)
-2. **Denominator integrity** — every excluded trial is reported with a reason and counts. Nothing is silently dropped.
-3. **Reproducibility** — environments are fingerprinted (canonical tree hash); repeated builds must match (§7 S2).
-4. **Bounded retries, disclosed** — retries are capped, classified, and recorded; retry-until-green is structurally impossible.
-5. **Tamper-evident evidence** — manifests are hash-chained; bundles verify or fail loudly.
+## License
 
-## Limits (honest)
-
-- Mid-trial resume is not implemented; trial-level restart only (see doc §3 D4).
-- The fake provider is for testing the pipeline, not for measuring agents.
-- The Docker provider assumes a git workspace for diff/apply.
-- The terminal-bench loader is a scaffold (needs PyYAML or the Harbor format mapping — planned for Phase 1.5).
-- The LLM supervisor is a seam (`supervisor.llm_stub`), intentionally empty until Phase 4.
+MIT. See [LICENSE](LICENSE).

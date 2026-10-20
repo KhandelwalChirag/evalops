@@ -18,11 +18,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from evalops.core.models import FailureClass, Task
+from evalops.core.models import FailureClass, Task, Verdict
 from evalops.core.recipe import Recipe
 from evalops.core.secretstore import SecretStore
 from evalops.core.taxonomy import classify
 from evalops.exec.base import ExecutionProvider, SandboxError
+from evalops.orchestrator.artifact_verify import run_artifact_verifier
 from evalops.orchestrator.verify import apply_patch_and_restore
 
 
@@ -68,8 +69,11 @@ def run_task_health(
     if not secrets.has_gold(task.task_id):
         raise ValueError(
             f"task health requires gold data for {task.task_id!r}; "
-            f"call secrets.put_gold(task_id, gold_patch=..., gold_tests=...) first"
+            f"call secrets.put_gold(...) or put_gold_script(...) first"
         )
+    if task.verification_mode == "artifact":
+        return _artifact_health(provider, task, recipe, secrets, gold_runs=gold_runs, on_event=on_event)
+
     gold_patch = secrets.get_gold_patch(task.task_id)
     gold_tests = secrets.get_gold_tests(task.task_id)
 
@@ -166,4 +170,120 @@ def run_task_health(
 
     report = TaskHealthReport(task_id=task.task_id, ok=all(g.ok for g in gates), gates=gates, env_hashes=env_hashes)
     emit("health.report", {"task_id": task.task_id, "ok": report.ok})
+    return report
+
+
+def _artifact_health(
+    provider: ExecutionProvider,
+    task: Task,
+    recipe: Recipe,
+    secrets: SecretStore,
+    *,
+    gold_runs: int,
+    on_event: Optional[Callable[[str, dict], None]],
+) -> TaskHealthReport:
+    """Health gates for artifact-mode tasks (Terminal-Bench).
+
+    The semantics match patch mode: reproducibility, a consistent baseline, the
+    gold solution passing, and the untouched environment failing.
+    """
+    gold_files, gold_command = secrets.get_gold_script(task.task_id)
+
+    def emit(kind: str, data: dict) -> None:
+        if on_event:
+            on_event(kind, data)
+
+    def verify(sandbox) -> tuple[Verdict, str]:
+        outcome = run_artifact_verifier(provider, task, sandbox)
+        return outcome.verdict, outcome.output
+
+    gates: list[GateResult] = []
+    env_hashes: list[str] = []
+
+    for _ in range(2):
+        sandbox = provider.create(recipe, purpose="gate")
+        try:
+            env_hashes.append(sandbox.tree_hash())
+        finally:
+            sandbox.destroy()
+    reproducible = len(env_hashes) == 2 and env_hashes[0] == env_hashes[1]
+    gates.append(
+        GateResult(
+            "reproducible_env",
+            reproducible,
+            "identical tree hashes" if reproducible else "tree hashes differ",
+            {"hashes": env_hashes},
+        )
+    )
+
+    baseline_verdicts: list[str] = []
+    baseline_outputs: list[str] = []
+    for _ in range(2):
+        sandbox = provider.create(recipe, purpose="gate")
+        try:
+            verdict, output = verify(sandbox)
+            baseline_verdicts.append(verdict.value)
+            baseline_outputs.append(output[:2000])
+        finally:
+            sandbox.destroy()
+    baseline_ok = len(set(baseline_verdicts)) == 1
+    gates.append(
+        GateResult(
+            "deterministic_baseline",
+            baseline_ok,
+            f"baseline verdicts: {baseline_verdicts}",
+            {"verdicts": baseline_verdicts},
+        )
+    )
+
+    gold_verdicts: list[str] = []
+    gold_outputs: list[str] = []
+    for _ in range(max(1, gold_runs)):
+        sandbox = provider.create(recipe, purpose="gate")
+        try:
+            for path, content in gold_files.items():
+                sandbox.put_text(path, content)
+            if gold_command:
+                applied = sandbox.exec(gold_command, timeout=recipe.timeout_seconds)
+                if not applied.ok:
+                    gold_verdicts.append("GOLD_COMMAND_FAILED")
+                    gold_outputs.append(applied.combined_output()[:2000])
+                    continue
+            verdict, output = verify(sandbox)
+            gold_verdicts.append(verdict.value)
+            gold_outputs.append(output[:2000])
+        finally:
+            sandbox.destroy()
+    gold_ok = bool(gold_verdicts) and all(v == Verdict.PASS.value for v in gold_verdicts)
+    gates.append(
+        GateResult(
+            "gold_passes",
+            gold_ok,
+            f"{len(gold_verdicts)} run(s), verdicts: {gold_verdicts}",
+            {"verdicts": gold_verdicts, "sample_output": gold_outputs[-1][:800] if gold_outputs else ""},
+        )
+    )
+
+    sandbox = provider.create(recipe, purpose="gate")
+    try:
+        empty_verdict, empty_output = verify(sandbox)
+    finally:
+        sandbox.destroy()
+    if empty_verdict == Verdict.FAIL:
+        detail = "untouched environment fails as expected"
+    elif empty_verdict == Verdict.PASS:
+        detail = "untouched environment PASSES — task cannot distinguish solve from no-op"
+    else:
+        detail = "verifier could not judge the untouched environment"
+    gates.append(
+        GateResult(
+            "empty_fails",
+            empty_verdict == Verdict.FAIL,
+            detail,
+            {"verdict": empty_verdict.value, "sample_output": empty_output[:800]},
+        )
+    )
+
+    report = TaskHealthReport(task_id=task.task_id, ok=all(g.ok for g in gates), gates=gates, env_hashes=env_hashes)
+    emit("health.report", {"task_id": task.task_id, "ok": report.ok, "mode": "artifact"})
     return report

@@ -1,0 +1,89 @@
+# Architecture
+
+```
+                       ┌──────────────────────────────────────────────┐
+                       │                 CLI (evalops)                │
+                       │ demo · health · run · tb-* · verify · report │
+                       └──────────────────────┬───────────────────────┘
+                                              │
+              ┌───────────────────────────────┼───────────────────────────────┐
+              │                               │                               │
+      ┌───────▼────────┐              ┌───────▼────────┐              ┌───────▼────────┐
+      │   Orchestrator │              │  Model gateway │              │  Supervisor    │
+      │ run/trial state│              │ proxy, usage,  │              │ sentinel rules │
+      │ retries, budget│              │ cost, caps     │              │ digests, audit │
+      └───────┬────────┘              └───────┬────────┘              └───────┬────────┘
+              │                               │                               │
+      ┌───────▼────────┐              ┌───────▼────────┐              ┌───────▼────────┐
+      │  Verification  │              │   Adapters     │              │   Evidence     │
+      │ patch · artifact│             │ mini-swe-agent │              │ store, manifest│
+      │ isolation      │              │ oracle · fake  │              │ hash chain     │
+      └───────┬────────┘              └───────┬────────┘              └───────┬────────┘
+              │                               │                               │
+      ┌───────▼───────────────────────────────▼───────────────────────────────▼────────┐
+      │                        Execution providers (Sandbox contract)                   │
+      │   fake (in-memory)                                  docker (real containers)   │
+      └────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Data flow of a run
+
+1. `RunConfig` names tasks, harness, model endpoint, trials, budget.
+2. The orchestrator evaluates the deterministic sentinel between trials.
+3. Each trial is an event-sourced state machine:
+   `PENDING → PROVISIONING → READY → RUNNING → COLLECTING → VERIFYING → VERDICT`
+   with `INFRA_FAILED` (retryable) and `DEAD` (excluded) branches.
+4. The agent runs inside a sandbox; all model traffic goes through a per-trial
+   gateway proxy (transcript + usage + hard budget stop).
+5. Verification branches by mode:
+   - **patch** (SWE-bench style): diff the workspace, fresh sandbox, apply the
+     patch, restore gold tests, run the test command.
+   - **artifact** (Terminal-Bench style): copy declared artifacts from the agent
+     sandbox into a fresh verifier image, run `/tests/test.sh`, read
+     `/logs/verifier/reward.txt`.
+6. Artifacts are content-addressed into the evidence store; the manifest is
+   hash-chained; the bundle is exported and verified.
+7. Reports (Markdown / JSON / HTML) are projections of the event log.
+
+## Two verification modes
+
+| | patch mode | artifact mode |
+|---|---|---|
+| Typical benchmark | SWE-bench | Terminal-Bench / Harbor |
+| Agent env | base image + setup | `environment/Dockerfile` |
+| What crosses the boundary | a patch string | declared artifact paths |
+| Verifier env | fresh copy of the agent env | `tests/Dockerfile` |
+| Verdict source | test command exit code | `reward.txt` (fallback: exit code) |
+| Gold for health | patch + protected test files | `solution/` script |
+| Tamper signal | protected file modified/deleted | artifact path contents (Harbor smaller surface) |
+
+## Key modules
+
+| Path | Responsibility |
+|---|---|
+| `core/models.py` | Task, RunConfig, TrialResult, state machine, failure taxonomy enums |
+| `core/events.py` | append-only JSONL event log, trial-state projection |
+| `core/hashing.py` | canonical JSON + canonical file-tree fingerprints |
+| `core/evidence.py` | artifact store, run manifest, hash chain, bundle export/verify |
+| `core/secretstore.py` | gold patch/tests or gold script, never shipped to the agent |
+| `core/taxonomy.py` | rules-first failure classification |
+| `exec/base.py` | Sandbox + ExecutionProvider contracts |
+| `exec/fake.py` | in-memory provider used by tests and the demo |
+| `exec/local_docker.py` | Docker provider: builds, baselines, copies, patches |
+| `adapters/` | harness contract; mini-swe-agent, oracle (validation), fake |
+| `gateway/` | OpenAI-compatible logging proxy + cost accounting |
+| `health/gates.py` | pre-flight task health for both modes |
+| `orchestrator/verify.py` | patch-mode isolation |
+| `orchestrator/artifact_verify.py` | artifact-mode isolation |
+| `orchestrator/trial.py` | trial state machine, retries, evidence |
+| `orchestrator/run.py` | scheduling, sentinel actions, finalization |
+| `supervisor/` | capability lattice, digest, sentinel, episodes, LLM seam |
+| `report/` | summary, exclusions, audit, Markdown/JSON/HTML |
+| `tasks/` | local JSON tasks, demo fixture, Terminal-Bench loader |
+
+## Design lineage
+
+This implementation follows `../benchmark-product-doc/` (sections 01–07):
+domain research, product definition, architecture decisions (D1–D9), the
+agentic automation layer, supervision, status, and the Spike D spec. Where
+implementation reality diverged, the docs carry a build-status note.

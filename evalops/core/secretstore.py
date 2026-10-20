@@ -75,11 +75,25 @@ class SecretStore:
             sha256_text(gold_patch) + ":" + sha256_text(json.dumps(gold_tests, sort_keys=True)),
         )
 
+    def put_gold_script(self, task_id: str, *, files: dict[str, str], command: str) -> None:
+        """Gold as a script run inside the agent env (artifact-mode tasks).
+
+        `files` are written relative to the task workdir; `command` is executed
+        there. Used only by health/validation paths, never by grading.
+        """
+        self.put_json(f"{task_id}.gold_files", files)
+        self.put_text(f"{task_id}.gold_command", command)
+
     def has_gold(self, task_id: str) -> bool:
-        return self.exists(f"{task_id}.gold_patch") and self.exists(f"{task_id}.gold_tests")
+        patch_gold = self.exists(f"{task_id}.gold_patch") and self.exists(f"{task_id}.gold_tests")
+        script_gold = self.exists(f"{task_id}.gold_files") and self.exists(f"{task_id}.gold_command")
+        return patch_gold or script_gold
 
     def get_gold_patch(self, task_id: str) -> str:
         return self.get_text(f"{task_id}.gold_patch")
 
     def get_gold_tests(self, task_id: str) -> dict[str, str]:
         return self.get_json(f"{task_id}.gold_tests")
+
+    def get_gold_script(self, task_id: str) -> tuple[dict[str, str], str]:
+        return self.get_json(f"{task_id}.gold_files"), self.get_text(f"{task_id}.gold_command")

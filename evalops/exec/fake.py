@@ -20,6 +20,7 @@ import io
 import json
 import re
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from evalops.core.hashing import canonical_json, hash_fs_map
@@ -270,6 +271,39 @@ class FakeSandbox(Sandbox):
                 self.fs.pop(key, None)
             else:
                 self.fs[key] = content
+
+    def copy_out(self, path: str, host_dir: str) -> list[str]:
+        self._assert_alive()
+        root = Path(host_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        prefix = _norm(path, self.recipe.workdir)
+        raw = path.strip("/")
+        copied: list[str] = []
+        for key, content in sorted(self.fs.items()):
+            if key == prefix:
+                dest = root / raw
+            elif key.startswith(prefix.rstrip("/") + "/"):
+                rel = key[len(prefix.rstrip("/")) + 1:]
+                dest = root / raw / rel
+            else:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+            copied.append(dest.relative_to(root).as_posix())
+        return copied
+
+    def copy_in(self, path: str, host_path: str) -> None:
+        self._assert_alive()
+        src = Path(host_path)
+        target = _norm(path, self.recipe.workdir)
+        if src.is_file():
+            self.fs[target] = src.read_text(encoding="utf-8")
+            return
+        for file in sorted(src.rglob("*")):
+            if file.is_file():
+                rel = file.relative_to(src).as_posix()
+                key = f"{target}/{rel}".strip("/")
+                self.fs[_norm(key, self.recipe.workdir)] = file.read_text(encoding="utf-8")
 
     # -- lifecycle -------------------------------------------------------------
 

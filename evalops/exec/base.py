@@ -67,6 +67,15 @@ class Sandbox(ABC):
     def apply_patch(self, patch: str) -> None: ...
 
     @abstractmethod
+    def copy_out(self, path: str, host_dir: str) -> list[str]:
+        """Copy an artifact path (file or directory) out of the sandbox to the
+        host, preserving its path structure. Returns copied relative paths."""
+
+    @abstractmethod
+    def copy_in(self, path: str, host_path: str) -> None:
+        """Copy a staged artifact from the host into the sandbox at `path`."""
+
+    @abstractmethod
     def destroy(self) -> None: ...
 
     def __enter__(self) -> "Sandbox":
