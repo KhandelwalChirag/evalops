@@ -25,6 +25,7 @@ from evalops.report.report import build_summary, write_report
 from evalops.supervisor.actions import ActionType
 from evalops.supervisor.digest import build_digest
 from evalops.supervisor.episodes import record_episode
+from evalops.supervisor.llm import LlmSupervisor
 from evalops.supervisor.sentinel import Sentinel, SentinelConfig
 
 
@@ -70,6 +71,7 @@ class RunOrchestrator:
         gateway_api_key: str = "",
         gateway_advertise_host: str = "",
         sentinel_config: Optional[SentinelConfig] = None,
+        llm_supervisor: Optional[LlmSupervisor] = None,
     ):
         self.provider = provider
         self.adapter = adapter
@@ -82,6 +84,7 @@ class RunOrchestrator:
         self.gateway_api_key = gateway_api_key
         self.gateway_advertise_host = gateway_advertise_host
         self.sentinel = Sentinel(sentinel_config)
+        self.llm_supervisor = llm_supervisor
 
         missing = [tid for tid in config.tasks if tid not in tasks]
         if missing:
@@ -145,6 +148,12 @@ class RunOrchestrator:
                         stop_all, stop_reason = True, f"paused: {action.reason}"
                     elif action.type == ActionType.QUARANTINE_TASK and action.task_id:
                         quarantined.add(action.task_id)
+
+                # Proposal-only LLM diagnosis. Never changes state; if the
+                # model is down, propose() returns [] and the run continues.
+                if self.llm_supervisor is not None and not stop_all:
+                    for proposal in self.llm_supervisor.propose(digest):
+                        record_episode(events, run_id, trigger="llm-supervisor", action=proposal, status="proposed")
 
             skip_reason: Optional[str] = None
             skip_class = FailureClass.BUDGET_EXHAUSTED

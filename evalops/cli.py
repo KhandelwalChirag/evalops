@@ -35,6 +35,7 @@ from evalops.report.audit import render_automation_audit
 from evalops.tasks.demo import build_demo
 from evalops.tasks.local import install_gold, load_gold_file, load_task_file
 from evalops.tasks.terminal_bench import load_terminal_bench
+from evalops.supervisor.llm import LlmSupervisor, LlmSupervisorConfig
 
 
 def _provider(name: str) -> ExecutionProvider:
@@ -51,6 +52,20 @@ def _check_provider(provider: ExecutionProvider) -> int | None:
         print(f"error: {error}", file=sys.stderr)
         return 2
     return None
+
+
+def _llm_supervisor(args: argparse.Namespace) -> LlmSupervisor | None:
+    if not getattr(args, "llm_diagnosis", False):
+        return None
+    if not args.llm_base_url or not args.llm_model:
+        raise ValueError("--llm-diagnosis requires --llm-base-url and --llm-model")
+    return LlmSupervisor(
+        LlmSupervisorConfig(
+            base_url=args.llm_base_url,
+            model=args.llm_model,
+            api_key=args.llm_api_key,
+        )
+    )
 
 
 # --------------------------------------------------------------------------- demo
@@ -233,6 +248,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         gateway_upstream=args.base_url,
         gateway_api_key=args.api_key,
         gateway_advertise_host="host.docker.internal" if args.provider == "docker" else "",
+        llm_supervisor=_llm_supervisor(args),
     )
     result = orchestrator.execute()
 
@@ -324,6 +340,7 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
         gateway_upstream=args.base_url,
         gateway_api_key=args.api_key,
         gateway_advertise_host="host.docker.internal" if args.provider == "docker" else "",
+        llm_supervisor=_llm_supervisor(args),
     )
     result = orchestrator.execute()
 
@@ -401,6 +418,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--secrets", default=".evalops/secrets")
     p_run.add_argument("--skip-health", action="store_true")
     p_run.add_argument("--force", action="store_true", help="run even if health gates fail")
+    p_run.add_argument("--llm-diagnosis", action="store_true", help="enable proposal-only LLM supervisor")
+    p_run.add_argument("--llm-base-url", default="")
+    p_run.add_argument("--llm-model", default="")
+    p_run.add_argument("--llm-api-key", default="")
     p_run.set_defaults(func=cmd_run)
 
     p_verify = sub.add_parser("verify", help="verify an evidence bundle")
@@ -431,6 +452,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbr.add_argument("--run-dir", default="runs")
     p_tbr.add_argument("--run-id", default="")
     p_tbr.add_argument("--secrets", default=".evalops/secrets")
+    p_tbr.add_argument("--llm-diagnosis", action="store_true", help="enable proposal-only LLM supervisor")
+    p_tbr.add_argument("--llm-base-url", default="")
+    p_tbr.add_argument("--llm-model", default="")
+    p_tbr.add_argument("--llm-api-key", default="")
     p_tbr.set_defaults(func=cmd_tb_run)
 
     return parser

@@ -71,6 +71,10 @@ class DockerSandbox(Sandbox):
     def put_text(self, path: str, content: str) -> None:
         self._assert_alive()
         remote = path if path.startswith("/") else f"{self.recipe.workdir}/{path}"
+        parent = os.path.dirname(remote) or "/"
+        mkdir = _run(["docker", "exec", self.container_id, "mkdir", "-p", parent], timeout=60)
+        if mkdir.returncode != 0:
+            raise SandboxError(f"mkdir for {parent} failed: {mkdir.stderr.strip()}")
         with tempfile.NamedTemporaryFile("w", suffix=".put", delete=False) as tmp:
             tmp.write(content)
             tmp_path = tmp.name

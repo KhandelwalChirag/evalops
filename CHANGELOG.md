@@ -36,6 +36,9 @@ First complete release: a trustworthy benchmark-ops engine for coding agents.
   typed capability lattice (no verb exists for mutating tasks or verifiers).
 - Heartbeat digests and episode records; automation audit generated from the
   event log, not agent self-report.
+- Proposal-only LLM supervisor: diagnosis suggestions (`ESCALATE`,
+  `PROPOSE_RECIPE_PATCH`) validated against the capability lattice; forbidden
+  verbs dropped; fails safe to no proposals when the model is unavailable.
 
 ### Surfaces
 - CLI: `demo`, `health`, `run`, `tb-health`, `tb-run`, `verify`, `report`.

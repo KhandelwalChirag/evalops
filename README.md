@@ -127,10 +127,10 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Status: v1.0.0
 
 Complete for its stated scope: a CLI engine for trustworthy coding-agent
-benchmark runs, with two verification modes, reproducible evidence, and
-deterministic supervision. Deliberately **not** included: web UI,
-multi-tenancy, billing, BYOC, mid-trial resume, LLM supervisor. Those are
-documented in [docs/LIMITS.md](docs/LIMITS.md) — read it before trusting any
+benchmark runs, with two verification modes, reproducible evidence,
+deterministic supervision, and a proposal-only LLM diagnosis layer. Deliberately
+**not** included: web UI, multi-tenancy, billing, BYOC, mid-trial resume. Those
+are documented in [docs/LIMITS.md](docs/LIMITS.md) — read it before trusting any
 claim.
 
 ## License

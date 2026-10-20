@@ -31,11 +31,12 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 
 ## Supervision
 
-- The **deterministic sentinel** is complete: budget kills, recurring-infra
+- The **deterministic sentinel** owns safety: budget kills, recurring-infra
   escalation, task quarantine, suspect-task detection, episode records.
-- The **LLM supervisor is a seam** (`supervisor/llm.py`). It returns no
-  proposals. This is deliberate: the deterministic safety floor must be
-  trustworthy first.
+- The **LLM supervisor** is implemented as *proposal-only*: it can suggest
+  `ESCALATE` and `PROPOSE_RECIPE_PATCH`, never execute them; forbidden verbs are
+  dropped before validation. If the model is down, it returns no proposals and
+  the run continues under the sentinel. It is never in the safety path.
 
 ## Product surface
 

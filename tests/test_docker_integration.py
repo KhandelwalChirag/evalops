@@ -80,6 +80,10 @@ def test_basic_ops_and_tree_hash_reproducibility():
         second.put_text("a.txt", "different")
         assert first.tree_hash() != second.tree_hash()
 
+        # nested writes create parent directories (gold solution trees need this)
+        first.put_text("nested/dir/file.txt", "hi")
+        assert first.get_text("nested/dir/file.txt") == "hi"
+
         # no git in this image: patch operations must fail loudly, not guess
         from evalops.exec.base import SandboxError
 
