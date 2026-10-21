@@ -185,6 +185,9 @@ class RunConfig:
     provider: str = "fake"
     seed: Optional[int] = None
     created_at: float = field(default_factory=time.time)
+    # Concurrent workers for independent tasks. 1 keeps the fully sequential
+    # semantics; >1 runs different tasks in parallel (local multi-node).
+    max_workers: int = 1
     # Harness-specific bounds and settings (e.g. step limits). Recorded so a
     # report can answer "what exactly was the agent allowed to do?".
     harness_config: dict[str, Any] = field(default_factory=dict)
@@ -203,6 +206,7 @@ class RunConfig:
             "provider": self.provider,
             "seed": self.seed,
             "created_at": self.created_at,
+            "max_workers": self.max_workers,
             "harness_config": dict(self.harness_config),
         }
 

@@ -29,8 +29,15 @@ _RULES: list[tuple[str, str, FailureClass, bool, str]] = [
     ("agent", r"\b50[0-9]\b|service unavailable|internal server error|bad gateway", FailureClass.INFRA_MODEL, True, "model provider error"),
     ("agent", r"connection refused|connection reset|could not resolve host", FailureClass.INFRA_MODEL, True, "endpoint unreachable"),
     # --- verifier -----------------------------------------------------------
-    ("verifier", r"error collecting|importerror|modulenotfounderror|cannot import|syntaxerror", FailureClass.VERIFIER, True, "verifier could not collect/import"),
+    # Order matters. A test that fails inside its own body is a MODEL failure,
+    # even when the failure looks like missing infrastructure ("[Errno 2] No
+    # such file or directory: 'solution.txt'" was once classified as a
+    # retryable verifier fault — which turns a real loss into an exclusion).
+    ("verifier", r"error collecting|errors? during collection|=+ ERRORS =+", FailureClass.VERIFIER, True, "verifier could not collect"),
+    ("verifier", r"\bFAILED\b|=+ FAILURES =+|\b\d+ failed\b", FailureClass.MODEL_FAIL, False, "tests ran and failed"),
+    ("verifier", r"importerror|cannot import|modulenotfounderror|syntaxerror", FailureClass.VERIFIER, True, "verifier could not collect/import"),
     ("verifier", r"no tests ran|collected 0 items", FailureClass.VERIFIER, True, "verifier ran no tests"),
+    ("verifier", r"\[errno 2\]", FailureClass.MODEL_FAIL, False, "test failed on a missing file"),
     ("verifier", r"no such file or directory", FailureClass.VERIFIER, True, "verifier path missing"),
     # --- gateway ------------------------------------------------------------
     ("gateway", r"rate limit|too many requests|\b429\b", FailureClass.INFRA_MODEL, True, "model rate limited"),

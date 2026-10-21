@@ -25,6 +25,7 @@ from evalops import __version__
 from evalops.adapters.fake import FakeAdapter
 from evalops.adapters.mini_swe_agent import MiniSweAgentAdapter
 from evalops.adapters.oracle import OracleAdapter
+from evalops.core.env import candidate_env_files, resolve_secret
 from evalops.core.evidence import verify_bundle
 from evalops.core.models import RunConfig
 from evalops.core.recipe import Recipe
@@ -38,6 +39,9 @@ from evalops.orchestrator.run import RunOrchestrator
 from evalops.report.audit import render_automation_audit
 from evalops.report.compare import compare_runs, render_markdown as render_comparison_markdown
 from evalops.report.compare import to_dict as comparison_to_dict
+from evalops.suite import TERMINAL_BENCH, SuiteError, load_suite
+from evalops.tasks.local import install_gold, load_task_file
+from evalops.tasks.terminal_bench import load_terminal_bench
 from evalops.site import build_site
 from evalops.tasks.demo import build_demo
 from evalops.tasks.local import install_gold, load_gold_file, load_task_file
@@ -270,6 +274,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_infra_retries=args.retries,
         budget_usd=args.budget,
         provider=args.provider,
+        max_workers=args.workers,
         harness_config=_harness_config(adapter),
     )
     orchestrator = RunOrchestrator(
@@ -465,6 +470,7 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
         max_infra_retries=args.retries,
         budget_usd=args.budget,
         provider=args.provider,
+        max_workers=args.workers,
         harness_config=_harness_config(adapter),
     )
     orchestrator = RunOrchestrator(
@@ -572,6 +578,217 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- suite
+
+
+def _suite_key(suite, env_file: str = "") -> tuple[str, str]:
+    """Resolve the user's key. Returns (value, source label); the value is
+    never written to a manifest, a report, or a bundle."""
+    env_files = candidate_env_files(env_file, suite_dir=suite.source.parent if suite.source else None)
+    return resolve_secret(suite.api_key_env, env_files=env_files)
+
+
+def _load_suite_tasks(suite, secrets: SecretStore) -> tuple[dict, dict, dict]:
+    """Load tasks, install gold into the secret store, and build recipes."""
+    tasks: dict[str, Task] = {}
+    recipes: dict[str, Recipe] = {}
+    golds: dict[str, dict] = {}
+
+    for entry in suite.tasks:
+        if entry.kind == TERMINAL_BENCH:
+            task, gold = load_terminal_bench(entry.path)
+            secrets.put_gold_script(task.task_id, files=gold["gold_files"], command=gold["gold_command"])
+        else:
+            task = load_task_file(entry.path)
+            if not entry.gold:
+                raise SuiteError(
+                    f"local task {entry.path} needs a 'gold' file (the answer key never travels "
+                    f"with the task)"
+                )
+            data = json.loads(Path(entry.gold).read_text(encoding="utf-8"))
+            if "gold_patch" not in data or "gold_tests" not in data:
+                raise SuiteError(f"gold file must contain 'gold_patch' and 'gold_tests': {entry.gold}")
+            install_gold(secrets, task.task_id, data)
+            gold = {"gold_files": {}, "gold_command": ""}
+        if task.task_id in tasks:
+            raise SuiteError(f"duplicate task id in suite: {task.task_id!r}")
+        tasks[task.task_id] = task
+        golds[task.task_id] = gold
+
+    for task_id, task in tasks.items():
+        if task.verification_mode == "artifact":
+            recipes[task_id] = agent_recipe_for(task, adapter="oracle")
+        else:
+            recipes[task_id] = Recipe.from_task(task, adapter=suite.harness)
+    return tasks, recipes, golds
+
+
+def _suite_health(provider, suite, tasks, recipes, secrets, secrets_dir: str) -> list[tuple[str, bool]]:
+    """Health-gate every task in the suite. Runs in parallel when workers > 1."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    reports: dict[str, bool] = {}
+
+    def check(task_id: str):
+        recipe = recipes[task_id]
+        report = run_task_health(provider, tasks[task_id], recipe, secrets, gold_runs=suite.gold_runs)
+        path = Path(secrets_dir) / f"{task_id}.health.json"
+        path.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+        return task_id, report.ok, report.render()
+
+    order = sorted(tasks)
+    workers = max(1, min(suite.max_workers, len(order)))
+    if workers == 1:
+        outcomes = [check(task_id) for task_id in order]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            outcomes = list(pool.map(check, order))
+
+    for task_id, ok, rendered in outcomes:
+        reports[task_id] = ok
+        print(rendered)
+        print()
+    return [(task_id, reports[task_id]) for task_id in order]
+
+
+def cmd_suite(args: argparse.Namespace) -> int:
+    action = args.suite_command
+    try:
+        suite = load_suite(args.manifest)
+    except SuiteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if action == "validate":
+        return _cmd_suite_validate(args, suite)
+    return _cmd_suite_run(args, suite)
+
+
+def _cmd_suite_validate(args: argparse.Namespace, suite) -> int:
+    needs_key = suite.harness == "mini-swe-agent"
+    key, source = _suite_key(suite, args.env_file) if needs_key else ("", "not required")
+    print(f"suite: {suite.name}")
+    if suite.description:
+        print(f"  {suite.description}")
+    print(f"  harness: {suite.harness} · model: {suite.model}")
+    print(f"  endpoint: {suite.base_url or '(none)'}")
+    print(f"  credential: {source}" + ("" if key or not needs_key else "  ← MISSING"))
+    print(f"  workers: {suite.max_workers} · trials/task: {suite.trials_per_task} · budget: ${suite.budget_usd:.2f}")
+    print(f"  tasks ({len(suite.tasks)}):")
+    for entry in suite.tasks:
+        print(f"    - {entry.describe()}")
+    problems = []
+    if suite.harness == "mini-swe-agent" and not key:
+        problems.append(f"no API key found in {suite.api_key_env} (or a .env file)")
+    print()
+    if problems:
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
+        return 1
+    print("suite is runnable")
+    return 0
+
+
+def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
+    provider = _provider(args.provider or suite.provider)
+    failed = _check_provider(provider)
+    if failed is not None:
+        return failed
+
+    key, key_source = _suite_key(suite, args.env_file)
+    if suite.harness == "mini-swe-agent" and not key:
+        print(
+            f"error: no API key for {suite.api_key_env}. Set it in the environment or a .env file "
+            f"next to the suite (never inside the manifest).",
+            file=sys.stderr,
+        )
+        return 2
+
+    secrets = SecretStore(args.secrets)
+    try:
+        tasks, recipes, _golds = _load_suite_tasks(suite, secrets)
+    except SuiteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if not args.skip_health:
+        print("== Task health ==\n")
+        health = _suite_health(provider, suite, tasks, recipes, secrets, args.secrets)
+        broken = [task_id for task_id, ok in health if not ok]
+        if broken and not args.force:
+            print(f"error: task health is BROKEN for {', '.join(broken)}; refusing to run.", file=sys.stderr)
+            print("       Fix the task, or pass --force to run anyway (the failure stays visible).", file=sys.stderr)
+            return 1
+        print()
+
+    adapter = (
+        FakeAdapter()
+        if suite.harness == "fake"
+        else (
+            OracleAdapter({}, "", gold_by_task={
+                task_id: (gold["gold_files"], gold["gold_command"])
+                for task_id, gold in _golds.items()
+            })
+            if suite.harness == "oracle"
+            else MiniSweAgentAdapter(max_steps=suite.max_steps)
+        )
+    )
+    run_id = args.run_id or f"suite-{suite.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    harness_config = {"suite": suite.name, "api_key_source": key_source}
+    if suite.harness == "mini-swe-agent":
+        harness_config["max_steps"] = suite.max_steps
+
+    config = RunConfig(
+        run_id=run_id,
+        tasks=list(tasks),
+        harness=adapter.name,
+        harness_commit=args.harness_commit,
+        model=suite.model,
+        model_base_url=suite.base_url,
+        trials_per_task=suite.trials_per_task,
+        max_infra_retries=suite.retries,
+        budget_usd=suite.budget_usd,
+        provider=provider.name,
+        max_workers=suite.max_workers,
+        harness_config=harness_config,
+    )
+
+    run_recipes = {
+        task_id: (agent_recipe_for(task, adapter=adapter.name) if task.verification_mode == "artifact"
+                  else Recipe.from_task(task, adapter=adapter.name))
+        for task_id, task in tasks.items()
+    }
+    orchestrator = RunOrchestrator(
+        provider=provider,
+        adapter=adapter,
+        secrets=secrets,
+        root_dir=args.run_dir,
+        config=config,
+        tasks=tasks,
+        recipes=run_recipes,
+        gateway_upstream=suite.base_url if suite.harness == "mini-swe-agent" else "",
+        gateway_api_key=key if suite.harness == "mini-swe-agent" else "",
+        gateway_advertise_host="host.docker.internal" if provider.name == "docker" else "",
+    )
+    result = orchestrator.execute()
+
+    print(f"run complete: {result.run_id}")
+    print(
+        f"  {result.summary['passed']} passed / {result.summary['scored']} scored · "
+        f"excluded={result.summary['excluded']} · cost=${result.summary['cost_usd']:.4f}"
+    )
+    print(f"  bundle verification: {'OK' if result.bundle_ok else 'FAILED'}")
+    print(f"  report: {result.report_md}")
+    print(f"  html:   {result.report_html}")
+    print(f"  bundle: {result.bundle_dir}")
+    expected = len(tasks) * suite.trials_per_task
+    return _subset_exit_code(
+        bundle_ok=result.bundle_ok,
+        passed=result.summary["passed"],
+        expected=expected,
+    )
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -603,6 +820,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--base-url", default="", help="upstream OpenAI-compatible URL the gateway proxies to")
     p_run.add_argument("--api-key", default="")
     p_run.add_argument("--trials", type=int, default=1)
+    p_run.add_argument("--workers", type=int, default=1,
+                       help="run independent tasks in parallel (local multi-node)")
     p_run.add_argument("--retries", type=int, default=2)
     p_run.add_argument("--max-steps", type=int, default=60,
                        help="harness step bound (mini-swe-agent; 0 = unbounded)")
@@ -648,6 +867,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_compare.add_argument("--out", default="", help="write the comparison to this path")
     p_compare.set_defaults(func=cmd_compare)
 
+    p_suite = sub.add_parser("suite", help="run a suite manifest (many tasks, one command)")
+    p_suite_sub = p_suite.add_subparsers(dest="suite_command", required=True)
+
+    p_suite_validate = p_suite_sub.add_parser("validate", help="check a suite manifest without running it")
+    p_suite_validate.add_argument("manifest", help="path to suite.json")
+    p_suite_validate.add_argument("--env-file", default="", help="explicit .env file to read credentials from")
+    p_suite_validate.set_defaults(func=cmd_suite)
+
+    p_suite_run = p_suite_sub.add_parser("run", help="run a suite")
+    p_suite_run.add_argument("manifest", help="path to suite.json")
+    p_suite_run.add_argument("--provider", default="", choices=["", "fake", "docker"])
+    p_suite_run.add_argument("--env-file", default="", help="explicit .env file to read credentials from")
+    p_suite_run.add_argument("--run-dir", default="runs")
+    p_suite_run.add_argument("--run-id", default="")
+    p_suite_run.add_argument("--secrets", default=".evalops/secrets")
+    p_suite_run.add_argument("--skip-health", action="store_true")
+    p_suite_run.add_argument("--force", action="store_true", help="run even if a task's health is BROKEN")
+    p_suite_run.add_argument("--harness-commit", default="unknown")
+    p_suite_run.set_defaults(func=cmd_suite)
+
     p_tbh = sub.add_parser("tb-health", help="health gates for Terminal-Bench task directories")
     p_tbh.add_argument("--task-dir", required=True, action="append",
                        help="task directory; repeat to sample a subset")
@@ -668,6 +907,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbr.add_argument("--base-url", default="")
     p_tbr.add_argument("--api-key", default="")
     p_tbr.add_argument("--retries", type=int, default=1)
+    p_tbr.add_argument("--workers", type=int, default=1,
+                       help="run independent tasks in parallel (local multi-node)")
     p_tbr.add_argument("--max-steps", type=int, default=60,
                        help="harness step bound (mini-swe-agent; 0 = unbounded)")
     p_tbr.add_argument("--timeout", type=int, default=0,

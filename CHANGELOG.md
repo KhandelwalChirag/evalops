@@ -10,6 +10,14 @@ exclusions). Eight defects that only real containers and a real agent could
 expose were found and fixed.
 
 ### Fixed
+- **A test failure could be classified as infrastructure.** The verifier rule
+  `no such file or directory → retryable verifier fault` matched a test body
+  raising `FileNotFoundError` — inverting a real loss into an exclusion. The
+  rules now prefer "tests ran and failed" over any infrastructure-looking
+  pattern, and `[Errno 2]` is a model failure.
+- **Local gold patches only applied on the fake provider.** The `fsdiff/1`
+  format is now applied by the Docker provider too (no git required), so one
+  gold file works on every provider.
 - **Nested artifact paths were staged by basename**, so Terminal-Bench tasks
   declaring `/app/app` or `/app/drift_monitor` reported "no declared artifacts"
   even after a correct gold solution. Staging now mirrors the declared path;
@@ -37,8 +45,20 @@ expose were found and fixed.
   `passed == 1` from the single-task days.
 
 ### Added
-- **`evalops compare RUN_A RUN_B`** — paired comparison with exclusions kept out
-  of the win/loss arithmetic (`--json`, `--out`).
+- **Suite manifests** — `evalops suite validate|run SUITE.json`: tasks (local
+  JSON and Terminal-Bench), harness, model, endpoint, budget, workers, and
+  step bounds in one file. `validate` shows the plan and the credential source
+  without spending anything; `run` health-gates every task, then runs it.
+- **Bring your own key, safely** — the credential is read from the environment
+  or a `.env` file (stdlib parser, no new dependency) and recorded only as a
+  source label (`env:OPENROUTER_API_KEY`); it never reaches a manifest, report,
+  or bundle.
+- **Local multi-node** — `--workers N` (and `max_workers` in a suite) runs
+  independent tasks in parallel. Trials of one task stay sequential, and the
+  scheduler, sentinel, and budget stay on the main thread, so the semantics
+  are unchanged. The event log is now thread-safe.
+- **`evalops compare RUN_A RUN_B`** — paired comparison with exclusions kept
+  out of the win/loss arithmetic (`--json`, `--out`).
 - **Bounded agent steps** — `--max-steps` (default 60) sent to mini-swe-agent as
   `agent.step_limit` and recorded in `RunConfig.harness_config`.
 - **Patch-mode workspace seeding** — `Task.files` becomes `Recipe.seed_files`,

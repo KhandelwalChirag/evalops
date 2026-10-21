@@ -16,7 +16,9 @@ workdir must be a git repository.
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -38,6 +40,25 @@ def _run(cmd: list[str], timeout: Optional[int] = None, input_text: Optional[str
         raise SandboxError(f"command timed out after {timeout}s: {' '.join(cmd[:3])}…") from exc
     except FileNotFoundError as exc:
         raise SandboxError("docker CLI not found on PATH") from exc
+
+
+def _parse_fsdiff(patch: str) -> Optional[dict[str, Optional[str]]]:
+    """Return the file map of an `fsdiff/1` patch, or None for a git patch.
+
+    One patch format for every provider: a local task's gold file works on the
+    fake provider and on Docker alike.
+    """
+    text = (patch or "").strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("format") != "fsdiff/1":
+        return None
+    changes = payload.get("changes")
+    return dict(changes) if isinstance(changes, dict) else None
 
 
 class DockerSandbox(Sandbox):
@@ -150,6 +171,17 @@ class DockerSandbox(Sandbox):
 
     def apply_patch(self, patch: str) -> None:
         self._assert_alive()
+        fsdiff = _parse_fsdiff(patch)
+        if fsdiff is not None:
+            # The platform's own patch format (a JSON tree diff) must apply
+            # wherever the fake provider applies it, or a local task's gold
+            # works offline and breaks on Docker. It needs no git at all.
+            for path, content in fsdiff.items():
+                if content is None:
+                    self.exec(f"rm -f {shlex.quote(self.recipe.workdir + '/' + path.lstrip('/'))}")
+                    continue
+                self.put_text(path, content)
+            return
         self._require_git("apply a patch")
         with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False) as tmp:
             tmp.write(patch)

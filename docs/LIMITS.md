@@ -17,6 +17,16 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 - **Agent step bounds are adapter-specific.** mini-swe-agent supports
   `agent.step_limit` (exposed as `--max-steps`); a harness without an equivalent
   knob is bounded only by wall-clock (`--timeout`).
+- **Parallel mode schedules per task, not per trial.** With `--workers N > 1`,
+  the sentinel, the budget, and the quarantine are evaluated when a task is
+  *dispatched*, so they apply to work that has not started. Sequential mode
+  (`--workers 1`, the default) keeps the original per-trial scheduling.
+- **Parallelism helps only when tasks have comparable duration.** One long
+  task dominates the wall clock; the rest overlap with it.
+- **Credentials live in the environment, not in manifests.** A suite reads the
+  key from the environment or a `.env` file and records only the source label.
+- **Gold patches are text-only.** A local task's `gold_patch` is an
+  `fsdiff/1` tree diff of text files; binary fixtures belong in the image.
 - **Free model tiers are rate-limited by the provider**, not by evalops. A
   429 mid-trial is classified as infrastructure, and evalops will not retry
   until green — add credit or choose a paid endpoint for a clean measurement.

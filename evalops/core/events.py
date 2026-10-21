@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +62,7 @@ class EventLog:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._seq = 0
+        self._lock = threading.Lock()
         if self.path.exists():
             with open(self.path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -75,31 +77,36 @@ class EventLog:
         data: Optional[dict[str, Any]] = None,
         trial_id: Optional[str] = None,
     ) -> Event:
-        self._seq += 1
-        event = Event(
-            seq=self._seq,
-            ts=time.time(),
-            run_id=run_id,
-            kind=kind,
-            trial_id=trial_id,
-            data=dict(data or {}),
-        )
-        with open(self.path, "a", encoding="utf-8") as f:
-            f.write(event.to_json() + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        return event
+        # The log is the source of truth and is written from several worker
+        # threads when a suite runs tasks in parallel: sequence numbers and
+        # line writes must not interleave.
+        with self._lock:
+            self._seq += 1
+            event = Event(
+                seq=self._seq,
+                ts=time.time(),
+                run_id=run_id,
+                kind=kind,
+                trial_id=trial_id,
+                data=dict(data or {}),
+            )
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(event.to_json() + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            return event
 
     def read_all(self) -> list[Event]:
-        events: list[Event] = []
-        if not self.path.exists():
+        with self._lock:
+            events: list[Event] = []
+            if not self.path.exists():
+                return events
+            with open(self.path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        events.append(Event.from_json(line))
             return events
-        with open(self.path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    events.append(Event.from_json(line))
-        return events
 
     def __iter__(self) -> Iterator[Event]:
         return iter(self.read_all())

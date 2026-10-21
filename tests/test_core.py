@@ -197,6 +197,29 @@ def test_classify_verifier_failures():
     assert not result.retryable
 
 
+def test_a_test_failing_on_a_missing_file_is_a_model_failure():
+    """The agent's code raised FileNotFoundError: that is a loss, not infra.
+
+    Classifying it as a retryable verifier fault turns a real failure into an
+    exclusion — the one thing the platform must never do.
+    """
+    output = (
+        "=========================== short test summary info ============================\n"
+        "FAILED test_solution.py::test_solution - FileNotFoundError: "
+        "[Errno 2] No such file or directory: 'solution.txt'\n"
+    )
+    result = classify("verifier", output, exit_code=1)
+    assert result.failure_class == FailureClass.MODEL_FAIL
+    assert not result.retryable
+
+
+def test_a_missing_verifier_script_is_still_a_verifier_fault():
+    """The verifier's own tooling missing is infra, and stays retryable."""
+    result = classify("verifier", "bash: /tests/test.sh: No such file or directory", exit_code=127)
+    assert result.failure_class == FailureClass.VERIFIER
+    assert result.retryable
+
+
 def test_classify_unknown_scope_raises():
     with pytest.raises(ValueError):
         classify("nonsense", "x")

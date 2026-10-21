@@ -7,6 +7,7 @@ itself a finding: image caching is a Phase 5 economics item.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 
@@ -183,6 +184,22 @@ def test_seeded_workspace_reaches_agent_and_verifier(tmp_path):
         assert verifier.get_text("pkg/mod.py") == "VALUE = 2\n"
     finally:
         verifier.destroy()
+
+
+def test_fsdiff_gold_applies_on_docker(tmp_path):
+    """One patch format for every provider.
+
+    A local task's gold file is an `fsdiff/1` tree diff. It used to apply on
+    the fake provider only, so a suite worked offline and broke on Docker.
+    """
+    provider = DockerProvider()
+    sandbox = provider.create(basic_recipe(), "verify")
+    try:
+        patch = json.dumps({"format": "fsdiff/1", "changes": {"solution.txt": "hello"}})
+        sandbox.apply_patch(patch)
+        assert sandbox.get_text("solution.txt") == "hello"
+    finally:
+        sandbox.destroy()
 
 
 def test_apply_patch_rejects_garbage():

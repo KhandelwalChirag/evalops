@@ -15,7 +15,7 @@ from evalops.supervisor.sentinel import Sentinel, SentinelConfig
 from evalops.tasks.demo import build_demo
 
 
-def _run(tmp_path, demo, adapter, *, run_id="t1", tasks=None, trials=1, retries=2, budget=5.0, secrets=None):
+def _run(tmp_path, demo, adapter, *, run_id="t1", tasks=None, trials=1, retries=2, budget=5.0, secrets=None, workers=1):
     config = RunConfig(
         run_id=run_id,
         tasks=tasks if tasks is not None else list(demo.tasks),
@@ -25,6 +25,7 @@ def _run(tmp_path, demo, adapter, *, run_id="t1", tasks=None, trials=1, retries=
         trials_per_task=trials,
         max_infra_retries=retries,
         budget_usd=budget,
+        max_workers=workers,
     )
     orchestrator = RunOrchestrator(
         provider=FakeProvider(),
@@ -238,6 +239,76 @@ def test_missing_gateway_log_is_free_and_quiet(tmp_path):
     cost = record_gateway_log(ArtifactStore(tmp_path), RunManifest("r", {}), evidence, None, "t1")
     assert cost == 0.0
     assert evidence == {}
+
+
+# ------------------------------------------------------- local multi-node
+
+
+class _SlowAdapter(FakeAdapter):
+    """Each trial takes a fixed amount of wall-clock, so overlap is measurable."""
+
+    def __init__(self, delay: float = 0.3, **kwargs):
+        super().__init__(**kwargs)
+        self.delay = delay
+
+    def run(self, sandbox, task, *, model, model_base_url, api_key="", timeout=900):
+        import time as _time
+
+        _time.sleep(self.delay)
+        return super().run(
+            sandbox, task, model=model, model_base_url=model_base_url, api_key=api_key, timeout=timeout
+        )
+
+
+def test_parallel_workers_keep_results_ordered_and_auditable(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts)
+    tasks = ["write-hello", "fix-greeting", "tamper-attempt"]
+
+    result = _run(tmp_path, demo, adapter, tasks=tasks, workers=3)
+
+    assert [r.task_id for r in result.results] == tasks
+    assert result.summary["scored"] == 3
+    assert result.bundle_ok, result.bundle_errors
+
+    # The event log is the source of truth: sequence numbers stay unique and
+    # contiguous even when several workers write concurrently.
+    import json
+    from pathlib import Path
+
+    seqs = [
+        json.loads(line)["seq"]
+        for line in Path(result.run_dir, "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(seqs) == len(set(seqs))
+    assert sorted(seqs) == list(range(1, len(seqs) + 1))
+
+
+def test_parallel_workers_actually_overlap(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = _SlowAdapter(delay=0.3, scripts=demo.scripts)
+    tasks = ["write-hello", "fix-greeting", "tamper-attempt"]
+
+    import time as _time
+
+    started = _time.time()
+    _run(tmp_path, demo, adapter, tasks=tasks, workers=3)
+    elapsed = _time.time() - started
+
+    # Three 0.3 s tasks: ~0.9 s sequentially, ~0.3 s in parallel.
+    assert elapsed < 0.7, f"workers did not overlap (took {elapsed:.2f}s)"
+
+
+def test_parallel_mode_keeps_exclusions_visible(tmp_path):
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts, fail_tasks={"write-hello"})
+
+    result = _run(tmp_path, demo, adapter, tasks=["write-hello", "fix-greeting"], workers=2)
+
+    assert result.summary["excluded"] == 1
+    assert result.summary["scored"] == 1
+    assert result.bundle_ok
 
 
 # ------------------------------------------------------- credential boundary

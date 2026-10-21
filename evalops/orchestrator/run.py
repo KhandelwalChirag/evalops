@@ -8,6 +8,7 @@ actions, and assembles the final artifact set.
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -124,14 +125,16 @@ class RunOrchestrator:
         spent = 0.0
 
         plan = [(task_id, index) for task_id in order for index in range(config.trials_per_task)]
+        # Work is grouped by task: trials of one task stay sequential (they
+        # share a quarantine and a budget), while different tasks may run on
+        # different workers at the same time.
+        groups: list[tuple[str, list[int]]] = [
+            (task_id, [index for index in range(config.trials_per_task)]) for task_id in order
+        ]
 
-        for task_id, trial_index in plan:
-            task = self.tasks[task_id]
-            recipe = self.recipes[task_id]
-
-            # --- supervisor evaluation before scheduling ----------------------
-            # Only evaluate while the run is actually scheduling; a stopped or
-            # quarantined plan must not keep producing redundant episodes.
+        def checks(task_id: str) -> Optional[tuple[str, FailureClass]]:
+            """Sentinel, budget and quarantine — always evaluated on the main thread."""
+            nonlocal stop_all, stop_reason
             if not stop_all and task_id not in quarantined:
                 digest = build_digest(
                     run_id=run_id,
@@ -155,25 +158,33 @@ class RunOrchestrator:
                     for proposal in self.llm_supervisor.propose(digest):
                         record_episode(events, run_id, trigger="llm-supervisor", action=proposal, status="proposed")
 
-            skip_reason: Optional[str] = None
-            skip_class = FailureClass.BUDGET_EXHAUSTED
             if stop_all:
-                skip_reason = f"run stopped: {stop_reason}"
-            elif task_id in quarantined:
-                skip_reason = "task quarantined after repeated infrastructure failures"
-                skip_class = FailureClass.INFRA_SANDBOX
-            elif spent >= config.budget_usd >= 0:
-                skip_reason = f"budget exhausted: spent {spent:.4f} of {config.budget_usd:.2f}"
-
-            if skip_reason:
-                result = _excluded_result(task_id, trial_index, skip_reason, skip_class)
-                results.append(result)
-                events.append(
-                    run_id, "trial.excluded",
-                    {"reason": skip_reason, "failure_class": skip_class.value}, trial_id=f"{task_id}__t{trial_index}",
+                return f"run stopped: {stop_reason}", FailureClass.BUDGET_EXHAUSTED
+            if task_id in quarantined:
+                return (
+                    "task quarantined after repeated infrastructure failures",
+                    FailureClass.INFRA_SANDBOX,
                 )
-                continue
+            if spent >= config.budget_usd >= 0:
+                return (
+                    f"budget exhausted: spent {spent:.4f} of {config.budget_usd:.2f}",
+                    FailureClass.BUDGET_EXHAUSTED,
+                )
+            return None
 
+        def exclude(task_id: str, index: int, reason: str, failure_class: FailureClass) -> TrialResult:
+            result = _excluded_result(task_id, index, reason, failure_class)
+            events.append(
+                run_id,
+                "trial.excluded",
+                {"reason": reason, "failure_class": failure_class.value},
+                trial_id=f"{task_id}__t{index}",
+            )
+            return result
+
+        def run_one(task_id: str, index: int) -> TrialResult:
+            task = self.tasks[task_id]
+            recipe = self.recipes[task_id]
             runner = TrialRunner(
                 provider=self.provider,
                 adapter=self.adapter,
@@ -186,9 +197,54 @@ class RunOrchestrator:
                 gateway_api_key=self.gateway_api_key,
                 gateway_advertise_host=self.gateway_advertise_host,
             )
-            result = runner.run(task, recipe, trial_index)
-            results.append(result)
-            spent += result.cost_usd
+            return runner.run(task, recipe, index)
+
+        def run_group(task_id: str, indices: list[int]) -> list[TrialResult]:
+            """Runs every trial of one task, in order, on the calling thread."""
+            return [run_one(task_id, index) for index in indices]
+
+        max_workers = max(1, int(config.max_workers))
+        if max_workers == 1 or len(groups) <= 1:
+            # Sequential: every scheduling decision (sentinel, quarantine,
+            # budget) is taken before each individual trial.
+            for task_id, index in plan:
+                skip = checks(task_id)
+                if skip:
+                    results.append(exclude(task_id, index, skip[0], skip[1]))
+                    continue
+                result = run_one(task_id, index)
+                results.append(result)
+                spent += result.cost_usd
+        else:
+            # Local multi-node: several tasks in flight, one worker per slot.
+            # The scheduler stays on this thread so the sentinel, the budget and
+            # the quarantine keep their sequential, auditable semantics.
+            # Difference from sequential mode: a task is checked once, when it
+            # is dispatched, so quarantine and budget apply to work that has
+            # not started yet.
+            collected: dict[tuple[str, int], TrialResult] = {}
+            pending = list(groups)
+            running: dict[Future, tuple[str, list[int]]] = {}
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                while pending or running:
+                    while pending and len(running) < max_workers:
+                        task_id, indices = pending.pop(0)
+                        skip = checks(task_id)
+                        if skip:
+                            for index in indices:
+                                collected[(task_id, index)] = exclude(task_id, index, skip[0], skip[1])
+                            continue
+                        future = pool.submit(run_group, task_id, indices)
+                        running[future] = (task_id, indices)
+                    if not running:
+                        continue
+                    done, _ = wait(list(running), return_when=FIRST_COMPLETED)
+                    for future in done:
+                        task_id, indices = running.pop(future)
+                        for index, result in zip(indices, future.result()):
+                            collected[(task_id, index)] = result
+                            spent += result.cost_usd
+            results = [collected[key] for key in plan]
 
         # --- finalize ----------------------------------------------------------
         summary = build_summary(results)

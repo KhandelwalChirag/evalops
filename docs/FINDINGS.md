@@ -207,5 +207,64 @@ scored, and the run is still a measurement.
 **7/11 tests passed, reward 0, scored FAIL** — no exclusion, no retry, no
 laundering. That is the platform doing its job on a weak model.
 
+## 14. Parallelism must not change what a run means
+
+**Symptom:** the first parallel implementation dispatched a whole *task* (all
+its trials) as one unit, so the quarantine check — which fires when a task
+fails infrastructure repeatedly — ran once per task instead of once per trial.
+`test_quarantine_after_repeated_infra_failures` failed: the second and third
+trial of a broken task ran instead of being excluded as quarantined.
+
+**Cause:** the scheduling decision was hoisted from "per trial" to "per task"
+to make groups schedulable. The trial was the unit of scheduling, not the
+task.
+
+**Fix:** sequential mode (the default, `max_workers == 1`) keeps the original
+per-trial scheduling exactly. Parallel mode groups a task's trials into one
+worker job, so a task is checked once, when it is dispatched — quarantine and
+budget then apply to work that has not started. That difference is documented
+rather than hidden.
+
+**Also required:** the event log is written from several threads now, so
+`EventLog.append`/`read_all` take a lock; without it, sequence numbers and
+line writes interleave and the log stops being the source of truth. A test
+asserts sequence numbers stay unique and contiguous under three workers.
+
+**Lesson:** "make it concurrent" is where a measurement quietly changes
+meaning. The concurrency knob must not move the unit of scheduling, and the
+one place where it does must be stated in the docs.
+
+## 15. A failing test that mentions a missing file is a loss, not an outage
+
+**Symptom:** the first suite run against a real local task failed its health
+gates with `empty_fails: baseline cannot run the verifier: verifier path
+missing` — even though the baseline had simply failed the test.
+
+**Cause (two bugs, one trigger):**
+
+1. The taxonomy rule `verifier: no such file or directory → VERIFIER (retryable)`
+   matched pytest's own error text for a test whose body raised
+   `FileNotFoundError: [Errno 2] No such file or directory: 'solution.txt'`.
+   A genuine model failure was classified as a retryable verifier fault —
+   the precise inversion of "infrastructure failures are never counted as
+   model failures".
+2. A local task's gold patch is an `fsdiff/1` tree diff, which only the fake
+   provider could apply. On Docker, `git apply` rejected it, so the gold gate
+   failed for a format reason. The offline suite passed and the real one did
+   not — the same shape as finding 11.
+
+**Fix:** the verifier scope now orders its rules so that *tests ran and failed*
+wins over any infrastructure-looking pattern, `[Errno 2]` is a model failure,
+and collection errors stay verifier faults. The Docker provider applies
+`fsdiff/1` patches directly (no git needed), so one gold format works on every
+provider.
+
+**Lesson:** the failure taxonomy is a measurement device; a rule that is
+"obviously right" in isolation (`no such file or directory` → missing infra)
+can invert a score. Each rule needs a case where it must *not* fire, and the
+fake provider must not be the only place a format works.
+
+
+
 
 

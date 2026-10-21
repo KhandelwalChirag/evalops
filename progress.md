@@ -36,6 +36,7 @@ Design corpus: [`../benchmark-product-doc/`](../benchmark-product-doc/)
 | **M5** Unit economics | ⏸ not applicable yet (portfolio scope) |
 | **M6** v2 (private suites, BYOC, multi-tenant) | ⏸ out of scope for v1 |
 | **M7** Real harness (mini-swe-agent) | ✅ end-to-end, with a **scored** Terminal-Bench trial (FAIL, 7/11 tests, free model); eight defects found and fixed |
+| **M8** Suites + local multi-node | ✅ suite manifest (one command, BYOK), parallel workers; remote providers slot into the same contract later |
 
 **One-line state:** the engine, the trust core, two verification modes, the
 dashboard, subset runs, and the real-agent path are complete and tested; the
@@ -162,6 +163,9 @@ stronger models, and n=1.
 | **Dashboard: static site + local server** | ✅ | `test_site.py` |
 | **Real harness adapter** (mini-swe-agent v2) | ✅ | `test_mini_adapter.py` + free-model run |
 | **Subset runs** (`--task-dir` repeated, `--limit`) | ✅ | `test_tb_subset.py` + 2-task oracle run |
+| **Suite manifests** (one command, many tasks) | ✅ | `test_suite.py` |
+| **Local multi-node** (`--workers`, `max_workers`) | ✅ | `test_run_and_supervisor.py` (overlap + event-log integrity) |
+| **BYOK** (key from env/.env, source recorded) | ✅ | `test_suite.py::test_secret_resolution_*` |
 | **Credential boundary** (key never enters sandbox) | ✅ | `test_gateway.py`, `test_run_and_supervisor.py` |
 | **Transcript in every bundle** (cost has receipts) | ✅ | `test_run_and_supervisor.py::test_gateway_transcript_is_a_bundle_artifact` |
 | **Bounded agent steps** (`--max-steps`, recorded) | ✅ | `test_mini_adapter.py` |
@@ -242,7 +246,9 @@ uv run python -m evalops tb-health --task-dir DIR [--task-dir DIR2 ...] [--limit
 uv run python -m evalops tb-run --task-dir DIR [...] --harness oracle
 uv run python -m evalops tb-run --task-dir DIR [...] --harness mini-swe-agent \
     --base-url https://openrouter.ai/api/v1 --model openai/vendor/model:free \
-    --api-key "$OPENROUTER_API_KEY" --timeout 900
+    --api-key "$OPENROUTER_API_KEY" --timeout 900 [--workers N]
+uv run python -m evalops suite validate examples/suite.json
+uv run python -m evalops suite run examples/suite.json [--workers N]
 uv run python -m evalops verify BUNDLE_DIR
 uv run python -m evalops report --run RUN_DIR
 uv run python -m evalops compare RUN_A RUN_B [--json] [--out PATH]
@@ -253,7 +259,7 @@ uv run pytest -q
 
 ## 8. Tests
 
-- **122 offline tests** (+ **6 Docker integration tests**, auto-skipped without
+- **139 offline tests** (+ **7 Docker integration tests**, auto-skipped without
   a daemon).
 - Real Docker validation: basic ops, tree-hash reproducibility, git
   diff/apply roundtrip in a fresh container, garbage-patch rejection,
@@ -261,7 +267,7 @@ uv run pytest -q
 - Real Terminal-Bench validation: health gates + artifact verification; oracle
   subset run (2 tasks); one real-agent trial, scored.
 
-Latest run: `128 passed` total — 122 offline + 6 Docker (95 s).
+Latest run: `146 passed` total — 139 offline + 7 Docker (91 s).
 
 ---
 
@@ -270,7 +276,7 @@ Latest run: `128 passed` total — 122 offline + 6 Docker (95 s).
 ```
 evalops/
   evalops/
-    core/        models · events · hashing · recipes · evidence · secrets · taxonomy
+    core/        models · events · hashing · recipes · evidence · secrets · taxonomy · env
     exec/        sandbox/provider contracts · fake (in-memory) · docker
     adapters/    harness contract · mini-swe-agent · oracle (validation) · fake
     gateway/     OpenAI-compatible logging proxy · pricing · usage
@@ -280,9 +286,10 @@ evalops/
     report/      summary · audit · markdown/json/html · compare (paired)
     site/        static dashboard generator + server
     tasks/       local JSON · demo fixture · Terminal-Bench loader
+    suite.py     suite manifests
     cli.py
-  tests/         122 offline + 6 Docker
-  docs/          TRUST.md · ARCHITECTURE.md · LIMITS.md · FINDINGS.md (13 findings)
+  tests/         139 offline + 7 Docker
+  docs/          TRUST.md · ARCHITECTURE.md · LIMITS.md · FINDINGS.md (15 findings)
   README.md · CHANGELOG.md · LICENSE · progress.md
 ```
 
@@ -317,7 +324,8 @@ Design docs live in `../benchmark-product-doc/`.
    gate correctly refuses to score it; re-sample or use a stable task.
 3. **Binary fixtures for seeded workspaces.** `seed_files` is text-only; suites
    with binary fixtures need image builds (or a seed-tarball mechanism).
-4. **Private suites**: suite manifest + multi-tenant secret isolation.
+4. **Multi-tenant secret isolation** for private suites: per-tenant key
+   material and per-tenant evidence roots. Suite manifests and BYOK are done.
 5. **Provider adapters**: Modal/E2B/Daytona behind the existing contract.
 6. **Dashboard polish**: optional GitHub Pages publishing of a demo site.
 7. **Known limits**: single-container tasks only; shared-verifier TB tasks
@@ -335,13 +343,14 @@ Design docs live in `../benchmark-product-doc/`.
 | 2026-10-20 | Artifact verification + Terminal-Bench loader; real task validated; HTML reports; LLM supervisor; dashboard; v1.1.0 |
 | 2026-10-20 | Real harness (mini-swe-agent v2) validated with a free model; gateway credential/gzip fixes; commit-proof diffs; nested artifact staging; subset runs; 2-task subset health + oracle run |
 | 2026-10-21 | First **scored** real-agent Terminal-Bench trial (FAIL, 7/11, no exclusions); bounded steps; transcript receipts in artifact-mode bundles; patch-mode workspace seeding; `evalops compare` |
+| 2026-10-21 | Suite manifests + `evalops suite` (one command, BYOK from env/.env); local multi-node (`--workers`, `max_workers`); thread-safe event log |
 
 ---
 
 ## 13. How to resume
 
 1. Start Docker Desktop and enable WSL integration.
-2. `cd evalops && uv run pytest -q` (expect 122 offline + 6 Docker).
+2. `cd evalops && uv run pytest -q` (expect 139 offline + 7 Docker).
 3. `uv run python -m evalops demo` then
    `uv run python -m evalops serve --runs runs-demo/runs --open`.
 4. For a real benchmark, start with a subset:

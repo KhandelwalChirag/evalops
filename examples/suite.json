@@ -1,0 +1,26 @@
+{
+  "name": "example-suite",
+  "description": "One command, many tasks. Credentials come from the environment (or a .env file), never from this manifest.",
+  "harness": "mini-swe-agent",
+  "model": "openai/cohere/north-mini-code:free",
+  "base_url": "https://openrouter.ai/api/v1",
+  "api_key_env": "OPENROUTER_API_KEY",
+  "max_steps": 40,
+  "trials_per_task": 1,
+  "max_workers": 4,
+  "budget_usd": 5.0,
+  "retries": 1,
+  "timeout": 900,
+  "gold_runs": 2,
+  "tasks": [
+    {
+      "kind": "local",
+      "path": "tasks/write-hello.json",
+      "gold": "tasks/write-hello.gold.json"
+    },
+    {
+      "kind": "terminal-bench",
+      "path": "/path/to/terminal-bench/tasks/session-window-debug"
+    }
+  ]
+}
