@@ -107,6 +107,7 @@ def _page(
         "<body>"
         f"<nav class='topnav'><a class='brand' href='{_e(home_href)}'>evalops</a>"
         f"<a href='{_e(dash_href)}'>runs</a>"
+        "<a href='models.html'>models</a>"
         "<a href='docs.html'>docs</a></nav>"
         f"<main>{body}</main></body></html>"
     )
@@ -211,6 +212,10 @@ def _load_run(directory: Path) -> Optional[RunView]:
             view.created_at = report_path.stat().st_mtime
         except OSError:
             view.created_at = 0.0
+    if not view.config:
+        # Newer reports embed the run config themselves; older ones only have
+        # it in the bundle manifest.
+        view.config = report.get("config", {}) or {}
     return view
 
 
@@ -229,6 +234,81 @@ def discover_runs(runs_dir: str | Path) -> list[RunView]:
 
 
 # ---------------------------------------------------------------------- pages
+
+
+def _model_cell(view: RunView) -> dict[str, str]:
+    """Per-task outcome for one run: PASS / FAIL / EXCLUDED."""
+    cells: dict[str, str] = {}
+    for result in view.results:
+        task_id = result.get("task_id", "?")
+        if result.get("excluded"):
+            cells[task_id] = "EXCLUDED"
+        else:
+            cells[task_id] = "PASS" if result.get("verdict") == "PASS" else "FAIL"
+    return cells
+
+
+def _models_html(runs: list[RunView]) -> str:
+    """A model leaderboard: the same tasks, the same verifier, many models.
+
+    Rules borrowed from `evalops compare`: a task that was excluded (or never
+    run) is *unpaired* — it is shown, counted, and kept out of the score. No
+    significance claim is made at small n.
+    """
+    suites: dict[str, dict[str, dict[str, str]]] = {}
+    run_links: dict[str, str] = {}
+    for view in runs:
+        config = view.config or {}
+        model = config.get("model") or "unknown"
+        suite = (config.get("harness_config") or {}).get("suite") or config.get("harness") or "runs"
+        cells = suites.setdefault(suite, {}).setdefault(model, {})
+        for task_id, cell in _model_cell(view).items():
+            cells[task_id] = cell
+        run_links[f"{suite}|{model}"] = f"runs/{view.run_id}/index.html"
+
+    if not suites:
+        body = (
+            "<h1>Models</h1>"
+            "<p class='muted'>No runs yet. Run a suite to compare models on the same tasks.</p>"
+        )
+        return _page("evalops — models", body, "style.css")
+
+    sections: list[str] = []
+    for suite, models in sorted(suites.items()):
+        tasks = sorted({task for cells in models.values() for task in cells})
+        header = "".join(f"<th>{_e(task)}</th>" for task in tasks)
+        rows: list[str] = []
+        for model, cells in sorted(models.items()):
+            href = run_links.get(f"{suite}|{model}", "#")
+            passed = sum(1 for c in cells.values() if c == "PASS")
+            failed = sum(1 for c in cells.values() if c == "FAIL")
+            excluded = sum(1 for c in cells.values() if c == "EXCLUDED")
+            cell_html = []
+            for task in tasks:
+                value = cells.get(task, "—")
+                css = {"PASS": "pass", "FAIL": "fail", "EXCLUDED": "muted"}.get(value, "muted")
+                cell_html.append(f"<td class='{css}'>{_e(value)}</td>")
+            rows.append(
+                f"<tr><td><a href='{_e(href)}'>{_e(model)}</a></td>"
+                f"{''.join(cell_html)}"
+                f"<td>{passed}/{passed + failed}</td><td>{excluded}</td></tr>"
+            )
+        sections.append(
+            f"<h2>{_e(suite)}</h2>"
+            "<table><thead><tr><th>model</th>"
+            f"{header}<th>passed/scored</th><th>excluded</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
+        )
+
+    body = (
+        "<h1>Models</h1>"
+        "<div class='sub'>Same tasks, same verifier, one row per model. "
+        "Excluded trials are shown and are never counted as losses.</div>"
+        + "".join(sections)
+        + "<div class='foot'>A cell is a verdict from an isolated verifier, not a self-report. "
+        "A model with more excluded trials has less evidence, not a lower score.</div>"
+    )
+    return _page("evalops — models", body, "style.css")
 
 
 def _run_row(view: RunView, href: str) -> str:
@@ -572,7 +652,8 @@ def _docs_page(docs_dir: Path | None = None) -> str:
         "<title>evalops — docs</title><link rel='stylesheet' href='style.css'></head>"
         "<body>"
         "<nav class='topnav'><a class='brand' href='index.html'>evalops</a>"
-        "<a href='dashboard.html'>runs</a><a href='docs.html'>docs</a></nav>"
+        "<a href='dashboard.html'>runs</a><a href='models.html'>models</a>"
+        "<a href='docs.html'>docs</a></nav>"
         f"<main class='docs'><h1>Documentation</h1><div class='toc'>{nav}</div>{inner}</main>"
         "</body></html>"
     )
@@ -616,6 +697,7 @@ def build_site(
 
     runs = discover_runs(runs_dir)
     (out / "dashboard.html").write_text(_index_html(runs), encoding="utf-8")
+    (out / "models.html").write_text(_models_html(runs), encoding="utf-8")
     (out / "docs.html").write_text(_docs_page(Path(docs_dir) if docs_dir else None), encoding="utf-8")
     _copy_web_assets(out)
 

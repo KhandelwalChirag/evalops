@@ -147,6 +147,38 @@ def test_site_escapes_untrusted_strings(tmp_path):
     assert "&lt;script&gt;x&lt;/script&gt;" in events_page
 
 
+def test_models_page_pairs_models_and_keeps_exclusions_out_of_the_score(tmp_path):
+    """A leaderboard: same tasks, different models, exclusions shown not scored."""
+    def _run(run_id, model, results):
+        d = tmp_path / "runs" / run_id
+        d.mkdir(parents=True)
+        (d / "report.json").write_text(json.dumps({
+            "run_id": run_id,
+            "config": {"model": model, "harness": "mini-swe-agent",
+                        "harness_config": {"suite": "sweep"}},
+            "summary": {"passed": 0, "scored": 0, "excluded": 0, "cost_usd": 0.0},
+            "results": results,
+        }))
+        (d / "events.jsonl").write_text("")
+
+    def _result(task_id, verdict, excluded=False, reason=""):
+        return {"task_id": task_id, "verdict": None if excluded else verdict,
+                "excluded": excluded, "exclude_reason": reason}
+
+    _run("a", "model-a", [_result("t1", "PASS"), _result("t2", "FAIL")])
+    _run("b", "model-b", [_result("t1", "PASS"), _result("t2", None, True, "INFRA_MODEL: rate limited")])
+
+    out = build_site(tmp_path / "runs", tmp_path / "site")
+    page = (out / "models.html").read_text()
+
+    assert "model-a" in page and "model-b" in page
+    assert "sweep" in page
+    # the excluded task is visible, and is not counted as a loss for model-b
+    assert "EXCLUDED" in page
+    assert "<td>1/1</td><td>1</td>" in page  # model-b: one scored pass, one excluded
+    assert "<td>1/2</td><td>0</td>" in page  # model-a: one pass, one fail
+
+
 def test_discover_runs_skips_incomplete_dirs(tmp_path):
     runs = tmp_path / "runs"
     (runs / "complete").mkdir(parents=True)
