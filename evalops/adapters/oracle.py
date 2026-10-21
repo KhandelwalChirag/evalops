@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import time
 
+from typing import Optional
+
 from evalops.adapters.base import AdapterCapabilities, AgentResult, HarnessAdapter
 from evalops.core.models import Task
 from evalops.exec.base import Sandbox
@@ -18,9 +20,20 @@ from evalops.exec.base import Sandbox
 class OracleAdapter(HarnessAdapter):
     name = "oracle"
 
-    def __init__(self, gold_files: dict[str, str], gold_command: str):
-        self.gold_files = dict(gold_files)
+    def __init__(
+        self,
+        gold_files: Optional[dict[str, str]] = None,
+        gold_command: str = "",
+        *,
+        gold_by_task: Optional[dict[str, tuple[dict[str, str], str]]] = None,
+    ):
+        self.gold_files = dict(gold_files or {})
         self.gold_command = gold_command
+        # A subset run scores more than one task through one adapter instance.
+        self.gold_by_task = dict(gold_by_task or {})
+
+    def _gold_for(self, task: Task) -> tuple[dict[str, str], str]:
+        return self.gold_by_task.get(task.task_id, (self.gold_files, self.gold_command))
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
@@ -44,15 +57,16 @@ class OracleAdapter(HarnessAdapter):
         timeout: int = 900,
     ) -> AgentResult:
         started = time.time()
-        if not self.gold_command:
+        gold_files, gold_command = self._gold_for(task)
+        if not gold_command:
             return AgentResult(
                 exit_code=2,
                 duration_s=time.time() - started,
                 stderr="oracle adapter: task has no gold solution command",
             )
-        for path, content in self.gold_files.items():
+        for path, content in gold_files.items():
             sandbox.put_text(path, content)
-        result = sandbox.exec(self.gold_command, timeout=timeout)
+        result = sandbox.exec(gold_command, timeout=timeout)
         return AgentResult(
             exit_code=result.exit_code,
             duration_s=time.time() - started,

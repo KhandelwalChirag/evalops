@@ -38,6 +38,10 @@ class Recipe:
     # Declared environment resources (cpus, memory_mb). Applied by providers
     # that support limits, so a benchmark runs under the resources it specifies.
     resources: dict[str, Any] = field(default_factory=dict)
+    # Starting workspace for patch-mode tasks (path -> contents), seeded before
+    # setup and before the baseline commit. Part of the recipe identity: a
+    # different starting tree is a different environment.
+    seed_files: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -56,6 +60,7 @@ class Recipe:
             "image_tag": self.image_tag,
             "manage_git": self.manage_git,
             "resources": dict(self.resources),
+            "seed_files": dict(self.seed_files),
         }
 
     def hash(self) -> str:
@@ -96,4 +101,5 @@ class Recipe:
             adapter=adapter,
             adapter_version=adapter_version,
             metadata=metadata,
+            seed_files=dict(task.files),
         )

@@ -323,7 +323,7 @@ class FakeProvider(ExecutionProvider):
         self.created: list[str] = []
 
     def create(self, recipe: Recipe, purpose: str) -> FakeSandbox:
-        baseline = dict(recipe.metadata.get("baseline_files", {}))
+        baseline = dict(recipe.metadata.get("baseline_files") or recipe.seed_files)
         sandbox = FakeSandbox(recipe, sandbox_id=f"fake-{purpose}-{len(self.created)}", baseline=baseline)
         self.created.append(sandbox.sandbox_id)
         try:

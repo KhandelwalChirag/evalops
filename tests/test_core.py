@@ -200,3 +200,29 @@ def test_classify_verifier_failures():
 def test_classify_unknown_scope_raises():
     with pytest.raises(ValueError):
         classify("nonsense", "x")
+
+
+def test_recipe_identity_includes_the_starting_workspace():
+    """A different seed tree is a different environment, not the same recipe."""
+    from evalops.core.models import Task
+    from evalops.core.recipe import Recipe
+
+    task = Task(task_id="seed", files={"a.py": "print(1)\n"})
+    recipe = Recipe.from_task(task)
+    assert recipe.seed_files == {"a.py": "print(1)\n"}
+
+    changed = Recipe.from_task(Task(task_id="seed", files={"a.py": "print(2)\n"}))
+    assert recipe.hash() != changed.hash()
+
+
+def test_fake_provider_seeds_task_files_into_the_workspace():
+    from evalops.core.models import Task
+    from evalops.core.recipe import Recipe
+    from evalops.exec.fake import FakeProvider
+
+    task = Task(task_id="seed", files={"pkg/mod.py": "VALUE = 1\n"})
+    sandbox = FakeProvider().create(Recipe.from_task(task), "agent")
+    try:
+        assert sandbox.get_text("pkg/mod.py") == "VALUE = 1\n"
+    finally:
+        sandbox.destroy()

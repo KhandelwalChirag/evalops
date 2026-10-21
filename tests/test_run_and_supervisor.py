@@ -205,3 +205,93 @@ def test_action_validation_requires_reason():
     with pytest.raises(ValueError):
         validate(Action(ActionType.ESCALATE, reason=""))
     validate(Action(ActionType.ESCALATE, reason="ok"))
+
+
+def test_gateway_transcript_is_a_bundle_artifact(tmp_path):
+    """Cost without receipts is not auditable: the transcript must be an artifact."""
+    from evalops.core.evidence import ArtifactStore, RunManifest
+    from evalops.gateway.base import GatewayRecorder
+    from evalops.orchestrator.trial import record_gateway_log
+
+    store = ArtifactStore(tmp_path / "store")
+    manifest = RunManifest("run-1", {})
+    log = tmp_path / "gateway.jsonl"
+    GatewayRecorder(log).record(
+        run_id="run-1", trial_id="t1", model="fake-model", prompt_tokens=1000, completion_tokens=500
+    )
+
+    evidence: dict[str, str] = {}
+    cost = record_gateway_log(store, manifest, evidence, log, "t1")
+
+    assert cost == pytest.approx(0.002)
+    assert "gateway_log" in evidence
+    assert any(a.sha256 == evidence["gateway_log"] for a in manifest.artifacts)
+    # The transcript is retrievable from the store by its hash.
+    assert "fake-model" in store.get_bytes(evidence["gateway_log"]).decode()
+
+
+def test_missing_gateway_log_is_free_and_quiet(tmp_path):
+    from evalops.core.evidence import ArtifactStore, RunManifest
+    from evalops.orchestrator.trial import record_gateway_log
+
+    evidence: dict[str, str] = {}
+    cost = record_gateway_log(ArtifactStore(tmp_path), RunManifest("r", {}), evidence, None, "t1")
+    assert cost == 0.0
+    assert evidence == {}
+
+
+# ------------------------------------------------------- credential boundary
+
+
+class _KeyCapturingAdapter(FakeAdapter):
+    """Records exactly what the orchestration layer hands the harness."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.seen: list[dict] = []
+
+    def run(self, sandbox, task, *, model, model_base_url, api_key="", timeout=900):
+        self.seen.append({"api_key": api_key, "model_base_url": model_base_url})
+        return super().run(
+            sandbox, task, model=model, model_base_url=model_base_url, api_key=api_key, timeout=timeout
+        )
+
+
+def test_real_api_key_never_reaches_the_sandbox(tmp_path):
+    """The gateway holds the upstream credential; the agent sees a placeholder.
+
+    A harness exports its key into a shell env, so passing the real one through
+    would hand every agent `env` a working credential.
+    """
+    import json
+
+    demo = build_demo(tmp_path / "demo")
+    adapter = _KeyCapturingAdapter(scripts=demo.scripts)
+    config = RunConfig(
+        run_id="creds",
+        tasks=["write-hello"],
+        harness="fake",
+        model="fake-model",
+        provider="fake",
+        trials_per_task=1,
+        max_infra_retries=0,
+        budget_usd=5.0,
+    )
+    orchestrator = RunOrchestrator(
+        provider=FakeProvider(),
+        adapter=adapter,
+        secrets=demo.secrets,
+        root_dir=tmp_path / "runs",
+        config=config,
+        tasks=demo.tasks,
+        recipes=demo.recipes,
+        gateway_upstream="http://127.0.0.1:9",  # never contacted by the fake adapter
+        gateway_api_key="sk-real-upstream",
+    )
+    orchestrator.execute()
+
+    assert len(adapter.seen) == 1
+    seen = adapter.seen[0]
+    assert seen["api_key"] == "evalops-gateway"
+    assert "sk-real-upstream" not in json.dumps(seen)
+    assert seen["model_base_url"].startswith("http://127.0.0.1:"), "harness must be pointed at the gateway"

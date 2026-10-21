@@ -185,6 +185,9 @@ class RunConfig:
     provider: str = "fake"
     seed: Optional[int] = None
     created_at: float = field(default_factory=time.time)
+    # Harness-specific bounds and settings (e.g. step limits). Recorded so a
+    # report can answer "what exactly was the agent allowed to do?".
+    harness_config: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -200,6 +203,7 @@ class RunConfig:
             "provider": self.provider,
             "seed": self.seed,
             "created_at": self.created_at,
+            "harness_config": dict(self.harness_config),
         }
 
 

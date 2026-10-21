@@ -109,6 +109,30 @@ def test_artifact_verifier_missing_artifact_is_an_agent_failure():
     assert not outcome.retryable
 
 
+def test_nested_artifact_paths_are_staged_at_their_declared_path():
+    """`/app/app/` must land at <staging>/app/app, not <staging>/app.
+
+    Real tasks declare nested artifact paths; the Docker provider used to stage
+    by basename, so the verifier reported "no declared artifacts" even though
+    the gold solution had written them.
+    """
+    provider = FakeProvider()
+    task = artifact_task()
+    task.verification = dict(task.verification)
+    task.verification["copy_paths"] = ["/workspace/pkg/"]
+    task.verification["verifier"] = {
+        "baseline_files": {"test_out.py": "def test_out():\n    assert open('pkg/out.txt').read().strip() == 'hello'\n"},
+        "workdir": "/workspace",
+    }
+
+    agent = provider.create(agent_recipe(), "agent")
+    agent.put_text("pkg/out.txt", "hello\n")
+
+    outcome = run_artifact_verifier(provider, task, agent)
+    assert outcome.verdict == Verdict.PASS, outcome.output
+    assert "workspace/pkg/out.txt" in outcome.copied
+
+
 def test_verifier_recipe_carries_build_spec():
     task = artifact_task()
     task.verification = {

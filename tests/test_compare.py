@@ -1,0 +1,120 @@
+"""Paired run comparison: unmeasured tasks must never become silent losses."""
+
+from __future__ import annotations
+
+import json
+
+from evalops.report.compare import compare_runs, render_markdown, to_dict
+
+
+def write_run(root, run_id, results, *, harness="mini-swe-agent", model="m", bundle_ok=True):
+    run = root / run_id
+    run.mkdir(parents=True)
+    (run / "report.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "config": {"harness": harness, "model": model},
+                "bundle_ok": bundle_ok,
+                "summary": {"cost_usd": 0.0},
+                "results": results,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return run
+
+
+def result(task_id, verdict="PASS", *, excluded=False, reason=""):
+    return {
+        "task_id": task_id,
+        "verdict": None if excluded else verdict,
+        "excluded": excluded,
+        "exclude_reason": reason,
+    }
+
+
+def test_pass_versus_fail_is_a_win(tmp_path):
+    a = write_run(tmp_path, "a", [result("t1", "PASS"), result("t2", "FAIL")])
+    b = write_run(tmp_path, "b", [result("t1", "FAIL"), result("t2", "FAIL")])
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.wins == {"A": 1, "B": 0, "tie": 1}
+    assert [r.winner for r in comparison.rows] == ["A", "tie"]
+
+
+def test_excluded_task_is_unpaired_not_a_loss(tmp_path):
+    a = write_run(tmp_path, "a", [result("t1", "PASS")])
+    b = write_run(tmp_path, "b", [result("t1", excluded=True, reason="INFRA_MODEL: rate limited")])
+
+    comparison = compare_runs(a, b)
+
+    row = comparison.rows[0]
+    assert not row.paired
+    assert row.winner == "unpaired"
+    assert comparison.wins == {"A": 0, "B": 0, "tie": 0}
+    assert "INFRA_MODEL: rate limited" in render_markdown(comparison)
+
+
+def test_task_missing_from_one_run_is_unpaired(tmp_path):
+    a = write_run(tmp_path, "a", [result("t1", "PASS")])
+    b = write_run(tmp_path, "b", [])  # subset run that did not select t1
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.rows[0].b == "MISSING"
+    assert not comparison.rows[0].paired
+    assert "not selected" in render_markdown(comparison)
+
+
+def test_a_task_with_any_failed_trial_is_fail(tmp_path):
+    a = write_run(tmp_path, "a", [result("t1", "PASS", ), result("t1", "FAIL")])
+    b = write_run(tmp_path, "b", [result("t1", "PASS")])
+
+    comparison = compare_runs(a, b)
+    assert comparison.rows[0].a == "FAIL"
+    assert comparison.rows[0].winner == "B"
+
+
+def test_markdown_states_when_n_is_too_small(tmp_path):
+    a = write_run(tmp_path, "a", [result("t1", "PASS")])
+    b = write_run(tmp_path, "b", [result("t1", "FAIL")])
+
+    text = render_markdown(compare_runs(a, b))
+    assert "not a significance claim" in text
+    assert "| t1 | PASS | FAIL | A |" in text
+
+
+def test_json_output_is_stable(tmp_path):
+    a = write_run(tmp_path, "a", [result("t1", "PASS")])
+    b = write_run(tmp_path, "b", [result("t1", "PASS")])
+
+    payload = to_dict(compare_runs(a, b))
+
+    assert payload["paired"] == 1
+    assert payload["wins"] == {"A": 0, "B": 0, "tie": 1}
+    assert payload["a"]["harness"] == "mini-swe-agent"
+
+
+def test_config_falls_back_to_the_event_log(tmp_path):
+    """Runs predating `config` in report.json still name their harness."""
+    run = write_run(tmp_path, "legacy", [result("t1", "PASS")])
+    report = json.loads((run / "report.json").read_text())
+    report.pop("config")
+    (run / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    (run / "events.jsonl").write_text(
+        json.dumps({"kind": "run.started", "data": {"config": {"harness": "legacy-harness"}}}) + "\n",
+        encoding="utf-8",
+    )
+
+    comparison = compare_runs(run, run)
+    assert comparison.a.harness == "legacy-harness"
+
+
+def test_loads_real_run_report_shape(tmp_path):
+    """report.json written by write_report carries config + results."""
+    a = write_run(tmp_path, "a", [result("t1", "PASS")], harness="oracle", model="unknown")
+    comparison = compare_runs(a, a)
+    assert comparison.a.harness == "oracle"
+    assert comparison.a.bundle_ok is True

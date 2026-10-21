@@ -161,7 +161,7 @@ def run_artifact_verifier(
             logs_dir = staging / "verifier-logs"
             try:
                 verifier.copy_out("/logs/verifier", str(logs_dir))
-                base = logs_dir / "verifier"
+                base = logs_dir / "logs" / "verifier"
                 if base.exists():
                     for file in sorted(base.rglob("*")):
                         if file.is_file():

@@ -19,6 +19,7 @@ import time
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Optional
 
 from evalops import __version__
 from evalops.adapters.fake import FakeAdapter
@@ -35,6 +36,8 @@ from evalops.health.gates import run_task_health
 from evalops.orchestrator.artifact_verify import agent_recipe_for
 from evalops.orchestrator.run import RunOrchestrator
 from evalops.report.audit import render_automation_audit
+from evalops.report.compare import compare_runs, render_markdown as render_comparison_markdown
+from evalops.report.compare import to_dict as comparison_to_dict
 from evalops.site import build_site
 from evalops.tasks.demo import build_demo
 from evalops.tasks.local import install_gold, load_gold_file, load_task_file
@@ -70,6 +73,30 @@ def _llm_supervisor(args: argparse.Namespace) -> LlmSupervisor | None:
             api_key=args.llm_api_key,
         )
     )
+
+
+def health_gate(health: dict | None, *, force: bool) -> str | None:
+    """Return a refusal message when a prior health report says BROKEN.
+
+    A benchmark that failed its health gates (including sampled flakiness)
+    should not be scored silently. `--force` is the explicit override.
+    """
+    if health is None or health.get("ok") or force:
+        return None
+    return (
+        "task health is BROKEN (see the health report); refusing to run. "
+        "Use --force to override, or fix/choose another task."
+    )
+
+
+def _load_health_report(secrets_dir: str, task_id: str) -> dict | None:
+    path = Path(secrets_dir) / f"{task_id}.health.json"
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
 
 
 # --------------------------------------------------------------------------- demo
@@ -205,7 +232,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         task_id = data.get("task_id") or Path(gold_path).stem.replace(".gold", "")
         install_gold(secrets, task_id, {"gold_patch": data["gold_patch"], "gold_tests": data["gold_tests"]})
 
-    adapter = FakeAdapter() if args.harness == "fake" else MiniSweAgentAdapter()
+    adapter = FakeAdapter() if args.harness == "fake" else MiniSweAgentAdapter(max_steps=args.max_steps)
     recipes = {
         task_id: Recipe.from_task(
             task,
@@ -243,6 +270,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_infra_retries=args.retries,
         budget_usd=args.budget,
         provider=args.provider,
+        harness_config=_harness_config(adapter),
     )
     orchestrator = RunOrchestrator(
         provider=provider,
@@ -272,10 +300,60 @@ def cmd_run(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------- tb
 
 
+def _harness_config(adapter) -> dict:
+    """Bounds that shaped the run, recorded in the manifest/report."""
+    config: dict = {}
+    if isinstance(adapter, MiniSweAgentAdapter):
+        config["max_steps"] = adapter.max_steps
+    return config
+
+
+def _subset_exit_code(*, bundle_ok: bool, passed: int, expected: int) -> int:
+    """Shell success means: the evidence verifies AND every selected task passed.
+
+    A subset run with one task used to hardcode `passed == 1`; with two tasks
+    that reported failure for a perfect run. Exclusions count as failure here —
+    a run is not "green" if a task could not be measured.
+    """
+    return 0 if bundle_ok and expected > 0 and passed == expected else 1
+
+
+def _load_tb_subset(args: argparse.Namespace) -> Optional[dict[str, tuple]]:
+    """Load the Terminal-Bench tasks selected by repeated `--task-dir`.
+
+    Deterministic order (sorted by task id) so a `--limit` subset is the same
+    subset on every run. Returns None after printing an error.
+    """
+    loaded: list[tuple] = []
+    seen_dirs: set[str] = set()
+    for task_dir in args.task_dir:
+        resolved = str(Path(task_dir).resolve())
+        if resolved in seen_dirs:
+            continue
+        seen_dirs.add(resolved)
+        task, gold = load_terminal_bench(task_dir)
+        loaded.append((task, gold, task_dir))
+
+    loaded.sort(key=lambda item: item[0].task_id)
+    limit = getattr(args, "limit", 0) or 0
+    if limit:
+        loaded = loaded[:limit]
+
+    subset: dict[str, tuple] = {}
+    for task, gold, task_dir in loaded:
+        if task.task_id in subset:
+            print(f"error: duplicate task id {task.task_id!r} in the selected subset", file=sys.stderr)
+            return None
+        subset[task.task_id] = (task, gold, task_dir)
+    if not subset:
+        print("error: no tasks selected", file=sys.stderr)
+        return None
+    return subset
+
+
 def cmd_tb_health(args: argparse.Namespace) -> int:
-    task, gold = load_terminal_bench(args.task_dir)
-    if not gold["gold_command"]:
-        print(f"error: no solution/solve.sh in {args.task_dir}", file=sys.stderr)
+    subset = _load_tb_subset(args)
+    if subset is None:
         return 2
 
     provider = _provider(args.provider)
@@ -284,49 +362,101 @@ def cmd_tb_health(args: argparse.Namespace) -> int:
         return failed
 
     secrets = SecretStore(args.secrets)
-    secrets.put_gold_script(task.task_id, files=gold["gold_files"], command=gold["gold_command"])
-    recipe = agent_recipe_for(task, adapter="oracle")
+    reports = []
+    for task_id, (task, gold, task_dir) in subset.items():
+        if not gold["gold_command"]:
+            print(f"error: no solution/solve.sh in {task_dir}", file=sys.stderr)
+            return 2
+        secrets.put_gold_script(task.task_id, files=gold["gold_files"], command=gold["gold_command"])
+        recipe = agent_recipe_for(task, adapter="oracle")
 
-    print(f"terminal-bench task: {task.task_id} v{task.version} ({task.benchmark})")
-    print(f"  verification: artifact · copy {task.verification['copy_paths']}")
-    print(f"  agent image:  {task.verification['agent']['image_tag']}")
-    print(f"  verifier img: {task.verification['verifier']['image_tag']}")
-    print(f"  gold:         {task.metadata.get('task_dir')}/solution\n")
+        print(f"terminal-bench task: {task.task_id} v{task.version} ({task.benchmark})")
+        print(f"  verification: artifact · copy {task.verification['copy_paths']}")
+        print(f"  agent image:  {task.verification['agent']['image_tag']}")
+        print(f"  verifier img: {task.verification['verifier']['image_tag']}")
+        print(f"  gold:         {task.metadata.get('task_dir')}/solution\n")
 
-    report = run_task_health(provider, task, recipe, secrets, gold_runs=args.gold_runs)
-    print(report.render())
-    report_path = Path(args.secrets) / f"{task.task_id}.health.json"
-    report_path.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
-    print(f"\nhealth report: {report_path}")
-    return 0 if report.ok else 1
+        report = run_task_health(provider, task, recipe, secrets, gold_runs=args.gold_runs)
+        print(report.render())
+        report_path = Path(args.secrets) / f"{task.task_id}.health.json"
+        report_path.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+        print(f"\nhealth report: {report_path}\n")
+        reports.append((task.task_id, report))
+
+    broken = [task_id for task_id, report in reports if not report.ok]
+    print(f"subset health: {len(reports) - len(broken)}/{len(reports)} OK")
+    if broken:
+        print(f"  BROKEN: {', '.join(broken)}", file=sys.stderr)
+    return 0 if not broken else 1
 
 
 def cmd_tb_run(args: argparse.Namespace) -> int:
-    task, gold = load_terminal_bench(args.task_dir)
+    subset = _load_tb_subset(args)
+    if subset is None:
+        return 2
+
     provider = _provider(args.provider)
     failed = _check_provider(provider)
     if failed is not None:
         return failed
 
+    blocked: list[str] = []
+    for task_id in subset:
+        health = _load_health_report(args.secrets, task_id)
+        if health is None:
+            print(
+                f"warning: no health report for {task_id}; "
+                f"consider `evalops tb-health --task-dir ...` first",
+                file=sys.stderr,
+            )
+            continue
+        refusal = health_gate(health, force=args.force)
+        if refusal:
+            blocked.append(task_id)
+    if blocked:
+        print(f"error: task health is BROKEN for {', '.join(blocked)}; refusing to run. "
+              f"Use --force to override, or fix/choose another task.", file=sys.stderr)
+        return 1
+
     secrets = SecretStore(args.secrets)
-    secrets.put_gold_script(task.task_id, files=gold["gold_files"], command=gold["gold_command"])
+    tasks = {}
+    recipes = {}
+    gold_by_task = {}
+    for task_id, (task, gold, _task_dir) in subset.items():
+        secrets.put_gold_script(task.task_id, files=gold["gold_files"], command=gold["gold_command"])
+        gold_by_task[task.task_id] = (gold["gold_files"], gold["gold_command"])
+        tasks[task.task_id] = task
 
     if args.harness == "oracle":
-        adapter = OracleAdapter(gold["gold_files"], gold["gold_command"])
+        adapter = OracleAdapter({}, "", gold_by_task=gold_by_task)
     elif args.harness == "mini-swe-agent":
         if not args.base_url:
             print("error: --harness mini-swe-agent requires --base-url (OpenAI-compatible endpoint)", file=sys.stderr)
             return 2
-        adapter = MiniSweAgentAdapter()
+        adapter = MiniSweAgentAdapter(max_steps=args.max_steps)
     else:
         print(f"error: unknown harness {args.harness}", file=sys.stderr)
         return 2
 
-    recipe = agent_recipe_for(task, adapter=adapter.name)
-    run_id = args.run_id or f"tb-{task.task_id}-{time.strftime('%Y%m%d-%H%M%S')}"
+    for task_id, task in tasks.items():
+        recipes[task_id] = agent_recipe_for(task, adapter=adapter.name)
+
+    if getattr(args, "timeout", 0):
+        # A Terminal-Bench task may declare an 8-hour agent budget. For iteration
+        # runs, cap it explicitly rather than waiting out a stuck harness.
+        for recipe in recipes.values():
+            recipe.timeout_seconds = int(args.timeout)
+
+    if args.run_id:
+        run_id = args.run_id
+    elif len(tasks) == 1:
+        run_id = f"tb-{next(iter(tasks))}-{time.strftime('%Y%m%d-%H%M%S')}"
+    else:
+        run_id = f"tb-subset{len(tasks)}-{time.strftime('%Y%m%d-%H%M%S')}"
+
     config = RunConfig(
         run_id=run_id,
-        tasks=[task.task_id],
+        tasks=list(tasks),
         harness=adapter.name,
         harness_commit=args.harness_commit,
         model=args.model,
@@ -335,6 +465,7 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
         max_infra_retries=args.retries,
         budget_usd=args.budget,
         provider=args.provider,
+        harness_config=_harness_config(adapter),
     )
     orchestrator = RunOrchestrator(
         provider=provider,
@@ -342,8 +473,8 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
         secrets=secrets,
         root_dir=args.run_dir,
         config=config,
-        tasks={task.task_id: task},
-        recipes={task.task_id: recipe},
+        tasks=tasks,
+        recipes=recipes,
         gateway_upstream=args.base_url,
         gateway_api_key=args.api_key,
         gateway_advertise_host="host.docker.internal" if args.provider == "docker" else "",
@@ -360,7 +491,11 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
     print(f"  report: {result.report_md}")
     print(f"  html:   {result.report_html}")
     print(f"  bundle: {result.bundle_dir}")
-    return 0 if result.bundle_ok and result.summary["passed"] == 1 else 1
+    return _subset_exit_code(
+        bundle_ok=result.bundle_ok,
+        passed=result.summary["passed"],
+        expected=len(tasks),
+    )
 
 
 # ------------------------------------------------------------------------- site
@@ -416,6 +551,27 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_compare(args: argparse.Namespace) -> int:
+    try:
+        comparison = compare_runs(args.a, args.b)
+    except FileNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    text = (
+        json.dumps(comparison_to_dict(comparison), indent=2, sort_keys=True)
+        if args.json
+        else render_comparison_markdown(comparison)
+    )
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + ("\n" if not text.endswith("\n") else ""), encoding="utf-8")
+        print(f"comparison written: {out}")
+    else:
+        print(text, end="")
+    return 0
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -448,6 +604,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--api-key", default="")
     p_run.add_argument("--trials", type=int, default=1)
     p_run.add_argument("--retries", type=int, default=2)
+    p_run.add_argument("--max-steps", type=int, default=60,
+                       help="harness step bound (mini-swe-agent; 0 = unbounded)")
     p_run.add_argument("--budget", type=float, default=5.0)
     p_run.add_argument("--run-dir", default="runs")
     p_run.add_argument("--run-id", default="")
@@ -483,15 +641,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--run", required=True, help="run directory")
     p_report.set_defaults(func=cmd_report)
 
-    p_tbh = sub.add_parser("tb-health", help="health gates for a Terminal-Bench task directory")
-    p_tbh.add_argument("--task-dir", required=True)
+    p_compare = sub.add_parser("compare", help="paired comparison of two runs")
+    p_compare.add_argument("a", help="baseline run directory")
+    p_compare.add_argument("b", help="candidate run directory")
+    p_compare.add_argument("--json", action="store_true", help="machine-readable output")
+    p_compare.add_argument("--out", default="", help="write the comparison to this path")
+    p_compare.set_defaults(func=cmd_compare)
+
+    p_tbh = sub.add_parser("tb-health", help="health gates for Terminal-Bench task directories")
+    p_tbh.add_argument("--task-dir", required=True, action="append",
+                       help="task directory; repeat to sample a subset")
+    p_tbh.add_argument("--limit", type=int, default=0, help="keep only the first N tasks (sorted by id)")
     p_tbh.add_argument("--provider", default="docker", choices=["fake", "docker"])
     p_tbh.add_argument("--gold-runs", type=int, default=2)
     p_tbh.add_argument("--secrets", default=".evalops/secrets")
     p_tbh.set_defaults(func=cmd_tb_health)
 
-    p_tbr = sub.add_parser("tb-run", help="run a Terminal-Bench task directory")
-    p_tbr.add_argument("--task-dir", required=True)
+    p_tbr = sub.add_parser("tb-run", help="run a Terminal-Bench task subset")
+    p_tbr.add_argument("--task-dir", required=True, action="append",
+                       help="task directory; repeat to run a subset")
+    p_tbr.add_argument("--limit", type=int, default=0, help="keep only the first N tasks (sorted by id)")
     p_tbr.add_argument("--provider", default="docker", choices=["fake", "docker"])
     p_tbr.add_argument("--harness", default="oracle", choices=["oracle", "mini-swe-agent"])
     p_tbr.add_argument("--harness-commit", default="unknown")
@@ -499,10 +668,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbr.add_argument("--base-url", default="")
     p_tbr.add_argument("--api-key", default="")
     p_tbr.add_argument("--retries", type=int, default=1)
+    p_tbr.add_argument("--max-steps", type=int, default=60,
+                       help="harness step bound (mini-swe-agent; 0 = unbounded)")
+    p_tbr.add_argument("--timeout", type=int, default=0,
+                       help="cap agent wall-clock seconds (default: the task's declared budget)")
     p_tbr.add_argument("--budget", type=float, default=5.0)
     p_tbr.add_argument("--run-dir", default="runs")
     p_tbr.add_argument("--run-id", default="")
     p_tbr.add_argument("--secrets", default=".evalops/secrets")
+    p_tbr.add_argument("--force", action="store_true", help="run even if the health report is BROKEN")
     p_tbr.add_argument("--llm-diagnosis", action="store_true", help="enable proposal-only LLM supervisor")
     p_tbr.add_argument("--llm-base-url", default="")
     p_tbr.add_argument("--llm-model", default="")

@@ -45,6 +45,27 @@ class _AttemptInfraError(Exception):
         self.reason = reason
 
 
+def record_gateway_log(
+    store: ArtifactStore,
+    manifest: RunManifest,
+    evidence: dict[str, str],
+    gateway_log: Optional[Path],
+    trial_id: str,
+) -> float:
+    """Bundle the model transcript and return the trial's spend.
+
+    Artifact-mode trials used to compute cost but drop the transcript, so their
+    bundles had a number with no receipts. The transcript is an artifact in both
+    modes; a report can only be audited if the calls are in the bundle.
+    """
+    if not gateway_log or not gateway_log.exists():
+        return 0.0
+    artifact = store.put_text(gateway_log.read_text(encoding="utf-8"), f"trial/{trial_id}/gateway.jsonl")
+    manifest.add(artifact)
+    evidence["gateway_log"] = artifact.sha256
+    return read_costs(gateway_log)["total_usd"]
+
+
 @dataclass
 class _AttemptOutcome:
     verdict: Verdict
@@ -155,12 +176,16 @@ class TrialRunner:
                     model_base_url = gateway.start()
 
                 self._transition(trial_id, TrialState.RUNNING, model=self.config.model)
+                # When a gateway is in front of the provider it holds the real
+                # credential; the sandbox must only ever see a placeholder.
+                # Otherwise the agent's shell env is a leaked secret.
+                agent_api_key = "evalops-gateway" if gateway is not None else self.gateway_api_key
                 agent_result = self.adapter.run(
                     sandbox,
                     task,
                     model=self.config.model,
                     model_base_url=model_base_url,
-                    api_key=self.gateway_api_key or "evalops-gateway",
+                    api_key=agent_api_key,
                     timeout=recipe.timeout_seconds,
                 )
                 if gateway:
@@ -173,16 +198,17 @@ class TrialRunner:
                         self.config.run_id, "integrity.tamper", {"paths": tampered}, trial_id=trial_id
                     )
 
+                evidence: dict[str, str] = {}
                 cost = 0.0
                 if gateway_log and gateway_log.exists():
-                    cost = read_costs(gateway_log)["total_usd"]
-                    self.store.put_text(gateway_log.read_text(encoding="utf-8"), f"trial/{trial_id}/gateway.jsonl")
+                    cost = record_gateway_log(
+                        self.store, self.manifest, evidence, gateway_log, trial_id
+                    )
                 total_cost += cost
                 self.events.append(
                     self.config.run_id, "trial.cost", {"attempt": attempts, "cost_usd": cost}, trial_id=trial_id
                 )
 
-                evidence: dict[str, str] = {}
                 if agent_result.stdout or agent_result.stderr:
                     agent_artifact = self.store.put_text(
                         f"{agent_result.stdout}\n--- stderr ---\n{agent_result.stderr}",
@@ -288,9 +314,6 @@ class TrialRunner:
                     tamper_artifact = self.store.put_json(tampered, f"trial/{trial_id}/tamper")
                     self.manifest.add(tamper_artifact)
                     evidence["tamper"] = tamper_artifact.sha256
-                if gateway_log and gateway_log.exists():
-                    evidence["gateway_log"] = sha256_text(gateway_log.read_text(encoding="utf-8"))
-
                 if outcome.failure_class == FailureClass.VERIFIER and outcome.retryable:
                     raise _AttemptInfraError(FailureClass.VERIFIER, True, f"verifier could not judge: {outcome.output[:200]}")
 

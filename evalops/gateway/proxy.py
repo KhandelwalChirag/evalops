@@ -18,12 +18,14 @@ Design notes (v0):
 
 from __future__ import annotations
 
+import gzip
 import json
 import socket
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -64,6 +66,21 @@ class ForwardedResponse:
     body: Iterator[bytes]
     state: Optional[_CallState] = None
     logged: bool = False  # True when this path already wrote a record
+
+
+def _decompress(payload: bytes) -> bytes:
+    """Transparently undo gzip/deflate so usage can be read from the body."""
+    if payload[:2] == b"\x1f\x8b":
+        try:
+            return gzip.decompress(payload)
+        except OSError:
+            return payload
+    if payload[:1] == b"\x78":  # zlib header
+        try:
+            return zlib.decompress(payload)
+        except zlib.error:
+            return payload
+    return payload
 
 
 def _free_port() -> int:
@@ -122,10 +139,16 @@ class GatewayProxy:
         url = self.target_url(path)
         request = urllib.request.Request(url=url, data=body if body else None, method=method)
         for key, value in headers.items():
-            if key.lower() in _HOP_BY_HOP:
+            lower = key.lower()
+            if lower in _HOP_BY_HOP:
+                continue
+            if lower == "authorization" and self.config.api_key:
+                # The gateway owns upstream credentials. A harness inside the
+                # sandbox only ever holds a placeholder, so relaying its header
+                # would either 401 upstream or leak the real key onward.
                 continue
             request.add_header(key, value)
-        if self.config.api_key and not request.has_header("Authorization"):
+        if self.config.api_key:
             request.add_header("Authorization", f"Bearer {self.config.api_key}")
 
         state = _CallState(model=_body_model(body))
@@ -160,10 +183,16 @@ class GatewayProxy:
     # -- usage capture ----------------------------------------------------------
 
     def note_response_body(self, state: _CallState, payload: bytes) -> None:
-        """Parse a non-streaming JSON response for usage/content."""
+        """Parse a non-streaming JSON response for usage/content.
+
+        Logging must never break the call: providers gzip their responses when
+        the client advertises it, and a parse failure here previously raised
+        inside the relay thread and reset the harness connection.
+        """
+        payload = _decompress(payload)
         try:
             data = json.loads(payload)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return
         if not isinstance(data, dict):
             return

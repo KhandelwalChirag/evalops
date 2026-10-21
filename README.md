@@ -66,7 +66,7 @@ an evidence bundle, and a verified HTML/Markdown report **plus a local
 dashboard** at `runs-demo/site/index.html`.
 
 ```bash
-uv run pytest -q          # 85 offline tests (+ 3 Docker integration when available)
+uv run pytest -q          # 122 offline tests (+ 6 Docker integration when available)
 ```
 
 ## View everything
@@ -82,6 +82,20 @@ trial and verdict, exclusions with reasons, integrity/tamper signals, the
 automation audit, the full event log, and every evidence artifact rendered and
 downloadable. See [progress.md](progress.md) for current state.
 
+## Comparing two runs
+
+`compare` pairs two runs task by task and refuses to count unmeasured work as a
+loss: a task that was excluded (infra failure, quota) or simply not selected in
+a subset run is reported as **unpaired**, outside the win/loss arithmetic.
+
+```bash
+uv run python -m evalops compare runs/model-a-1 runs/model-b-1
+uv run python -m evalops compare runs/model-a-1 runs/model-b-1 --json --out cmp.json
+```
+
+With one trial per task the output states plainly that it is a description, not
+a significance claim.
+
 ## Real Terminal-Bench task
 
 ```bash
@@ -95,7 +109,28 @@ uv run python -m evalops tb-run \
 
 `tb-run` with `--harness mini-swe-agent --base-url <OpenAI-compatible endpoint>
 --model <id>` runs a real agent through the evalops gateway (transcripts, usage,
-cost, budget kill-switch).
+cost, budget kill-switch). Model ids carry litellm's provider prefix, e.g.
+`openai/vendor/model:free` — `openai/` keeps traffic on the gateway; an
+`openrouter/` prefix would bypass it.
+
+### Subsets
+
+A whole benchmark is the wrong unit for iteration: each task's health gates
+sample gold twice before any agent token is spent. Repeat `--task-dir` (and
+optionally `--limit N`) to run a deterministic subset; tasks are sorted by id,
+so the same command selects the same subset every time.
+
+```bash
+uv run python -m evalops tb-health \
+    --task-dir .../tasks/session-window-debug \
+    --task-dir .../tasks/embedding-drift-monitor
+
+uv run python -m evalops tb-run \
+    --task-dir .../tasks/session-window-debug \
+    --task-dir .../tasks/embedding-drift-monitor \
+    --harness mini-swe-agent --base-url "$OPENROUTER_BASE_URL" \
+    --model openai/cohere/north-mini-code:free --api-key "$OPENROUTER_API_KEY"
+```
 
 ## CLI
 
@@ -105,10 +140,11 @@ evalops site    --runs runs       # build the static dashboard
 evalops serve   --runs runs       # build + serve the dashboard locally
 evalops health  --task TASK.json  # health gates for a local task
 evalops run     --task TASK.json  # benchmark run (docker + adapter)
-evalops tb-health --task-dir DIR  # Terminal-Bench health gates
-evalops tb-run    --task-dir DIR  # Terminal-Bench run
+evalops tb-health --task-dir DIR [--task-dir DIR2 ...] [--limit N]
+evalops tb-run    --task-dir DIR [--task-dir DIR2 ...] [--limit N]
 evalops verify  BUNDLE_DIR        # recompute every hash in an evidence bundle
 evalops report  --run RUN_DIR     # print the Markdown report
+evalops compare RUN_A RUN_B       # paired comparison (exclusions stay unpaired)
 ```
 
 ## What a report contains

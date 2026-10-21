@@ -76,3 +76,136 @@ reported."
 
 This distinction is now baked into the trust documentation rather than
 papered over.
+
+## 7. A real harness runs a setup wizard and then waits forever
+
+**Symptom:** the mini-swe-agent trial aborted after printing its system prompt,
+with `Warning: Input is not a terminal` / `Aborted`, and produced no patch.
+
+**Cause:** two v2 behaviours that only appear without a TTY:
+- With no global config it launches an interactive setup wizard. There is no
+  TTY in a sandbox, so it aborts. `MSWEA_CONFIGURED=true` suppresses it.
+- When the agent says it has finished, the default `interactive` agent prompts
+  for another task. `--exit-immediately` turns "finished" into "exit".
+
+A third, unrelated landmine: the litellm path imports `mcp`, so a bare
+`pip install mini-swe-agent` fails every model call with `ModuleNotFoundError`
+and retries with exponential backoff.
+
+**Fix:** the adapter builds the environment explicitly and pins the install.
+Harness retries are bounded (`MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT=2`): retry
+policy belongs to evalops, which classifies and discloses it.
+
+## 8. An agent's commit is not an escape hatch, but it was invisible
+
+**Symptom:** mini-swe-agent created the solution, committed it (its own
+recommended workflow runs `git commit`), and exited. evalops then reported
+`harness exited without producing a patch`.
+
+**Cause:** the patch was `git add -A && git diff --cached`, which diffs against
+`HEAD`. After the agent commits, `HEAD` *is* the work, so the diff is empty.
+
+**Fix:** provisioning records the baseline commit SHA; diff and `has_changes`
+compare the index against that SHA. Anything the agent did — committed or not —
+is in the patch. Regression test: `test_agent_commits_do_not_hide_the_work`.
+
+**Lesson:** the harness owns the workspace, including its git history. A
+measurement that trusts `HEAD` hands the agent a trivial way to produce nothing.
+
+## 9. The gateway was proxying nothing of its own
+
+**Symptom (found while wiring the first real model):** two independent faults,
+either of which makes real-provider runs impossible.
+
+- The sandbox's placeholder key was relayed upstream (only replaced when the
+  request had **no** `Authorization` header), so OpenRouter returned 401.
+- Provider responses arrive gzipped (the client advertises gzip); parsing them
+  as UTF-8 raised `UnicodeDecodeError` inside the relay thread and reset the
+  connection mid-trial.
+
+**Fix:** the gateway is the sole owner of upstream credentials — it drops any
+inbound `Authorization` and sets its own. Response bodies are decompressed for
+usage capture only; the relayed bytes are untouched, and a parse failure can no
+longer raise into the request path.
+
+**Also fixed at the same boundary:** the real key was being exported into the
+agent sandbox as `OPENAI_API_KEY`. It now only ever sees a placeholder.
+
+**Lesson:** "pass-through proxy" is a claim to test, not assume. Both faults
+were invisible to unit tests that used a cooperative upstream.
+
+## 10. A whole benchmark is the wrong unit for iteration
+
+Health gates sample gold twice, plus a baseline pair and an untouched run. On a
+task with a 30-minute verifier that is hours before the first agent token.
+
+**Change:** `tb-run` and `tb-health` accept repeated `--task-dir` and an
+optional `--limit N`. The subset is sorted by task id, so "the first two" is
+the same two every time, and each task gets its own health report. A subset run
+still reports denominator integrity per task: excluded tasks never quietly
+disappear from the score.
+
+## 11. Two tasks failed health for a reason that was ours
+
+**Symptom:** `session-window-debug` and `embedding-drift-monitor` both reported
+`gold_passes: FAIL` with `no declared artifacts were produced by the agent`,
+while gold had demonstrably written files. The env hash, baseline, and
+empty-run gates all passed.
+
+**Cause:** artifact staging in the Docker provider used `docker cp` into an
+existing directory, which stages a tree under its **basename**. The caller then
+looked for `<staging>/<declared path>` — `/app/app` and `/app/drift_monitor` —
+and found nothing. Only single-component paths (`/app/`) worked, which is what
+the previously validated task used.
+
+**Fix:** copy each declared path to `<staging>/<declared path>` explicitly, and
+lock with `test_copy_out_preserves_nested_declared_paths` plus a fake-provider
+artifact test.
+
+**Lesson:** the fake provider already staged paths correctly, so the offline
+suite was green while real tasks were broken. A test double that is *more*
+correct than production hides exactly this class of bug; the fix belongs in the
+contract (declared path in, declared path out), not in the caller.
+
+## 12. A cost number without receipts is not evidence
+
+**Symptom:** artifact-mode trials reported `cost_usd` and `agent spend`, but
+their evidence bundles contained no gateway transcript. Only patch-mode trials
+stored `trial/<id>/gateway.jsonl`.
+
+**Cause:** the transcript artifact was added inside the patch-mode branch of the
+trial runner. The artifact-mode branch computed and reported cost, then returned
+early.
+
+**Fix:** `record_gateway_log()` runs once, before either branch: it stores the
+transcript, adds it to the manifest, records the hash in evidence, and returns
+the spend. `test_gateway_transcript_is_a_bundle_artifact` asserts the bytes are
+retrievable by hash.
+
+**Lesson:** evidence has to be a property of the trial, not of the code path
+that happened to need it. Two branches that both report a number must both ship
+its receipts.
+
+## 13. An unbounded harness defeats a bounded platform
+
+**Symptom:** the first scored real-agent trial ended with `Exit:
+LimitsExceeded` after 40 steps and 386 s — and that was the *bounded* run.
+mini-swe-agent v2 ships `agent.step_limit: 0` (unbounded) and `cost_limit: 3.`,
+which free models never reach because each call costs $0.
+
+**Why it matters:** evalops bounds *retries*, not the agent's own loop. On a
+free tier with a daily request cap, an unbounded harness can consume the entire
+quota in one trial and still produce an exclusion rather than a measurement.
+
+**Fix:** the adapter bounds steps (`mini -c mini.yaml -c agent.step_limit=N`,
+default 60, `--max-steps`), and records the bound in
+`RunConfig.harness_config`, so the report says what the agent was allowed to do.
+`LimitsExceeded` is a legitimate end state: the artifacts are still verified and
+scored, and the run is still a measurement.
+
+**Result of the first bounded run:** `embedding-drift-monitor`, 40 steps,
+**7/11 tests passed, reward 0, scored FAIL** — no exclusion, no retry, no
+laundering. That is the platform doing its job on a weak model.
+
+
+

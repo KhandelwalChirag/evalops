@@ -16,6 +16,10 @@ the enforcement broke. Run `uv run pytest -q` to check all of them.
 | 8 | The supervisor cannot mutate the measurement | The action enum contains no verb for editing tasks, tests, verifiers, or "retry until pass"; actions are validated and recorded as episodes | `test_run_and_supervisor.py::test_capability_lattice_has_no_mutation_verbs` |
 | 9 | Run identity is immutable | Re-using a `run_id` in an existing run directory is refused | `test_run_and_supervisor.py::test_duplicate_run_id_refused` |
 | 10 | Environments are reproducible fingerprints | Canonical tree hash over sorted paths + content hashes; mtimes/inodes excluded | `test_core.py::test_hash_tree_ignores_volatile_metadata`, `test_docker_integration.py::test_basic_ops_and_tree_hash_reproducibility` |
+| 11 | Provider credentials never enter the agent sandbox | The gateway owns the upstream key: it drops any inbound `Authorization` and sets its own; the harness only ever receives a placeholder | `test_run_and_supervisor.py::test_real_api_key_never_reaches_the_sandbox`, `test_gateway.py::test_gateway_owns_upstream_credentials` |
+| 12 | An agent cannot hide work by committing it | Diff and `has_changes` compare against the baseline commit recorded at provisioning, not `HEAD` | `test_docker_integration.py::test_agent_commits_do_not_hide_the_work` |
+| 13 | Artifact paths cross the boundary as declared | Copy-out mirrors the declared absolute path (`/app/app` → `<staging>/app/app`); undeclared paths never leave the agent env | `test_docker_integration.py::test_copy_out_preserves_nested_declared_paths`, `test_artifact_mode.py::test_nested_artifact_paths_are_staged_at_their_declared_path` |
+| 14 | Cost has receipts, in every verification mode | The gateway transcript is stored, added to the manifest, and hashed into evidence **before** the patch/artifact branch; harness bounds are recorded in `harness_config` | `test_run_and_supervisor.py::test_gateway_transcript_is_a_bundle_artifact` |
 
 ## What "reproducible" does and does not mean
 

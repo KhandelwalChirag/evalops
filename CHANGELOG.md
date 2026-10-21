@@ -2,6 +2,62 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+Real-harness readiness: a free OpenRouter model completed the full pipeline and
+produced the first **scored** Terminal-Bench trial (FAIL, 7/11 tests, no
+exclusions). Eight defects that only real containers and a real agent could
+expose were found and fixed.
+
+### Fixed
+- **Nested artifact paths were staged by basename**, so Terminal-Bench tasks
+  declaring `/app/app` or `/app/drift_monitor` reported "no declared artifacts"
+  even after a correct gold solution. Staging now mirrors the declared path;
+  Docker and the fake provider share one contract.
+- **Gateway relayed the harness placeholder key** instead of the real upstream
+  credential, so every real-provider call would 401. The gateway now owns
+  upstream credentials and never forwards the sandbox's `Authorization` header.
+- **Gateway crashed on gzip responses** (`UnicodeDecodeError` in the relay
+  thread, which reset the harness connection mid-trial). Bodies are decompressed
+  for usage capture; the relayed bytes are unchanged, and logging can never
+  raise into the request path.
+- **Agent commits vanished from the patch.** Diff/`has_changes` compared against
+  `HEAD`, so a harness that commits its own work (mini-swe-agent v2 does)
+  produced an empty patch and an `INFRA_SANDBOX`/`HARNESS_CRASH`. Both now diff
+  against the baseline commit recorded at provisioning.
+- **The real API key was exported into the agent sandbox.** Now the sandbox only
+  ever receives a placeholder; the gateway holds the credential.
+- **Artifact-mode bundles reported cost without the transcript.** Cost and its
+  receipts are now recorded once, before either verification branch, so every
+  bundle can be audited.
+- **Harness install assumed `python` and a writable system env.** Ubuntu
+  Terminal-Bench images ship `python3` and are PEP 668 externally managed; the
+  install now handles both.
+- **A perfect two-task subset run exited 1.** The success check still hardcoded
+  `passed == 1` from the single-task days.
+
+### Added
+- **`evalops compare RUN_A RUN_B`** — paired comparison with exclusions kept out
+  of the win/loss arithmetic (`--json`, `--out`).
+- **Bounded agent steps** — `--max-steps` (default 60) sent to mini-swe-agent as
+  `agent.step_limit` and recorded in `RunConfig.harness_config`.
+- **Patch-mode workspace seeding** — `Task.files` becomes `Recipe.seed_files`,
+  materialized before setup and before the baseline commit, and part of the
+  recipe identity.
+- **`--timeout`** cap for agent wall-clock (Terminal-Bench tasks may declare 8 h).
+- `tb-run` / `tb-health` accept repeated `--task-dir` plus `--limit N` to run a
+  deterministic **subset** instead of a whole benchmark, with per-task health
+  reports and a single aggregate verdict.
+- Oracle adapter accepts per-task gold so one subset run can validate several
+  tasks.
+- mini-swe-agent v2 support: `MSWEA_CONFIGURED` (skips the interactive setup
+  wizard that aborts without a TTY), `--exit-immediately` (v2 waits for another
+  task after finishing), `mcp` install (litellm import), and a bounded harness
+  retry (`MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT`).
+- Tests: adapter invocation contract, credential boundary, gzip relay, subset
+  selection, comparison pairing, workspace seeding, and a Docker regression test
+  proving committed work stays in the patch.
+
 ## 1.1.0 — 2026-10-20
 
 Dashboard, real-task fidelity, and the first Terminal-Bench validation.

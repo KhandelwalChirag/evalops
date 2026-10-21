@@ -12,6 +12,14 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 - **Patch mode requires git** in the image. If git is absent, patch operations
   fail loudly and the trial is classified as an infrastructure failure; health
   gates still work because they only need the tree hash.
+- **Seeded workspaces are text-only.** `Task.files` / `Recipe.seed_files` carry
+  string contents; binary fixtures belong in the image.
+- **Agent step bounds are adapter-specific.** mini-swe-agent supports
+  `agent.step_limit` (exposed as `--max-steps`); a harness without an equivalent
+  knob is bounded only by wall-clock (`--timeout`).
+- **Free model tiers are rate-limited by the provider**, not by evalops. A
+  429 mid-trial is classified as infrastructure, and evalops will not retry
+  until green — add credit or choose a paid endpoint for a clean measurement.
 - **Artifact-mode gold payloads are text-only.** Binary solution files are
   skipped by the loader.
 
@@ -51,7 +59,8 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 
 - Sandboxes are fresh per trial and per verifier phase.
 - Gold data lives outside the agent sandbox.
-- Per-run credentials are not yet implemented end-to-end (the gateway accepts
-  an API key; scoped short-lived credentials are a Phase 5 item).
+- Provider credentials live in the gateway process only; the agent sandbox
+  receives a placeholder key even when a real endpoint is used. Scoped,
+  short-lived per-run credentials are still a Phase 5 item.
 - Treat this as a solid engineering foundation, not a hardened multi-tenant
   service.

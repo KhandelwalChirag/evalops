@@ -1,9 +1,12 @@
 # evalops — Progress
 
 **Last updated:** 2026-10-20
-**Version:** 1.1.0
+**Version:** 1.1.0 (+ unreleased real-harness work)
 **Status:** v1 complete for its stated scope. Real Terminal-Bench task validated
-end to end. Dashboard added.
+end to end; a second and third task validated as a **subset**; the real-agent
+path is validated and has produced its first **scored** Terminal-Bench trial
+(FAIL on a free model — 7/11 tests), so the pipeline measures agents, not only
+gold.
 
 ---
 
@@ -32,11 +35,11 @@ Design corpus: [`../benchmark-product-doc/`](../benchmark-product-doc/)
 | **M4** Supervised runs + automation audit | ✅ deterministic sentinel + proposal-only LLM; audit from event log |
 | **M5** Unit economics | ⏸ not applicable yet (portfolio scope) |
 | **M6** v2 (private suites, BYOC, multi-tenant) | ⏸ out of scope for v1 |
+| **M7** Real harness (mini-swe-agent) | ✅ end-to-end, with a **scored** Terminal-Bench trial (FAIL, 7/11 tests, free model); eight defects found and fixed |
 
 **One-line state:** the engine, the trust core, two verification modes, the
-dashboard, and the packaging are complete; real-task validation works; the next
-engineering step is running a real agent (needs a model API key), not more
-scaffolding.
+dashboard, subset runs, and the real-agent path are complete and tested; the
+remaining Real Terminal-Bench **agent** number needs model quota, not code.
 
 ---
 
@@ -45,7 +48,7 @@ scaffolding.
 Task: `wal-recovery-ordering` v2.0.3 (Terminal-Bench 2.x, separate verifier),
 cloned from `harbor-framework/terminal-bench`.
 
-**Health gates — all pass:**
+**Health gates as first sampled — all pass:**
 
 ```
 task health: wal-recovery-ordering — OK
@@ -54,6 +57,10 @@ task health: wal-recovery-ordering — OK
   [ok] gold_passes: 1 run(s), verdicts: ['PASS']
   [ok] empty_fails: untouched environment fails as expected
 ```
+
+A later sample with two gold runs is **BROKEN** (`['PASS', 'FAIL']`) because of
+the task's own verifier race — see below. The gate is doing its job: that task
+is no longer scored silently (Open item 2).
 
 **Oracle run (gold solution through the full artifact pipeline):**
 
@@ -64,13 +71,72 @@ task health: wal-recovery-ordering — OK
   reported `FAIL` with full evidence and **did not retry until it passed**.
   This is documented in [`docs/FINDINGS.md`](../evalops/docs/FINDINGS.md) — it
   is a task-level race in the benchmark's `conftest.py`, not an agent failure.
-- A re-run with declared resources (2 CPU / 4 GB) and Harbor's `/solution`
-  convention is the current canonical attempt (see "Open items").
+- Canonical attempt `tb-oracle-wal-2`, with declared resources (2 CPU / 4 GB)
+  and Harbor's `/solution` convention: **100% — 1 passed / 1 scored, 0
+  excluded**, bundle verified.
 
 **What this proves:** the artifact-mode path works on a real benchmark task:
 Dockerfile builds → agent env → gold application → artifact copy-out → fresh
 verifier image → reward parsing → evidence bundle. It also proves the platform
 refuses to launder flaky measurements.
+
+## 3b. Subset validation (two more tasks)
+
+Whole-benchmark runs are the wrong unit for iteration: health samples gold
+twice per task before any agent token is spent. `tb-run`/`tb-health` now accept
+repeated `--task-dir` and a deterministic `--limit N`.
+
+Tasks: `session-window-debug` and `embedding-drift-monitor` (both v2.0.3,
+separate verifier, 300 s verifier budget).
+
+**Health — 2/2 OK:** reproducible env, deterministic baseline, gold 2×PASS,
+untouched env fails. Getting there exposed a real bug: artifact staging used
+`docker cp`'s basename semantics, so nested declared paths (`/app/app`,
+`/app/drift_monitor`) never reached the verifier. Fixed and regression-tested.
+
+**Oracle subset run** (`tb-subset-oracle-2`): **2 passed / 2 scored**,
+excluded 0, bundle verified, **exit 0**. This exercises artifact extraction and
+the separate verifier for both tasks through the same code path a real agent
+uses. (The first attempt, `tb-subset-oracle-1`, scored 2/2 but exited 1: the
+success check still hardcoded `passed == 1` from the single-task days. Fixed,
+unit-tested, and re-run.)
+
+**Real agent subset run** (`tb-subset-free-1`): both trials **excluded**, not
+scored —
+
+- `embedding-drift-monitor`: `INFRA_ENV` — `python: command not found` in an
+  Ubuntu 24.04 image. Install is now portable (`python3` fallback, PEP 668
+  `--break-system-packages`), verified inside that image.
+- `session-window-debug`: `INFRA_MODEL` — provider quota:
+  `free-models-per-day. Add 10 credits to unlock 1000 free model requests per
+  day`. Nothing to fix in code; the honest outcome is an exclusion with a
+  reason.
+
+That is the designed behaviour: an unmeasurable task is excluded and disclosed,
+never silently scored as a model failure.
+
+## 3c. First scored real-agent Terminal-Bench trial
+
+Run `tb-agent-embedding-1`, task `embedding-drift-monitor`, harness
+mini-swe-agent v2, model `cohere/north-mini-code:free` (free tier), 40-step
+bound, 900 s cap, zero retries.
+
+```
+0 passed / 1 scored · attempted 1 · excluded 0 · bundle OK
+verdict FAIL (MODEL_FAIL) · reward 0 · 7/11 tests passed · 386 s · $0.0000
+```
+
+- The harness exited with `LimitsExceeded` at step 40 after editing
+  `drift_monitor/*.py`; it was working on the right files, not stuck on setup.
+- The verifier ran in a fresh image and judged the artifacts: 7 passed, 4
+  failed (`cosine_distance`, `mmd` unbiased estimator, pairwise cosine, and a
+  reference-window test the agent broke by making the reference adapt).
+- **Scored, not excluded.** A weak model on a hard task produces a loss, which
+  is a measurement; only the earlier quota/install failures were exclusions.
+
+This is the first real-agent score on a Terminal-Bench task. The honest reading
+is narrow: the pipeline measures a real agent end to end. It says nothing about
+stronger models, and n=1.
 
 ---
 
@@ -92,8 +158,16 @@ refuses to launder flaky measurements.
 | **Terminal-Bench 2.x loader** | ✅ | `test_tb_loader.py` + real task |
 | **Patch + artifact verification modes** | ✅ | both test suites |
 | **Reports: Markdown / JSON / HTML** | ✅ | `test_report.py` |
+| **Paired run comparison** (unpaired ≠ loss) | ✅ | `test_compare.py` |
 | **Dashboard: static site + local server** | ✅ | `test_site.py` |
-| **CLI** | ✅ | `demo, health, run, tb-health, tb-run, site, serve, verify, report` |
+| **Real harness adapter** (mini-swe-agent v2) | ✅ | `test_mini_adapter.py` + free-model run |
+| **Subset runs** (`--task-dir` repeated, `--limit`) | ✅ | `test_tb_subset.py` + 2-task oracle run |
+| **Credential boundary** (key never enters sandbox) | ✅ | `test_gateway.py`, `test_run_and_supervisor.py` |
+| **Transcript in every bundle** (cost has receipts) | ✅ | `test_run_and_supervisor.py::test_gateway_transcript_is_a_bundle_artifact` |
+| **Bounded agent steps** (`--max-steps`, recorded) | ✅ | `test_mini_adapter.py` |
+| **Patch-mode workspace seeding** | ✅ | `test_core.py`, `test_docker_integration.py` |
+| **Commit-proof patch extraction** | ✅ | `test_docker_integration.py::test_agent_commits_do_not_hide_the_work` |
+| **CLI** | ✅ | `demo, health, run, tb-health, tb-run, site, serve, verify, report, compare` |
 | **Packaging** | ✅ | v1.1.0, MIT, changelog, docs, CI |
 
 ---
@@ -111,6 +185,14 @@ refuses to launder flaky measurements.
 8. The supervisor has no verb that can mutate tasks, tests, or verifiers.
 9. Run identities are immutable (duplicate `run_id` refused).
 10. Environment fingerprints are canonical (content hashes, not image IDs).
+11. Provider credentials never enter the agent sandbox — the gateway owns the
+    key and only a placeholder reaches the harness.
+12. An agent cannot hide work by committing it — diffs are taken against the
+    provisioning baseline, not `HEAD`.
+13. Only declared artifact paths cross the verifier boundary, staged at their
+    declared path.
+14. Every bundle carries the model transcript and the harness bounds
+    (`harness_config`), so cost and behaviour can be audited, not just trusted.
 
 Full mapping: [`docs/TRUST.md`](../evalops/docs/TRUST.md).
 
@@ -156,10 +238,14 @@ uv run python -m evalops site --runs runs --out site
 uv run python -m evalops serve --runs runs --port 8000 --open
 uv run python -m evalops health --task TASK.json --gold GOLD.json
 uv run python -m evalops run --task TASK.json --provider docker --model MODEL --base-url URL
-uv run python -m evalops tb-health --task-dir DIR   # Terminal-Bench health gates
-uv run python -m evalops tb-run --task-dir DIR --harness oracle
+uv run python -m evalops tb-health --task-dir DIR [--task-dir DIR2 ...] [--limit N]
+uv run python -m evalops tb-run --task-dir DIR [...] --harness oracle
+uv run python -m evalops tb-run --task-dir DIR [...] --harness mini-swe-agent \
+    --base-url https://openrouter.ai/api/v1 --model openai/vendor/model:free \
+    --api-key "$OPENROUTER_API_KEY" --timeout 900
 uv run python -m evalops verify BUNDLE_DIR
 uv run python -m evalops report --run RUN_DIR
+uv run python -m evalops compare RUN_A RUN_B [--json] [--out PATH]
 uv run pytest -q
 ```
 
@@ -167,14 +253,15 @@ uv run pytest -q
 
 ## 8. Tests
 
-- **85 offline tests** (+ **3 Docker integration tests**, auto-skipped without a
-  daemon).
+- **122 offline tests** (+ **6 Docker integration tests**, auto-skipped without
+  a daemon).
 - Real Docker validation: basic ops, tree-hash reproducibility, git
-  diff/apply roundtrip in a fresh container, garbage-patch rejection.
-- Real Terminal-Bench validation: health gates + artifact verification.
+  diff/apply roundtrip in a fresh container, garbage-patch rejection,
+  agent-commit visibility, nested artifact staging, seeded workspaces.
+- Real Terminal-Bench validation: health gates + artifact verification; oracle
+  subset run (2 tasks); one real-agent trial, scored.
 
-Latest run: `85 passed` offline; Docker suite passed in the previous session
-(3/3) and is re-run when Docker is available.
+Latest run: `128 passed` total — 122 offline + 6 Docker (95 s).
 
 ---
 
@@ -190,12 +277,12 @@ evalops/
     health/      task health gates (patch + artifact modes)
     orchestrator/trial state machine · patch verifier · artifact verifier · run
     supervisor/  capability lattice · digest · sentinel · episodes · LLM (proposal-only)
-    report/      summary · audit · markdown/json/html
+    report/      summary · audit · markdown/json/html · compare (paired)
     site/        static dashboard generator + server
     tasks/       local JSON · demo fixture · Terminal-Bench loader
     cli.py
-  tests/         85 offline + 3 Docker
-  docs/          TRUST.md · ARCHITECTURE.md · LIMITS.md · FINDINGS.md
+  tests/         122 offline + 6 Docker
+  docs/          TRUST.md · ARCHITECTURE.md · LIMITS.md · FINDINGS.md (13 findings)
   README.md · CHANGELOG.md · LICENSE · progress.md
 ```
 
@@ -220,15 +307,17 @@ Design docs live in `../benchmark-product-doc/`.
 
 ## 11. Open items / next steps
 
-1. **Re-run the canonical oracle run** with resources + `/solution`
-   (`tb-oracle-wal-2`) once the current background pass completes; update this
-   file with the result.
-2. **Real agent run**: `tb-run --harness mini-swe-agent --base-url ... --model
-   ...` needs an API key. This is the remaining unvalidated adapter.
-3. **Second benchmark task** to prove the loader generalizes (candidates:
-   `html-js-filter`, `session-window-debug`).
-4. **Private suites**: local JSON tasks already work; a suite manifest and
-   multi-tenant secret isolation are the next product layer.
+1. **More real-agent trials.** The first scored trial is one run of one task
+   with a 40-step bound and a small free model (`embedding-drift-monitor`,
+   FAIL 7/11). Next: raise the step budget, run the second subset task, and
+   compare models with `evalops compare`. Free-tier quota (≈50 requests/day)
+   allows roughly one bounded trial per day; $10 of credit lifts it to 1000.
+2. **`wal-recovery-ordering` health is BROKEN** (gold 1 PASS / 1 FAIL) from the
+   task's own verifier race documented in `docs/FINDINGS.md` §2. The new health
+   gate correctly refuses to score it; re-sample or use a stable task.
+3. **Binary fixtures for seeded workspaces.** `seed_files` is text-only; suites
+   with binary fixtures need image builds (or a seed-tarball mechanism).
+4. **Private suites**: suite manifest + multi-tenant secret isolation.
 5. **Provider adapters**: Modal/E2B/Daytona behind the existing contract.
 6. **Dashboard polish**: optional GitHub Pages publishing of a demo site.
 7. **Known limits**: single-container tasks only; shared-verifier TB tasks
@@ -244,18 +333,22 @@ Design docs live in `../benchmark-product-doc/`.
 | 2026-10-11 | Product definition; architecture (D1–D9); supervision design; Spike D spec |
 | 2026-10-16 | Phase 1–4 core implemented; 56 tests; Docker provider validated |
 | 2026-10-20 | Artifact verification + Terminal-Bench loader; real task validated; HTML reports; LLM supervisor; dashboard; v1.1.0 |
+| 2026-10-20 | Real harness (mini-swe-agent v2) validated with a free model; gateway credential/gzip fixes; commit-proof diffs; nested artifact staging; subset runs; 2-task subset health + oracle run |
+| 2026-10-21 | First **scored** real-agent Terminal-Bench trial (FAIL, 7/11, no exclusions); bounded steps; transcript receipts in artifact-mode bundles; patch-mode workspace seeding; `evalops compare` |
 
 ---
 
 ## 13. How to resume
 
 1. Start Docker Desktop and enable WSL integration.
-2. `cd evalops && uv run pytest -q` (expect 85 offline + 3 Docker).
+2. `cd evalops && uv run pytest -q` (expect 122 offline + 6 Docker).
 3. `uv run python -m evalops demo` then
    `uv run python -m evalops serve --runs runs-demo/runs --open`.
-4. For a real benchmark:
-   `uv run python -m evalops tb-health --task-dir /path/to/terminal-bench/tasks/<task>`
+4. For a real benchmark, start with a subset:
+   `uv run python -m evalops tb-health --task-dir ... --task-dir ...`
    then `tb-run --harness oracle` (validation) or `--harness mini-swe-agent`
-   with a model endpoint.
+   with a model endpoint. Model ids need litellm's provider prefix
+   (`openai/vendor/model:free` keeps traffic on the gateway). Free tiers have a
+   daily request cap; a 429 mid-trial is excluded as `INFRA_MODEL`, not scored.
 5. Read `docs/LIMITS.md` before making claims; read `docs/TRUST.md` for what is
    actually enforced.

@@ -126,6 +126,65 @@ def test_git_baseline_diff_and_isolated_apply():
         verifier.destroy()
 
 
+def test_agent_commits_do_not_hide_the_work():
+    """mini-swe-agent v2 commits its own changes; the patch must still find them.
+
+    Diffing against HEAD made a completed task look like an empty patch — a
+    harness-shaped hole in the measurement.
+    """
+    provider = DockerProvider()
+    agent = provider.create(git_recipe(), "agent")
+    try:
+        assert agent.exec("echo 'hello' > solution.txt").ok
+        commit = agent.exec(
+            "git add -A && git -c user.email=agent@local -c user.name=agent commit -q -m 'agent work'"
+        )
+        assert commit.ok, commit.combined_output()
+
+        assert agent.has_changes()
+        patch = agent.diff()
+        assert "solution.txt" in patch
+        assert "+hello" in patch
+    finally:
+        agent.destroy()
+
+
+def test_copy_out_preserves_nested_declared_paths(tmp_path):
+    """Artifact staging must mirror the declared absolute path, not the basename."""
+    provider = DockerProvider()
+    sandbox = provider.create(basic_recipe(), "agent")
+    try:
+        sandbox.exec("mkdir -p /workspace/app && echo hello > /workspace/app/x.txt")
+        staging = tmp_path / "staging"
+        copied = sandbox.copy_out("/workspace/app/", str(staging))
+        assert "workspace/app/x.txt" in copied
+        assert (staging / "workspace" / "app" / "x.txt").read_text().strip() == "hello"
+    finally:
+        sandbox.destroy()
+
+
+def test_seeded_workspace_reaches_agent_and_verifier(tmp_path):
+    """Patch-mode tasks start from `task.files`; a patch must apply on the same tree."""
+    provider = DockerProvider()
+    recipe = git_recipe()
+    recipe.seed_files = {"pkg/mod.py": "VALUE = 1\n"}
+
+    agent = provider.create(recipe, "agent")
+    try:
+        assert agent.get_text("pkg/mod.py") == "VALUE = 1\n"
+        assert agent.exec("echo 'VALUE = 2' > pkg/mod.py").ok
+        patch = agent.diff()
+    finally:
+        agent.destroy()
+
+    verifier = provider.create(recipe, "verify")
+    try:
+        verifier.apply_patch(patch)
+        assert verifier.get_text("pkg/mod.py") == "VALUE = 2\n"
+    finally:
+        verifier.destroy()
+
+
 def test_apply_patch_rejects_garbage():
     provider = DockerProvider()
     sandbox = provider.create(git_recipe(), "verify")

@@ -7,13 +7,17 @@ Assumptions, stated plainly:
   this one targets single-container tasks (like the design doc's spike).
 - Snapshots are not used in v0; every sandbox is fresh (design doc §3 D2).
 
-The workspace diff is produced with `git add -A && git diff --cached`, so the
+The workspace diff is produced with `git add -A && git diff --cached <baseline>`,
+where `<baseline>` is the commit created at the end of provisioning. Diffing
+against the baseline rather than HEAD is deliberate: agents are allowed to run
+`git commit`, and their work must not vanish from the patch because of it. The
 workdir must be a git repository.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -37,11 +41,22 @@ def _run(cmd: list[str], timeout: Optional[int] = None, input_text: Optional[str
 
 
 class DockerSandbox(Sandbox):
-    def __init__(self, container_id: str, recipe: Recipe, sandbox_id: str, has_git: bool = True):
+    def __init__(
+        self,
+        container_id: str,
+        recipe: Recipe,
+        sandbox_id: str,
+        has_git: bool = True,
+        baseline_commit: str = "",
+    ):
         self.container_id = container_id
         self.recipe = recipe
         self.sandbox_id = sandbox_id
         self.has_git = has_git
+        # Commit produced at the end of provisioning. Diffing against it (not
+        # HEAD) keeps an agent's own commits visible: a harness that runs
+        # `git commit` would otherwise look like it produced no work at all.
+        self.baseline_commit = baseline_commit
         self._destroyed = False
 
     def _require_git(self, operation: str) -> None:
@@ -116,16 +131,18 @@ class DockerSandbox(Sandbox):
     def has_changes(self) -> bool:
         self._assert_alive()
         self._require_git("check for changes")
-        cmd = "git add -A >/dev/null 2>&1 && git status --porcelain"
+        base = self.baseline_commit or "HEAD"
+        cmd = f"git add -A >/dev/null 2>&1 && git diff --cached --name-only {base}"
         proc = _run(["docker", "exec", self.container_id, "bash", "-lc", f"cd {self.recipe.workdir} && {cmd}"], timeout=60)
         if proc.returncode != 0:
-            raise SandboxError(f"git status failed: {proc.stderr.strip()}")
+            raise SandboxError(f"git diff failed: {proc.stderr.strip()}")
         return bool(proc.stdout.strip())
 
     def diff(self) -> str:
         self._assert_alive()
         self._require_git("collect a patch")
-        cmd = "git add -A >/dev/null 2>&1 && git diff --cached --no-color"
+        base = self.baseline_commit or "HEAD"
+        cmd = f"git add -A >/dev/null 2>&1 && git diff --cached {base} --no-color"
         proc = _run(["docker", "exec", self.container_id, "bash", "-lc", f"cd {self.recipe.workdir} && {cmd}"], timeout=120)
         if proc.returncode != 0:
             raise SandboxError(f"git diff failed (is the workdir a git repo?): {proc.stderr.strip()}")
@@ -152,20 +169,36 @@ class DockerSandbox(Sandbox):
             os.unlink(tmp_path)
 
     def copy_out(self, path: str, host_dir: str) -> list[str]:
+        """Copy a declared path out, preserving its absolute path under host_dir.
+
+        `docker cp` stages a copy under the *basename* when the destination
+        exists, which silently broke nested artifact paths
+        (`/app/app`, `/app/drift_monitor`): the caller looks for
+        `<host_dir>/<declared path>` and found nothing. Copying to a
+        non-existent destination makes the layout explicit.
+        """
         self._assert_alive()
         dest = Path(host_dir)
         dest.mkdir(parents=True, exist_ok=True)
         clean = path.rstrip("/") or "/"
-        proc = _run(["docker", "cp", f"{self.container_id}:{clean}", str(dest)], timeout=600)
+        if clean == "/":
+            proc = _run(["docker", "cp", f"{self.container_id}:/.", str(dest)], timeout=600)
+            target = dest
+        else:
+            target = dest / clean.lstrip("/")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists():
+                target.unlink()
+            proc = _run(["docker", "cp", f"{self.container_id}:{clean}", str(target)], timeout=600)
         if proc.returncode != 0:
             raise SandboxError(f"docker cp out failed for {path}: {proc.stderr.strip()}")
-        staged = dest / Path(clean).name if clean != "/" else dest
-        copied: list[str] = []
-        if staged.is_file():
-            copied.append(staged.name)
-        elif staged.exists():
-            copied = [p.relative_to(dest).as_posix() for p in sorted(staged.rglob("*")) if p.is_file()]
-        return copied
+        if target.is_file():
+            return [target.relative_to(dest).as_posix()]
+        if not target.exists():
+            return []
+        return [p.relative_to(dest).as_posix() for p in sorted(target.rglob("*")) if p.is_file()]
 
     def copy_in(self, path: str, host_path: str) -> None:
         self._assert_alive()
@@ -234,13 +267,19 @@ class DockerProvider(ExecutionProvider):
             mkdir = _run(["docker", "exec", container_id, "mkdir", "-p", recipe.workdir], timeout=60)
             if mkdir.returncode != 0:
                 raise SandboxError(f"workdir creation failed: {mkdir.stderr.strip()}")
+            for path, content in sorted(recipe.seed_files.items()):
+                sandbox.put_text(path, content)
             for step in recipe.setup:
                 result = sandbox.exec(step, timeout=recipe.timeout_seconds)
                 if not result.ok:
                     raise SandboxError(
                         f"setup step failed ({result.exit_code}): {step}\n{result.combined_output()[:2000]}"
                     )
-            sandbox.has_git = self._try_git_baseline(sandbox, recipe) if recipe.manage_git else False
+            if recipe.manage_git:
+                sandbox.baseline_commit = self._try_git_baseline(sandbox, recipe)
+                sandbox.has_git = bool(sandbox.baseline_commit)
+            else:
+                sandbox.has_git = False
         except SandboxError:
             sandbox.destroy()
             raise
@@ -273,26 +312,30 @@ class DockerProvider(ExecutionProvider):
         return tag
 
     @staticmethod
-    def _try_git_baseline(sandbox: DockerSandbox, recipe: Recipe) -> bool:
+    def _try_git_baseline(sandbox: DockerSandbox, recipe: Recipe) -> str:
         """Best-effort: end provisioning with a committed baseline.
 
-        Diff/has_changes/apply all operate against this commit. If the image
-        has no git, we do NOT fail provisioning (health gates like the
-        reproducibility check don't need git) — instead the patch operations
+        Returns the baseline commit SHA (empty when the image has no git).
+        Diff/has_changes/apply all operate against this commit — never against
+        HEAD, which the agent may move by committing its own work.
+
+        If the image has no git, we do NOT fail provisioning (health gates like
+        the reproducibility check don't need git) — instead the patch operations
         fail later with a clear message, and trials get classified as infra
         failures rather than producing wrong patches.
         """
         check = sandbox.exec("command -v git", timeout=30)
         if not check.ok:
-            return False
+            return ""
         script = (
             f"git config --global --add safe.directory {recipe.workdir} >/dev/null 2>&1 || true; "
             f"git -C {recipe.workdir} rev-parse --git-dir >/dev/null 2>&1 || git -C {recipe.workdir} init -q; "
             f"git -C {recipe.workdir} add -A; "
             f"git -C {recipe.workdir} -c user.email=evalops@local -c user.name=evalops "
-            f"commit -q -m evalops-baseline --allow-empty"
+            f"commit -q -m evalops-baseline --allow-empty && "
+            f"git -C {recipe.workdir} rev-parse HEAD"
         )
         result = sandbox.exec(script, timeout=300)
         if not result.ok:
             raise SandboxError(f"baseline commit failed: {result.combined_output()[:1000]}")
-        return True
+        return result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""

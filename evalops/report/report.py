@@ -334,6 +334,7 @@ def write_report(
         json.dumps(
             {
                 "run_id": run_id,
+                "config": config.to_dict(),
                 "summary": summary,
                 "audit": audit,
                 "manifest_digest": manifest_digest,
