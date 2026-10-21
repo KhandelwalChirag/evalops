@@ -311,6 +311,20 @@ def test_parallel_mode_keeps_exclusions_visible(tmp_path):
     assert result.bundle_ok
 
 
+def test_a_task_bigger_than_the_node_is_excluded_not_under_provisioned(tmp_path):
+    """The local node is the measurement environment; a fat task must not run short."""
+    demo = build_demo(tmp_path / "demo")
+    adapter = FakeAdapter(scripts=demo.scripts)
+    demo.recipes["write-hello"].resources = {"cpus": 10_000, "memory_mb": 10_000_000}
+
+    result = _run(tmp_path, demo, adapter, tasks=["write-hello", "fix-greeting"], workers=2)
+
+    excluded = [r for r in result.results if r.task_id == "write-hello"]
+    assert excluded and excluded[0].excluded
+    assert "local node provides" in excluded[0].exclude_reason
+    assert result.summary["scored"] == 1  # the other task still ran
+
+
 # ------------------------------------------------------- credential boundary
 
 

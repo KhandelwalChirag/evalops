@@ -18,6 +18,7 @@ from evalops.core.events import EventLog
 from evalops.core.evidence import ArtifactStore, RunManifest, export_bundle, verify_bundle
 from evalops.core.models import FailureClass, RunConfig, Task, TrialResult, TrialState
 from evalops.core.recipe import Recipe
+from evalops.core.resources import fits, host_capacity, task_requirements
 from evalops.core.secretstore import SecretStore
 from evalops.exec.base import ExecutionProvider
 from evalops.orchestrator.trial import TrialRunner
@@ -204,6 +205,12 @@ class RunOrchestrator:
             return [run_one(task_id, index) for index in indices]
 
         max_workers = max(1, int(config.max_workers))
+        capacity = host_capacity()
+        node_plan = {
+            "cpus": capacity.cpus,
+            "memory_mb": capacity.memory_mb,
+            "workers": max_workers,
+        }
         if max_workers == 1 or len(groups) <= 1:
             # Sequential: every scheduling decision (sentinel, quarantine,
             # budget) is taken before each individual trial.
@@ -222,25 +229,54 @@ class RunOrchestrator:
             # Difference from sequential mode: a task is checked once, when it
             # is dispatched, so quarantine and budget apply to work that has
             # not started yet.
+            capacity = host_capacity()
+            used_cpus = 0.0
+            used_memory_mb = 0.0
             collected: dict[tuple[str, int], TrialResult] = {}
             pending = list(groups)
-            running: dict[Future, tuple[str, list[int]]] = {}
+            running: dict[Future, tuple[str, list[int], float, float]] = {}
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 while pending or running:
                     while pending and len(running) < max_workers:
-                        task_id, indices = pending.pop(0)
+                        task_id, indices = pending[0]
+                        want_cpus, want_memory_mb = task_requirements(
+                            self.recipes[task_id].resources
+                        )
+                        if not fits(capacity, used_cpus, used_memory_mb, want_cpus, want_memory_mb):
+                            if running:
+                                # The node is full: wait for a slot instead of
+                                # oversubscribing the machine.
+                                break
+                            # Idle and it still does not fit: the task asks for
+                            # more than this node has. Measuring it anyway would
+                            # report a result under resources it did not ask for.
+                            pending.pop(0)
+                            reason = (
+                                f"task requires {want_cpus:g} cpu / {want_memory_mb:.0f} MB; "
+                                f"local node provides {capacity.cpus:g} cpu / {capacity.memory_mb:.0f} MB"
+                            )
+                            for index in indices:
+                                collected[(task_id, index)] = exclude(
+                                    task_id, index, reason, FailureClass.INFRA_ENV
+                                )
+                            continue
+                        pending.pop(0)
                         skip = checks(task_id)
                         if skip:
                             for index in indices:
                                 collected[(task_id, index)] = exclude(task_id, index, skip[0], skip[1])
                             continue
                         future = pool.submit(run_group, task_id, indices)
-                        running[future] = (task_id, indices)
+                        running[future] = (task_id, indices, want_cpus, want_memory_mb)
+                        used_cpus += want_cpus
+                        used_memory_mb += want_memory_mb
                     if not running:
                         continue
                     done, _ = wait(list(running), return_when=FIRST_COMPLETED)
                     for future in done:
-                        task_id, indices = running.pop(future)
+                        task_id, indices, want_cpus, want_memory_mb = running.pop(future)
+                        used_cpus -= want_cpus
+                        used_memory_mb -= want_memory_mb
                         for index, result in zip(indices, future.result()):
                             collected[(task_id, index)] = result
                             spent += result.cost_usd
@@ -251,7 +287,12 @@ class RunOrchestrator:
         audit = build_automation_audit(events, results)
         env_hashes = sorted({r.env_hash for r in results if r.env_hash})
 
-        manifest.extra = {"summary": summary, "audit": audit, "env_hashes": env_hashes}
+        manifest.extra = {
+            "summary": summary,
+            "audit": audit,
+            "env_hashes": env_hashes,
+            "node": node_plan,
+        }
         results_artifact = store.put_json([r.to_dict() for r in results], "results.json")
         manifest.add(results_artifact)
         manifest_digest = manifest.digest()

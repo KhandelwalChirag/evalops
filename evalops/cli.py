@@ -29,6 +29,7 @@ from evalops.core.env import candidate_env_files, resolve_secret
 from evalops.core.evidence import verify_bundle
 from evalops.core.models import RunConfig
 from evalops.core.recipe import Recipe
+from evalops.core.resources import host_capacity
 from evalops.core.secretstore import SecretStore
 from evalops.exec.base import ExecutionProvider
 from evalops.exec.fake import FakeProvider
@@ -674,6 +675,8 @@ def _cmd_suite_validate(args: argparse.Namespace, suite) -> int:
     print(f"  endpoint: {suite.base_url or '(none)'}")
     print(f"  credential: {source}" + ("" if key or not needs_key else "  ← MISSING"))
     print(f"  workers: {suite.max_workers} · trials/task: {suite.trials_per_task} · budget: ${suite.budget_usd:.2f}")
+    capacity = host_capacity()
+    print(f"  local node: {capacity.describe()}")
     print(f"  tasks ({len(suite.tasks)}):")
     for entry in suite.tasks:
         print(f"    - {entry.describe()}")

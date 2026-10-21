@@ -57,6 +57,10 @@ expose were found and fixed.
   independent tasks in parallel. Trials of one task stay sequential, and the
   scheduler, sentinel, and budget stay on the main thread, so the semantics
   are unchanged. The event log is now thread-safe.
+- **Capacity-aware admission** — a task is admitted only when the local node
+  still has room for the `cpus`/`memory_mb` it declares; a task that asks for
+  more than the machine has is excluded with the numbers in the reason, never
+  run under-provisioned. The node plan is recorded in the run manifest.
 - **`evalops compare RUN_A RUN_B`** — paired comparison with exclusions kept
   out of the win/loss arithmetic (`--json`, `--out`).
 - **Bounded agent steps** — `--max-steps` (default 60) sent to mini-swe-agent as

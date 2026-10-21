@@ -66,7 +66,7 @@ an evidence bundle, and a verified HTML/Markdown report **plus a local
 dashboard** at `runs-demo/site/index.html`.
 
 ```bash
-uv run pytest -q          # 139 offline tests (+ 7 Docker integration when available)
+uv run pytest -q          # 145 offline tests (+ 7 Docker integration when available)
 ```
 
 ## View everything
@@ -119,7 +119,12 @@ score a broken task unless `--force`, and writes one auditable run.
 Independent tasks can run in parallel on the local machine: `--workers N` on
 `run`/`tb-run`, or `max_workers` in a suite. Trials of the same task stay
 sequential, so retries, quarantine, and the event log keep their semantics; the
-scheduler, the sentinel, and the budget stay on the main thread. The execution
+scheduler, the sentinel, and the budget stay on the main thread.
+
+The node is capacity-aware: a task is admitted only when the machine still has
+room for the `cpus`/`memory_mb` it declares, and a task that asks for more than
+the box has is **excluded** with the numbers in the reason — never run
+under-provisioned. The node plan is recorded in the run manifest. The execution
 provider is an interface (`docker` today), so a remote provider slots into the
 same contract later.
 

@@ -23,6 +23,12 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
   (`--workers 1`, the default) keeps the original per-trial scheduling.
 - **Parallelism helps only when tasks have comparable duration.** One long
   task dominates the wall clock; the rest overlap with it.
+- **The local node is the measurement environment.** A task that declares more
+  `cpus`/`memory_mb` than the machine has is **excluded** (with the numbers in
+  the reason), never run under-provisioned. Remote providers will change the
+  capacity, not the rule.
+- **Capacity detection is Linux-shaped.** Host cpu/memory come from
+  `os.cpu_count()` and `/proc/meminfo`; elsewhere the platform assumes 4 GB.
 - **Credentials live in the environment, not in manifests.** A suite reads the
   key from the environment or a `.env` file and records only the source label.
 - **Gold patches are text-only.** A local task's `gold_patch` is an
