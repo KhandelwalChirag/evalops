@@ -36,6 +36,7 @@ from evalops.exec.fake import FakeProvider
 from evalops.exec.local_docker import DockerProvider
 from evalops.health.gates import run_task_health
 from evalops.orchestrator.artifact_verify import agent_recipe_for
+from evalops.provider_contract import render_contract, run_contract
 from evalops.orchestrator.run import RunOrchestrator
 from evalops.report.audit import render_automation_audit
 from evalops.report.compare import compare_runs, render_markdown as render_comparison_markdown
@@ -792,6 +793,19 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
     )
 
 
+def cmd_provider(args: argparse.Namespace) -> int:
+    """Conformance check for an execution provider.
+
+    A new provider (Modal, E2B, a remote node) must pass this before it is
+    allowed near a scored run.
+    """
+    provider = _provider(args.provider)
+    results = run_contract(provider)
+    print(f"provider: {provider.name}")
+    print(render_contract(results))
+    return 0 if all(r.ok for r in results) else 1
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -889,6 +903,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite_run.add_argument("--force", action="store_true", help="run even if a task's health is BROKEN")
     p_suite_run.add_argument("--harness-commit", default="unknown")
     p_suite_run.set_defaults(func=cmd_suite)
+
+    p_provider = sub.add_parser("provider", help="execution provider tools")
+    p_provider_sub = p_provider.add_subparsers(dest="provider_command", required=True)
+    p_provider_check = p_provider_sub.add_parser(
+        "check", help="run the provider conformance contract"
+    )
+    p_provider_check.add_argument("--provider", default="docker", choices=["fake", "docker"])
+    p_provider_check.set_defaults(func=cmd_provider)
 
     p_tbh = sub.add_parser("tb-health", help="health gates for Terminal-Bench task directories")
     p_tbh.add_argument("--task-dir", required=True, action="append",

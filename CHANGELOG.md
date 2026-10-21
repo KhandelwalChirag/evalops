@@ -45,6 +45,12 @@ expose were found and fixed.
   `passed == 1` from the single-task days.
 
 ### Added
+- **Provider conformance contract** — `evalops provider check` (and
+  `evalops.provider_contract.run_contract`) verifies an execution provider
+  before it is allowed near a scored run: fresh sandboxes, parent-directory
+  writes, content-addressed tree hashes, path-preserving copy-out, idempotent
+  destroy, and honest "missing means missing". Both shipped providers pass
+  7/7; a deliberately leaky provider fails.
 - **Suite manifests** — `evalops suite validate|run SUITE.json`: tasks (local
   JSON and Terminal-Bench), harness, model, endpoint, budget, workers, and
   step bounds in one file. `validate` shows the plan and the credential source

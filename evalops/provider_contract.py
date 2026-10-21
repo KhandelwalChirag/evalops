@@ -1,0 +1,166 @@
+"""Provider conformance contract.
+
+A benchmark is only as trustworthy as the layer that runs the agent. evalops
+supports two execution providers today (`fake`, `docker`); a third — Modal, E2B,
+Daytona, an SSH node — will plug into the same `ExecutionProvider` interface.
+
+This module is the acceptance test for that interface. A new provider must
+satisfy it before it is allowed near a scored run, and `evalops provider check`
+runs it from the CLI:
+
+    evalops provider check --provider docker
+
+The checks are deliberately about *observable behaviour*, not implementation:
+fresh sandboxes, correct path handling, reproducible fingerprints, and honest
+failures. A provider that cannot pass these should not be trusted to produce a
+score.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+from evalops.core.recipe import Recipe
+from evalops.exec.base import ExecutionProvider, Sandbox, SandboxError
+
+
+@dataclass
+class CheckResult:
+    name: str
+    ok: bool
+    detail: str = ""
+
+
+def contract_recipe(**overrides) -> Recipe:
+    """A minimal recipe every provider can satisfy (no network, no git needed)."""
+    defaults = dict(
+        recipe_id="provider-contract",
+        base_image="python:3.11-slim",
+        setup=[],
+        test_command="true",
+        workdir="/workspace",
+        network=False,
+        timeout_seconds=300,
+        manage_git=False,
+    )
+    defaults.update(overrides)
+    return Recipe(**defaults)
+
+
+def run_contract(provider: ExecutionProvider) -> list[CheckResult]:
+    """Run every conformance check against a provider. Never raises."""
+    checks: list[CheckResult] = []
+
+    def check(name: str) -> Callable:
+        def decorator(fn: Callable[[], str]) -> None:
+            try:
+                detail = fn()
+                checks.append(CheckResult(name, True, detail))
+            except Exception as exc:  # a provider failure is a failed check
+                checks.append(CheckResult(name, False, f"{type(exc).__name__}: {exc}"))
+
+        return decorator
+
+    @check("startup_check_reports_readiness")
+    def _startup() -> str:
+        error = provider.startup_check()
+        if error:
+            raise AssertionError(f"provider not ready: {error}")
+        return "provider reachable"
+
+    @check("sandbox_is_fresh_per_trial")
+    def _fresh() -> str:
+        first = provider.create(contract_recipe(), "contract")
+        second = provider.create(contract_recipe(), "contract")
+        try:
+            if first.sandbox_id == second.sandbox_id:
+                raise AssertionError("two sandboxes share an id")
+            first.put_text("marker.txt", "one")
+            if second.exists("marker.txt"):
+                raise AssertionError("state leaked between sandboxes")
+        finally:
+            first.destroy()
+            second.destroy()
+        return "sandboxes are isolated"
+
+    @check("writes_create_parent_directories")
+    def _parents() -> str:
+        sandbox = provider.create(contract_recipe(), "contract")
+        try:
+            sandbox.put_text("nested/deep/file.txt", "hi")
+            if sandbox.get_text("nested/deep/file.txt") != "hi":
+                raise AssertionError("content mismatch after nested write")
+        finally:
+            sandbox.destroy()
+        return "nested writes work"
+
+    @check("tree_hash_is_content_addressed")
+    def _hash() -> str:
+        first = provider.create(contract_recipe(), "contract")
+        second = provider.create(contract_recipe(), "contract")
+        try:
+            first.put_text("a.txt", "same")
+            second.put_text("a.txt", "same")
+            if first.tree_hash() != second.tree_hash():
+                raise AssertionError("identical content hashed differently")
+            second.put_text("a.txt", "different")
+            if first.tree_hash() == second.tree_hash():
+                raise AssertionError("different content hashed identically")
+        finally:
+            first.destroy()
+            second.destroy()
+        return "hashes reflect content, not identity"
+
+    @check("copy_out_preserves_the_declared_path")
+    def _copy() -> str:
+        sandbox = provider.create(contract_recipe(), "contract")
+        try:
+            sandbox.put_text("pkg/out.txt", "hello")
+            with tempfile.TemporaryDirectory() as staging:
+                copied = sandbox.copy_out("/workspace/pkg", staging)
+                if not copied:
+                    raise AssertionError("copy_out returned nothing")
+                staged = Path(staging) / "workspace" / "pkg" / "out.txt"
+                if not staged.exists():
+                    raise AssertionError(
+                        f"declared path not preserved under the staging root: {copied[:3]}"
+                    )
+        finally:
+            sandbox.destroy()
+        return "copy-out mirrors the declared path"
+
+    @check("destroy_is_idempotent_and_final")
+    def _destroy() -> str:
+        sandbox = provider.create(contract_recipe(), "contract")
+        sandbox.destroy()
+        sandbox.destroy()  # must not raise
+        try:
+            sandbox.exec("true", timeout=30)
+        except SandboxError:
+            return "a destroyed sandbox stays destroyed"
+        raise AssertionError("a destroyed sandbox still executed a command")
+
+    @check("missing_paths_fail_loudly")
+    def _missing() -> str:
+        sandbox = provider.create(contract_recipe(), "contract")
+        try:
+            if sandbox.exists("definitely-not-here.txt"):
+                raise AssertionError("a missing file reported as present")
+        finally:
+            sandbox.destroy()
+        return "absence is reported as absence"
+
+    return checks
+
+
+def render_contract(results: list[CheckResult]) -> str:
+    lines = []
+    for result in results:
+        mark = "ok" if result.ok else "FAIL"
+        lines.append(f"  [{mark}] {result.name}: {result.detail}")
+    passed = sum(1 for r in results if r.ok)
+    lines.append(f"  {passed}/{len(results)} checks passed")
+    return "\n".join(lines)

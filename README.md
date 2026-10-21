@@ -66,7 +66,7 @@ an evidence bundle, and a verified HTML/Markdown report **plus a local
 dashboard** at `runs-demo/site/index.html`.
 
 ```bash
-uv run pytest -q          # 145 offline tests (+ 7 Docker integration when available)
+uv run pytest -q          # 147 offline tests (+ 7 Docker integration when available)
 ```
 
 ## View everything
@@ -127,6 +127,33 @@ the box has is **excluded** with the numbers in the reason — never run
 under-provisioned. The node plan is recorded in the run manifest. The execution
 provider is an interface (`docker` today), so a remote provider slots into the
 same contract later.
+
+## Adding an execution provider later
+
+`ExecutionProvider` is the whole surface: create a sandbox, exec, read and
+write files, copy out and in, hash the tree, destroy. A remote provider
+(Modal, E2B, a rented node) implements it — and must first pass the
+conformance contract, which is about observable behaviour rather than
+implementation:
+
+```bash
+evalops provider check --provider docker
+```
+
+```
+provider: docker
+  [ok] startup_check_reports_readiness: provider reachable
+  [ok] sandbox_is_fresh_per_trial: sandboxes are isolated
+  [ok] writes_create_parent_directories: nested writes work
+  [ok] tree_hash_is_content_addressed: hashes reflect content, not identity
+  [ok] copy_out_preserves_the_declared_path: copy-out mirrors the declared path
+  [ok] destroy_is_idempotent_and_final: a destroyed sandbox stays destroyed
+  [ok] missing_paths_fail_loudly: absence is reported as absence
+  7/7 checks passed
+```
+
+A provider that cannot prove isolation, content-addressed hashing, and honest
+failures should not be trusted to produce a score.
 
 ## Comparing two runs
 
@@ -193,6 +220,7 @@ evalops report  --run RUN_DIR     # print the Markdown report
 evalops compare RUN_A RUN_B       # paired comparison (exclusions stay unpaired)
 evalops suite   validate SUITE    # check a suite manifest and the credential
 evalops suite   run SUITE         # run every task in the suite
+evalops provider check            # conformance contract for the execution provider
 ```
 
 ## What a report contains

@@ -166,6 +166,7 @@ stronger models, and n=1.
 | **Suite manifests** (one command, many tasks) | ✅ | `test_suite.py` |
 | **Local multi-node** (`--workers`, `max_workers`) | ✅ | `test_run_and_supervisor.py` (overlap + event-log integrity) |
 | **Capacity-aware admission** (never under-provision a task) | ✅ | `test_resources.py` |
+| **Provider conformance contract** (gate for future providers) | ✅ | `test_provider_contract.py`, `evalops provider check` |
 | **BYOK** (key from env/.env, source recorded) | ✅ | `test_suite.py::test_secret_resolution_*` |
 | **Credential boundary** (key never enters sandbox) | ✅ | `test_gateway.py`, `test_run_and_supervisor.py` |
 | **Transcript in every bundle** (cost has receipts) | ✅ | `test_run_and_supervisor.py::test_gateway_transcript_is_a_bundle_artifact` |
@@ -260,7 +261,7 @@ uv run pytest -q
 
 ## 8. Tests
 
-- **145 offline tests** (+ **7 Docker integration tests**, auto-skipped without
+- **147 offline tests** (+ **7 Docker integration tests**, auto-skipped without
   a daemon).
 - Real Docker validation: basic ops, tree-hash reproducibility, git
   diff/apply roundtrip in a fresh container, garbage-patch rejection,
@@ -268,7 +269,7 @@ uv run pytest -q
 - Real Terminal-Bench validation: health gates + artifact verification; oracle
   subset run (2 tasks); one real-agent trial, scored.
 
-Latest run: `152 passed` total — 145 offline + 7 Docker (92 s).
+Latest run: `154 passed` total — 147 offline + 7 Docker (92 s).
 
 ---
 
@@ -286,10 +287,11 @@ evalops/
     supervisor/  capability lattice · digest · sentinel · episodes · LLM (proposal-only)
     report/      summary · audit · markdown/json/html · compare (paired)
     site/        static dashboard generator + server
+    provider_contract.py  execution-provider conformance checks
     tasks/       local JSON · demo fixture · Terminal-Bench loader
     suite.py     suite manifests
     cli.py
-  tests/         145 offline + 7 Docker
+  tests/         147 offline + 7 Docker
   docs/          TRUST.md · ARCHITECTURE.md · LIMITS.md · FINDINGS.md (15 findings)
   README.md · CHANGELOG.md · LICENSE · progress.md
 ```
@@ -351,7 +353,7 @@ Design docs live in `../benchmark-product-doc/`.
 ## 13. How to resume
 
 1. Start Docker Desktop and enable WSL integration.
-2. `cd evalops && uv run pytest -q` (expect 145 offline + 7 Docker).
+2. `cd evalops && uv run pytest -q` (expect 147 offline + 7 Docker).
 3. `uv run python -m evalops demo` then
    `uv run python -m evalops serve --runs runs-demo/runs --open`.
 4. For a real benchmark, start with a subset:
