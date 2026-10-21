@@ -54,6 +54,63 @@ class TaskOutcome:
 
 
 @dataclass
+class TaskTests:
+    """Per-test results from a verifier's own report (CTRF), when it has one."""
+
+    total: int = 0
+    passed: int = 0
+    failed: int = 0
+    statuses: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def score_text(self) -> str:
+        return f"{self.passed}/{self.total}" if self.total else ""
+
+
+def load_test_results(run_dir: str | Path) -> dict[str, TaskTests]:
+    """Read per-test verdicts from a run's evidence bundle, if present.
+
+    A task verdict is a blunt instrument: "FAIL" says nothing about *how* two
+    models failed differently. The verifier's own test report does.
+    """
+    directory = Path(run_dir)
+    report_path = directory / "report.json"
+    if not report_path.exists():
+        return {}
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+
+    out: dict[str, TaskTests] = {}
+    for result in data.get("results") or []:
+        task_id = result.get("task_id")
+        sha = (result.get("evidence") or {}).get("verifier_log:ctrf.json")
+        if not task_id or not sha:
+            continue
+        blob = directory / "bundle" / "artifacts" / sha
+        if not blob.exists():
+            continue
+        try:
+            payload = json.loads(blob.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        report = payload.get("results") or {}
+        summary = report.get("summary") or {}
+        statuses = {
+            str(test.get("name")): str(test.get("status"))
+            for test in (report.get("tests") or [])
+        }
+        out[task_id] = TaskTests(
+            total=int(summary.get("tests") or 0),
+            passed=int(summary.get("passed") or 0),
+            failed=int(summary.get("failed") or 0),
+            statuses=statuses,
+        )
+    return out
+
+
+@dataclass
 class RunSide:
     run_id: str
     harness: str = "unknown"
@@ -61,6 +118,7 @@ class RunSide:
     bundle_ok: Optional[bool] = None
     cost_usd: float = 0.0
     tasks: dict[str, TaskOutcome] = field(default_factory=dict)
+    tests: dict[str, TaskTests] = field(default_factory=dict)
 
 
 @dataclass
@@ -104,6 +162,7 @@ def load_run_side(run_dir: str | Path) -> RunSide:
         cost_usd=float((data.get("summary") or {}).get("cost_usd") or 0.0),
     )
     side.tasks = _task_statuses(data.get("results") or [])
+    side.tests = load_test_results(directory)
     return side
 
 
@@ -204,7 +263,40 @@ def render_markdown(comparison: Comparison) -> str:
             if row.b in _UNPAIRED:
                 detail.append(f"B {row.b}" + (f": {row.b_reason}" if row.b_reason else ""))
             lines.append(f"- `{row.task_id}` — " + "; ".join(detail))
+
+    detail_rows = _per_test_rows(comparison)
+    if detail_rows:
+        lines += [
+            "",
+            "## Per test (from the verifier's own report)",
+            "",
+            "| test | A | B | |",
+            "|---|---|---|---|",
+        ]
+        for name, a_status, b_status, note in detail_rows:
+            lines.append(f"| {name} | {a_status} | {b_status} | {note} |")
     return "\n".join(lines) + "\n"
+
+
+def _per_test_rows(comparison: Comparison) -> list[tuple[str, str, str, str]]:
+    """Where the two runs' per-test verdicts differ — and where both fell short."""
+    rows: list[tuple[str, str, str, str]] = []
+    shared: list[tuple[str, str, str, str]] = []
+    for task_id in sorted(set(comparison.a.tests) & set(comparison.b.tests)):
+        a_tests = comparison.a.tests[task_id]
+        b_tests = comparison.b.tests[task_id]
+        names = sorted(set(a_tests.statuses) | set(b_tests.statuses))
+        for name in names:
+            a_status = a_tests.statuses.get(name, "—")
+            b_status = b_tests.statuses.get(name, "—")
+            label = f"{task_id} · {name}"
+            if a_status == b_status:
+                if a_status != "passed":
+                    shared.append((label, a_status, b_status, "both failed"))
+                continue
+            note = "B improves" if b_status == "passed" else "A improves" if a_status == "passed" else ""
+            rows.append((label, a_status, b_status, note))
+    return rows + shared
 
 
 def to_dict(comparison: Comparison) -> dict[str, Any]:
@@ -216,6 +308,10 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "model": comparison.a.model,
             "bundle_ok": comparison.a.bundle_ok,
             "cost_usd": comparison.a.cost_usd,
+            "tests": {
+                task_id: {"passed": t.passed, "failed": t.failed, "total": t.total}
+                for task_id, t in comparison.a.tests.items()
+            },
         },
         "b": {
             "run_id": comparison.b.run_id,
@@ -223,6 +319,10 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "model": comparison.b.model,
             "bundle_ok": comparison.b.bundle_ok,
             "cost_usd": comparison.b.cost_usd,
+            "tests": {
+                task_id: {"passed": t.passed, "failed": t.failed, "total": t.total}
+                for task_id, t in comparison.b.tests.items()
+            },
         },
         "paired": len(comparison.paired),
         "wins": wins,
@@ -230,5 +330,9 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             {"task_id": r.task_id, "a": r.a, "b": r.b, "winner": r.winner,
              "a_reason": r.a_reason, "b_reason": r.b_reason}
             for r in comparison.rows
+        ],
+        "per_test": [
+            {"test": name, "a": a_status, "b": b_status, "note": note}
+            for name, a_status, b_status, note in _per_test_rows(comparison)
         ],
     }

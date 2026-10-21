@@ -10,6 +10,14 @@ exclusions). Eight defects that only real containers and a real agent could
 expose were found and fixed.
 
 ### Fixed
+- **Model ids were rejected by litellm.** litellm reads the first path segment
+  as a provider name, so `nvidia/nemotron-3-ultra-550b-a55b` failed with
+  "LLM Provider NOT provided" on an OpenAI-compatible endpoint. The adapter now
+  routes ids through litellm's `openai` provider (which also keeps every call
+  on the evalops gateway) and users write plain model ids.
+- **The models leaderboard could mis-count.** A cell that reads "8/11" is a
+  failure, not a pass; counts now come from the verdict, and the newest run
+  per (suite, model) wins instead of whichever run was read last.
 - **A test failure could be classified as infrastructure.** The verifier rule
   `no such file or directory → retryable verifier fault` matched a test body
   raising `FileNotFoundError` — inverting a real loss into an exclusion. The
@@ -53,6 +61,10 @@ expose were found and fixed.
 - **Multi-model suite sweeps** — a suite may name several models; each gets
   its own run over the same tasks and verifier, and the CLI prints the
   `evalops compare` command to pair them.
+- **Per-test comparisons** — `evalops compare` now reads the verifier's own
+  report (CTRF) out of the evidence bundle, so two models that both failed a
+  task are compared test by test ("B improves", "both failed") instead of two
+  identical FAILs. The models leaderboard shows the same detail.
 - **Landing page + docs page in the generated site** — the site now ships a
   self-hosted, offline-capable front door (no video, no CDN, no external
   requests), the run dashboard behind it, and the project's own documentation

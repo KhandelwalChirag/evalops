@@ -99,6 +99,27 @@ class MiniSweAgentAdapter(HarnessAdapter):
             "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT": str(model_retries),
         }
 
+    def harness_model(self, model: str) -> str:
+        """The model id as the harness must send it.
+
+        litellm reads the first path segment as a *provider* name, so a plain
+        model id like `nvidia/nemotron-3-ultra-550b-a55b` is rejected with
+        "LLM Provider NOT provided" — even though the endpoint speaks the
+        OpenAI protocol. Routing it through litellm's `openai` provider is also
+        what keeps every call on the evalops gateway, where it is transcribed
+        and costed.
+
+        `litellm:` is the escape hatch for harnesses that must use a
+        provider-native route.
+        """
+        if not model:
+            return model
+        if model.startswith("litellm:"):
+            return model.split(":", 1)[1]
+        if model.startswith("openai/"):
+            return model
+        return f"openai/{model}"
+
     def run(
         self,
         sandbox: Sandbox,
@@ -111,7 +132,7 @@ class MiniSweAgentAdapter(HarnessAdapter):
     ) -> AgentResult:
         command = self.command_template.format(
             instruction=shlex.quote(task.instruction),
-            model=shlex.quote(model),
+            model=shlex.quote(self.harness_model(model)),
             max_steps=self.max_steps,
         )
         env = " ".join(

@@ -112,6 +112,44 @@ def test_config_falls_back_to_the_event_log(tmp_path):
     assert comparison.a.harness == "legacy-harness"
 
 
+def test_per_test_results_are_read_from_the_bundle(tmp_path):
+    """A task verdict says FAIL; the verifier's own report says *how*."""
+    from evalops.report.compare import load_test_results
+
+    run = write_run(tmp_path, "a", [result("t1", "FAIL")])
+    sha = "a" * 64
+    ctrf = {
+        "results": {
+            "summary": {"tests": 3, "passed": 1, "failed": 2},
+            "tests": [
+                {"name": "test_one", "status": "passed"},
+                {"name": "test_two", "status": "failed"},
+                {"name": "test_three", "status": "failed"},
+            ],
+        }
+    }
+    artifacts = run / "bundle" / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / sha).write_text(json.dumps(ctrf), encoding="utf-8")
+
+    report = json.loads((run / "report.json").read_text())
+    report["results"][0]["evidence"] = {"verifier_log:ctrf.json": sha}
+    (run / "report.json").write_text(json.dumps(report), encoding="utf-8")
+
+    tests = load_test_results(run)
+    assert tests["t1"].total == 3
+    assert tests["t1"].passed == 1
+    assert tests["t1"].score_text == "1/3"
+    assert tests["t1"].statuses["test_two"] == "failed"
+
+
+def test_missing_bundle_is_not_an_error(tmp_path):
+    from evalops.report.compare import load_test_results
+
+    run = write_run(tmp_path, "a", [result("t1", "PASS")])
+    assert load_test_results(run) == {}
+
+
 def test_loads_real_run_report_shape(tmp_path):
     """report.json written by write_report carries config + results."""
     a = write_run(tmp_path, "a", [result("t1", "PASS")], harness="oracle", model="unknown")

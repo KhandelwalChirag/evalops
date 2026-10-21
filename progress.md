@@ -139,6 +139,35 @@ This is the first real-agent score on a Terminal-Bench task. The honest reading
 is narrow: the pipeline measures a real agent end to end. It says nothing about
 stronger models, and n=1.
 
+## 3d. Model comparison (two providers, one task, one verifier)
+
+With a working NVIDIA NIM key, the same task was run against two models from
+two providers. Identical task, identical verifier, identical harness — only the
+model changed.
+
+| model | provider | tests | verdict | excluded |
+|---|---|---|---|---|
+| `cohere/north-mini-code:free` | OpenRouter | 7/11 | FAIL | 0 |
+| `nvidia/nemotron-3-ultra-550b-a55b` | NVIDIA NIM | **8/11** | FAIL | 0 |
+| gold solution | — | 11/11 | PASS | 0 |
+
+`evalops compare` now reads the verifier's own report out of the bundle, so the
+difference is legible rather than two identical FAILs: the 550B model *fixed*
+the reference-window test the small model broke, and both missed the three
+numerical-semantics tests. On the local smoke task both NIM models pass (1/1).
+
+Operational notes that cost real time and are now tooling, not folklore:
+
+- A pasted API key can be **doubled**; the authenticating copy is the tail.
+  `401` = malformed, `403` = well-formed but rejected, `404 Function … Not
+  found for account` = the model is not routable for this account.
+- A provider is a **routing table**, not a catalogue: NIM advertises 83 models
+  and routes a fraction of them. `evalops models list --probe` answers that in
+  one command.
+- litellm reads the first path segment of a model id as a *provider*; evalops
+  now routes ids through its `openai` provider so plain ids work and traffic
+  stays on the gateway.
+
 ---
 
 ## 4. What is built
@@ -266,7 +295,7 @@ uv run pytest -q
 
 ## 8. Tests
 
-- **177 offline tests** (+ **7 Docker integration tests**, auto-skipped without
+- **181 offline tests** (+ **7 Docker integration tests**, auto-skipped without
   a daemon).
 - Real Docker validation: basic ops, tree-hash reproducibility, git
   diff/apply roundtrip in a fresh container, garbage-patch rejection,
@@ -274,7 +303,7 @@ uv run pytest -q
 - Real Terminal-Bench validation: health gates + artifact verification; oracle
   subset run (2 tasks); one real-agent trial, scored.
 
-Latest run: `184 passed` total — 177 offline + 7 Docker (101 s).
+Latest run: `188 passed` total — 181 offline + 7 Docker (100 s).
 
 ---
 
@@ -296,8 +325,8 @@ evalops/
     tasks/       local JSON · demo fixture · Terminal-Bench loader
     suite.py     suite manifests
     cli.py
-  tests/         177 offline + 7 Docker
-  docs/          TRUST.md · ARCHITECTURE.md · LIMITS.md · FINDINGS.md (15 findings)
+  tests/         181 offline + 7 Docker
+  docs/          TRUST.md · ARCHITECTURE.md · LIMITS.md · FINDINGS.md (16 findings)
   README.md · CHANGELOG.md · LICENSE · progress.md
 ```
 
@@ -358,7 +387,7 @@ Design docs live in `../benchmark-product-doc/`.
 ## 13. How to resume
 
 1. Start Docker Desktop and enable WSL integration.
-2. `cd evalops && uv run pytest -q` (expect 177 offline + 7 Docker).
+2. `cd evalops && uv run pytest -q` (expect 181 offline + 7 Docker).
 3. `uv run python -m evalops demo` then
    `uv run python -m evalops serve --runs runs-demo/runs --open`.
 4. For a real benchmark, start with a subset:

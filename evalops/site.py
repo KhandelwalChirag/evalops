@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from evalops.core.hashing import sha256_file
+from evalops.report.compare import load_test_results
 
 STYLE = """
 :root { color-scheme: dark; }
@@ -236,15 +237,27 @@ def discover_runs(runs_dir: str | Path) -> list[RunView]:
 # ---------------------------------------------------------------------- pages
 
 
-def _model_cell(view: RunView) -> dict[str, str]:
-    """Per-task outcome for one run: PASS / FAIL / EXCLUDED."""
-    cells: dict[str, str] = {}
+def _model_cell(view: RunView, tests: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """Per-task outcome for one run.
+
+    Returns `(display, category)` per task, where the category is PASS, FAIL or
+    EXCLUDED — the counts come from the category, not from the display string,
+    so a cell that reads "8/11" is still counted as a failure.
+    """
+    cells: dict[str, tuple[str, str]] = {}
     for result in view.results:
         task_id = result.get("task_id", "?")
         if result.get("excluded"):
-            cells[task_id] = "EXCLUDED"
-        else:
-            cells[task_id] = "PASS" if result.get("verdict") == "PASS" else "FAIL"
+            cells[task_id] = ("EXCLUDED", "EXCLUDED")
+            continue
+        test_result = tests.get(task_id)
+        if test_result and test_result.total:
+            score = f"{test_result.passed}/{test_result.total}"
+            category = "PASS" if test_result.passed == test_result.total else "FAIL"
+            cells[task_id] = (score, category)
+            continue
+        verdict = result.get("verdict")
+        cells[task_id] = ("PASS" if verdict == "PASS" else "FAIL", "PASS" if verdict == "PASS" else "FAIL")
     return cells
 
 
@@ -255,16 +268,18 @@ def _models_html(runs: list[RunView]) -> str:
     run) is *unpaired* — it is shown, counted, and kept out of the score. No
     significance claim is made at small n.
     """
-    suites: dict[str, dict[str, dict[str, str]]] = {}
-    run_links: dict[str, str] = {}
+    # Runs arrive newest first: keep the newest run per (suite, model) so a
+    # stale attempt cannot overwrite a better one.
+    suites: dict[str, dict[str, tuple[float, dict[str, tuple[str, str]], str]]] = {}
     for view in runs:
         config = view.config or {}
         model = config.get("model") or "unknown"
         suite = (config.get("harness_config") or {}).get("suite") or config.get("harness") or "runs"
-        cells = suites.setdefault(suite, {}).setdefault(model, {})
-        for task_id, cell in _model_cell(view).items():
-            cells[task_id] = cell
-        run_links[f"{suite}|{model}"] = f"runs/{view.run_id}/index.html"
+        cells = _model_cell(view, load_test_results(view.directory))
+        href = f"runs/{view.run_id}/index.html"
+        existing = suites.setdefault(suite, {}).get(model)
+        if existing is None or view.created_at > existing[0]:
+            suites[suite][model] = (view.created_at, cells, href)
 
     if not suites:
         body = (
@@ -275,19 +290,18 @@ def _models_html(runs: list[RunView]) -> str:
 
     sections: list[str] = []
     for suite, models in sorted(suites.items()):
-        tasks = sorted({task for cells in models.values() for task in cells})
+        tasks = sorted({task for _created, cells, _href in models.values() for task in cells})
         header = "".join(f"<th>{_e(task)}</th>" for task in tasks)
         rows: list[str] = []
-        for model, cells in sorted(models.items()):
-            href = run_links.get(f"{suite}|{model}", "#")
-            passed = sum(1 for c in cells.values() if c == "PASS")
-            failed = sum(1 for c in cells.values() if c == "FAIL")
-            excluded = sum(1 for c in cells.values() if c == "EXCLUDED")
+        for model, (_created, cells, href) in sorted(models.items()):
+            passed = sum(1 for _, category in cells.values() if category == "PASS")
+            failed = sum(1 for _, category in cells.values() if category == "FAIL")
+            excluded = sum(1 for _, category in cells.values() if category == "EXCLUDED")
             cell_html = []
             for task in tasks:
-                value = cells.get(task, "—")
-                css = {"PASS": "pass", "FAIL": "fail", "EXCLUDED": "muted"}.get(value, "muted")
-                cell_html.append(f"<td class='{css}'>{_e(value)}</td>")
+                display, category = cells.get(task, ("—", "EXCLUDED"))
+                css = "pass" if category == "PASS" else "fail" if category == "FAIL" else "muted"
+                cell_html.append(f"<td class='{css}'>{_e(display)}</td>")
             rows.append(
                 f"<tr><td><a href='{_e(href)}'>{_e(model)}</a></td>"
                 f"{''.join(cell_html)}"

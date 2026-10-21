@@ -51,6 +51,25 @@ def test_install_is_portable_across_benchmark_images():
     assert "--break-system-packages" in command
 
 
+def test_model_ids_are_routed_through_the_openai_provider():
+    """litellm reads the first segment as a provider name.
+
+    `nvidia/nemotron-3-ultra-550b-a55b` on an OpenAI-compatible endpoint must be
+    sent as `openai/nvidia/nemotron-3-ultra-550b-a55b`, or litellm refuses it
+    with "LLM Provider NOT provided".
+    """
+    adapter = MiniSweAgentAdapter()
+    assert adapter.harness_model("nvidia/nemotron-3-ultra-550b-a55b") == (
+        "openai/nvidia/nemotron-3-ultra-550b-a55b"
+    )
+    assert adapter.harness_model("cohere/north-mini-code:free") == (
+        "openai/cohere/north-mini-code:free"
+    )
+    # already routed, and the escape hatch
+    assert adapter.harness_model("openai/gpt-4o") == "openai/gpt-4o"
+    assert adapter.harness_model("litellm:ollama/llama3") == "ollama/llama3"
+
+
 def test_run_command_carries_env_model_and_quoted_instruction():
     sandbox = _RecordingSandbox()
     task = Task(task_id="t", instruction="write 'hello world' to a file")

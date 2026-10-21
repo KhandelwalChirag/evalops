@@ -66,7 +66,7 @@ an evidence bundle, and a verified HTML/Markdown report **plus a local
 dashboard** at `runs-demo/site/index.html`.
 
 ```bash
-uv run pytest -q          # 177 offline tests (+ 7 Docker integration when available)
+uv run pytest -q          # 181 offline tests (+ 7 Docker integration when available)
 ```
 
 ## View everything

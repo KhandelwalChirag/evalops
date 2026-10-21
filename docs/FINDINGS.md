@@ -264,6 +264,45 @@ provider.
 can invert a score. Each rule needs a case where it must *not* fire, and the
 fake provider must not be the only place a format works.
 
+## 16. A provider is not a catalogue
+
+**Symptom:** adding NVIDIA NIM produced two failures that looked like "the key
+is wrong", and one that looked like "the model is wrong".
+
+**What actually happened:**
+
+1. The key had been pasted **twice** into `.env` (138 characters: one 68-char
+   token repeated, plus two stray characters). The full string failed with
+   `403 Authorization failed`; the authenticating copy — the last 70 characters
+   — was accepted and even identified the account. A truncated prefix returned
+   `401` (malformed) rather than `403` (well-formed but rejected), which is
+   how you tell "wrong key" from "not entitled".
+2. The account routes only **some** of the 83 models the catalogue advertises.
+   The rest answer `404 Function '<uuid>' … Not found for account '<id>'` — a
+   routing problem, not an auth problem. Two models worked
+   (`nvidia/nemotron-3-ultra-550b-a55b`, `nvidia/nemotron-3.5-lightning-30b-a3b`);
+   the famous ones (`nemotron-3-super-120b`, `nemotron-4-340b`,
+   `llama-3.1-nemotron-70b`) did not. `evalops models list --probe` is now the
+   tool that answers this in one command instead of thirty guesses.
+3. The first agent run failed with `litellm.BadRequestError: LLM Provider NOT
+   provided. You passed model=nvidia/nemotron-3-ultra-550b-a55b`. litellm reads
+   the first path segment as a **provider** name, so a plain model id on an
+   OpenAI-compatible endpoint is rejected. The adapter now routes model ids
+   through litellm's `openai` provider (`openai/nvidia/nemotron-…`), which is
+   also what keeps every call on the evalops gateway where it is transcribed
+   and costed. Users write plain ids; the report shows plain ids.
+
+**Lesson:** a provider is a *routing table*, not a list. "The model exists" and
+"this account may call it" are different questions, and only the second one
+decides whether your benchmark runs. Probe before you promise.
+
+**What it bought us:** the same hard Terminal-Bench task, the same verifier, two
+providers — the small free model 7/11 tests, Nemotron-3-Ultra 8/11, both
+scored FAIL, neither excluded. `evalops compare` now shows *which* test
+differed (the 550B model fixed the reference-window test the small one broke)
+instead of two identical FAILs.
+
+
 
 
 
