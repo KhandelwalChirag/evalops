@@ -1,0 +1,17 @@
+{
+  "task": {
+    "task_id": "write-hello",
+    "benchmark": "local",
+    "version": "0",
+    "instruction": "Create a file named solution.txt in the current working directory containing exactly the word hello (lowercase).",
+    "base_image": "python:3.11",
+    "setup": ["pip install --quiet pytest"],
+    "test_command": "python -m pytest -q",
+    "workdir": "/workspace",
+    "files": {
+      "test_solution.py": "def test_solution():\n    assert open('solution.txt').read().strip() == 'hello'\n"
+    },
+    "network": true,
+    "timeout_seconds": 600
+  }
+}

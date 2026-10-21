@@ -66,6 +66,21 @@ input { background:#121722; border:1px solid #2a3444; color:#d7dce5;
 .foot { margin-top:44px; color:#67707f; font-size:11.5px; }
 code { color:#9ecbff; }
 .row { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+.topnav { display:flex; gap:16px; align-items:center; padding:14px 22px 0;
+          max-width:1180px; margin:0 auto; font-size:12.5px; letter-spacing:-.01em; }
+.topnav a { color:#8b96a8; }
+.topnav a:hover { color:#d7dce5; text-decoration:none; }
+.topnav .brand { color:#fff; font-weight:600; letter-spacing:-.02em; }
+.topnav .brand::before { content:""; display:inline-block; width:6px; height:6px;
+          border-radius:50%; background:#9ecbff; margin-right:7px; vertical-align:1px; }
+.docs { max-width:1180px; margin:0 auto; padding:34px 22px 80px; }
+.docs h1 { font-size:26px; margin:0 0 10px; }
+.docs h2 { margin-top:34px; }
+.docs table { margin:14px 0 22px; }
+.docs blockquote { border-left:3px solid #2a3444; padding-left:14px; margin:16px 0; color:#aeb7c6; }
+.docs pre code { font-size:12.5px; }
+.toc { display:flex; flex-wrap:wrap; gap:8px 16px; margin:0 0 26px; font-size:12.5px; }
+.toc a { color:#9ecbff; }
 """
 
 
@@ -76,12 +91,24 @@ def _e(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
-def _page(title: str, body: str, css_href: str) -> str:
+def _page(
+    title: str,
+    body: str,
+    css_href: str,
+    *,
+    home_href: str = "index.html",
+    dash_href: str = "dashboard.html",
+) -> str:
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<meta name='theme-color' content='#000000'>"
         f"<title>{_e(title)}</title><link rel='stylesheet' href='{css_href}'></head>"
-        f"<body><main>{body}</main></body></html>"
+        "<body>"
+        f"<nav class='topnav'><a class='brand' href='{_e(home_href)}'>evalops</a>"
+        f"<a href='{_e(dash_href)}'>runs</a>"
+        "<a href='docs.html'>docs</a></nav>"
+        f"<main>{body}</main></body></html>"
     )
 
 
@@ -424,7 +451,7 @@ counted as model failures; every exclusion is listed with its reason.</p>
 <div class="foot">Verify independently: <code>evalops verify {_e(str(view.bundle_dir))}</code>.
 This page is generated from <code>report.json</code> + the evidence bundle.</div>
 """
-    return _page(f"evalops — {view.run_id}", body, "../../style.css")
+    return _page(f"evalops — {view.run_id}", body, "../../style.css", home_href="../../index.html", dash_href="../../dashboard.html")
 
 
 def _events_page(view: RunView) -> str:
@@ -463,7 +490,7 @@ def _events_page(view: RunView) -> str:
 <tbody>{''.join(rows) or "<tr><td colspan='5' class='muted'>no events</td></tr>"}</tbody></table>
 <div class="foot">The event log is the source of truth; this page is a projection.</div>
 """
-    return _page(f"evalops — {view.run_id} events", body, "../../style.css")
+    return _page(f"evalops — {view.run_id} events", body, "../../style.css", home_href="../../index.html", dash_href="../../dashboard.html")
 
 
 def _artifact_page(view: RunView, artifact: dict[str, Any], *, render_limit: int) -> str:
@@ -494,10 +521,77 @@ def _artifact_page(view: RunView, artifact: dict[str, Any], *, render_limit: int
  · {_e(artifact.get('media_type',''))}</div>
 {content_html}
 """
-    return _page(f"evalops — {_e(artifact.get('name'))}", body, "../../style.css")
+    return _page(f"evalops — {_e(artifact.get('name'))}", body, "../../style.css", home_href="../../index.html", dash_href="../../dashboard.html")
 
 
 # ----------------------------------------------------------------------- build
+
+
+WEB_DIR = Path(__file__).parent / "web"
+DOC_SOURCES = (
+    ("trust", "Trust guarantees", "TRUST.md"),
+    ("architecture", "Architecture", "ARCHITECTURE.md"),
+    ("limits", "Limits", "LIMITS.md"),
+    ("findings", "Findings", "FINDINGS.md"),
+)
+
+
+def _docs_page(docs_dir: Path | None = None) -> str:
+    """Render the project's own documentation into a single page.
+
+    The docs live next to the code; the site generator publishes them so the
+    product can explain itself without a second copy to keep in sync.
+    """
+    from evalops.markdown import headings, render_markdown
+
+    root = docs_dir or (WEB_DIR.parent.parent / "docs")
+    if not root.is_dir():
+        for candidate in (Path.cwd() / "docs", WEB_DIR.parent / "docs"):
+            if candidate.is_dir():
+                root = candidate
+                break
+    sections: list[str] = []
+    toc: list[str] = []
+    for anchor, title, relative in DOC_SOURCES:
+        path = root / relative
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        body = render_markdown(text)
+        sections.append(f"<section id='{anchor}'>{body}</section>")
+        for level, heading, slug in headings(text):
+            if level <= 2:
+                toc.append(f"<a href='#{anchor}'>{_e(heading)}</a>")
+
+    nav = "".join(f"<a href='#{anchor}'>{_e(title)}</a>" for anchor, title, _ in DOC_SOURCES)
+    inner = "".join(sections) or "<p class='muted'>Documentation is not available in this install.</p>"
+    page = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<meta name='theme-color' content='#000000'>"
+        "<title>evalops — docs</title><link rel='stylesheet' href='style.css'></head>"
+        "<body>"
+        "<nav class='topnav'><a class='brand' href='index.html'>evalops</a>"
+        "<a href='dashboard.html'>runs</a><a href='docs.html'>docs</a></nav>"
+        f"<main class='docs'><h1>Documentation</h1><div class='toc'>{nav}</div>{inner}</main>"
+        "</body></html>"
+    )
+    return page
+
+
+def _copy_web_assets(out: Path) -> bool:
+    """Copy the landing page and its self-hosted fonts into the site."""
+    index = WEB_DIR / "index.html"
+    if not index.exists():
+        return False
+    shutil.copyfile(index, out / "index.html")
+    fonts = WEB_DIR / "fonts"
+    if fonts.is_dir():
+        target = out / "fonts"
+        target.mkdir(parents=True, exist_ok=True)
+        for font in fonts.glob("*.woff2"):
+            shutil.copyfile(font, target / font.name)
+    return True
 
 
 def build_site(
@@ -507,8 +601,13 @@ def build_site(
     title: str = "evalops",
     render_limit: int = 262_144,
     raw_copy_limit: int = 5_242_880,
+    docs_dir: str | Path | None = None,
 ) -> Path:
-    """Generate the dashboard. Returns the output directory."""
+    """Generate the site. Returns the output directory.
+
+    The front door is the landing page (`index.html`); the run dashboard is
+    `dashboard.html`; the docs are `docs.html`.
+    """
     out = Path(out_dir)
     if out.exists():
         shutil.rmtree(out)
@@ -516,7 +615,9 @@ def build_site(
     (out / "style.css").write_text(STYLE, encoding="utf-8")
 
     runs = discover_runs(runs_dir)
-    (out / "index.html").write_text(_index_html(runs), encoding="utf-8")
+    (out / "dashboard.html").write_text(_index_html(runs), encoding="utf-8")
+    (out / "docs.html").write_text(_docs_page(Path(docs_dir) if docs_dir else None), encoding="utf-8")
+    _copy_web_assets(out)
 
     index_data = []
     for view in runs:

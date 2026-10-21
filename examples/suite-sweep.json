@@ -1,0 +1,22 @@
+{
+  "name": "nim-sweep",
+  "description": "The same task, several free NVIDIA NIM models, one command. Pair the runs with `evalops compare`.",
+  "harness": "mini-swe-agent",
+  "base_url": "https://integrate.api.nvidia.com/v1",
+  "api_key_env": "NVIDIA_NIM_API_KEY",
+  "models": [
+    "nvidia/nemotron-3-super-120b-a12b",
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "deepseek-ai/deepseek-v4.1-flash",
+    "openai/gpt-oss-20b"
+  ],
+  "max_steps": 20,
+  "max_workers": 2,
+  "budget_usd": 2.0,
+  "retries": 0,
+  "timeout": 600,
+  "gold_runs": 1,
+  "tasks": [
+    {"kind": "local", "path": "tasks/write-hello.json", "gold": "tasks/write-hello.gold.json"}
+  ]
+}

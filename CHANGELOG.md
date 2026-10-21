@@ -45,6 +45,18 @@ expose were found and fixed.
   `passed == 1` from the single-task days.
 
 ### Added
+- **Live model catalog** — `evalops models list --provider <name>` reads
+  `GET /v1/models` from the provider (NVIDIA NIM, OpenRouter) and classifies
+  what comes back: chat, coder, reasoning, fast. Non-chat models (guards,
+  embeddings, parsers, reward models) are filtered out by default, and
+  `--probe` sends one tiny request per model to see whether it still answers.
+- **Multi-model suite sweeps** — a suite may name several models; each gets
+  its own run over the same tasks and verifier, and the CLI prints the
+  `evalops compare` command to pair them.
+- **Landing page + docs page in the generated site** — the site now ships a
+  self-hosted, offline-capable front door (no video, no CDN, no external
+  requests), the run dashboard behind it, and the project's own documentation
+  rendered to HTML.
 - **Provider conformance contract** — `evalops provider check` (and
   `evalops.provider_contract.run_contract`) verifies an execution provider
   before it is allowed near a scored run: fresh sandboxes, parent-directory

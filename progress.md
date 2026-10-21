@@ -167,6 +167,9 @@ stronger models, and n=1.
 | **Local multi-node** (`--workers`, `max_workers`) | ✅ | `test_run_and_supervisor.py` (overlap + event-log integrity) |
 | **Capacity-aware admission** (never under-provision a task) | ✅ | `test_resources.py` |
 | **Provider conformance contract** (gate for future providers) | ✅ | `test_provider_contract.py`, `evalops provider check` |
+| **Live model catalog + probes** | ✅ | `test_models.py`, `evalops models list` |
+| **Key manager** (BYOK without shell gymnastics) | ✅ | `test_env.py`, `evalops key set/list/remove` |
+| **Multi-model suite sweeps** (one run per model) | ✅ | `test_suite.py`, `evalops suite run --models` |
 | **BYOK** (key from env/.env, source recorded) | ✅ | `test_suite.py::test_secret_resolution_*` |
 | **Credential boundary** (key never enters sandbox) | ✅ | `test_gateway.py`, `test_run_and_supervisor.py` |
 | **Transcript in every bundle** (cost has receipts) | ✅ | `test_run_and_supervisor.py::test_gateway_transcript_is_a_bundle_artifact` |
@@ -251,6 +254,8 @@ uv run python -m evalops tb-run --task-dir DIR [...] --harness mini-swe-agent \
     --api-key "$OPENROUTER_API_KEY" --timeout 900 [--workers N]
 uv run python -m evalops suite validate examples/suite.json
 uv run python -m evalops suite run examples/suite.json [--workers N]
+uv run python -m evalops models list --provider nvidia-nim [--probe]
+uv run python -m evalops key set NVIDIA_NIM_API_KEY
 uv run python -m evalops verify BUNDLE_DIR
 uv run python -m evalops report --run RUN_DIR
 uv run python -m evalops compare RUN_A RUN_B [--json] [--out PATH]
@@ -261,7 +266,7 @@ uv run pytest -q
 
 ## 8. Tests
 
-- **147 offline tests** (+ **7 Docker integration tests**, auto-skipped without
+- **177 offline tests** (+ **7 Docker integration tests**, auto-skipped without
   a daemon).
 - Real Docker validation: basic ops, tree-hash reproducibility, git
   diff/apply roundtrip in a fresh container, garbage-patch rejection,
@@ -269,7 +274,7 @@ uv run pytest -q
 - Real Terminal-Bench validation: health gates + artifact verification; oracle
   subset run (2 tasks); one real-agent trial, scored.
 
-Latest run: `154 passed` total — 147 offline + 7 Docker (92 s).
+Latest run: `184 passed` total — 177 offline + 7 Docker (101 s).
 
 ---
 
@@ -291,7 +296,7 @@ evalops/
     tasks/       local JSON · demo fixture · Terminal-Bench loader
     suite.py     suite manifests
     cli.py
-  tests/         147 offline + 7 Docker
+  tests/         177 offline + 7 Docker
   docs/          TRUST.md · ARCHITECTURE.md · LIMITS.md · FINDINGS.md (15 findings)
   README.md · CHANGELOG.md · LICENSE · progress.md
 ```
@@ -353,7 +358,7 @@ Design docs live in `../benchmark-product-doc/`.
 ## 13. How to resume
 
 1. Start Docker Desktop and enable WSL integration.
-2. `cd evalops && uv run pytest -q` (expect 147 offline + 7 Docker).
+2. `cd evalops && uv run pytest -q` (expect 177 offline + 7 Docker).
 3. `uv run python -m evalops demo` then
    `uv run python -m evalops serve --runs runs-demo/runs --open`.
 4. For a real benchmark, start with a subset:

@@ -66,7 +66,7 @@ an evidence bundle, and a verified HTML/Markdown report **plus a local
 dashboard** at `runs-demo/site/index.html`.
 
 ```bash
-uv run pytest -q          # 147 offline tests (+ 7 Docker integration when available)
+uv run pytest -q          # 177 offline tests (+ 7 Docker integration when available)
 ```
 
 ## View everything
@@ -154,6 +154,42 @@ provider: docker
 
 A provider that cannot prove isolation, content-addressed hashing, and honest
 failures should not be trusted to produce a score.
+
+## Models: ask the provider, don't remember
+
+Every OpenAI-compatible provider exposes `GET /v1/models`. evalops asks it, so
+a benchmark never names a model from memory:
+
+```bash
+evalops models list --provider nvidia-nim        # what NIM serves right now
+evalops models list --provider nvidia-nim --probe  # ...and does each one answer?
+evalops models list --provider openrouter --json
+```
+
+Models are classified (chat / coder / reasoning / fast), and non-chat models —
+guards, embeddings, parsers, reward models — are filtered out by default: they
+accept a chat request and then produce nothing an agent can act on.
+
+## Comparing models on the same task
+
+A suite can name several models. The same tasks, the same verifier, one run
+per model — which is what makes `evalops compare` a real comparison:
+
+```json
+{
+  "name": "nim-sweep",
+  "harness": "mini-swe-agent",
+  "base_url": "https://integrate.api.nvidia.com/v1",
+  "api_key_env": "NVIDIA_NIM_API_KEY",
+  "models": ["nvidia/nemotron-3-super-120b-a12b", "openai/gpt-oss-20b"],
+  "tasks": [{"kind": "local", "path": "tasks/write-hello.json", "gold": "tasks/write-hello.gold.json"}]
+}
+```
+
+```bash
+evalops suite run examples/suite-sweep.json
+evalops compare runs/suite-nim-sweep-<model-a>-<ts> runs/suite-nim-sweep-<model-b>-<ts>
+```
 
 ## Comparing two runs
 

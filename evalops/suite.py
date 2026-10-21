@@ -52,6 +52,7 @@ class Suite:
     description: str = ""
     harness: str = "mini-swe-agent"
     model: str = "unknown"
+    models: list[str] = field(default_factory=list)
     base_url: str = ""
     api_key_env: str = "OPENROUTER_API_KEY"
     trials_per_task: int = 1
@@ -71,6 +72,7 @@ class Suite:
             "tasks": [t.describe() for t in self.tasks],
             "harness": self.harness,
             "model": self.model,
+            "models": list(self.models),
             "base_url": self.base_url,
             "api_key_env": self.api_key_env,
             "trials_per_task": self.trials_per_task,
@@ -165,6 +167,7 @@ def load_suite(path: str | Path) -> Suite:
         description=str(data.get("description") or ""),
         harness=str(data.get("harness") or "mini-swe-agent"),
         model=str(data.get("model") or "unknown"),
+        models=[str(m) for m in (data.get("models") or []) if str(m).strip()],
         base_url=str(data.get("base_url") or ""),
         api_key_env=str(data.get("api_key_env") or "OPENROUTER_API_KEY"),
         trials_per_task=int(data.get("trials_per_task") or 1),

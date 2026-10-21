@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import re
 import shutil
 import sys
 import time
@@ -35,6 +36,8 @@ from evalops.exec.base import ExecutionProvider
 from evalops.exec.fake import FakeProvider
 from evalops.exec.local_docker import DockerProvider
 from evalops.health.gates import run_task_health
+from evalops.markdown import headings, render_markdown  # noqa: F401  (docs page)
+from evalops.models import PROVIDERS, agent_ready, fetch_catalog, probe_model, provider_preset
 from evalops.orchestrator.artifact_verify import agent_recipe_for
 from evalops.provider_contract import render_contract, run_contract
 from evalops.orchestrator.run import RunOrchestrator
@@ -178,7 +181,9 @@ def cmd_demo(args: argparse.Namespace) -> int:
     print(f"html:    {result.report_html}")
     print(f"bundle:  {result.bundle_dir}")
     site_dir = build_site(setup.root / "runs", setup.root / "site")
-    print(f"site:    {site_dir}/index.html")
+    print(f"site:    {site_dir}/index.html        (landing)")
+    print(f"dashboard: {site_dir}/dashboard.html")
+    print(f"docs:    {site_dir}/docs.html")
     print(f"view:    uv run python -m evalops serve --runs {setup.root / 'runs'} --open")
     print(f"verify:  uv run python -m evalops verify {result.bundle_dir}")
     return 0
@@ -511,9 +516,11 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
 
 def cmd_site(args: argparse.Namespace) -> int:
     out = build_site(args.runs, args.out, title=args.title)
-    print(f"site:   {out / 'index.html'}")
-    print(f"open:   file://{Path(out).resolve() / 'index.html'}")
-    print(f"serve:  uv run python -m evalops serve --runs {args.runs} --out {args.out}")
+    print(f"landing:   {out / 'index.html'}")
+    print(f"dashboard: {out / 'dashboard.html'}")
+    print(f"docs:      {out / 'docs.html'}")
+    print(f"open:      file://{Path(out).resolve() / 'index.html'}")
+    print(f"serve:     uv run python -m evalops serve --runs {args.runs} --out {args.out}")
     return 0
 
 
@@ -710,7 +717,7 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
 
     secrets = SecretStore(args.secrets)
     try:
-        tasks, recipes, _golds = _load_suite_tasks(suite, secrets)
+        tasks, recipes, golds = _load_suite_tasks(suite, secrets)
     except SuiteError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -725,19 +732,58 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
             return 1
         print()
 
+    # One run per model: the same tasks, the same verifier, a different model.
+    # That is what makes `evalops compare` a real comparison.
+    models = [m.strip() for m in (args.models or "").split(",") if m.strip()]
+    if not models:
+        models = list(getattr(suite, "models", []) or []) or [suite.model]
+
+    outcomes = []
+    for model in models:
+        print(f"== run · {model} ==\n")
+        result = _run_suite_once(
+            args, suite, provider, secrets, tasks, recipes, golds, model, key, key_source
+        )
+        outcomes.append((model, result))
+        print()
+
+    print("== summary ==")
+    for model, result in outcomes:
+        print(
+            f"  {model:48s} {result.summary['passed']}/{result.summary['scored']} scored · "
+            f"excluded={result.summary['excluded']} · "
+            f"bundle={'OK' if result.bundle_ok else 'FAILED'} · {result.run_id}"
+        )
+    if len(outcomes) > 1:
+        print("\ncompare them with:")
+        print("  evalops compare " + " ".join(f"runs/{r.run_id}" for _, r in outcomes))
+    expected = len(tasks) * suite.trials_per_task
+    return _subset_exit_code(
+        bundle_ok=all(r.bundle_ok for _, r in outcomes),
+        passed=sum(r.summary["passed"] for _, r in outcomes),
+        expected=expected * len(outcomes),
+    )
+
+
+def _run_suite_once(args, suite, provider, secrets, tasks, recipes, golds, model, key, key_source):
+    """One suite run against one model."""
     adapter = (
         FakeAdapter()
         if suite.harness == "fake"
         else (
-            OracleAdapter({}, "", gold_by_task={
-                task_id: (gold["gold_files"], gold["gold_command"])
-                for task_id, gold in _golds.items()
-            })
+            OracleAdapter(
+                {},
+                "",
+                gold_by_task={
+                    task_id: (gold["gold_files"], gold["gold_command"])
+                    for task_id, gold in golds.items()
+                },
+            )
             if suite.harness == "oracle"
             else MiniSweAgentAdapter(max_steps=suite.max_steps)
         )
     )
-    run_id = args.run_id or f"suite-{suite.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    run_id = args.run_id or f"suite-{suite.name}-{_slug(model)}-{time.strftime('%Y%m%d-%H%M%S')}"
     harness_config = {"suite": suite.name, "api_key_source": key_source}
     if suite.harness == "mini-swe-agent":
         harness_config["max_steps"] = suite.max_steps
@@ -747,7 +793,7 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
         tasks=list(tasks),
         harness=adapter.name,
         harness_commit=args.harness_commit,
-        model=suite.model,
+        model=model,
         model_base_url=suite.base_url,
         trials_per_task=suite.trials_per_task,
         max_infra_retries=suite.retries,
@@ -758,8 +804,11 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
     )
 
     run_recipes = {
-        task_id: (agent_recipe_for(task, adapter=adapter.name) if task.verification_mode == "artifact"
-                  else Recipe.from_task(task, adapter=adapter.name))
+        task_id: (
+            agent_recipe_for(task, adapter=adapter.name)
+            if task.verification_mode == "artifact"
+            else Recipe.from_task(task, adapter=adapter.name)
+        )
         for task_id, task in tasks.items()
     }
     orchestrator = RunOrchestrator(
@@ -785,12 +834,13 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
     print(f"  report: {result.report_md}")
     print(f"  html:   {result.report_html}")
     print(f"  bundle: {result.bundle_dir}")
-    expected = len(tasks) * suite.trials_per_task
-    return _subset_exit_code(
-        bundle_ok=result.bundle_ok,
-        passed=result.summary["passed"],
-        expected=expected,
-    )
+    return result
+
+
+def _slug(text: str) -> str:
+    """A filesystem-friendly tag for a model id."""
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", text or "model").strip("-")
+    return cleaned[-48:] or "model"
 
 
 def cmd_provider(args: argparse.Namespace) -> int:
@@ -804,6 +854,100 @@ def cmd_provider(args: argparse.Namespace) -> int:
     print(f"provider: {provider.name}")
     print(render_contract(results))
     return 0 if all(r.ok for r in results) else 1
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    """List (and optionally probe) the models a provider actually serves."""
+    try:
+        preset = provider_preset(args.provider)
+    except KeyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    key, source = resolve_secret(
+        preset["api_key_env"],
+        env_files=candidate_env_files(args.env_file),
+    )
+    base_url = args.base_url or preset["base_url"]
+    catalog = fetch_catalog(base_url, key)
+    if not catalog:
+        print(
+            f"error: could not read the model catalog from {base_url} "
+            f"(credential: {source})",
+            file=sys.stderr,
+        )
+        return 2
+
+    shown = catalog if args.all else agent_ready(catalog)
+    if args.probe:
+        shown = [probe_model(base_url, key, m.model_id) for m in shown]
+
+    if args.json:
+        print(
+            json.dumps(
+                [
+                    {
+                        "model_id": m.model_id,
+                        "tags": m.tags,
+                        "context_length": m.context_length,
+                        "live": m.live,
+                        "detail": m.detail,
+                    }
+                    for m in shown
+                ],
+                indent=2,
+            )
+        )
+        return 0
+
+    print(f"{preset['label']} · {base_url} · credential {source}")
+    print(f"{len(shown)} model(s){'' if args.all else ' agent-ready'}\n")
+    for model in shown:
+        flags = ",".join(t for t in model.tags if t != "chat")
+        mark = "" if model.live is None else ("  ✓" if model.live else "  ✗")
+        detail = f"  {model.detail}" if model.detail else ""
+        print(f"  {model.model_id:52s} {flags:22s}{mark}{detail}")
+    return 0
+
+
+def cmd_key(args: argparse.Namespace) -> int:
+    """Manage the user's own credentials in a `.env` file.
+
+    The value is never echoed, never stored anywhere else, and never ends up
+    in a manifest, a report, or a bundle.
+    """
+    import getpass
+
+    from evalops.core.env import list_secrets, mask, remove_secret, set_secret
+
+    path = Path(args.file)
+    if args.key_command == "set":
+        name = args.name
+        if not name or "=" in name:
+            print("error: a variable name is required (e.g. NVIDIA_NIM_API_KEY)", file=sys.stderr)
+            return 2
+        value = getpass.getpass(f"{name} (input hidden): ").strip()
+        if not value:
+            print("error: empty value; nothing written", file=sys.stderr)
+            return 2
+        set_secret(name, value, path)
+        print(f"stored {name} in {path}  ({mask(value)})")
+        return 0
+
+    if args.key_command == "remove":
+        if remove_secret(args.name, path):
+            print(f"removed {args.name} from {path}")
+            return 0
+        print(f"error: {args.name} is not in {path}", file=sys.stderr)
+        return 2
+
+    values = list_secrets(path)
+    if not values:
+        print(f"no variables in {path}")
+        return 0
+    for name, value in sorted(values.items()):
+        print(f"  {name:28s} {mask(value)}")
+    return 0
 
 
 # --------------------------------------------------------------------------- main
@@ -900,6 +1044,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite_run.add_argument("--run-id", default="")
     p_suite_run.add_argument("--secrets", default=".evalops/secrets")
     p_suite_run.add_argument("--skip-health", action="store_true")
+    p_suite_run.add_argument("--models", default="",
+                             help="comma-separated model ids; one run per model")
     p_suite_run.add_argument("--force", action="store_true", help="run even if a task's health is BROKEN")
     p_suite_run.add_argument("--harness-commit", default="unknown")
     p_suite_run.set_defaults(func=cmd_suite)
@@ -911,6 +1057,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_provider_check.add_argument("--provider", default="docker", choices=["fake", "docker"])
     p_provider_check.set_defaults(func=cmd_provider)
+
+    p_models = sub.add_parser("models", help="what a provider actually serves")
+    p_models_sub = p_models.add_subparsers(dest="models_command", required=True)
+    p_models_list = p_models_sub.add_parser("list", help="list models (agent-ready by default)")
+    p_models_list.add_argument("--provider", default="nvidia-nim", choices=sorted(PROVIDERS))
+    p_models_list.add_argument("--base-url", default="", help="override the provider endpoint")
+    p_models_list.add_argument("--env-file", default="")
+    p_models_list.add_argument("--all", action="store_true", help="include non-chat models")
+    p_models_list.add_argument("--probe", action="store_true", help="send one request per model")
+    p_models_list.add_argument("--json", action="store_true")
+    p_models_list.set_defaults(func=cmd_models)
+
+    p_key = sub.add_parser("key", help="manage your own credentials in a .env file")
+    p_key_sub = p_key.add_subparsers(dest="key_command", required=True)
+    p_key_set = p_key_sub.add_parser("set", help="store a value (input hidden)")
+    p_key_set.add_argument("name", help="variable name, e.g. NVIDIA_NIM_API_KEY")
+    p_key_set.add_argument("--file", default=".env")
+    p_key_set.set_defaults(func=cmd_key)
+    p_key_list = p_key_sub.add_parser("list", help="show stored variables (masked)")
+    p_key_list.add_argument("--file", default=".env")
+    p_key_list.set_defaults(func=cmd_key)
+    p_key_remove = p_key_sub.add_parser("remove", help="delete a variable")
+    p_key_remove.add_argument("name")
+    p_key_remove.add_argument("--file", default=".env")
+    p_key_remove.set_defaults(func=cmd_key)
 
     p_tbh = sub.add_parser("tb-health", help="health gates for Terminal-Bench task directories")
     p_tbh.add_argument("--task-dir", required=True, action="append",

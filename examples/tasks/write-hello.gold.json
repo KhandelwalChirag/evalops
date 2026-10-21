@@ -1,0 +1,7 @@
+{
+  "task_id": "write-hello",
+  "gold_patch": "{\"changes\": {\"solution.txt\": \"hello\"}, \"format\": \"fsdiff/1\"}",
+  "gold_tests": {
+    "test_solution.py": "def test_solution():\n    assert open('solution.txt').read().strip() == 'hello'\n"
+  }
+}

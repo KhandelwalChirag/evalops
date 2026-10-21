@@ -31,5 +31,8 @@ evalops = "evalops.cli:main"
 [tool.setuptools.packages.find]
 include = ["evalops*"]
 
+[tool.setuptools.package-data]
+evalops = ["web/*.html", "web/fonts/*.woff2"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -67,6 +67,50 @@ def candidate_env_files(explicit: str = "", *, suite_dir: Optional[Path] = None)
     return ordered
 
 
+def set_secret(name: str, value: str, path: str | os.PathLike[str]) -> Path:
+    """Write a secret into a `.env` file, replacing any existing value.
+
+    The file is the user's own; evalops never writes a key anywhere else, and
+    a `.env` in a git repository is expected to be ignored.
+    """
+    if not name or "=" in name or name.strip() != name:
+        raise ValueError(f"invalid variable name: {name!r}")
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
+    kept = [line for line in lines if not line.split("=", 1)[0].strip() == name]
+    kept.append(f"{name}={value}")
+    file.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return file
+
+
+def remove_secret(name: str, path: str | os.PathLike[str]) -> bool:
+    """Remove a variable from a `.env` file. Returns True if it was there."""
+    file = Path(path)
+    if not file.exists():
+        return False
+    lines = file.read_text(encoding="utf-8").splitlines()
+    kept = [line for line in lines if line.split("=", 1)[0].strip() != name]
+    if len(kept) == len(lines):
+        return False
+    file.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return True
+
+
+def list_secrets(path: str | os.PathLike[str]) -> dict[str, str]:
+    """The variables in a `.env` file, as stored (never printed by the CLI)."""
+    return load_dotenv_file(path)
+
+
+def mask(value: str) -> str:
+    """A safe preview: enough to recognise, never enough to use."""
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "•" * len(value)
+    return f"{value[:4]}…{value[-2:]} ({len(value)} chars)"
+
+
 def resolve_secret(
     name: str = "",
     *,

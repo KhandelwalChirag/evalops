@@ -40,7 +40,7 @@ def test_site_builds_index_and_run_pages(tmp_path):
     _run_demo(tmp_path)
     out = build_site(tmp_path / "runs", tmp_path / "site")
 
-    index = (out / "index.html").read_text()
+    index = (out / "dashboard.html").read_text()
     assert "site-run" in index
     assert "aggregate score" in index
     assert "runs/site-run/index.html" in index
@@ -53,6 +53,30 @@ def test_site_builds_index_and_run_pages(tmp_path):
     assert "Integrity signals" in run_page
     assert "manifest digest" in run_page
     assert "Evidence artifacts" in run_page
+
+
+def test_site_ships_the_landing_page_and_docs(tmp_path):
+    """The front door is the landing page; the dashboard and docs sit behind it."""
+    _run_demo(tmp_path)
+    out = build_site(tmp_path / "runs", tmp_path / "site")
+
+    landing = (out / "index.html").read_text()
+    assert "<title>evalops" in landing
+    assert "prefers-reduced-motion" in landing
+
+    assert (out / "dashboard.html").exists()
+    assert (out / "docs.html").exists()
+    assert (out / "fonts" / "inter.woff2").exists()
+    assert (out / "fonts" / "instrument-serif-italic.woff2").exists()
+
+    docs = (out / "docs.html").read_text()
+    assert "Trust guarantees" in docs
+    assert "<table>" in docs
+
+    # the dashboard links back to the landing and the docs
+    dashboard = (out / "dashboard.html").read_text()
+    assert "href='index.html'" in dashboard
+    assert "href='docs.html'" in dashboard
 
 
 def test_site_renders_events_and_artifacts(tmp_path):
@@ -112,7 +136,7 @@ def test_site_escapes_untrusted_strings(tmp_path):
     )
 
     out = build_site(tmp_path / "runs", tmp_path / "site")
-    index = (out / "index.html").read_text()
+    index = (out / "dashboard.html").read_text()
     run_page = (out / "runs" / "evil-run" / "index.html").read_text()
     events_page = (out / "runs" / "evil-run" / "events.html").read_text()
 
