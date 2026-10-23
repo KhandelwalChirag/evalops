@@ -209,6 +209,7 @@ Operational notes that cost real time and are now tooling, not folklore:
 | **Reports: Markdown / JSON / HTML** | ✅ | `test_report.py` |
 | **Paired run comparison** (unpaired ≠ loss) | ✅ | `test_compare.py` |
 | **Dashboard: static site + local server** | ✅ | `test_site.py` |
+| **Premium landing page** (Awwwards-level, offline-capable) | ✅ | `test_landing.py`, `evalops/web/index.html` |
 | **Real harness adapter** (mini-swe-agent v2) | ✅ | `test_mini_adapter.py` + free-model run |
 | **Subset runs** (`--task-dir` repeated, `--limit`) | ✅ | `test_tb_subset.py` + 2-task oracle run |
 | **Suite manifests** (one command, many tasks) | ✅ | `test_suite.py` |
@@ -404,6 +405,7 @@ Design docs live in `../benchmark-product-doc/`.
 | 2026-10-21 | First **scored** real-agent Terminal-Bench trial (FAIL, 7/11, no exclusions); bounded steps; transcript receipts in artifact-mode bundles; patch-mode workspace seeding; `evalops compare` |
 | 2026-10-21 | Suite manifests + `evalops suite` (one command, BYOK from env/.env); local multi-node (`--workers`, `max_workers`); thread-safe event log |
 | 2026-10-23 | Hassle-free UX: `evalops init` guided setup; `evalops suite init` interactive manifest; live model catalog with `--probe`; key manager (`key set/list/remove`); per-trial run progress; models leaderboard with per-test detail |
+| 2026-10-23 | Premium landing page: glassmorphism, gradient mesh, custom cursor, scroll reveals, marquee, self-hosted fonts — zero network dependencies |
 
 ---
 
