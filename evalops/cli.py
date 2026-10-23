@@ -40,11 +40,12 @@ from evalops.markdown import headings, render_markdown  # noqa: F401  (docs page
 from evalops.models import PROVIDERS, agent_ready, fetch_catalog, probe_model, provider_preset
 from evalops.orchestrator.artifact_verify import agent_recipe_for
 from evalops.provider_contract import render_contract, run_contract
+from evalops.init import cmd_init
 from evalops.orchestrator.run import RunOrchestrator
 from evalops.report.audit import render_automation_audit
 from evalops.report.compare import compare_runs, render_markdown as render_comparison_markdown
 from evalops.report.compare import to_dict as comparison_to_dict
-from evalops.suite import TERMINAL_BENCH, SuiteError, load_suite
+from evalops.suite import TERMINAL_BENCH, SuiteError, load_suite, init_suite_interactively
 from evalops.tasks.local import install_gold, load_task_file
 from evalops.tasks.terminal_bench import load_terminal_bench
 from evalops.site import build_site
@@ -155,7 +156,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
         tasks=setup.tasks,
         recipes=setup.recipes,
     )
-    result = orchestrator.execute()
+    result = orchestrator.execute(on_progress=_trial_progress)
 
     print(f"run: {result.run_id}")
     print(
@@ -224,6 +225,20 @@ def cmd_health(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------- run
+
+
+def _trial_progress(task_id: str, trial_index: int, result) -> None:
+    """Print one line per trial so a long run feels responsive."""
+    status = (
+        "EXCLUDED"
+        if result.excluded
+        else (result.verdict.value if result.verdict else result.state.value)
+    )
+    trial = f"t{trial_index}" if result.trial_index is not None else f"t{trial_index}"
+    print(
+        f"  {task_id:40s} {trial:>4s}  {status:10s}  "
+        f"{result.duration_s:5.1f}s  {'${:,.4f}'.format(result.cost_usd)}"
+    )
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -297,7 +312,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         gateway_advertise_host="host.docker.internal" if args.provider == "docker" else "",
         llm_supervisor=_llm_supervisor(args),
     )
-    result = orchestrator.execute()
+    result = orchestrator.execute(on_progress=_trial_progress)
 
     print(f"run complete: {result.run_id}")
     print(
@@ -493,7 +508,7 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
         gateway_advertise_host="host.docker.internal" if args.provider == "docker" else "",
         llm_supervisor=_llm_supervisor(args),
     )
-    result = orchestrator.execute()
+    result = orchestrator.execute(on_progress=_trial_progress)
 
     print(f"run complete: {result.run_id}")
     print(
@@ -823,7 +838,7 @@ def _run_suite_once(args, suite, provider, secrets, tasks, recipes, golds, model
         gateway_api_key=key if suite.harness == "mini-swe-agent" else "",
         gateway_advertise_host="host.docker.internal" if provider.name == "docker" else "",
     )
-    result = orchestrator.execute()
+    result = orchestrator.execute(on_progress=_trial_progress)
 
     print(f"run complete: {result.run_id}")
     print(
@@ -950,6 +965,27 @@ def cmd_key(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_init(args) -> int:
+    """Guided setup: environment, keys, provider check, example suite, health gate."""
+    from evalops.init import cmd_init as _cmd_init
+
+    return _cmd_init(args)
+
+
+def cmd_suite_init(args) -> int:
+    """Interactive suite manifest generator: pick tasks and models."""
+    from evalops.suite import init_suite_interactively
+
+    task_dir = Path(args.task_dir)
+    env_file = Path(args.env_file or ".env")
+    try:
+        init_suite_interactively(task_dir, env_file)
+    except SuiteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -962,6 +998,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--root", default="runs-demo")
     p_demo.add_argument("--run-id", default="demo")
     p_demo.set_defaults(func=cmd_demo)
+
+    p_init = sub.add_parser("init", help="guided setup: environment, keys, provider, first run")
+    p_init.add_argument("--env-file", default=".env", help="credentials file to read/write")
+    p_init.set_defaults(func=cmd_init)
 
     p_health = sub.add_parser("health", help="run task health gates")
     p_health.add_argument("--task", required=True, help="task JSON file")
@@ -1036,6 +1076,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite_validate.add_argument("--env-file", default="", help="explicit .env file to read credentials from")
     p_suite_validate.set_defaults(func=cmd_suite)
 
+    p_suite_init = p_suite_sub.add_parser("init", help="generate a suite manifest interactively")
+    p_suite_init.add_argument("task_dir", help="directory of Terminal-Bench task folders")
+    p_suite_init.add_argument("--env-file", default=".env", help="credentials file to read models from")
+    p_suite_init.set_defaults(func=cmd_suite_init)
+
     p_suite_run = p_suite_sub.add_parser("run", help="run a suite")
     p_suite_run.add_argument("manifest", help="path to suite.json")
     p_suite_run.add_argument("--provider", default="", choices=["", "fake", "docker"])
@@ -1057,7 +1102,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_provider_check.add_argument("--provider", default="docker", choices=["fake", "docker"])
     p_provider_check.set_defaults(func=cmd_provider)
-
     p_models = sub.add_parser("models", help="what a provider actually serves")
     p_models_sub = p_models.add_subparsers(dest="models_command", required=True)
     p_models_list = p_models_sub.add_parser("list", help="list models (agent-ready by default)")

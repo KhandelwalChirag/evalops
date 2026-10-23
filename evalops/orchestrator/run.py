@@ -100,7 +100,7 @@ class RunOrchestrator:
                     f"has network=False; set task.network=true (and document why)"
                 )
 
-    def execute(self) -> RunResult:
+    def execute(self, on_progress=None) -> RunResult:
         config = self.config
         run_id = config.run_id
         run_dir = self.root_dir / run_id
@@ -217,11 +217,16 @@ class RunOrchestrator:
             for task_id, index in plan:
                 skip = checks(task_id)
                 if skip:
-                    results.append(exclude(task_id, index, skip[0], skip[1]))
+                    result = exclude(task_id, index, skip[0], skip[1])
+                    results.append(result)
+                    if on_progress:
+                        on_progress(task_id, index, result)
                     continue
                 result = run_one(task_id, index)
                 results.append(result)
                 spent += result.cost_usd
+                if on_progress:
+                    on_progress(task_id, index, result)
         else:
             # Local multi-node: several tasks in flight, one worker per slot.
             # The scheduler stays on this thread so the sentinel, the budget and
@@ -256,15 +261,19 @@ class RunOrchestrator:
                                 f"local node provides {capacity.cpus:g} cpu / {capacity.memory_mb:.0f} MB"
                             )
                             for index in indices:
-                                collected[(task_id, index)] = exclude(
-                                    task_id, index, reason, FailureClass.INFRA_ENV
-                                )
+                                result = exclude(task_id, index, reason, FailureClass.INFRA_ENV)
+                                collected[(task_id, index)] = result
+                                if on_progress:
+                                    on_progress(task_id, index, result)
                             continue
                         pending.pop(0)
                         skip = checks(task_id)
                         if skip:
                             for index in indices:
-                                collected[(task_id, index)] = exclude(task_id, index, skip[0], skip[1])
+                                result = exclude(task_id, index, skip[0], skip[1])
+                                collected[(task_id, index)] = result
+                                if on_progress:
+                                    on_progress(task_id, index, result)
                             continue
                         future = pool.submit(run_group, task_id, indices)
                         running[future] = (task_id, indices, want_cpus, want_memory_mb)
@@ -280,6 +289,8 @@ class RunOrchestrator:
                         for index, result in zip(indices, future.result()):
                             collected[(task_id, index)] = result
                             spent += result.cost_usd
+                            if on_progress:
+                                on_progress(task_id, index, result)
             results = [collected[key] for key in plan]
 
         # --- finalize ----------------------------------------------------------

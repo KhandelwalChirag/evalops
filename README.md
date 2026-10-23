@@ -56,7 +56,8 @@ the product.
 cd evalops
 uv venv --python 3.12
 uv pip install -e ".[dev]"
-uv run python -m evalops demo
+uv run python -m evalops init          # guided setup: keys, provider check, example suite
+uv run python -m evalops suite run examples/suite.json
 ```
 
 The demo runs the entire pipeline against a faithful in-memory provider:

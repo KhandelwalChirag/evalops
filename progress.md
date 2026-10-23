@@ -22,6 +22,23 @@ and returns a signed evidence bundle plus a report whose exclusions are visible.
 Design corpus: [`../benchmark-product-doc/`](../benchmark-product-doc/)
 (sections 01–07).
 
+## 1b. Getting started (hassle-free)
+
+**`evalops init`** — guided setup: environment check (Python/uv/Docker), editable
+install, hidden API-key entry, provider model validation, example-suite
+scaffolding, and a first health gate. Prints the exact next command.
+
+**`evalops suite init <task-dir>`** — interactive suite manifest generator:
+scans Terminal-Bench task directories, lets you pick tasks and models from the
+live provider catalog, and writes `suite.json`. Then:
+
+```bash
+evalops suite validate suite.json   # what would run, is the key there?
+evalops suite run suite.json        # health-gate, run, bundle, report
+```
+
+Both are idempotent and safe to re-run.
+
 ---
 
 ## 2. Where we are
@@ -37,10 +54,12 @@ Design corpus: [`../benchmark-product-doc/`](../benchmark-product-doc/)
 | **M6** v2 (private suites, BYOC, multi-tenant) | ⏸ out of scope for v1 |
 | **M7** Real harness (mini-swe-agent) | ✅ end-to-end, with a **scored** Terminal-Bench trial (FAIL, 7/11 tests, free model); eight defects found and fixed |
 | **M8** Suites + local multi-node | ✅ suite manifest (one command, BYOK), parallel workers; remote providers slot into the same contract later |
+| **M9** Hassle-free UX | ✅ `evalops init` guided setup; `evalops suite init` interactive manifest; live model catalog (`--probe`); key manager; per-trial progress; models leaderboard |
 
-**One-line state:** the engine, the trust core, two verification modes, the
-dashboard, subset runs, and the real-agent path are complete and tested; the
-remaining Real Terminal-Bench **agent** number needs model quota, not code.
+**One-line state:** setup, task selection, model selection, health gating,
+parallel execution, per-trial progress, evidence bundles, paired comparison,
+and a static site (landing + runs + models + docs) are all complete and tested;
+the remaining Real Terminal-Bench **agent** number needs model quota, not code.
 
 ---
 
@@ -199,13 +218,16 @@ Operational notes that cost real time and are now tooling, not folklore:
 | **Live model catalog + probes** | ✅ | `test_models.py`, `evalops models list` |
 | **Key manager** (BYOK without shell gymnastics) | ✅ | `test_env.py`, `evalops key set/list/remove` |
 | **Multi-model suite sweeps** (one run per model) | ✅ | `test_suite.py`, `evalops suite run --models` |
+| **Per-trial run progress** | ✅ | `test_run_and_supervisor.py`, `evalops run/tb-run/suite run` |
+| **Guided setup** (`evalops init`) | ✅ | `evalops/init.py` |
+| **Interactive suite generator** (`evalops suite init`) | ✅ | `evalops/suite.py` |
 | **BYOK** (key from env/.env, source recorded) | ✅ | `test_suite.py::test_secret_resolution_*` |
 | **Credential boundary** (key never enters sandbox) | ✅ | `test_gateway.py`, `test_run_and_supervisor.py` |
 | **Transcript in every bundle** (cost has receipts) | ✅ | `test_run_and_supervisor.py::test_gateway_transcript_is_a_bundle_artifact` |
 | **Bounded agent steps** (`--max-steps`, recorded) | ✅ | `test_mini_adapter.py` |
 | **Patch-mode workspace seeding** | ✅ | `test_core.py`, `test_docker_integration.py` |
 | **Commit-proof patch extraction** | ✅ | `test_docker_integration.py::test_agent_commits_do_not_hide_the_work` |
-| **CLI** | ✅ | `demo, health, run, tb-health, tb-run, site, serve, verify, report, compare` |
+| **CLI** | ✅ | `demo, health, run, tb-health, tb-run, init, suite init, models, key, provider, site, serve, verify, report, compare` |
 | **Packaging** | ✅ | v1.1.0, MIT, changelog, docs, CI |
 
 ---
@@ -295,7 +317,7 @@ uv run pytest -q
 
 ## 8. Tests
 
-- **181 offline tests** (+ **7 Docker integration tests**, auto-skipped without
+- **188 offline tests** (+ **7 Docker integration tests**, auto-skipped without
   a daemon).
 - Real Docker validation: basic ops, tree-hash reproducibility, git
   diff/apply roundtrip in a fresh container, garbage-patch rejection,
@@ -303,7 +325,7 @@ uv run pytest -q
 - Real Terminal-Bench validation: health gates + artifact verification; oracle
   subset run (2 tasks); one real-agent trial, scored.
 
-Latest run: `188 passed` total — 181 offline + 7 Docker (100 s).
+Latest run: `188 passed` total — 188 offline + 7 Docker (100 s).
 
 ---
 
@@ -381,13 +403,15 @@ Design docs live in `../benchmark-product-doc/`.
 | 2026-10-20 | Real harness (mini-swe-agent v2) validated with a free model; gateway credential/gzip fixes; commit-proof diffs; nested artifact staging; subset runs; 2-task subset health + oracle run |
 | 2026-10-21 | First **scored** real-agent Terminal-Bench trial (FAIL, 7/11, no exclusions); bounded steps; transcript receipts in artifact-mode bundles; patch-mode workspace seeding; `evalops compare` |
 | 2026-10-21 | Suite manifests + `evalops suite` (one command, BYOK from env/.env); local multi-node (`--workers`, `max_workers`); thread-safe event log |
+| 2026-10-23 | Hassle-free UX: `evalops init` guided setup; `evalops suite init` interactive manifest; live model catalog with `--probe`; key manager (`key set/list/remove`); per-trial run progress; models leaderboard with per-test detail |
 
 ---
 
 ## 13. How to resume
 
-1. Start Docker Desktop and enable WSL integration.
-2. `cd evalops && uv run pytest -q` (expect 181 offline + 7 Docker).
+1. Start here: `uv run python -m evalops init` (guided setup, keys, first health gate)
+2. Start Docker Desktop and enable WSL integration.
+3. `cd evalops && uv run pytest -q` (expect 188 offline + 7 Docker).
 3. `uv run python -m evalops demo` then
    `uv run python -m evalops serve --runs runs-demo/runs --open`.
 4. For a real benchmark, start with a subset:

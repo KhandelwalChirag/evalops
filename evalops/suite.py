@@ -190,3 +190,113 @@ def load_suite(path: str | Path) -> Suite:
     if suite.trials_per_task < 1:
         raise SuiteError("'trials_per_task' must be at least 1")
     return suite
+
+
+def init_suite_interactively(task_dir: Path, env_file: Path) -> Suite:
+    """Build a suite manifest by picking Terminal-Bench tasks and models.
+
+    Scans ``task_dir`` for Terminal-Bench task directories, lets the user
+    select which ones to include, queries the provider catalog for models, and
+    writes ``suite.json`` next to the tasks.
+    """
+    task_dir = task_dir.resolve()
+    if not task_dir.is_dir():
+        raise SuiteError(f"not a directory: {task_dir}")
+
+    # --- discover tasks ------------------------------------------------------
+    candidates: list[Path] = []
+    for child in sorted(task_dir.iterdir()):
+        if child.is_dir() and (child / "task.toml").exists():
+            candidates.append(child)
+    if not candidates:
+        raise SuiteError(f"no Terminal-Bench task directories found in {task_dir}")
+
+    print(f"\nFound {len(candidates)} Terminal-Bench task(s) in {task_dir}")
+    selected: list[Path] = []
+    for task_dir_entry in candidates:
+        try:
+            task, _gold = load_terminal_bench(task_dir_entry)
+            label = f"{task.task_id} ({task.metadata.get('category') or '—'}, "
+            label += f"{task.metadata.get('expert_time_estimate_hours') or '?'}h est.)"
+        except Exception:
+            label = task_dir_entry.name
+        if _yes_no(f"Include {label}?", default=True):
+            selected.append(task_dir_entry)
+    if not selected:
+        raise SuiteError("no tasks selected")
+
+    # --- provider & models ---------------------------------------------------
+    from evalops.models import PROVIDERS, agent_ready
+
+    print("\nProviders:")
+    names = sorted(PROVIDERS)
+    for i, name in enumerate(names, 1):
+        preset = PROVIDERS[name]
+        print(f"  {i}) {preset['label']} ({name})")
+    provider_name = _ask_number("Choose a provider", names)
+    preset = PROVIDERS[provider_name]
+
+    keys = load_dotenv_file(env_file)
+    key = keys.get(preset["api_key_env"], "")
+    base_url = _ask(f"{preset['label']} endpoint", preset["base_url"])
+    catalog = fetch_catalog(base_url, key)
+    if not catalog:
+        print(f"  could not reach {base_url}; proceeding without model validation")
+        models: list[str] = []
+    else:
+        ready = agent_ready(catalog)
+        print(f"\n{len(ready)} agent-ready model(s) reachable:")
+        for i, model in enumerate(ready, 1):
+            tags = ",".join(t for t in model.tags if t != "chat")
+            print(f"  {i}) {model.model_id}  ({tags or 'chat'})")
+        choice = input(
+            "Model numbers to include (comma-separated, or Enter for all): "
+        ).strip()
+        if choice:
+            indices = [int(x.strip()) for x in choice.split(",") if x.strip().isdigit()]
+            models = [ready[i - 1].model_id for i in indices if 1 <= i <= len(ready)]
+        else:
+            models = [m.model_id for m in ready]
+        if not models:
+            models = [""]  # user will fill in manually
+
+    # --- write suite ---------------------------------------------------------
+    suite_path = task_dir / "suite.json"
+    suite = Suite(
+        name=task_dir.name,
+        description=f"Suite for tasks in {task_dir.name}",
+        harness="mini-swe-agent",
+        model=models[0] if models else "",
+        models=models,
+        base_url=base_url,
+        api_key_env=preset["api_key_env"],
+        trials_per_task=1,
+        max_steps=60,
+        max_workers=max(1, min(len(selected), int(host_capacity().cpus))),
+        budget_usd=5.0,
+        retries=1,
+        timeout=900,
+        gold_runs=2,
+        provider="docker",
+        source=suite_path,
+    )
+    tasks = []
+    for path in selected:
+        tasks.append({"kind": TERMINAL_BENCH, "path": str(path.relative_to(task_dir))})
+    suite.tasks = [
+        SuiteTask(kind=TERMINAL_BENCH, path=path.relative_to(task_dir), task_id=path.name)
+        for path in selected
+    ]
+    suite_path.write_text(json.dumps(suite.to_dict(), indent=2), encoding="utf-8")
+    print(f"\nWrote {suite_path}")
+    print("  Review it, then: evalops suite validate suite.json && evalops suite run suite.json")
+    return suite
+
+
+def _yes_no(prompt: str, default: bool = True) -> bool:
+    suffix = " [Y/n]" if default else " [y/N]"
+    answer = input(f"{prompt}{suffix}: ").strip().lower()
+    if answer == "":
+        return default
+    return answer in {"y", "yes"}
+
