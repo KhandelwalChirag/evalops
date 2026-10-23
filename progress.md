@@ -55,6 +55,8 @@ Both are idempotent and safe to re-run.
 | **M7** Real harness (mini-swe-agent) | ✅ end-to-end, with a **scored** Terminal-Bench trial (FAIL, 7/11 tests, free model); eight defects found and fixed |
 | **M8** Suites + local multi-node | ✅ suite manifest (one command, BYOK), parallel workers; remote providers slot into the same contract later |
 | **M9** Hassle-free UX | ✅ `evalops init` guided setup; `evalops suite init` interactive manifest; live model catalog (`--probe`); key manager; per-trial progress; models leaderboard |
+| **M10** Remote providers | ✅ SSH provider (`evalops/exec/ssh.py`); provider conformance contract; CLI registration (`--provider ssh`); env-var configuration |
+| **M10** Remote providers | ✅ SSH provider implemented (`evalops/exec/ssh.py`); provider conformance contract (`evalops provider check`); CLI registration (`--provider ssh`); env-var configuration (`EVALOPS_SSH_HOST`, etc.) |
 
 **One-line state:** setup, task selection, model selection, health gating,
 parallel execution, per-trial progress, evidence bundles, paired comparison,
@@ -299,6 +301,7 @@ uv run python -m evalops site --runs runs --out site
 uv run python -m evalops serve --runs runs --port 8000 --open
 uv run python -m evalops health --task TASK.json --gold GOLD.json
 uv run python -m evalops run --task TASK.json --provider docker --model MODEL --base-url URL
+uv run python -m evalops run --task TASK.json --provider ssh --model MODEL
 uv run python -m evalops tb-health --task-dir DIR [--task-dir DIR2 ...] [--limit N]
 uv run python -m evalops tb-run --task-dir DIR [...] --harness oracle
 uv run python -m evalops tb-run --task-dir DIR [...] --harness mini-swe-agent \
@@ -318,7 +321,7 @@ uv run pytest -q
 
 ## 8. Tests
 
-- **188 offline tests** (+ **7 Docker integration tests**, auto-skipped without
+- **206 tests** (+ **7 Docker integration tests**, auto-skipped without
   a daemon).
 - Real Docker validation: basic ops, tree-hash reproducibility, git
   diff/apply roundtrip in a fresh container, garbage-patch rejection,
@@ -326,7 +329,7 @@ uv run pytest -q
 - Real Terminal-Bench validation: health gates + artifact verification; oracle
   subset run (2 tasks); one real-agent trial, scored.
 
-Latest run: `188 passed` total — 188 offline + 7 Docker (100 s).
+Latest run: `206 passed` total — 206 total (100 s).
 
 ---
 
@@ -336,7 +339,7 @@ Latest run: `188 passed` total — 188 offline + 7 Docker (100 s).
 evalops/
   evalops/
     core/        models · events · hashing · recipes · evidence · secrets · taxonomy · env
-    exec/        sandbox/provider contracts · fake (in-memory) · docker
+    exec/        sandbox/provider contracts · fake (in-memory) · docker · ssh
     adapters/    harness contract · mini-swe-agent · oracle (validation) · fake
     gateway/     OpenAI-compatible logging proxy · pricing · usage
     health/      task health gates (patch + artifact modes)
@@ -348,7 +351,7 @@ evalops/
     tasks/       local JSON · demo fixture · Terminal-Bench loader
     suite.py     suite manifests
     cli.py
-  tests/         181 offline + 7 Docker
+  tests/         199 offline + 7 Docker
   docs/          TRUST.md · ARCHITECTURE.md · LIMITS.md · FINDINGS.md (16 findings)
   README.md · CHANGELOG.md · LICENSE · progress.md
 ```
@@ -406,6 +409,7 @@ Design docs live in `../benchmark-product-doc/`.
 | 2026-10-21 | Suite manifests + `evalops suite` (one command, BYOK from env/.env); local multi-node (`--workers`, `max_workers`); thread-safe event log |
 | 2026-10-23 | Hassle-free UX: `evalops init` guided setup; `evalops suite init` interactive manifest; live model catalog with `--probe`; key manager (`key set/list/remove`); per-trial run progress; models leaderboard with per-test detail |
 | 2026-10-23 | Premium landing page: glassmorphism, gradient mesh, custom cursor, scroll reveals, marquee, self-hosted fonts — zero network dependencies |
+| 2026-10-23 | SSH execution provider (evalops/exec/ssh.py): run benchmarks on remote machines over SSH; provider conformance contract; --provider ssh in CLI; env-var configuration (EVALOPS_SSH_HOST, etc.) |
 
 ---
 
@@ -413,7 +417,7 @@ Design docs live in `../benchmark-product-doc/`.
 
 1. Start here: `uv run python -m evalops init` (guided setup, keys, first health gate)
 2. Start Docker Desktop and enable WSL integration.
-3. `cd evalops && uv run pytest -q` (expect 188 offline + 7 Docker).
+3. `cd evalops && uv run pytest -q` (expect 206 total).
 3. `uv run python -m evalops demo` then
    `uv run python -m evalops serve --runs runs-demo/runs --open`.
 4. For a real benchmark, start with a subset:

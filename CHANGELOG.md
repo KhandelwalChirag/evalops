@@ -75,6 +75,12 @@ expose were found and fixed.
   writes, content-addressed tree hashes, path-preserving copy-out, idempotent
   destroy, and honest "missing means missing". Both shipped providers pass
   7/7; a deliberately leaky provider fails.
+- **SSH execution provider** (`evalops/exec/ssh.py`) — run benchmark tasks on a
+  remote machine over SSH. Reads `EVALOPS_SSH_HOST`, `EVALOPS_SSH_USER`,
+  `EVALOPS_SSH_PORT`, `EVALOPS_SSH_KEY_FILE`, `EVALOPS_SSH_WORKDIR` from the
+  environment. Each trial gets its own isolated directory on the remote host;
+  resources (cpus/memory_mb) are recorded but not enforced (SSH has no cgroup
+  interface). Registered as `--provider ssh` in the CLI.
 - **Suite manifests** — `evalops suite validate|run SUITE.json`: tasks (local
   JSON and Terminal-Bench), harness, model, endpoint, budget, workers, and
   step bounds in one file. `validate` shows the plan and the credential source

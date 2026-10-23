@@ -35,6 +35,7 @@ from evalops.core.secretstore import SecretStore
 from evalops.exec.base import ExecutionProvider
 from evalops.exec.fake import FakeProvider
 from evalops.exec.local_docker import DockerProvider
+from evalops.exec.ssh import SSHProvider
 from evalops.health.gates import run_task_health
 from evalops.markdown import headings, render_markdown  # noqa: F401  (docs page)
 from evalops.models import PROVIDERS, agent_ready, fetch_catalog, probe_model, provider_preset
@@ -46,12 +47,10 @@ from evalops.report.audit import render_automation_audit
 from evalops.report.compare import compare_runs, render_markdown as render_comparison_markdown
 from evalops.report.compare import to_dict as comparison_to_dict
 from evalops.suite import TERMINAL_BENCH, SuiteError, load_suite, init_suite_interactively
-from evalops.tasks.local import install_gold, load_task_file
+from evalops.tasks.local import install_gold, load_gold_file, load_task_file
 from evalops.tasks.terminal_bench import load_terminal_bench
 from evalops.site import build_site
 from evalops.tasks.demo import build_demo
-from evalops.tasks.local import install_gold, load_gold_file, load_task_file
-from evalops.tasks.terminal_bench import load_terminal_bench
 from evalops.supervisor.llm import LlmSupervisor, LlmSupervisorConfig
 
 
@@ -60,6 +59,8 @@ def _provider(name: str) -> ExecutionProvider:
         return FakeProvider()
     if name == "docker":
         return DockerProvider()
+    if name == "ssh":
+        return SSHProvider()
     raise ValueError(f"unknown provider: {name}")
 
 
@@ -1006,7 +1007,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_health = sub.add_parser("health", help="run task health gates")
     p_health.add_argument("--task", required=True, help="task JSON file")
     p_health.add_argument("--gold", help="gold JSON file (installed into the secret store if missing)")
-    p_health.add_argument("--provider", default="fake", choices=["fake", "docker"])
+    p_health.add_argument("--provider", default="fake", choices=["fake", "docker", "ssh"])
     p_health.add_argument("--secrets", default=".evalops/secrets")
     p_health.add_argument("--gold-runs", type=int, default=2)
     p_health.set_defaults(func=cmd_health)
@@ -1014,7 +1015,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="execute a benchmark run")
     p_run.add_argument("--task", action="append", required=True, help="task JSON file (repeatable)")
     p_run.add_argument("--gold", action="append", default=[], help="gold JSON file (repeatable)")
-    p_run.add_argument("--provider", default="docker", choices=["fake", "docker"])
+    p_run.add_argument("--provider", default="docker", choices=["fake", "docker", "ssh"])
     p_run.add_argument("--harness", default="mini-swe-agent", choices=["fake", "mini-swe-agent"])
     p_run.add_argument("--harness-commit", default="unknown")
     p_run.add_argument("--model", default="unknown")
@@ -1100,7 +1101,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_provider_check = p_provider_sub.add_parser(
         "check", help="run the provider conformance contract"
     )
-    p_provider_check.add_argument("--provider", default="docker", choices=["fake", "docker"])
+    p_provider_check.add_argument("--provider", default="docker", choices=["fake", "docker", "ssh"])
     p_provider_check.set_defaults(func=cmd_provider)
     p_models = sub.add_parser("models", help="what a provider actually serves")
     p_models_sub = p_models.add_subparsers(dest="models_command", required=True)
@@ -1131,7 +1132,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbh.add_argument("--task-dir", required=True, action="append",
                        help="task directory; repeat to sample a subset")
     p_tbh.add_argument("--limit", type=int, default=0, help="keep only the first N tasks (sorted by id)")
-    p_tbh.add_argument("--provider", default="docker", choices=["fake", "docker"])
+    p_tbh.add_argument("--provider", default="docker", choices=["fake", "docker", "ssh"])
     p_tbh.add_argument("--gold-runs", type=int, default=2)
     p_tbh.add_argument("--secrets", default=".evalops/secrets")
     p_tbh.set_defaults(func=cmd_tb_health)
@@ -1140,7 +1141,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbr.add_argument("--task-dir", required=True, action="append",
                        help="task directory; repeat to run a subset")
     p_tbr.add_argument("--limit", type=int, default=0, help="keep only the first N tasks (sorted by id)")
-    p_tbr.add_argument("--provider", default="docker", choices=["fake", "docker"])
+    p_tbr.add_argument("--provider", default="docker", choices=["fake", "docker", "ssh"])
     p_tbr.add_argument("--harness", default="oracle", choices=["oracle", "mini-swe-agent"])
     p_tbr.add_argument("--harness-commit", default="unknown")
     p_tbr.add_argument("--model", default="unknown")
