@@ -201,7 +201,7 @@ def cmd_health(args: argparse.Namespace) -> int:
         return failed
 
     task = load_task_file(args.task)
-    secrets = SecretStore(args.secrets)
+    secrets = SecretStore(args.secrets, tenant_id=args.tenant or None)
     if not secrets.has_gold(task.task_id):
         if not args.gold:
             print(
@@ -253,7 +253,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         task = load_task_file(task_path)
         tasks[task.task_id] = task
 
-    secrets = SecretStore(args.secrets)
+    secrets = SecretStore(args.secrets, tenant_id=args.tenant or None)
     for gold_path in args.gold:
         data = json.loads(Path(gold_path).read_text(encoding="utf-8"))
         task_id = data.get("task_id") or Path(gold_path).stem.replace(".gold", "")
@@ -389,7 +389,7 @@ def cmd_tb_health(args: argparse.Namespace) -> int:
     if failed is not None:
         return failed
 
-    secrets = SecretStore(args.secrets)
+    secrets = SecretStore(args.secrets, tenant_id=args.tenant or None)
     reports = []
     for task_id, (task, gold, task_dir) in subset.items():
         if not gold["gold_command"]:
@@ -446,7 +446,7 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
               f"Use --force to override, or fix/choose another task.", file=sys.stderr)
         return 1
 
-    secrets = SecretStore(args.secrets)
+    secrets = SecretStore(args.secrets, tenant_id=args.tenant or None)
     tasks = {}
     recipes = {}
     gold_by_task = {}
@@ -606,10 +606,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- suite
 
 
-def _suite_key(suite, env_file: str = "") -> tuple[str, str]:
+def _suite_key(suite, env_file: str = "", tenant: str = "") -> tuple[str, str]:
     """Resolve the user's key. Returns (value, source label); the value is
     never written to a manifest, a report, or a bundle."""
     env_files = candidate_env_files(env_file, suite_dir=suite.source.parent if suite.source else None)
+    if tenant:
+        env_files.insert(0, Path(f"{env_file}.tenant-{tenant}") if env_file else Path(f".env.tenant-{tenant}"))
     return resolve_secret(suite.api_key_env, env_files=env_files)
 
 
@@ -722,7 +724,7 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
     if failed is not None:
         return failed
 
-    key, key_source = _suite_key(suite, args.env_file)
+    key, key_source = _suite_key(suite, args.env_file, tenant=args.tenant)
     if suite.harness == "mini-swe-agent" and not key:
         print(
             f"error: no API key for {suite.api_key_env}. Set it in the environment or a .env file "
@@ -731,7 +733,7 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
         )
         return 2
 
-    secrets = SecretStore(args.secrets)
+    secrets = SecretStore(args.secrets, tenant_id=args.tenant or None)
     try:
         tasks, recipes, golds = _load_suite_tasks(suite, secrets)
     except SuiteError as exc:
@@ -930,13 +932,16 @@ def cmd_key(args: argparse.Namespace) -> int:
     """Manage the user's own credentials in a `.env` file.
 
     The value is never echoed, never stored anywhere else, and never ends up
-    in a manifest, a report, or a bundle.
+    in a manifest, a report, or a bundle. With `--tenant`, a separate
+    `.env.tenant-<name>` file is used so tenants never share credentials.
     """
     import getpass
 
     from evalops.core.env import list_secrets, mask, remove_secret, set_secret
 
     path = Path(args.file)
+    if args.tenant:
+        path = Path(f"{path}.tenant-{args.tenant}")
     if args.key_command == "set":
         name = args.name
         if not name or "=" in name:
@@ -1031,6 +1036,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--run-dir", default="runs")
     p_run.add_argument("--run-id", default="")
     p_run.add_argument("--secrets", default=".evalops/secrets")
+    p_run.add_argument("--tenant", default="", help="tenant isolation scope")
     p_run.add_argument("--skip-health", action="store_true")
     p_run.add_argument("--force", action="store_true", help="run even if health gates fail")
     p_run.add_argument("--llm-diagnosis", action="store_true", help="enable proposal-only LLM supervisor")
@@ -1075,6 +1081,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite_validate = p_suite_sub.add_parser("validate", help="check a suite manifest without running it")
     p_suite_validate.add_argument("manifest", help="path to suite.json")
     p_suite_validate.add_argument("--env-file", default="", help="explicit .env file to read credentials from")
+    p_suite_validate.add_argument("--tenant", default="", help="tenant isolation scope")
     p_suite_validate.set_defaults(func=cmd_suite)
 
     p_suite_init = p_suite_sub.add_parser("init", help="generate a suite manifest interactively")
@@ -1084,8 +1091,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_suite_run = p_suite_sub.add_parser("run", help="run a suite")
     p_suite_run.add_argument("manifest", help="path to suite.json")
-    p_suite_run.add_argument("--provider", default="", choices=["", "fake", "docker"])
+    p_suite_run.add_argument("--provider", default="", choices=["", "fake", "docker", "ssh"])
     p_suite_run.add_argument("--env-file", default="", help="explicit .env file to read credentials from")
+    p_suite_run.add_argument("--tenant", default="", help="tenant isolation scope")
     p_suite_run.add_argument("--run-dir", default="runs")
     p_suite_run.add_argument("--run-id", default="")
     p_suite_run.add_argument("--secrets", default=".evalops/secrets")
@@ -1119,13 +1127,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_key_set = p_key_sub.add_parser("set", help="store a value (input hidden)")
     p_key_set.add_argument("name", help="variable name, e.g. NVIDIA_NIM_API_KEY")
     p_key_set.add_argument("--file", default=".env")
+    p_key_set.add_argument("--tenant", default="", help="tenant isolation scope")
     p_key_set.set_defaults(func=cmd_key)
     p_key_list = p_key_sub.add_parser("list", help="show stored variables (masked)")
     p_key_list.add_argument("--file", default=".env")
+    p_key_list.add_argument("--tenant", default="", help="tenant isolation scope")
     p_key_list.set_defaults(func=cmd_key)
     p_key_remove = p_key_sub.add_parser("remove", help="delete a variable")
     p_key_remove.add_argument("name")
     p_key_remove.add_argument("--file", default=".env")
+    p_key_remove.add_argument("--tenant", default="", help="tenant isolation scope")
     p_key_remove.set_defaults(func=cmd_key)
 
     p_tbh = sub.add_parser("tb-health", help="health gates for Terminal-Bench task directories")
@@ -1135,6 +1146,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbh.add_argument("--provider", default="docker", choices=["fake", "docker", "ssh"])
     p_tbh.add_argument("--gold-runs", type=int, default=2)
     p_tbh.add_argument("--secrets", default=".evalops/secrets")
+    p_tbh.add_argument("--tenant", default="", help="tenant isolation scope")
     p_tbh.set_defaults(func=cmd_tb_health)
 
     p_tbr = sub.add_parser("tb-run", help="run a Terminal-Bench task subset")
@@ -1147,6 +1159,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbr.add_argument("--model", default="unknown")
     p_tbr.add_argument("--base-url", default="")
     p_tbr.add_argument("--api-key", default="")
+    p_tbr.add_argument("--tenant", default="", help="tenant isolation scope")
     p_tbr.add_argument("--retries", type=int, default=1)
     p_tbr.add_argument("--workers", type=int, default=1,
                        help="run independent tasks in parallel (local multi-node)")

@@ -20,8 +20,18 @@ from evalops.core.hashing import sha256_bytes, sha256_text
 
 
 class SecretStore:
-    def __init__(self, root: str | os.PathLike[str]):
-        self.root = Path(root)
+    def __init__(
+        self,
+        root: str | os.PathLike[str],
+        *,
+        tenant_id: str | None = None,
+    ):
+        if tenant_id:
+            if "/" in tenant_id or "\\" in tenant_id or tenant_id in {".", ".."}:
+                raise ValueError(f"invalid tenant_id: {tenant_id!r}")
+            self.root = Path(root) / f"tenant.{tenant_id}"
+        else:
+            self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.root, 0o700)
