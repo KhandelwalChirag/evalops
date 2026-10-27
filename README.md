@@ -287,9 +287,12 @@ report/      summary · exclusions · automation audit · md/json/html
 tasks/       local JSON tasks · demo fixture · Terminal-Bench 2.x loader
 ```
 
-Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-Real-task engineering log: [docs/FINDINGS.md](docs/FINDINGS.md) — including a
-genuine verifier flake the platform surfaced rather than retried away.
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The control-plane
+contracts (harness manifest, environment recipe, run spec, sandbox group, lease
+and checkpoint, action and event) are specified in
+[docs/CONTRACTS.md](docs/CONTRACTS.md). Real-task engineering log:
+[docs/FINDINGS.md](docs/FINDINGS.md) — including a genuine verifier flake the
+platform surfaced rather than retried away.
 
 ## Status: v1.1.0
 

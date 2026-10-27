@@ -1,0 +1,1404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>How evalops works — architecture, isolation, evidence</title>
+<meta name="description" content="A visual walkthrough of evalops: what it does, how a benchmark run flows through the system, why verification is isolated, and how an evidence bundle is sealed and recomputed.">
+<meta name="theme-color" content="#050607">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Cpath d='M4.2 13.1 9.6 18.5 20.4 6.9' stroke='%237cf5c7' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='20.8' cy='4.9' r='2.2' fill='%237cf5c7'/%3E%3C/svg%3E">
+<style>
+  /* ---------------------------------------------------------------- tokens */
+  :root {
+    --bg: #050607;
+    --bg-2: #080a0b;
+    --panel: rgba(255, 255, 255, 0.028);
+    --panel-2: rgba(255, 255, 255, 0.045);
+    --text: #f3f6f4;
+    --muted: #b4beb8;
+    --dim: #8b9590;
+    --line: rgba(255, 255, 255, 0.085);
+    --line-2: rgba(255, 255, 255, 0.15);
+    --mint: #7cf5c7;
+    --mint-2: #34d399;
+    --mint-soft: rgba(124, 245, 199, 0.12);
+    --ice: #9cc7ff;
+    --violet: #c4b5fd;
+    --amber: #ffc66d;
+    --red: #ff8491;
+    --font: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --serif: "Instrument Serif", "Times New Roman", Times, serif;
+    --mono: ui-monospace, "SFMono-Regular", "Cascadia Code", Menlo, Consolas, monospace;
+    --max: 1400px;
+    --nav-h: 64px;
+  }
+
+  @font-face {
+    font-family: "Inter";
+    font-style: normal;
+    font-weight: 100 900;
+    font-display: swap;
+    src: url("fonts/inter.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "Instrument Serif";
+    font-style: italic;
+    font-weight: 400;
+    font-display: swap;
+    src: url("fonts/instrument-serif-italic.woff2") format("woff2");
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 96px; -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    overflow-x: hidden;
+  }
+  a { color: inherit; text-decoration: none; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  svg { display: block; }
+  img { max-width: 100%; }
+  ::selection { background: rgba(124, 245, 199, 0.22); color: #fff; }
+  :focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; border-radius: 4px; }
+  .wrap { width: 100%; max-width: var(--max); margin: 0 auto; padding: 0 32px; }
+  .mono { font-family: var(--mono); }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+  .skip {
+    position: fixed; left: 16px; top: 12px; z-index: 200;
+    padding: 10px 14px; border-radius: 8px; background: var(--mint); color: #04110b;
+    font-size: 13px; font-weight: 600;
+    transform: translateY(-160%); transition: transform 0.2s ease;
+  }
+  .skip:focus { transform: translateY(0); }
+
+  /* --------------------------------------------------------------- ambience */
+  .page-bg {
+    position: fixed; inset: 0; z-index: -1; pointer-events: none;
+    background:
+      radial-gradient(52% 42% at 10% -4%, rgba(52, 211, 153, 0.11) 0%, rgba(5, 6, 7, 0) 64%),
+      radial-gradient(44% 36% at 94% 2%, rgba(96, 130, 190, 0.10) 0%, rgba(5, 6, 7, 0) 62%),
+      radial-gradient(60% 46% at 50% 108%, rgba(25, 60, 48, 0.16) 0%, rgba(5, 6, 7, 0) 68%);
+  }
+  .page-bg::after {
+    content: "";
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(255, 255, 255, 0.022) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
+    background-size: 76px 76px;
+    -webkit-mask-image: radial-gradient(ellipse 78% 54% at 50% 0%, #000 0%, transparent 76%);
+    mask-image: radial-gradient(ellipse 78% 54% at 50% 0%, #000 0%, transparent 76%);
+  }
+  .progress {
+    position: fixed; top: 0; left: 0; z-index: 120;
+    width: 0; height: 2px;
+    background: linear-gradient(90deg, var(--mint), var(--ice));
+    box-shadow: 0 0 14px rgba(124, 245, 199, 0.5);
+  }
+
+  /* ------------------------------------------------------------------- nav */
+  .topbar {
+    position: sticky; top: 0; z-index: 80;
+    height: var(--nav-h);
+    background: rgba(5, 6, 7, 0.72);
+    -webkit-backdrop-filter: blur(18px) saturate(150%);
+    backdrop-filter: blur(18px) saturate(150%);
+    border-bottom: 1px solid transparent;
+    transition: background 0.25s ease, border-color 0.25s ease;
+  }
+  .topbar.is-scrolled { background: rgba(5, 6, 7, 0.92); border-bottom-color: var(--line); }
+  .topbar-inner { display: flex; align-items: center; gap: 22px; height: 100%; }
+  .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.02em; font-size: 15px; }
+  .brand-mark {
+    display: grid; place-items: center; width: 26px; height: 26px;
+    border-radius: 8px; color: var(--mint);
+    background: rgba(124, 245, 199, 0.10);
+    border: 1px solid rgba(124, 245, 199, 0.26);
+  }
+  .brand-mark svg { width: 16px; height: 16px; }
+  .brand-suffix { color: var(--dim); font-weight: 500; }
+  .topnav { display: flex; align-items: center; gap: 24px; margin-left: auto; font-size: 13px; color: var(--muted); }
+  .topnav a { transition: color 0.18s ease; }
+  .topnav a:hover { color: var(--text); }
+  .topnav a.nav-cta {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 8px 13px; border-radius: 999px;
+    color: var(--text); border: 1px solid var(--line-2);
+    background: rgba(255, 255, 255, 0.035);
+    transition: border-color 0.18s ease, background 0.18s ease;
+  }
+  .topnav a.nav-cta:hover { border-color: rgba(124, 245, 199, 0.42); background: rgba(124, 245, 199, 0.07); }
+  .topnav a.nav-cta svg { width: 13px; height: 13px; }
+
+  /* ------------------------------------------------------------------ hero */
+  .hero { position: relative; padding: 84px 0 60px; border-bottom: 1px solid var(--line); }
+  .hero .wrap { position: relative; }
+  .crumb {
+    display: inline-flex; align-items: center; gap: 10px;
+    font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--mint);
+  }
+  .crumb::before { content: ""; width: 18px; height: 1px; background: var(--mint); opacity: 0.7; }
+  .crumb span { color: var(--dim); }
+  .hero h1 {
+    margin: 22px 0 0; max-width: 900px;
+    font-size: clamp(38px, 5vw, 64px);
+    line-height: 1.05; letter-spacing: -0.045em; font-weight: 560;
+  }
+  .hero h1 em { font-family: var(--serif); font-style: italic; font-weight: 400; letter-spacing: -0.012em; color: var(--mint); }
+  .hero .lede { max-width: 64ch; margin: 24px 0 0; font-size: 19px; line-height: 1.7; color: var(--muted); }
+  .glance { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 40px; }
+  .glance-card {
+    position: relative; padding: 20px 22px;
+    border: 1px solid var(--line); border-radius: 15px;
+    background: linear-gradient(160deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.012));
+    overflow: hidden;
+  }
+  .glance-card::before {
+    content: ""; position: absolute; inset: 0 auto 0 0; width: 2px;
+    background: linear-gradient(180deg, var(--mint), transparent 80%);
+    opacity: 0.65;
+  }
+  .glance-card .label {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .glance-card h2 { margin: 6px 0 0; font-size: 19px; font-weight: 560; letter-spacing: -0.015em; line-height: 1.3; }
+  .glance-card p { margin: 8px 0 0; font-size: 15px; line-height: 1.6; color: var(--muted); }
+
+  /* ---------------------------------------------------------------- layout */
+  .layout {
+    display: grid; grid-template-columns: 236px minmax(0, 1fr);
+    gap: 56px; padding-top: 56px; padding-bottom: 88px;
+  }
+  .toc { position: sticky; top: 96px; align-self: start; }
+  .toc-title {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--muted); padding-left: 14px; margin-bottom: 12px;
+  }
+  .toc a {
+    display: block; padding: 8px 0 8px 14px;
+    border-left: 1px solid var(--line);
+    color: var(--muted); font-size: 14px; line-height: 1.45;
+    transition: color 0.16s ease, border-color 0.16s ease;
+  }
+  .toc a:hover { color: var(--text); }
+  .toc a.active { color: var(--mint); border-left-color: var(--mint); }
+  .toc a span { display: inline-block; width: 24px; font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+  .toc a.active span { color: var(--mint); }
+  .doc { min-width: 0; max-width: 940px; }
+
+  /* -------------------------------------------------------------- sections */
+  .doc-section { padding-bottom: 48px; margin-bottom: 48px; border-bottom: 1px solid var(--line); scroll-margin-top: 92px; }
+  .doc-section:last-of-type { border-bottom: 0; margin-bottom: 0; padding-bottom: 0; }
+  .kicker {
+    display: flex; align-items: center; gap: 12px;
+    font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--mint);
+  }
+  .kicker::after { content: ""; height: 1px; flex: 1; background: linear-gradient(90deg, var(--line), transparent); }
+  .doc-section h2 {
+    margin: 16px 0 0; font-size: clamp(30px, 3.4vw, 46px);
+    line-height: 1.1; letter-spacing: -0.035em; font-weight: 560;
+  }
+  .doc-section h2 em { font-family: var(--serif); font-style: italic; font-weight: 400; letter-spacing: -0.01em; color: var(--mint); }
+  .doc-section h3 { margin: 0 0 6px; font-size: 18px; font-weight: 580; letter-spacing: -0.012em; }
+  .doc-section p { margin: 16px 0 0; font-size: 17px; line-height: 1.75; color: var(--muted); }
+  .doc-section > p, .section-lede { max-width: 68ch; }
+  .doc-section p.tight { margin-top: 10px; }
+  .doc-section strong { color: var(--text); font-weight: 560; }
+  .section-lede { max-width: 68ch; margin-top: 16px; font-size: 18.5px; line-height: 1.7; color: var(--muted); }
+  code {
+    font-family: var(--mono); font-size: 0.87em;
+    padding: 1px 5px; border-radius: 5px;
+    color: #d9efe5; background: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .inline-link { color: var(--mint); border-bottom: 1px solid rgba(124, 245, 199, 0.3); transition: border-color 0.18s ease; }
+  .inline-link:hover { border-color: var(--mint); }
+
+  .callout {
+    display: flex; gap: 14px; align-items: flex-start;
+    max-width: 920px;
+    margin-top: 28px; padding: 18px 20px;
+    border: 1px solid rgba(124, 245, 199, 0.22); border-radius: 14px;
+    background: linear-gradient(120deg, rgba(124, 245, 199, 0.07), rgba(124, 245, 199, 0.02));
+  }
+  .callout .ico { flex: 0 0 auto; color: var(--mint); margin-top: 2px; }
+  .callout .ico svg { width: 18px; height: 18px; }
+  .callout p { margin: 0; font-size: 16px; line-height: 1.7; color: #d2e8de; }
+  .callout.warn { border-color: rgba(255, 198, 109, 0.24); background: linear-gradient(120deg, rgba(255, 198, 109, 0.07), rgba(255, 198, 109, 0.015)); }
+  .callout.warn .ico { color: var(--amber); }
+  .callout.warn p { color: #ede0c9; }
+
+  /* --------------------------------------------------------------- failure */
+  .failure-list {
+    margin-top: 30px; border: 1px solid var(--line); border-radius: 16px; overflow: hidden;
+  }
+  .failure {
+    display: grid; grid-template-columns: 240px 1fr; gap: 26px;
+    padding: 20px 22px; background: var(--bg-2);
+    border-bottom: 1px solid var(--line);
+  }
+  .failure:last-child { border-bottom: 0; }
+  .failure:nth-child(even) { background: rgba(255, 255, 255, 0.018); }
+  .failure .bad {
+    display: flex; align-items: flex-start; gap: 9px;
+    font-size: 15px; line-height: 1.5; color: var(--red);
+  }
+  .failure .bad svg { flex: 0 0 15px; width: 15px; height: 15px; margin-top: 3px; }
+  .failure p { margin: 0; font-size: 15.5px; line-height: 1.7; color: var(--muted); }
+  .failure p b { color: var(--text); font-weight: 560; }
+
+  /* --------------------------------------------------------------- diagrams */
+  .diagram {
+    margin: 30px 0 34px; padding: 20px;
+    border: 1px solid var(--line); border-radius: 18px;
+    background:
+      radial-gradient(80% 100% at 50% 0%, rgba(124, 245, 199, 0.035), transparent 70%),
+      linear-gradient(180deg, rgba(255, 255, 255, 0.028), rgba(255, 255, 255, 0.007));
+  }
+  .diagram figcaption { margin: 16px 4px 0; font-size: 14px; line-height: 1.6; color: var(--muted); }
+  .diagram figcaption b { color: var(--text); font-weight: 550; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-bottom: 16px; font-size: 12.5px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .legend i { width: 9px; height: 9px; border-radius: 2px; flex: none; }
+  .legend i.before { background: rgba(156, 199, 255, 0.85); }
+  .legend i.agent { background: rgba(124, 245, 199, 0.85); }
+  .legend i.verifier { background: rgba(255, 198, 109, 0.9); }
+  .legend i.evidence { background: rgba(196, 181, 253, 0.85); }
+  .legend i.untrusted { background: rgba(255, 132, 145, 0.85); }
+
+  /* run pipeline */
+  .flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .flow-step {
+    position: relative; padding: 14px 15px;
+    border: 1px solid var(--line); border-radius: 10px;
+    background: rgba(0, 0, 0, 0.18);
+  }
+  .flow-step .n { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--dim); letter-spacing: 0.08em; }
+  .flow-step b { display: block; margin-top: 5px; font-size: 15px; font-weight: 550; color: var(--text); }
+  .flow-step span { display: block; margin-top: 3px; font-size: 12.5px; line-height: 1.45; color: var(--muted); }
+  .flow-step.before { border-top: 2px solid rgba(156, 199, 255, 0.8); }
+  .flow-step.agent { border-top: 2px solid rgba(124, 245, 199, 0.8); }
+  .flow-step.verifier { border-top: 2px solid rgba(255, 198, 109, 0.85); }
+  .flow-step.evidence { border-top: 2px solid rgba(196, 181, 253, 0.85); }
+
+  /* architecture planes */
+  .planes { display: flex; flex-direction: column; gap: 10px; }
+  .plane {
+    display: grid; grid-template-columns: 190px 1fr; gap: 16px;
+    padding: 16px; border: 1px solid var(--line); border-left: 3px solid var(--line-2);
+    border-radius: 12px; background: rgba(0, 0, 0, 0.16);
+  }
+  .plane.control { border-left-color: rgba(156, 199, 255, 0.8); }
+  .plane.execution { border-left-color: rgba(124, 245, 199, 0.8); }
+  .plane.verification { border-left-color: rgba(255, 198, 109, 0.85); }
+  .plane.evidence { border-left-color: rgba(196, 181, 253, 0.85); }
+  .plane-head b { display: block; font-size: 15px; color: var(--text); font-weight: 550; }
+  .plane-head span { display: block; margin-top: 3px; font-size: 12.5px; line-height: 1.45; color: var(--muted); }
+  .plane-nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .node { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255, 255, 255, 0.025); }
+  .node b { display: block; font-size: 13.5px; color: var(--text); font-weight: 550; }
+  .node span { display: block; margin-top: 3px; font-size: 12px; line-height: 1.4; color: var(--muted); }
+  .node.untrusted { border-color: rgba(255, 132, 145, 0.4); background: rgba(255, 132, 145, 0.06); }
+  .node.untrusted b { color: #ffb0b8; }
+  .plane-note { margin-top: 12px; font-size: 13.5px; line-height: 1.6; color: var(--muted); }
+  .plane-note b { color: var(--text); font-weight: 550; }
+
+  /* isolation */
+  .iso { display: grid; grid-template-columns: 1fr 190px 1fr; gap: 14px; align-items: stretch; }
+  .iso-panel { padding: 16px; border: 1px solid var(--line); border-radius: 12px; }
+  .iso-panel.untrusted { border-color: rgba(255, 132, 145, 0.32); background: rgba(255, 132, 145, 0.045); }
+  .iso-panel.trusted { border-color: rgba(124, 245, 199, 0.3); background: rgba(124, 245, 199, 0.045); }
+  .iso-panel header b { display: block; font-size: 16px; color: var(--text); font-weight: 550; }
+  .iso-panel header span { display: block; margin-top: 3px; font-size: 12.5px; color: var(--muted); }
+  .iso-panel .node { margin-top: 8px; }
+  .iso-cross {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px;
+    text-align: center; font-size: 12.5px; color: var(--muted);
+  }
+  .iso-cross .arrow { font-size: 24px; color: var(--mint); line-height: 1; }
+  .iso-cross code { font-size: 11.5px; line-height: 1.4; }
+  .iso-cross .via { font-family: var(--mono); font-size: 11.5px; line-height: 1.5; color: var(--muted); }
+  .iso-secret {
+    margin-top: 12px; padding: 12px 14px;
+    border: 1px dashed rgba(255, 198, 109, 0.4); border-radius: 10px;
+    font-size: 13.5px; line-height: 1.6; color: var(--muted);
+  }
+  .iso-secret b { color: #ffd79a; font-weight: 550; }
+
+  /* ---------------------------------------------------------------- tables */
+  .table-wrap {
+    margin-top: 28px; border: 1px solid var(--line); border-radius: 14px;
+    overflow-x: auto; background: rgba(255, 255, 255, 0.012);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; min-width: 620px; }
+  th {
+    text-align: left; padding: 13px 16px;
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--muted); font-weight: 500;
+    border-bottom: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.025);
+    white-space: nowrap;
+  }
+  td { padding: 14px 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: var(--muted); vertical-align: top; line-height: 1.6; }
+  tr:last-child td { border-bottom: 0; }
+  td strong { color: var(--text); font-weight: 560; }
+  td code { white-space: nowrap; font-size: 12.5px; }
+  td .ok { color: var(--mint); }
+  td .no { color: var(--amber); }
+
+  /* ------------------------------------------------------------ mode cards */
+  .mode-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 30px; }
+  .mode {
+    padding: 20px; border: 1px solid var(--line); border-radius: 16px;
+    background: linear-gradient(160deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.01));
+  }
+  .mode .tag {
+    display: inline-block; padding: 4px 9px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase;
+  }
+  .mode.patch .tag { color: var(--ice); background: rgba(156, 199, 255, 0.09); border: 1px solid rgba(156, 199, 255, 0.24); }
+  .mode.artifact .tag { color: var(--violet); background: rgba(196, 181, 253, 0.09); border: 1px solid rgba(196, 181, 253, 0.24); }
+  .mode h3 { margin: 14px 0 2px; font-size: 19px; }
+  .mode .for { font-size: 13.5px; color: var(--muted); }
+  .mode ol { margin: 14px 0 0; padding: 0 0 0 20px; color: var(--muted); font-size: 15.5px; line-height: 1.7; }
+  .mode ol li { margin: 8px 0; padding-left: 3px; }
+  .mode ol li::marker { color: var(--dim); font-family: var(--mono); font-size: 12px; }
+  .mode code { font-size: 0.86em; }
+
+  /* --------------------------------------------------------------- formula */
+  .formula { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 26px; }
+  .formula-card {
+    padding: 18px 20px; border: 1px solid var(--line); border-radius: 14px;
+    background: var(--panel);
+  }
+  .formula-card .k { font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+  .formula-card b { display: block; margin-top: 7px; font-family: var(--mono); font-size: 20px; font-weight: 500; letter-spacing: -0.02em; color: var(--mint); }
+  .formula-card span { display: block; margin-top: 5px; font-size: 13.5px; line-height: 1.55; color: var(--muted); }
+
+  /* ------------------------------------------------------------ state flow */
+  .state-flow { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 26px; }
+  .state {
+    padding: 8px 12px; border-radius: 999px;
+    border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03);
+    font-family: var(--mono); font-size: 11px; color: var(--muted); letter-spacing: 0.02em;
+  }
+  .state.hot { color: var(--mint); border-color: rgba(124, 245, 199, 0.3); background: rgba(124, 245, 199, 0.06); }
+  .state.branch { color: var(--amber); border-color: rgba(255, 198, 109, 0.28); background: rgba(255, 198, 109, 0.05); }
+  .state.dead { color: var(--red); border-color: rgba(255, 132, 145, 0.27); background: rgba(255, 132, 145, 0.05); }
+  .state-arrow { color: var(--dim); font-size: 12px; }
+  .state-note { width: 100%; margin-top: 6px; font-size: 13px; line-height: 1.6; color: var(--muted); }
+  .state-note b { color: var(--amber); font-weight: 500; }
+
+  /* ----------------------------------------------------------------- chain */
+  .chain { display: grid; grid-template-columns: repeat(4, 1fr); gap: 26px; margin-top: 32px; }
+  .chain-step { position: relative; padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+  .chain-step::after {
+    content: "→"; position: absolute; right: -21px; top: 50%; z-index: 2;
+    width: 16px; text-align: center;
+    transform: translateY(-50%); color: rgba(124, 245, 199, 0.55); font-size: 16px; line-height: 1;
+  }
+  .chain-step:last-child::after { content: none; }
+  .chain-step .n { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.1em; color: var(--muted); }
+  .chain-step h3 { margin: 8px 0 5px; font-size: 16px; }
+  .chain-step p { margin: 0; font-size: 14px; line-height: 1.6; }
+  .hash {
+    display: block; margin-top: 12px; padding: 8px 9px;
+    border-radius: 6px; background: rgba(0, 0, 0, 0.3); border: 1px solid rgba(255, 255, 255, 0.06);
+    font-family: var(--mono); font-size: 11px; color: #8db8a5;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  /* ------------------------------------------------------------------ code */
+  .code {
+    margin-top: 24px; border: 1px solid var(--line); border-radius: 14px;
+    background: #07090a; overflow: hidden;
+  }
+  .code-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 11px 16px; border-bottom: 1px solid var(--line);
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
+  }
+  .dots { display: inline-flex; gap: 4px; margin-right: 4px; }
+  .dots i { width: 6px; height: 6px; border-radius: 50%; background: rgba(255, 255, 255, 0.15); }
+  .dots i:first-child { background: rgba(255, 132, 145, 0.5); }
+  .dots i:nth-child(2) { background: rgba(255, 198, 109, 0.5); }
+  .dots i:last-child { background: rgba(124, 245, 199, 0.5); }
+  .copy-btn {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 9px; border-radius: 6px; border: 1px solid var(--line);
+    color: var(--muted); font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.04em;
+    transition: color 0.16s ease, border-color 0.16s ease;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--line-2); }
+  .copy-btn svg { width: 12px; height: 12px; }
+  pre {
+    margin: 0; padding: 18px 20px; overflow-x: auto;
+    font-family: var(--mono); font-size: 13.5px; line-height: 1.8; color: #c9d4ce;
+    tab-size: 2;
+  }
+  pre .c { color: #69746e; }
+  pre .g { color: var(--mint); }
+  pre .b { color: var(--ice); }
+  pre .a { color: var(--amber); }
+  pre .v { color: var(--violet); }
+
+  /* ----------------------------------------------------------------- chips */
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+  .chip {
+    padding: 6px 11px; border-radius: 999px;
+    border: 1px solid var(--line); background: rgba(255, 255, 255, 0.025);
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .chip.good { color: var(--mint); border-color: rgba(124, 245, 199, 0.24); background: rgba(124, 245, 199, 0.045); }
+  .chip.bad { color: var(--red); border-color: rgba(255, 132, 145, 0.22); background: rgba(255, 132, 145, 0.035); }
+  .chip.warn { color: var(--amber); border-color: rgba(255, 198, 109, 0.22); background: rgba(255, 198, 109, 0.035); }
+
+  /* ---------------------------------------------------------------- limits */
+  .limits { margin: 26px 0 0; border-top: 1px solid var(--line); }
+  .limit {
+    display: grid; grid-template-columns: 200px 1fr; gap: 24px;
+    padding: 15px 0; border-bottom: 1px solid var(--line);
+  }
+  .limit dt { font-size: 15.5px; color: var(--text); font-weight: 520; }
+  .limit dd { margin: 0; font-size: 15.5px; line-height: 1.7; color: var(--muted); }
+
+  /* ---------------------------------------------------------------- footer */
+  .footer { border-top: 1px solid var(--line); padding: 42px 0 36px; background: rgba(255, 255, 255, 0.012); }
+  .footer-top { display: flex; justify-content: space-between; gap: 40px; flex-wrap: wrap; }
+  .footer-brand p { max-width: 380px; margin: 12px 0 0; font-size: 13.5px; line-height: 1.65; color: var(--muted); }
+  .footer-cols { display: flex; gap: 64px; flex-wrap: wrap; }
+  .footer-col h4 {
+    margin: 0 0 10px; font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.1em;
+    text-transform: uppercase; color: var(--dim); font-weight: 500;
+  }
+  .footer-col a { display: block; margin: 7px 0; font-size: 13.5px; color: var(--muted); }
+  .footer-col a:hover { color: var(--text); }
+  .footer-bottom {
+    display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap;
+    margin-top: 34px; padding-top: 18px; border-top: 1px solid var(--line);
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.04em; color: var(--dim);
+  }
+
+  /* ---------------------------------------------------------------- motion */
+  @keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+  .hero .crumb, .hero h1, .hero .lede, .glance { animation: rise 0.75s cubic-bezier(0.16, 1, 0.3, 1) both; }
+  .hero h1 { animation-delay: 0.06s; }
+  .hero .lede { animation-delay: 0.12s; }
+  .glance { animation-delay: 0.18s; }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    *, *::before, *::after { animation-duration: 0.001ms !important; animation-delay: 0ms !important; transition-duration: 0.001ms !important; }
+  }
+
+  /* ------------------------------------------------------------ responsive */
+  @media (max-width: 1080px) {
+    .layout { grid-template-columns: 206px minmax(0, 1fr); gap: 40px; }
+    .failure { grid-template-columns: 220px 1fr; }
+    .plane { grid-template-columns: 170px 1fr; }
+    .iso { grid-template-columns: 1fr 160px 1fr; }
+  }
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; gap: 38px; padding-top: 38px; }
+    .toc {
+      position: static; display: flex; gap: 8px; overflow-x: auto;
+      padding-bottom: 6px; scrollbar-width: none;
+    }
+    .toc::-webkit-scrollbar { display: none; }
+    .toc-title { display: none; }
+    .toc a {
+      flex: 0 0 auto; padding: 7px 12px; border: 1px solid var(--line); border-radius: 999px;
+      font-size: 12.5px; white-space: nowrap;
+    }
+    .toc a span { display: none; }
+    .toc a.active { border-color: rgba(124, 245, 199, 0.45); background: rgba(124, 245, 199, 0.06); }
+    .doc { max-width: none; }
+    .glance { grid-template-columns: 1fr; }
+    .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .plane { grid-template-columns: 1fr; gap: 10px; }
+    .iso { grid-template-columns: 1fr; }
+    .iso-cross { padding: 10px 0; }
+    .iso-cross .arrow { transform: rotate(90deg); }
+  }
+  @media (max-width: 760px) {
+    .wrap { padding: 0 20px; }
+    .topbar-inner { gap: 14px; }
+    .topnav a:not(.nav-cta) { display: none; }
+    .hero { padding: 56px 0 42px; }
+    .hero .lede { font-size: 17.5px; }
+    .layout { padding-bottom: 64px; }
+    .doc-section { padding-bottom: 44px; margin-bottom: 44px; }
+    .flow { grid-template-columns: 1fr; }
+    .failure { grid-template-columns: 1fr; gap: 9px; padding: 18px; }
+    .mode-grid, .formula { grid-template-columns: 1fr; }
+    .chain { grid-template-columns: 1fr; gap: 10px; }
+    .chain-step::after { content: "↓"; right: auto; left: 50%; top: auto; bottom: -17px; transform: translateX(-50%); }
+    .limit { grid-template-columns: 1fr; gap: 5px; }
+    .footer-cols { gap: 34px; }
+    .table-wrap table { min-width: 0; width: 100%; font-size: 14px; table-layout: fixed; }
+    .table-wrap th, .table-wrap td { padding: 10px 12px; }
+    .table-wrap th { white-space: normal; }
+    .table-wrap th:first-child, .table-wrap td:first-child { width: 36%; }
+    .table-wrap td code { white-space: normal; overflow-wrap: break-word; word-break: normal; }
+  }
+  @media (max-width: 520px) {
+    .brand-suffix { display: none; }
+    .topnav a.nav-cta { padding: 7px 10px; font-size: 12px; }
+    .glance-card { padding: 17px 18px; }
+    .footer-bottom { flex-direction: column; gap: 6px; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="page-bg" aria-hidden="true"></div>
+<div class="progress" id="progress" aria-hidden="true"></div>
+
+<header class="topbar" id="topbar">
+  <div class="topbar-inner wrap">
+    <a class="brand" href="index.html" aria-label="evalops home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none"><path d="m5 12.5 4.2 4.2L19 6.9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span>
+      evalops<span class="brand-suffix">.local</span>
+    </a>
+    <nav class="topnav" aria-label="Primary">
+      <a href="#what">What it is</a>
+      <a href="#run">The run</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#isolation">Isolation</a>
+      <a href="#evidence">Evidence</a>
+      <a class="nav-cta" href="dashboard.html">Dashboard
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <!-- ================================================================ hero -->
+  <section class="hero">
+    <div class="wrap">
+      <div class="crumb">evalops <span>/</span> How it works</div>
+      <h1>What evalops does,<br>and <em>why the number holds up.</em></h1>
+      <p class="lede">
+        evalops is benchmark ops for coding agents — the layer between a harness and a model
+        endpoint that turns a benchmark run into a reproducible, auditable measurement. It also
+        accounts for the parts most runners leave out: broken tasks, tampered tests, infrastructure
+        failures, bounded retries, and what the run actually cost.
+      </p>
+      <div class="glance">
+        <div class="glance-card">
+          <div class="label">Bring</div>
+          <h2>A harness and an endpoint</h2>
+          <p>Any coding-agent harness that can point at an OpenAI-compatible base URL, plus the model you want measured.</p>
+        </div>
+        <div class="glance-card">
+          <div class="label">Pick</div>
+          <h2>A benchmark or your own suite</h2>
+          <p>SWE-bench-style patch tasks, Terminal-Bench artifact tasks, or local JSON tasks you author yourself.</p>
+        </div>
+        <div class="glance-card">
+          <div class="label">Get</div>
+          <h2>Numbers with receipts</h2>
+          <p>Health-gated runs, isolated verdicts, a hash-chained evidence bundle, and a report where every exclusion is visible.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="wrap layout">
+    <!-- ================================================================ toc -->
+    <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On this page</div>
+      <a href="#what"><span>01</span>What it is</a>
+      <a href="#why"><span>02</span>Why scores lie</a>
+      <a href="#run"><span>03</span>The run, end to end</a>
+      <a href="#architecture"><span>04</span>System architecture</a>
+      <a href="#isolation"><span>05</span>Verification without trust</a>
+      <a href="#denominators"><span>06</span>Honest denominators</a>
+      <a href="#evidence"><span>07</span>Evidence you can recompute</a>
+      <a href="#supervision"><span>08</span>Supervision and limits</a>
+      <a href="#quickstart"><span>09</span>Quickstart</a>
+    </aside>
+
+    <article class="doc">
+      <!-- ============================================================ what -->
+      <section class="doc-section" id="what">
+        <div class="kicker">01 · What it is</div>
+        <h2>Not another benchmark.<br><em>The machinery underneath one.</em></h2>
+        <p class="section-lede">
+          A benchmark gives you tasks. A harness runs an agent against them. evalops is the
+          infrastructure that decides whether the resulting number is allowed to count — and then
+          gives you the evidence to prove it.
+        </p>
+        <p>
+          Most benchmark runners stop when the harness exits. evalops treats that moment as the
+          halfway point. The task still has to prove it is healthy, the agent's work has to cross
+          into a clean verifier, the verdict has to come from the benchmark's own contract, and
+          every artifact has to be sealed into a bundle that someone else can recompute.
+        </p>
+        <p>
+          That makes evalops useful in three situations: publishing a model comparison you expect
+          people to challenge, choosing between models or harnesses for a real workload, and
+          debugging a benchmark that produces numbers nobody can reproduce.
+        </p>
+
+        <div class="callout">
+          <span class="ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M12 3.2 19 6v5.4c0 4.3-2.8 7.2-7 9.4-4.2-2.2-7-5.1-7-9.4V6l7-2.8Z" stroke="currentColor" stroke-width="1.6"/><path d="m9 12 2.2 2.2L15.5 10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <p>
+            <strong>The product is one decision:</strong> the verifier never grades inside the
+            agent's workspace. Everything else — health gates, the failure taxonomy, retries,
+            the hash-chained bundle — exists to make that boundary meaningful.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>A typical runner</th><th>What evalops does instead</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Runs the task, reports a pass rate.</td><td><strong>Health-gates the task first</strong>, then reports a score with its denominator intact.</td></tr>
+              <tr><td>Lets the benchmark's tests run beside the agent's edits.</td><td><strong>Rebuilds a fresh verifier</strong> and restores gold tests after the patch is applied.</td></tr>
+              <tr><td>Counts every non-pass as a model failure.</td><td><strong>Classifies failures</strong>; infrastructure problems are excluded with a written reason.</td></tr>
+              <tr><td>Retries until the run looks green.</td><td><strong>Bounds and discloses retries</strong>; every attempt is an event in the log.</td></tr>
+              <tr><td>Stores a log file next to the result.</td><td><strong>Seals a content-addressed bundle</strong> whose manifest digest can be recomputed.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============================================================= why -->
+      <section class="doc-section" id="why">
+        <div class="kicker">02 · Why scores lie</div>
+        <h2>Five ways a benchmark number <em>gets manufactured.</em></h2>
+        <p class="section-lede">
+          None of these require a dishonest person. They happen by default when the runner trusts
+          the same workspace, filesystem, and retry loop that the agent just used.
+        </p>
+
+        <div class="failure-list">
+          <div class="failure">
+            <div class="bad">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 8v5M12 16.5v.2M10.3 3.9 2.6 17.2A1.9 1.9 0 0 0 4.2 20h15.6a1.9 1.9 0 0 0 1.6-2.8L13.7 3.9a1.9 1.9 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              The agent can edit the tests
+            </div>
+            <p><b>Guard: verifier isolation.</b> The agent's patch is copied into a fresh sandbox, gold test files are restored <em>after</em> the patch, and only then is the benchmark's test command run. A tampered test can still be reported; it cannot change the verdict.</p>
+          </div>
+          <div class="failure">
+            <div class="bad">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 8v5M12 16.5v.2M10.3 3.9 2.6 17.2A1.9 1.9 0 0 0 4.2 20h15.6a1.9 1.9 0 0 0 1.6-2.8L13.7 3.9a1.9 1.9 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              The task itself is broken
+            </div>
+            <p><b>Guard: four health gates.</b> Before any agent token is spent, evalops checks a reproducible tree hash, a deterministic baseline, gold passing twice, and an untouched environment failing. A broken task refuses to be scored unless explicitly forced.</p>
+          </div>
+          <div class="failure">
+            <div class="bad">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 8v5M12 16.5v.2M10.3 3.9 2.6 17.2A1.9 1.9 0 0 0 4.2 20h15.6a1.9 1.9 0 0 0 1.6-2.8L13.7 3.9a1.9 1.9 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              Infrastructure is called a model failure
+            </div>
+            <p><b>Guard: a rules-first taxonomy.</b> A 429, a missing binary, or a verifier that could not collect is not a reasoning failure. Retryable classes are retried within a bound; if they still fail, the trial is <em>excluded</em> and the reason is reported.</p>
+          </div>
+          <div class="failure">
+            <div class="bad">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 8v5M12 16.5v.2M10.3 3.9 2.6 17.2A1.9 1.9 0 0 0 4.2 20h15.6a1.9 1.9 0 0 0 1.6-2.8L13.7 3.9a1.9 1.9 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              Retry until green
+            </div>
+            <p><b>Guard: bounded, disclosed retries.</b> There is a fixed retry budget, every attempt is an event, and a recovered trial records <code>attempts=N</code>. There is no code path that retries until the result changes.</p>
+          </div>
+          <div class="failure">
+            <div class="bad">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 8v5M12 16.5v.2M10.3 3.9 2.6 17.2A1.9 1.9 0 0 0 4.2 20h15.6a1.9 1.9 0 0 0 1.6-2.8L13.7 3.9a1.9 1.9 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              No receipts
+            </div>
+            <p><b>Guard: a tamper-evident bundle.</b> Every artifact is named by its SHA-256, the manifest is a digest over sorted artifact hashes, and <code>evalops verify</code> recomputes the whole thing. Editing one byte is detectable.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================= run -->
+      <section class="doc-section" id="run">
+        <div class="kicker">03 · The run, end to end</div>
+        <h2>From a suite manifest to <em>a number you can defend.</em></h2>
+        <p class="section-lede">
+          A run is one directional pipeline. The two places where a score can be manufactured — the
+          task definition and the verifier — are gated before the run and isolated after it.
+        </p>
+
+        <figure class="diagram">
+          <div class="legend">
+            <span><i class="before"></i>before spend</span>
+            <span><i class="agent"></i>agent phase</span>
+            <span><i class="verifier"></i>isolated verifier</span>
+            <span><i class="evidence"></i>evidence</span>
+          </div>
+          <div class="flow">
+            <div class="flow-step before"><span class="n">01</span><b>Declare</b><span>suite.json · tasks · model · budget</span></div>
+            <div class="flow-step before"><span class="n">02</span><b>Health-gate</b><span>four checks before any spend</span></div>
+            <div class="flow-step agent"><span class="n">03</span><b>Provision</b><span>fresh environment, exact resources</span></div>
+            <div class="flow-step agent"><span class="n">04</span><b>Run</b><span>harness through the gateway</span></div>
+            <div class="flow-step agent"><span class="n">05</span><b>Collect</b><span>patch or declared artifact paths</span></div>
+            <div class="flow-step verifier"><span class="n">06</span><b>Verify</b><span>fresh sandbox the agent never touched</span></div>
+            <div class="flow-step verifier"><span class="n">07</span><b>Judge</b><span>the benchmark's own test command</span></div>
+            <div class="flow-step evidence"><span class="n">08</span><b>Seal</b><span>content-addressed bundle + digest</span></div>
+          </div>
+          <figcaption><b>Read the colours, not just the arrows.</b> The agent can only influence stages 03–05. Stages 06–07 run in a separate sandbox, and stage 02 refuses a broken task before any tokens are spent.</figcaption>
+        </figure>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Phase</th><th>What it guarantees</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Before spend</strong><br><span class="mono">01–02</span></td><td>A task that cannot reproduce, flakes on gold, or passes untouched is refused before a single token is spent.</td></tr>
+              <tr><td><strong>Agent phase</strong><br><span class="mono">03–05</span></td><td>The agent runs in a disposable sandbox; every model request is transcribed, metered, and bounded by the budget stop.</td></tr>
+              <tr><td><strong>Verification</strong><br><span class="mono">06–07</span></td><td>Only a patch or the declared artifacts cross the boundary. The verdict comes from the benchmark's own command in a fresh sandbox.</td></tr>
+              <tr><td><strong>Evidence</strong><br><span class="mono">08</span></td><td>Every artifact is stored by SHA-256 and sealed into a bundle that someone else can recompute.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ====================================================== architecture -->
+      <section class="doc-section" id="architecture">
+        <div class="kicker">04 · System architecture</div>
+        <h2>Four planes, <em>one audit trail.</em></h2>
+        <p class="section-lede">
+          The CLI is the only front door. A control plane schedules and supervises, an execution
+          plane runs the agent, a verification plane judges it from a clean room, and an evidence
+          plane makes the whole thing portable.
+        </p>
+
+        <figure class="diagram">
+          <div class="legend">
+            <span><i class="before"></i>control</span>
+            <span><i class="agent"></i>execution</span>
+            <span><i class="verifier"></i>verification</span>
+            <span><i class="evidence"></i>evidence</span>
+          </div>
+          <div class="planes">
+            <div class="plane control">
+              <div class="plane-head"><b>Control plane</b><span>decides what runs, when, and whether it is allowed to count</span></div>
+              <div class="plane-nodes">
+                <div class="node"><b>Task health gates</b><span>tree hash · baseline · gold · empty</span></div>
+                <div class="node"><b>Orchestrator</b><span>schedule · state machine · bounded retries</span></div>
+                <div class="node"><b>Supervisor</b><span>sentinel rules · typed actions · audit trail</span></div>
+              </div>
+            </div>
+            <div class="plane execution">
+              <div class="plane-head"><b>Execution plane</b><span>runs the agent; everything here is untrusted</span></div>
+              <div class="plane-nodes">
+                <div class="node"><b>Harness adapters</b><span>mini-swe-agent · oracle · fake</span></div>
+                <div class="node"><b>Execution providers</b><span>Docker · SSH · in-memory fake</span></div>
+                <div class="node untrusted"><b>Agent sandbox</b><span>workspace + harness · no gold · placeholder key</span></div>
+                <div class="node"><b>Model gateway</b><span>transcript · usage · cost · budget stop · upstream key</span></div>
+              </div>
+            </div>
+            <div class="plane verification">
+              <div class="plane-head"><b>Verification plane</b><span>judges from a clean room with a narrow input surface</span></div>
+              <div class="plane-nodes">
+                <div class="node"><b>Secret store</b><span>gold tests and solution, never in the agent env</span></div>
+                <div class="node"><b>Patch verifier</b><span>fresh env · patch applied · gold restored after</span></div>
+                <div class="node"><b>Artifact verifier</b><span>tests/Dockerfile · test.sh · reward.txt</span></div>
+              </div>
+            </div>
+            <div class="plane evidence">
+              <div class="plane-head"><b>Evidence plane</b><span>makes the result portable and tamper-evident</span></div>
+              <div class="plane-nodes">
+                <div class="node"><b>Evidence store</b><span>every artifact named by its SHA-256</span></div>
+                <div class="node"><b>Manifest</b><span>sorted digests → one digest</span></div>
+                <div class="node"><b>Bundle + reports</b><span>export · recompute · markdown/json/html</span></div>
+              </div>
+            </div>
+          </div>
+          <figcaption><b>Only one box is red.</b> The agent sandbox can be tampered with; it still cannot produce a verdict. Gold lives in the verification plane, and the supervisor can emit actions but has no verb for editing a task, test, or verifier.</figcaption>
+        </figure>
+
+        <p>
+          The separation is deliberate. The <strong>control plane</strong> owns scheduling, retries,
+          budget, and the deterministic sentinel. The <strong>execution plane</strong> owns
+          provisioning and the agent's runtime, and is explicitly untrusted. The
+          <strong>verification plane</strong> gets a fresh sandbox and a narrow input surface. The
+          <strong>evidence plane</strong> is tamper-evident by construction: artifacts are named
+          by hash and the manifest cannot be edited without breaking verification.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Module</th><th>Responsibility</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>exec/</code></td><td><strong>Sandbox and provider contracts.</strong> Docker, SSH, and the in-memory fake used offline by tests and the demo.</td></tr>
+              <tr><td><code>adapters/</code></td><td><strong>Harness contract.</strong> mini-swe-agent for real agent runs, oracle for validating the pipeline, fake for deterministic demonstrations.</td></tr>
+              <tr><td><code>gateway/</code></td><td><strong>Per-trial proxy.</strong> OpenAI-compatible, captures transcripts and usage, attributes cost, enforces the budget stop, owns the upstream credential.</td></tr>
+              <tr><td><code>health/</code></td><td><strong>Pre-flight task health.</strong> Reproducible tree hashes, deterministic baseline, gold runs, untouched-environment failure.</td></tr>
+              <tr><td><code>orchestrator/</code></td><td><strong>Trials and runs.</strong> Event-sourced state machine, scheduling, bounded retries, sentinel actions, finalization.</td></tr>
+              <tr><td><code>orchestrator/<wbr>verify.py</code></td><td><strong>Patch isolation.</strong> Fresh sandbox, patch application, gold restoration, test command, tamper detection.</td></tr>
+              <tr><td><code>orchestrator/<wbr>artifact_verify.py</code></td><td><strong>Artifact isolation.</strong> Declared paths copied into a fresh verifier image, <code>test.sh</code>, <code>reward.txt</code>.</td></tr>
+              <tr><td><code>supervisor/</code></td><td><strong>Capability lattice.</strong> Digest, sentinel rules, typed episodes, and the proposal-only LLM seam.</td></tr>
+              <tr><td><code>core/<wbr>evidence.py</code></td><td><strong>Evidence.</strong> Content-addressed blobs, manifest digest, bundle export, recomputation on verify.</td></tr>
+              <tr><td><code>report/</code> · <code>site/</code></td><td><strong>Projections.</strong> Markdown, JSON, and HTML reports plus the dependency-free dashboard and local server.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="tight">
+          The runtime is deliberately small: Python 3.11+, no required third-party packages, a fake
+          provider for offline tests, and Docker as the only real execution dependency. The same
+          contracts that drive Docker are what make SSH and future remote providers possible.
+        </p>
+      </section>
+
+      <!-- ======================================================= isolation -->
+      <section class="doc-section" id="isolation">
+        <div class="kicker">05 · Verification without trust</div>
+        <h2>The agent's workspace <em>does not get a vote.</em></h2>
+        <p class="section-lede">
+          Verification is not a function call inside the agent's container. It is a separate
+          sandbox with a narrow input surface, a fresh filesystem, and a verdict produced by the
+          benchmark's own grading contract.
+        </p>
+
+        <figure class="diagram">
+          <div class="legend">
+            <span><i class="untrusted"></i>agent-controlled</span>
+            <span><i class="agent"></i>evalops-controlled</span>
+          </div>
+          <div class="iso">
+            <div class="iso-panel untrusted">
+              <header><b>Agent sandbox</b><span>untrusted · discarded after the trial</span></header>
+              <div class="node"><b>agent workspace</b><span>app/ · tests/ (editable) · notes.md</span></div>
+              <div class="node"><b>Harness / agent</b><span>mini-swe-agent · step and time bounded</span></div>
+              <div class="node"><b>Model gateway</b><span>host-side proxy · budget kill-switch</span></div>
+              <div class="node"><b>Tampering</b><span>recorded here; it cannot change the verdict</span></div>
+            </div>
+            <div class="iso-cross">
+              <span class="arrow">→</span>
+              <span>only declared outputs cross</span>
+              <code>patch · artifact paths</code>
+              <span class="via">no shared filesystem<br>no shared process</span>
+            </div>
+            <div class="iso-panel trusted">
+              <header><b>Verifier sandbox</b><span>fresh for every verdict</span></header>
+              <div class="node"><b>Fresh container</b><span>built from tests/Dockerfile · no agent packages</span></div>
+              <div class="node"><b>Gold restored</b><span>after the patch, from the secret store</span></div>
+              <div class="node"><b>Benchmark's own command</b><span>test.sh or pytest · not evalops's opinion</span></div>
+              <div class="node"><b>Verdict</b><span>reward.txt, falling back to the exit code</span></div>
+            </div>
+          </div>
+          <div class="iso-secret"><b>Secret store.</b> Gold tests and solution scripts are delivered only to the verifier. The agent sandbox never sees them.</div>
+          <figcaption><b>The boundary is the product.</b> The agent can edit its own copy of the tests. The verifier restores the gold copy after the patch and grades in a container the agent never touched.</figcaption>
+        </figure>
+
+        <div class="mode-grid">
+          <div class="mode patch">
+            <span class="tag">Patch mode</span>
+            <h3>SWE-bench style</h3>
+            <div class="for">The agent returns a diff.</div>
+            <ol>
+              <li>The harness's patch is captured against the baseline commit.</li>
+              <li>A fresh copy of the agent environment is created.</li>
+              <li>The patch is applied, then gold test files are restored from the secret store.</li>
+              <li>The task's test command runs; its exit code and output become the verdict and evidence.</li>
+              <li>Modified <em>or deleted</em> protected files are reported as tampering.</li>
+            </ol>
+          </div>
+          <div class="mode artifact">
+            <span class="tag">Artifact mode</span>
+            <h3>Terminal-Bench / Harbor style</h3>
+            <div class="for">The task declares what survives.</div>
+            <ol>
+              <li>Only the task's declared artifact paths are copied out of the agent environment.</li>
+              <li>A fresh verifier image is built from the task's <code>tests/Dockerfile</code>.</li>
+              <li>Artifacts are staged at their declared absolute paths; <code>test.sh</code> runs.</li>
+              <li>The verdict is read from <code>/logs/verifier/reward.txt</code>, falling back to the exit code.</li>
+              <li>Shared-verifier tasks are rejected rather than run with weaker isolation.</li>
+            </ol>
+          </div>
+        </div>
+
+        <div class="callout">
+          <span class="ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M12 3.2 19 6v5.4c0 4.3-2.8 7.2-7 9.4-4.2-2.2-7-5.1-7-9.4V6l7-2.8Z" stroke="currentColor" stroke-width="1.6"/><path d="m9 12 2.2 2.2L15.5 10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <p>
+            <strong>A tampered test file cannot change the verdict — but it still appears in the report.</strong>
+            There is a dedicated test where sabotage would pass a naive runner and fails here, plus
+            a test that proves the same sabotage would have succeeded without isolation.
+          </p>
+        </div>
+      </section>
+
+      <!-- ===================================================== denominators -->
+      <section class="doc-section" id="denominators">
+        <div class="kicker">06 · Honest denominators</div>
+        <h2>A failure is not always <em>the model's fault.</em></h2>
+        <p class="section-lede">
+          The score is a ratio, and the denominator is where benchmark numbers usually go to hide.
+          evalops reports what was attempted, what was excluded, and why — so an infrastructure
+          outage cannot be quietly converted into a model loss.
+        </p>
+
+        <div class="formula">
+          <div class="formula-card">
+            <div class="k">Score</div>
+            <b>passed / scored</b>
+            <span>Only trials that produced a real verdict enter the denominator.</span>
+          </div>
+          <div class="formula-card">
+            <div class="k">Accounting</div>
+            <b>attempted = scored + excluded</b>
+            <span>Every exclusion carries a class and a human-readable reason.</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Failure class</th><th>Meaning</th><th>Counts against the model?</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>MODEL_FAIL</code></td><td>The tests ran and failed. This is a real measurement.</td><td><span class="ok">Yes</span></td></tr>
+              <tr><td><code>INFRA_ENV</code></td><td>The environment could not be provisioned: DNS, packages, permissions, missing binaries.</td><td>No — retried, then excluded</td></tr>
+              <tr><td><code>INFRA_SANDBOX</code></td><td>The sandbox failed: disk, memory, container runtime.</td><td>No — retried, then excluded</td></tr>
+              <tr><td><code>INFRA_MODEL</code></td><td>The provider failed: 429s, 5xx, unreachable endpoint.</td><td>No — retried, then excluded</td></tr>
+              <tr><td><code>HARNESS_CRASH</code></td><td>The harness exited without producing work, or hit a timeout.</td><td>No — retried, then excluded</td></tr>
+              <tr><td><code>VERIFIER</code></td><td>The verifier could not collect or import the tests.</td><td>No — retried, then excluded</td></tr>
+              <tr><td><code>TASK_FLAKY</code></td><td>The task itself is inconsistent.</td><td>No — quarantined</td></tr>
+              <tr><td><code>BUDGET_EXHAUSTED</code></td><td>The run hit its declared budget stop.</td><td>No — excluded</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="tight">
+          Classification is rules-first and deterministic. The taxonomy inspects the scope — environment,
+          agent, verifier, gateway — and the output, with structural defaults for the ambiguous tail.
+          There is no LLM deciding whether a loss was real.
+        </p>
+
+        <h3 style="margin-top:32px">The trial state machine</h3>
+        <p class="tight">Every trial is event-sourced. Retries are a transition, not a rewrite of history.</p>
+        <div class="state-flow" aria-label="Trial state machine">
+          <span class="state">PENDING</span><span class="state-arrow">→</span>
+          <span class="state">PROVISIONING</span><span class="state-arrow">→</span>
+          <span class="state">READY</span><span class="state-arrow">→</span>
+          <span class="state hot">RUNNING</span><span class="state-arrow">→</span>
+          <span class="state">COLLECTING</span><span class="state-arrow">→</span>
+          <span class="state">VERIFYING</span><span class="state-arrow">→</span>
+          <span class="state hot">VERDICT</span>
+          <span class="state-note">
+            On infrastructure failure: <b>INFRA_FAILED</b> → bounded retry back to PENDING, or <b>DEAD</b> when the attempt budget is spent.
+          </span>
+        </div>
+
+        <div class="code">
+          <div class="code-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            report.txt · a real agent trial
+          </div>
+          <pre><span class="c"># the pipeline measured an agent, then refused to flatter it</span>
+<span class="g">0 passed / 1 scored</span> · attempted 1 · excluded 0 · bundle OK
+verdict <span class="a">FAIL</span> (MODEL_FAIL) · reward 0 · 7/11 tests · 386 s · $0.0000</pre>
+        </div>
+
+        <p>
+          The narrow reading matters: that line says the harness ran, the verifier graded in a fresh
+          image, and the model genuinely lost four tests. An earlier attempt on the same task was
+          <em>excluded</em> as <code>INFRA_MODEL</code> because the provider's free tier rate-limited the
+          run. Both outcomes are honest; only one is a measurement.
+        </p>
+
+        <div class="callout warn">
+          <span class="ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M12 8v5M12 16.5v.2M10.3 3.9 2.6 17.2A1.9 1.9 0 0 0 4.2 20h15.6a1.9 1.9 0 0 0 1.6-2.8L13.7 3.9a1.9 1.9 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </span>
+          <p>
+            <strong>Retry-until-green is structurally impossible.</strong> The retry budget is fixed,
+            every attempt is appended to the event log, and a recovered trial records how many
+            attempts it took. A report that hides a retry would have to hide an event.
+          </p>
+        </div>
+      </section>
+
+      <!-- ========================================================== evidence -->
+      <section class="doc-section" id="evidence">
+        <div class="kicker">07 · Evidence you can recompute</div>
+        <h2>Hand someone a bundle. <em>Let them check the math.</em></h2>
+        <p class="section-lede">
+          A report is a claim. A bundle is the underlying data plus a digest over all of it. The
+          verifier is boring on purpose: it recomputes every hash and fails loudly if anything moved.
+        </p>
+
+        <div class="chain">
+          <div class="chain-step">
+            <div class="n">01 · CAPTURE</div>
+            <h3>Artifacts</h3>
+            <p>Task definition, environment fingerprint, model transcript, verifier output, tamper report, cost record.</p>
+            <code class="hash">sha256:8f3a91c2…e71d</code>
+          </div>
+          <div class="chain-step">
+            <div class="n">02 · ADDRESS</div>
+            <h3>Content hashes</h3>
+            <p>Each blob is named by the SHA-256 of its bytes. A path can drift; a hash cannot.</p>
+            <code class="hash">sha256:f72e3088…b190</code>
+          </div>
+          <div class="chain-step">
+            <div class="n">03 · CHAIN</div>
+            <h3>Manifest digest</h3>
+            <p>A canonical JSON manifest lists every artifact and digest. The manifest itself is hashed.</p>
+            <code class="hash">digest: 4c1d9e77…0a6f</code>
+          </div>
+          <div class="chain-step">
+            <div class="n">04 · RECOMPUTE</div>
+            <h3>Verification</h3>
+            <p>Anyone can recompute the tree. One changed byte, one missing file, one edited manifest — it fails.</p>
+            <code class="hash">evalops verify … → ok</code>
+          </div>
+        </div>
+
+        <div class="code">
+          <div class="code-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            run directory
+          </div>
+          <pre>runs/&lt;run-id&gt;/
+├── <span class="b">events.jsonl</span>          <span class="c"># append-only, every attempt</span>
+├── <span class="b">bundle/</span>
+│   ├── <span class="g">manifest.json</span>      <span class="c"># artifacts + sizes + hashes + digest</span>
+│   └── artifacts/&lt;sha256&gt; <span class="c"># content-addressed blobs</span>
+├── <span class="b">report.md</span>
+├── <span class="b">report.json</span>
+└── <span class="b">report.html</span></pre>
+        </div>
+
+        <div class="code">
+          <div class="code-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            terminal
+            <button class="copy-btn" type="button" data-copy="evalops verify runs/&lt;run-id&gt;/bundle">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.6"/><path d="M16 8V6.5A2.5 2.5 0 0 0 13.5 4h-7A2.5 2.5 0 0 0 4 6.5v7A2.5 2.5 0 0 0 6.5 16H8" stroke="currentColor" stroke-width="1.6"/></svg>
+              Copy
+            </button>
+          </div>
+          <pre><span class="c">$</span> evalops verify runs/&lt;run-id&gt;/bundle
+<span class="g">ok</span>  manifest digest recomputed
+<span class="g">ok</span> 42 artifacts · 0 missing · 0 modified
+<span class="g">ok</span> bundle is internally consistent</pre>
+        </div>
+
+        <p>
+          The manifest pins the environment fingerprint, task definition, harness commit, model id,
+          and every artifact. The event log is the source of truth for the run; the Markdown, JSON,
+          HTML, and dashboard are projections of it. The bundle is portable because it assumes no
+          service, no database, and no trust in the machine that produced it.
+        </p>
+
+        <div class="chips">
+          <span class="chip good">environment fingerprint</span>
+          <span class="chip good">model transcript</span>
+          <span class="chip good">verifier output</span>
+          <span class="chip good">tamper report</span>
+          <span class="chip good">cost and usage</span>
+          <span class="chip good">event log</span>
+          <span class="chip good">manifest digest</span>
+        </div>
+
+        <div class="callout">
+          <span class="ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.6"/><path d="M12 10.5V17M12 7.4v.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          </span>
+          <p>
+            <strong>Reproducible does not mean omniscient.</strong> The bundle does not claim the model
+            is deterministic or that the benchmark's verifier is perfect. It claims the execution is
+            auditable: what ran, in what environment, with what exclusions, at what cost.
+          </p>
+        </div>
+      </section>
+
+      <!-- ======================================================== supervision -->
+      <section class="doc-section" id="supervision">
+        <div class="kicker">08 · Supervision and limits</div>
+        <h2>Automation with <em>a bounded blast radius.</em></h2>
+        <p class="section-lede">
+          A supervisor that can edit tests is just another untrusted agent. evalops gives its
+          supervisor a small, typed vocabulary — and no verb for changing the measurement.
+        </p>
+
+        <p>
+          The deterministic sentinel owns safety: budget kills, recurring-infrastructure escalation,
+          task quarantine, suspect-task detection, and episode records. The optional LLM supervisor
+          is proposal-only. It can suggest <code>ESCALATE</code> or <code>PROPOSE_RECIPE_PATCH</code>;
+          it cannot execute either. Forbidden verbs are dropped before validation, and if the model
+          is unavailable the run continues under the sentinel.
+        </p>
+
+        <div class="chips">
+          <span class="chip good">RESTART_TRIAL</span>
+          <span class="chip good">REBUILD_ENV</span>
+          <span class="chip good">RAISE_TIMEOUT</span>
+          <span class="chip good">REQUEUE</span>
+          <span class="chip good">QUARANTINE_TASK</span>
+          <span class="chip good">ESCALATE</span>
+          <span class="chip good">PAUSE</span>
+          <span class="chip good">KILL</span>
+          <span class="chip warn">PROPOSE_RECIPE_PATCH · proposal only</span>
+          <span class="chip bad">edit task · does not exist</span>
+          <span class="chip bad">edit verifier · does not exist</span>
+          <span class="chip bad">retry until pass · does not exist</span>
+        </div>
+
+        <p>
+          Every report ends with an automation audit generated from the event log, not from any
+          agent's self-report: retry attempts, trials with retries, quarantined tasks, escalations,
+          budget kills, tamper events, excluded trials by class, and agent spend. If a semantic
+          mutation is ever detected, the report says so — and the system has no action capable of
+          producing one.
+        </p>
+
+        <h3 style="margin-top:34px">What v1 deliberately does not do</h3>
+        <dl class="limits">
+          <div class="limit">
+            <dt>Multi-container tasks</dt>
+            <dd>Single-container tasks only. Docker-compose sidecars and services are out of scope; those tasks fail at provisioning rather than running with a weaker environment.</dd>
+          </div>
+          <div class="limit">
+            <dt>Mid-trial resume</dt>
+            <dd>Retries restart a trial from a clean environment. The manifest records <code>resume_mode: none</code>. There is no partial-state resurrection.</dd>
+          </div>
+          <div class="limit">
+            <dt>Trusting the benchmark</dt>
+            <dd>A maliciously authored verifier that writes a reward without grading cannot be detected. Health gates and provenance catch broken tasks, not adversarial benchmarks.</dd>
+          </div>
+          <div class="limit">
+            <dt>Provider capacity</dt>
+            <dd>Free-tier rate limits are the provider's, not evalops's. A 429 is classified as infrastructure and excluded if it persists; add credit or use a paid endpoint for a clean measurement.</dd>
+          </div>
+          <div class="limit">
+            <dt>Multi-tenancy and billing</dt>
+            <dd>v1 is a CLI and an evidence format: no auth, no accounts, no credits. The local node is the default measurement environment, and capacity is checked before a task is allowed to run.</dd>
+          </div>
+          <div class="limit">
+            <dt>A perfect oracle</dt>
+            <dd>Benchmark scores are evidence about behavior on a sample, not ground truth about capability. evalops makes the sample and the execution legible, not the model omniscient.</dd>
+          </div>
+        </dl>
+      </section>
+
+      <!-- ========================================================= quickstart -->
+      <section class="doc-section" id="quickstart">
+        <div class="kicker">09 · Quickstart</div>
+        <h2>Run it locally. <em>Keep the receipts.</em></h2>
+        <p class="section-lede">
+          The offline demo needs no Docker and no API keys. It runs the whole pipeline against a
+          faithful in-memory provider: health gates including a deliberately broken task, a pass, a
+          failure, a tamper attempt that isolation defeats, a disclosed retry, a bundle, and a
+          verified report.
+        </p>
+
+        <div class="code">
+          <div class="code-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            terminal
+            <button class="copy-btn" type="button" data-copy="uv venv --python 3.12
+uv pip install -e &quot;.[dev]&quot;
+uv run python -m evalops init
+uv run python -m evalops suite run examples/suite.json
+uv run pytest -q">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.6"/><path d="M16 8V6.5A2.5 2.5 0 0 0 13.5 4h-7A2.5 2.5 0 0 0 4 6.5v7A2.5 2.5 0 0 0 6.5 16H8" stroke="currentColor" stroke-width="1.6"/></svg>
+              Copy
+            </button>
+          </div>
+          <pre><span class="c"># offline demo: no Docker, no API keys</span>
+uv venv --python 3.12
+uv pip install -e <span class="a">".[dev]"</span>
+uv run python -m evalops init
+uv run python -m evalops suite run examples/suite.json
+
+<span class="c"># 181 offline tests, plus Docker integration when available</span>
+uv run pytest -q</pre>
+        </div>
+
+        <p class="tight">
+          <code>init</code> is a guided setup: it checks Python and Docker, installs the package,
+          stores keys outside the sandbox, validates the provider, scaffolds an example suite, and
+          runs a first health gate. <code>suite init &lt;task-dir&gt;</code> builds a manifest
+          interactively from a Terminal-Bench task directory.
+        </p>
+
+        <div class="code">
+          <div class="code-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            a real suite, one command
+          </div>
+          <pre><span class="c"># what would run, and is the credential present? spends nothing</span>
+evalops suite validate examples/suite.json
+
+<span class="c"># health-gate, run, bundle, report — one auditable run</span>
+evalops suite run examples/suite.json
+
+<span class="c"># recompute the bundle, inspect the projections</span>
+evalops verify runs/&lt;run-id&gt;/bundle
+evalops site --runs runs --out site
+evalops serve --runs runs --port 8000 --open</pre>
+        </div>
+
+        <p>
+          The dashboard is dependency-free and generated entirely from run artifacts: aggregate KPIs,
+          a filterable run table, denominator integrity, every trial and verdict, exclusions with
+          reasons, integrity and tamper signals, the automation audit, the full event log, and every
+          evidence artifact rendered and downloadable.
+        </p>
+
+        <div class="chips" style="margin-top:26px">
+          <a class="chip good" href="index.html">Landing page</a>
+          <a class="chip" href="docs.html">Documentation</a>
+          <a class="chip" href="dashboard.html">Run dashboard</a>
+          <a class="chip" href="models.html">Model leaderboard</a>
+          <a class="chip" href="#top">Back to top ↑</a>
+        </div>
+
+        <div class="callout">
+          <span class="ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M12 3.2 19 6v5.4c0 4.3-2.8 7.2-7 9.4-4.2-2.2-7-5.1-7-9.4V6l7-2.8Z" stroke="currentColor" stroke-width="1.6"/><path d="m9 12 2.2 2.2L15.5 10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <p>
+            <strong>The one-line version:</strong> bring a harness and a model, pick a suite, and get
+            back a number with its denominator, its exclusions, its cost, and a bundle someone else
+            can recompute.
+          </p>
+        </div>
+      </section>
+    </article>
+  </div>
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer-top">
+      <div class="footer-brand">
+        <a class="brand" href="index.html">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none"><path d="m5 12.5 4.2 4.2L19 6.9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          evalops<span class="brand-suffix">.local</span>
+        </a>
+        <p>Benchmark infrastructure for coding agents. Reproducible, auditable, statistically honest.</p>
+      </div>
+      <div class="footer-cols">
+        <div class="footer-col">
+          <h4>Explainers</h4>
+          <a href="#what">What it is</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#isolation">Isolation</a>
+          <a href="#evidence">Evidence</a>
+        </div>
+        <div class="footer-col">
+          <h4>Product</h4>
+          <a href="index.html">Landing page</a>
+          <a href="dashboard.html">Run dashboard</a>
+          <a href="models.html">Model leaderboard</a>
+          <a href="docs.html">Documentation</a>
+        </div>
+        <div class="footer-col">
+          <h4>CLI</h4>
+          <a href="#quickstart">evalops init</a>
+          <a href="#quickstart">evalops suite run</a>
+          <a href="#quickstart">evalops verify</a>
+          <a href="#quickstart">evalops site</a>
+        </div>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>evalops · benchmark ops for coding agents</span>
+      <span>Local-first · zero network · MIT</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+
+  var nav = document.getElementById("topbar");
+  var progress = document.getElementById("progress");
+  var sections = Array.prototype.slice.call(document.querySelectorAll(".doc-section[id]"));
+  var links = Array.prototype.slice.call(document.querySelectorAll(".toc a"));
+
+  function onScroll() {
+    var y = window.scrollY || window.pageYOffset || 0;
+    nav.classList.toggle("is-scrolled", y > 10);
+    var max = document.documentElement.scrollHeight - window.innerHeight;
+    progress.style.width = (max > 0 ? Math.min(100, (y / max) * 100) : 0) + "%";
+
+    var current = "";
+    sections.forEach(function (section) {
+      if (section.getBoundingClientRect().top <= 150) current = section.id;
+    });
+    links.forEach(function (link) {
+      var active = link.getAttribute("href") === "#" + current;
+      link.classList.toggle("active", active);
+      if (active) link.setAttribute("aria-current", "location");
+      else link.removeAttribute("aria-current");
+    });
+  }
+  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", onScroll);
+  onScroll();
+
+  /* copy buttons */
+  Array.prototype.forEach.call(document.querySelectorAll(".copy-btn"), function (btn) {
+    btn.addEventListener("click", function () {
+      var text = btn.getAttribute("data-copy") || "";
+      var original = btn.innerHTML;
+      function done() {
+        btn.textContent = "Copied";
+        window.setTimeout(function () { btn.innerHTML = original; }, 1600);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(done);
+      } else {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); } catch (e) {}
+        document.body.removeChild(ta);
+        done();
+      }
+    });
+  });
+
+  /* smooth anchors */
+  Array.prototype.forEach.call(document.querySelectorAll('a[href^="#"]'), function (a) {
+    a.addEventListener("click", function (e) {
+      var id = a.getAttribute("href");
+      if (!id || id.length < 2) return;
+      var target = document.querySelector(id);
+      if (!target) return;
+      e.preventDefault();
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      history.replaceState(null, "", id);
+    });
+  });
+})();
+</script>
+</body>
+</html>

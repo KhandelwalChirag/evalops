@@ -66,6 +66,11 @@ def test_site_ships_the_landing_page_and_docs(tmp_path):
 
     assert (out / "dashboard.html").exists()
     assert (out / "docs.html").exists()
+    assert (out / "how-it-works.html").exists()
+    architecture = (out / "how-it-works.html").read_text()
+    assert "System architecture" in architecture
+    assert "Agent sandbox" in architecture
+    assert 'url("fonts/inter.woff2")' in architecture
     assert (out / "fonts" / "inter.woff2").exists()
     assert (out / "fonts" / "instrument-serif-italic.woff2").exists()
 
@@ -175,8 +180,38 @@ def test_models_page_pairs_models_and_keeps_exclusions_out_of_the_score(tmp_path
     assert "sweep" in page
     # the excluded task is visible, and is not counted as a loss for model-b
     assert "EXCLUDED" in page
-    assert "<td>1/1</td><td>1</td>" in page  # model-b: one scored pass, one excluded
-    assert "<td>1/2</td><td>0</td>" in page  # model-a: one pass, one fail
+    assert "<span>1/1</span>" in page  # model-b: one scored pass, one excluded
+    assert "<span>1/2</span>" in page  # model-a: one pass, one fail
+    assert "data-bar" in page
+
+
+def test_site_has_live_controls_and_visual_state(tmp_path):
+    """The generated pages have working filters, bars, and a score ring."""
+    _run_demo(tmp_path)
+    out = build_site(tmp_path / "runs", tmp_path / "site")
+
+    dashboard = (out / "dashboard.html").read_text()
+    assert "id='runsTable'" in dashboard
+    assert "data-filter='#runsTable tbody tr'" in dashboard
+    assert "Score trend" in dashboard
+    assert "class='kpi'" in dashboard
+    assert "data-bar=" in dashboard
+    assert "Denominator integrity" in dashboard
+
+    run_page = (out / "runs" / "site-run" / "index.html").read_text()
+    assert 'class="ring"' in run_page
+    assert "summary-grid" in run_page
+    assert "data-copy=" in run_page
+
+    events = (out / "runs" / "site-run" / "events.html").read_text()
+    assert "id='eventsTable'" in events
+    assert 'data-filter="#eventsTable tbody tr"' in events
+    assert "Event log" in events
+
+    models = (out / "models.html").read_text()
+    assert "id='models-0'" in models
+    assert "passed/scored" in models
+    assert "data-bar" in models
 
 
 def test_discover_runs_skips_incomplete_dirs(tmp_path):

@@ -118,6 +118,27 @@ expose were found and fixed.
   selection, comparison pairing, workspace seeding, and a Docker regression test
   proving committed work stays in the patch.
 
+### Site
+- **The landing page now shows the product running.** A replayable live console
+  moves through provision → health gate → agent → verifier → sealed bundle with
+  real event-log language, a score ring, and a manifest digest. It is an honest
+  replay of the `tb-nim` run (8/11 tests, FAIL), not a fabricated success.
+- **The generated site is a product surface, not a table dump.** Dashboard KPIs,
+  score trend, animated score bars, filterable runs/models/events, a run score
+  ring, copyable digests, expandable audits, and a consistent type system.
+- **Nested pages link correctly.** Run/event/artifact pages now resolve Models
+  and Docs from `../../`, and the active nav state is explicit.
+- **Still zero-network and dependency-free.** One inline script per page, no
+  CDN, no video/WebGL, self-hosted fonts, reduced-motion respected.
+- **Readability pass.** Body copy is 15.5–17px with capped line lengths, stronger
+  contrast for secondary text, and fewer micro-labels. Footnote-style captions
+  were removed or promoted into normal body text on every page.
+- **Diagrams carry the mechanism, not decoration.** The run pipeline,
+  four-plane architecture, and isolation boundary are HTML diagrams with
+  legends, readable labels, and mobile stacking instead of scaled-down SVG text.
+  The landing page's three mini-illustrations now show a real denominator,
+  a restored-gold verifier boundary, and a manifest digest chain.
+
 ## 1.1.0 — 2026-10-20
 
 Dashboard, real-task fidelity, and the first Terminal-Bench validation.

@@ -210,8 +210,9 @@ Operational notes that cost real time and are now tooling, not folklore:
 | **Patch + artifact verification modes** | ✅ | both test suites |
 | **Reports: Markdown / JSON / HTML** | ✅ | `test_report.py` |
 | **Paired run comparison** (unpaired ≠ loss) | ✅ | `test_compare.py` |
-| **Dashboard: static site + local server** | ✅ | `test_site.py` |
-| **Premium landing page** (Awwwards-level, offline-capable) | ✅ | `test_landing.py`, `evalops/web/index.html` |
+| **Dashboard: generated site + local server** | ✅ | `test_site.py` |
+| **Premium landing page** (live run replay, offline-capable) | ✅ | `test_landing.py`, `evalops/web/index.html` |
+| **Site interactions** (filters, sortable tables, score rings, animated bars) | ✅ | `test_site.py`, `test_landing.py` |
 | **Real harness adapter** (mini-swe-agent v2) | ✅ | `test_mini_adapter.py` + free-model run |
 | **Subset runs** (`--task-dir` repeated, `--limit`) | ✅ | `test_tb_subset.py` + 2-task oracle run |
 | **Suite manifests** (one command, many tasks) | ✅ | `test_suite.py` |
