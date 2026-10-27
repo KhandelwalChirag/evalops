@@ -9,6 +9,11 @@ evidence bundle you can hand to someone who doesn't trust you, and a report
 that shows exactly what was attempted, what was excluded and why, what an
 agent tampered with, and what it all cost.
 
+> **Benchy** is the end-to-end product built around evalops. Start with
+> [`docs/benchy/README.md`](docs/benchy/README.md). evalops remains the
+> measurement kernel; Benchy adds onboarding, scheduling, recovery, the live
+> control plane, and the web experience.
+
 Design corpus: [`../benchmark-product-doc/`](../benchmark-product-doc/)
 (product definition, domain research, architecture, supervision, spike spec).
 
