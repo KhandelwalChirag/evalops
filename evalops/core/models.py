@@ -36,7 +36,7 @@ class TrialState(str, Enum):
 
 
 ALLOWED_TRANSITIONS: dict[TrialState, frozenset[TrialState]] = {
-    TrialState.PENDING: frozenset({TrialState.PROVISIONING, TrialState.DEAD}),
+    TrialState.PENDING: frozenset({TrialState.PROVISIONING, TrialState.INFRA_FAILED, TrialState.DEAD}),
     TrialState.PROVISIONING: frozenset({TrialState.READY, TrialState.INFRA_FAILED}),
     TrialState.READY: frozenset({TrialState.RUNNING, TrialState.INFRA_FAILED}),
     TrialState.RUNNING: frozenset({TrialState.COLLECTING, TrialState.INFRA_FAILED}),

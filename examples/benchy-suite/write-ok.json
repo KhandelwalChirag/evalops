@@ -1,0 +1,23 @@
+{
+  "task_id": "write-ok",
+  "instruction": "Create ok.txt containing exactly the word ok",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "files": {"README.md": "Write ok.txt with the word ok.\n"}
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["ok.txt"],
+    "command": "python verify.py",
+    "timeout_s": 120
+  },
+  "resources": {"cpus": 1, "memory_mb": 512, "disk_mb": 1024},
+  "metadata": {"difficulty": "easy", "tags": ["example"]},
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib, sys\np = pathlib.Path('ok.txt')\nsys.exit(0 if p.exists() and p.read_text().strip() == 'ok' else 1)\n"
+    },
+    "gold_files": {"ok.txt": "ok\n"}
+  }
+}

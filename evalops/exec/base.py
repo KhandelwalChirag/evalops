@@ -89,10 +89,33 @@ class ExecutionProvider(ABC):
     name: str
 
     @abstractmethod
-    def create(self, recipe: Recipe, purpose: str) -> Sandbox:
+    def create(
+        self,
+        recipe: Recipe,
+        purpose: str,
+        *,
+        run_id: str = "",
+        trial_id: str = "",
+    ) -> Sandbox:
         """Provision a fresh sandbox. `purpose` is for labels/telemetry
-        ("agent", "verify", "gate")."""
+        ("agent", "verify", "gate"). `run_id`/`trial_id` are optional labels
+        used for orphan reconciliation; they never influence the measurement."""
 
     def startup_check(self) -> Optional[str]:
         """Return an error string if the provider is not usable, else None."""
         return None
+
+    def reconcile(self, run_id: str) -> int:
+        """Remove containers left behind by a previous process for this run.
+
+        A clean provider is a no-op. Returns the number of containers removed.
+        """
+        return 0
+
+    def gateway_bind_host(self) -> str:
+        """Host interface a model gateway should bind to for this provider.
+
+        Loopback is correct when the sandbox shares the host (fake/SSH). Docker
+        containers need an address they can route to, which is not loopback.
+        """
+        return "127.0.0.1"

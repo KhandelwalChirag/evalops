@@ -1,12 +1,157 @@
 # evalops — Progress
 
-**Last updated:** 2026-10-20
-**Version:** 1.1.0 (+ unreleased real-harness work)
-**Status:** v1 complete for its stated scope. Real Terminal-Bench task validated
-end to end; a second and third task validated as a **subset**; the real-agent
-path is validated and has produced its first **scored** Terminal-Bench trial
-(FAIL on a free model — 7/11 tests), so the pipeline measures agents, not only
-gold.
+**Last updated:** 2026-11-07
+**Version:** 2.0.0 (Benchy local-first v2: handoff evaluation + repair + Phase 2–4)
+**Status:** **Benchy v2 is implemented and tested end to end** in this workspace.
+Handoff evaluation, full checkpoints, repair, egress, planted failures,
+Guardian Tier B/C, cost dashboard, nodes/autoscaling, Modal adapter, auth
+seam, storage/observability/signing seams, and the typed TS client all live
+on top of the v1 product (onboarding, gating, planning, durable scheduling,
+isolated verification, Guardian recovery, API/SSE, web console, reports,
+portable evidence, CLI).
+
+> **Next session:** start with [`HANDOFF.md`](HANDOFF.md) and
+> [`docs/benchy/20-implementation.md`](docs/benchy/20-implementation.md). Do not
+> rebuild the product. Full Docker suite: **429 passed, 1 skipped** (live Modal).
+> Live gaps (not green, honest): live Modal conformance (needs token), host
+> egress NAT, live Postgres/S3, OTel export, Ed25519/Sigstore tools, GitHub
+> OAuth live, Aider/OpenCode live gates.
+
+---
+
+## 0. Benchy v2 delivery — 2026-11-07
+
+### Delivered (on top of v1)
+
+- `benchy/checkpointing.py` + `benchy/handoff.py`: repo URL → scan → nine
+  gates → freeze → health → plan → run → repair → verify in one call
+  (`benchy handoff evaluate`, `POST /api/v1/handoff/evaluate`,
+  `benchy handoff checkpoints|repair`).
+- `benchy/network_policy.py`: deny-by-default egress, gateway-only bridge,
+  metadata/private blocks, verifier `--network none`, `policy.denied` audit.
+- `benchy/planted.py` + `benchy/agent_metrics.py`: 10 planted failures,
+  detection/repair metrics, Guardian Tier B drift, Tier C digest-only
+  proposals, cost dashboard.
+- `benchy/nodes.py` + `benchy/autoscaling.py`: drain/preempt with
+  checkpoint-before-preempt `NODE_LOST`, autoscaler with cost ceilings.
+- `evalops/exec/modal.py` (+ explicit Nebius stub): fake-transport
+  conformance 9/9; live skipped without credentials. `benchy providers|nodes|autoscale` CLI.
+- `benchy/auth.py` (opt-in `BENCHY_AUTH_TOKEN`), `benchy/storage.py`
+  (Postgres/S3 behind env flags), `benchy/observability.py` (OTel seam),
+  `benchy/signing.py` (HMAC/Ed25519/Sigstore + SBOM sidecars),
+  `benchy/multi_benchmark.py`, OpenAPI + TS client.
+
+### Verified in this session
+
+```bash
+.venv/bin/python -m pytest -q
+# 429 passed, 1 skipped (live Modal), 1 warning in 365s
+
+.venv/bin/python -m pytest tests/test_docker_integration.py -q
+# 7 passed (real Docker, 323s)
+
+.venv/bin/benchy demo
+# COMPLETED, 2/2, planted OOM recovered, bundle verified, runtime=docker
+
+.venv/bin/benchy handoff evaluate --repo fixture://demo-harness --home /tmp/benchy-handoff-home --json
+# COMPLETED, 2/2, verification ok: True (15 artifacts)
+```
+
+Track-level: egress 37, planted 38, productization 41, handoff 6,
+api/worker 15, nodes/autoscale + modal 32 + 1 skip.
+
+### How to run
+
+```bash
+cd /mnt/c/Users/hkhan/evalops
+.venv/bin/benchy demo
+.venv/bin/benchy handoff evaluate --repo fixture://demo-harness --json
+.venv/bin/benchy providers list
+.venv/bin/benchy up --open
+.venv/bin/pytest -q
+```
+
+### Important environment state
+
+- Docker 29.7.2 available (WSL). 7 Docker integration tests + demo in Docker mode.
+- Node still absent → web stays a dependency-free SPA.
+- Aider/OpenCode are template + gates only (not green without a real
+  install/endpoint). Provider/OTel/signing live paths need credentials/tools.
+
+---
+
+## 0b. Benchy v1 delivery — 2026-10-27
+
+### Delivered
+
+- `benchy/` product package: FastAPI control plane, SQLite WAL event/queue
+  store, immutable domain contracts, planner, worker/leases/fencing, trial
+  executor, model gateway, verifier repeats, Guardian, task health, onboarding
+  scanner + typed-tool agent + nine gates, reports/evidence, CLI, Python SDK,
+  dependency-free web SPA, fixture harness.
+- `tests/benchy/` acceptance suite (66 tests).
+- `docs/benchy/20-implementation.md` with AC-1…AC-12 mapping, module map, and
+  honest deviations.
+- README/CHANGELOG/Makefile/example custom suite/screenshots.
+- Docker provider security profile and label-scoped reconcile in
+  `evalops/exec/local_docker.py`.
+
+### Verified in this session
+
+```bash
+.venv/bin/python -m pytest -q
+# Before Docker became available: 307 passed, 7 skipped.
+
+.venv/bin/python -m pytest tests/test_docker_integration.py -q
+# After Docker became available and the capability fix: 7 passed (183.92s)
+
+.venv/bin/benchy demo
+# COMPLETED, 2/2 scored, planted OOM recovered and disclosed,
+# 2 verifier repeats per trial, bundle verified, exit 0, runtime=docker
+```
+
+The full `pytest -q` rerun after the Docker fix was interrupted at session pause;
+run it first next session (expected 314 passed, 0 skipped).
+
+Also manually verified: `benchy up` + web app, onboarding wizard and gates,
+run console/SSE, trial drawer, evidence/report, one-byte tamper failure, offline
+`benchy verify` from a new home, API idempotency/problem+json, CLI run
+start/wait/CI, packaged wheel install, and multi-benchmark arms.
+
+### How to run
+
+```bash
+cd /mnt/c/Users/hkhan/evalops
+.venv/bin/benchy demo
+.venv/bin/benchy up --open          # http://127.0.0.1:8787
+.venv/bin/pytest -q
+```
+
+### Important environment state
+
+- **Docker became available in WSL later in the session** (29.7.2) and the demo
+  now runs isolated in Docker mode. The capability profile was corrected:
+  `--cap-drop ALL` removed capabilities needed to read staged files and let apt
+  drop privileges, so the profile now adds back only
+  `DAC_OVERRIDE`, `CHOWN`, `FOWNER`, `SETUID`, `SETGID`. Docker integration tests
+  pass 7/7; the full-suite rerun is the first next-session action.
+- Node is not installed in WSL, so the web is a dependency-free SPA rather than
+  React/Vite. It uses only `/api/v1` and has no build step.
+- Aider/OpenCode/manifest templates exist, but live harness onboarding was not
+  claimed green without a real install/endpoint. The demo uses the permitted
+  fixture-harness fallback.
+- Egress allowlisting, auth/multi-tenancy, Postgres/S3, remote providers, signed
+  bundles, OTel spans, and a generated TypeScript client are deferred v1.1/v2
+  work. See HANDOFF §4.
+
+### Worktree notes
+
+Benchy is **uncommitted**. `benchy/`, `tests/benchy/`, `docs/benchy/20-*`,
+`docs/benchy/images/`, `examples/benchy-suite/`, `Makefile`, and `HANDOFF.md` are
+new. `README.md`, `CHANGELOG.md`, `pyproject.toml`, `uv.lock`,
+`docs/benchy/README.md`, `evalops/__init__.py`, and
+`evalops/exec/local_docker.py` were intentionally modified. Several evalops
+files were already modified before this session; preserve them.
 
 ---
 
@@ -429,3 +574,30 @@ Design docs live in `../benchmark-product-doc/`.
    daily request cap; a 429 mid-trial is excluded as `INFRA_MODEL`, not scored.
 5. Read `docs/LIMITS.md` before making claims; read `docs/TRUST.md` for what is
    actually enforced.
+
+---
+
+## 14. Benchy resume checklist (2026-10-27)
+
+1. Read [`HANDOFF.md`](HANDOFF.md) first; it is the concise session handoff.
+2. `git status --short` — preserve pre-existing evalops changes; Benchy work is
+   uncommitted.
+3. `.venv/bin/python -m pytest -q` — with Docker active expect **314 passed,
+   0 skipped** (the full rerun after the Docker cap fix is the first action;
+   the 7 Docker integration tests already pass individually).
+4. `.venv/bin/benchy demo` — expect `COMPLETED`, 2/2 scored, OOM restart action,
+   verified bundle, runtime `docker`, exit 0.
+5. `.venv/bin/benchy up --open` — exercise home → demo → run console → trial
+   drawer → evidence → report; run twice and compare.
+6. Confirm environment: Python 3.12 `.venv`; Docker 29.7.2 available; Node still
+   absent. For a process-only check, `BENCHY_RUNTIME=process`.
+7. Pick the next deferred item from HANDOFF §4. Highest-value: finish the full
+   Docker suite rerun, then live Aider/OpenCode gate conformance, then egress
+   allowlist. Write the acceptance test first; do not weaken verifier isolation,
+   denominator integrity, cost truth, or evidence verification.
+8. Where things live:
+   - product: `benchy/`
+   - acceptance tests: `tests/benchy/`
+   - implementation/AC map: `docs/benchy/20-implementation.md`
+   - demo harness: `benchy/fixtures/demo_harness/`
+   - screenshots: `docs/benchy/images/`

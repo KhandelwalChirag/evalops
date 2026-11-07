@@ -1,0 +1,6 @@
+{
+  "name": "benchy-example-suite",
+  "description": "A one-task custom suite showing the Benchy task contract.",
+  "verifier_mode": "artifact",
+  "tasks": ["write-ok.json"]
+}

@@ -23,8 +23,6 @@ from evalops.exec.base import ExecutionProvider
 from evalops.exec.fake import FakeProvider
 from evalops.exec.local_docker import DockerProvider
 from evalops.models import fetch_catalog, provider_preset
-from evalops.suite import TERMINAL_BENCH, LOCAL, SuiteError, load_suite
-from evalops.tasks.terminal_bench import load_terminal_bench
 
 
 def _header(text: str) -> None:
@@ -201,7 +199,9 @@ def cmd_init(args) -> int:
 
     # --- 1: environment ------------------------------------------------------
     _step(1, "Environment check")
-    python_ok, python_info = _check_command("python3") or _check_command("python")
+    python_ok, python_info = _check_command("python3")
+    if not python_ok:
+        python_ok, python_info = _check_command("python")
     uv_ok, uv_info = _check_uv()
     docker_ok, docker_info = _check_docker()
     for label, ok, info in (("Python", python_ok, python_info), ("uv", uv_ok, uv_info), ("Docker", docker_ok, docker_info)):
@@ -251,26 +251,27 @@ def cmd_init(args) -> int:
     # --- 6: health gate ------------------------------------------------------
     _step(6, "First health gate")
     if _yes_no("Run the example task's health gate now?", default=True):
+        from evalops.core.recipe import Recipe
+        from evalops.core.secretstore import SecretStore
+        from evalops.health.gates import run_task_health
+        from evalops.tasks.local import install_gold, load_gold_file, load_task_file
+
+        task_path = Path.cwd() / "tasks" / "write-hello.json"
+        gold_path = Path.cwd() / "tasks" / "write-hello.gold.json"
+        secrets_dir = Path.cwd() / ".evalops" / "secrets"
         try:
-            task, gold = load_terminal_bench(Path.cwd() / "tasks" / "write-hello")
-        except FileNotFoundError:
-            task, gold = None, None
-        if task is None:
-            print("  (example task is local-JSON; health gates apply to Terminal-Bench tasks)")
-        else:
-            secrets_dir = Path.cwd() / ".evalops" / "secrets"
-            from evalops.core.secretstore import SecretStore
+            task = load_task_file(task_path)
             secrets = SecretStore(secrets_dir)
-            secrets.put_gold_script(task.task_id, files=gold["gold_files"], command=gold["gold_command"])
-            from evalops.orchestrator.artifact_verify import agent_recipe_for
-            from evalops.health.gates import run_task_health
+            if not secrets.has_gold(task.task_id):
+                install_gold(secrets, task.task_id, load_gold_file(gold_path))
+            recipe = Recipe.from_task(task, adapter="fake")
             provider = DockerProvider() if docker_ok else FakeProvider()
-            recipe = agent_recipe_for(task, adapter="oracle")
             report = run_task_health(provider, task, recipe, secrets, gold_runs=1)
             print(report.render())
-            ok = report.ok
-        if docker_ok and task is not None and not ok:
-            print("  health gate failed — fix the task before running agents")
+            if not report.ok:
+                print("  health gate failed — fix the task before running agents")
+        except Exception as exc:  # setup must explain, not traceback
+            print(f"  health gate could not run: {type(exc).__name__}: {exc}")
 
     # --- 7: next steps -------------------------------------------------------
     _header("You're set up")

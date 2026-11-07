@@ -1,0 +1,497 @@
+"""Execution adapters and group lifecycle.
+
+``auto`` uses Docker when the daemon is reachable and otherwise a local process
+sandbox. Both are labelled in the run metadata; local process mode is a
+convenience runtime, not a security boundary. The verifier always gets a fresh
+group, never the agent's.
+"""
+
+from __future__ import annotations
+
+import shlex
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from benchy.config import Settings
+from benchy.domain import SandboxGroupRecord
+from benchy.errors import BenchyError
+from benchy.execution.base import (
+    ExecResult,
+    GroupStats,
+    LocalGroup,
+    SandboxError,
+    apply_fsdiff,
+    build_fsdiff,
+    safe_relative,
+    seed_file,
+    snapshot_tree,
+)
+from benchy.hashing import hash_tree
+from benchy.ids import new_id
+from benchy.store import Store
+
+
+def docker_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        proc = subprocess.run(
+            ["docker", "version", "--format", "{{.Server.Version}}"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class DockerGroup:
+    """Adapter over the evalops Docker provider for a single group."""
+
+    driver = "docker"
+
+    def __init__(self, sandbox: Any, *, group_id: str, run_id: str, trial_id: str,
+                 recipe_id: str, node_id: str, purpose: str):
+        from evalops.exec.local_docker import DockerProvider
+
+        self.sandbox = sandbox
+        self.group_id = group_id
+        self.run_id = run_id
+        self.trial_id = trial_id
+        self.recipe_id = recipe_id
+        self.node_id = node_id
+        self.purpose = purpose
+        self.workspace = "/workspace"
+        self.harness_dir = "/opt/benchy-harness"
+        self._destroyed = False
+        self._logs: list[str] = []
+
+    def seed(self, files: dict[str, str]) -> None:
+        # DockerProvider already seeded through the recipe; this is for the
+        # verifier's copied artifacts and late writes.
+        for path, content in files.items():
+            self.sandbox.put_text(path, content)
+
+    def copy_harness(self, source: str | Path, subdir: str = ".") -> None:
+        origin = Path(source) / subdir if subdir not in ("", ".") else Path(source)
+        if not origin.exists():
+            raise SandboxError(f"harness subdirectory not found: {origin}")
+        with tempfile.TemporaryDirectory(prefix="benchy-harness-") as tmp:
+            target = Path(tmp)
+            for child in origin.iterdir():
+                if child.name in {
+                    ".git", "__pycache__", ".venv", "node_modules", ".env", ".aws", ".ssh",
+                } or child.name.startswith("id_rsa") or child.suffix.lower() in {".pem", ".key"}:
+                    continue
+                if child.is_dir():
+                    shutil.copytree(
+                        child,
+                        target / child.name,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"),
+                    )
+                else:
+                    shutil.copy2(child, target / child.name)
+            self.sandbox.copy_in(self.harness_dir, str(target))
+
+    def map_path(self, path: str) -> str:
+        if path.startswith("/"):
+            return path
+        return f"/workspace/{safe_relative(path)}"
+
+    def _with_env(self, cmd: str, env: Optional[dict[str, str]]) -> str:
+        if not env:
+            return cmd
+        prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in env.items())
+        return f"env {prefix} {cmd}"
+
+    def exec(
+        self,
+        cmd: str,
+        *,
+        cwd: str | Path | None = None,
+        env: Optional[dict[str, str]] = None,
+        timeout: int | None = None,
+        on_line: Optional[Callable[[str], None]] = None,
+        oom_after_s: Optional[float] = None,
+        stdin_closed: bool = True,
+    ) -> ExecResult:
+        result = self.sandbox.exec(
+            self._with_env(cmd, env),
+            timeout=timeout or 900,
+            cwd=str(cwd) if cwd is not None else None,
+        )
+        text = result.stdout + (("\n" + result.stderr) if result.stderr else "")
+        self._logs.append(text)
+        if on_line is not None:
+            for line in text.splitlines():
+                try:
+                    on_line(line)
+                except Exception:  # noqa: BLE001
+                    pass
+        return ExecResult(
+            exit_code=result.exit_code,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            duration_s=result.duration_s,
+            timed_out=result.timed_out,
+        )
+
+    def put_text(self, path: str, content: str) -> None:
+        self.sandbox.put_text(path, content)
+
+    def get_text(self, path: str) -> str:
+        return self.sandbox.get_text(self.map_path(path))
+
+    def exists(self, path: str) -> bool:
+        return self.sandbox.exists(self.map_path(path))
+
+    def tree_hash(self, path: str | None = None) -> str:
+        return self.sandbox.tree_hash(path)
+
+    def snapshot(self) -> dict[str, str]:
+        return {}
+
+    def diff(self) -> str:
+        return self.sandbox.diff()
+
+    def apply_patch(self, patch: str, *, root: Any = None) -> list[str]:
+        self.sandbox.apply_patch(patch)
+        return []
+
+    def copy_out(self, path: str, host_dir: str | Path) -> list[str]:
+        return self.sandbox.copy_out(self.map_path(path), str(host_dir))
+
+    def stats(self) -> GroupStats:
+        try:
+            raw = self.sandbox.stats()
+        except Exception:
+            raw = {}
+        return GroupStats(
+            oom_killed=bool(raw.get("oom_killed", False)),
+            exit_code=int(raw.get("exit_code", 0) or 0),
+            extra={k: v for k, v in raw.items() if k not in {"oom_killed", "exit_code"}},
+        )
+
+    def logs(self, tail: int = 200) -> str:
+        try:
+            text = self.sandbox.logs(tail=tail)
+        except Exception:
+            text = ""
+        return text or "".join(self._logs[-tail:])
+
+    def destroy(self) -> None:
+        if self._destroyed:
+            return
+        self._destroyed = True
+        try:
+            self.sandbox.destroy()
+        except Exception:
+            pass
+
+
+class GroupManager:
+    def __init__(self, settings: Settings, store: Store, runtime: str | None = None):
+        self.settings = settings
+        self.store = store
+        self.runtime = (runtime or settings.runtime or "auto").lower()
+        self._docker_checked = False
+        self._docker_ok = False
+        self._docker_provider = None
+        self._limiters: dict[str, Any] = {}
+
+    @property
+    def driver(self) -> str:
+        if self.runtime == "docker":
+            return "docker"
+        if self.runtime == "simulated":
+            return "process"
+        if self.runtime in {"process", "local"}:
+            return "process"
+        # auto
+        if not self._docker_checked:
+            self._docker_checked = True
+            self._docker_ok = docker_available()
+        return "docker" if self._docker_ok else "process"
+
+    @property
+    def isolated(self) -> bool:
+        return self.driver == "docker"
+
+    def gateway_bind(self) -> tuple[str, str]:
+        if self.driver == "docker":
+            return "0.0.0.0", "host.docker.internal"
+        return "127.0.0.1", "127.0.0.1"
+
+    def _docker(self):
+        if self._docker_provider is None:
+            from evalops.exec.local_docker import DockerProvider
+
+            self._docker_provider = DockerProvider()
+        return self._docker_provider
+
+    def _policy_for(
+        self,
+        *,
+        purpose: str,
+        environment: dict[str, Any],
+        task_metadata: dict[str, Any] | None = None,
+        harness_manifest: dict[str, Any] | None = None,
+        run_id: str = "",
+        trial_id: str = "",
+    ) -> Any:
+        """Build + validate the egress policy for one group.
+
+        Emits ``policy.denied`` and fails closed when a task/harness declares
+        a blocked destination.  Verifier purposes never get a gateway route.
+        """
+        from benchy.network_policy import (
+            RateLimiter,
+            build_policy,
+            denial_event,
+            hardening_from_settings,
+            is_verifier_purpose,
+            validate_declared_hosts,
+        )
+
+        if is_verifier_purpose(purpose):
+            gateway_host = None
+        elif purpose in {"agent", "probe", "probe-repro", "health"}:
+            _bind, advertise = self.gateway_bind()
+            # Process driver advertises 127.0.0.1; docker advertises
+            # host.docker.internal.  Only the agent needs the model gateway.
+            gateway_host = advertise if purpose == "agent" else None
+        else:
+            gateway_host = None
+        policy = build_policy(
+            purpose,
+            task_environment=dict(environment or {}),
+            task_metadata=dict(task_metadata or {}),
+            harness_manifest=dict(harness_manifest or {}),
+            gateway_host=gateway_host,
+            settings=self.settings,
+        )
+        # The process driver shares the host network: enforcement is modeled
+        # regardless of the network shape.  Docker keeps docker-bridge.
+        if self.driver == "process" and not is_verifier_purpose(purpose):
+            policy.enforcement = "modeled"
+        problems = validate_declared_hosts(policy)
+        if problems:
+            for reason in problems:
+                event = denial_event(
+                    policy, policy.allowed_hosts[0] if policy.allowed_hosts else "", reason,
+                    run_id=run_id, trial_id=trial_id,
+                )
+                try:
+                    self.store.append_event(run_id or "run_onboarding", "policy.denied", event["data"], trial_id=trial_id or None)
+                except Exception:
+                    pass
+            raise SandboxError(f"egress policy denied declared host(s): {'; '.join(problems)}")
+        limiter = RateLimiter(policy.rate_per_min, policy.rate_burst)
+        self._limiters.setdefault(trial_id or run_id, limiter)
+        return policy, hardening_from_settings(self.settings)
+
+    def check_egress(self, policy: Any, host: str, port: Optional[int] = None,
+                     resolved_ip: Optional[str] = None, *, run_id: str = "",
+                     trial_id: str = "") -> Any:
+        """Evaluate one destination; emit ``policy.denied`` on denial."""
+        from benchy.network_policy import denial_event
+
+        limiter = self._limiters.get(trial_id or run_id)
+        decision = policy.check(host, port, resolved_ip, limiter)
+        if not decision.allowed:
+            event = denial_event(
+                policy, host, decision.reason, run_id=run_id, trial_id=trial_id,
+                port=port, resolved_ip=resolved_ip or "",
+            )
+            try:
+                self.store.append_event(run_id, "policy.denied", event["data"], trial_id=trial_id or None)
+            except Exception:
+                pass
+        return decision
+
+    def create(
+        self,
+        *,
+        run_id: str,
+        trial_id: str,
+        purpose: str,
+        recipe_id: str,
+        environment: dict[str, Any],
+        resources: dict[str, Any],
+        seed_files: dict[str, str] | None = None,
+        node_id: str = "node_local",
+        task_metadata: dict[str, Any] | None = None,
+        harness_manifest: dict[str, Any] | None = None,
+    ) -> Any:
+        group_id = new_id("grp")
+        network_policy, hardening = self._policy_for(
+            purpose=purpose, environment=dict(environment or {}),
+            task_metadata=task_metadata, harness_manifest=harness_manifest,
+            run_id=run_id, trial_id=trial_id,
+        )
+        record = SandboxGroupRecord(
+            group_id=group_id,
+            run_id=run_id,
+            trial_id=trial_id,
+            recipe_id=recipe_id,
+            node_id=node_id,
+            purpose=purpose,
+            state="REQUESTED",
+            driver=self.driver,
+        )
+        self.store.save_group(record)
+        if self.driver == "docker":
+            from evalops.core.recipe import Recipe
+
+            base_image = str(environment.get("base_image") or "python:3.12-slim")
+            workdir = str(environment.get("workdir") or "/workspace")
+            recipe = Recipe(
+                recipe_id=recipe_id,
+                base_image=base_image,
+                workdir=workdir,
+                # Only the agent/probe needs the model gateway. A verifier is
+                # deliberately network-less unless a task explicitly says
+                # otherwise.
+                network=purpose in {"agent", "probe", "probe-repro", "health"},
+                timeout_seconds=int(resources.get("timeout_s") or 900),
+                seed_files=dict(seed_files or environment.get("files") or {}),
+                resources={
+                    "cpus": float(resources.get("cpus") or 1.0),
+                    "memory_mb": int(resources.get("memory_mb") or 1024),
+                },
+                manage_git=True,
+            )
+            try:
+                provider = self._docker()
+                sandbox = provider.create(
+                    recipe,
+                    purpose=f"{trial_id}-{purpose}",
+                    run_id=run_id,
+                    trial_id=trial_id,
+                    network_policy=network_policy,
+                    sandbox_hardening=hardening,
+                )
+            except Exception as exc:
+                record.state = "FAILED"
+                self.store.save_group(record)
+                raise SandboxError(f"docker group creation failed: {exc}") from exc
+            group = DockerGroup(
+                sandbox,
+                group_id=group_id,
+                run_id=run_id,
+                trial_id=trial_id,
+                recipe_id=recipe_id,
+                node_id=node_id,
+                purpose=purpose,
+            )
+        else:
+            root = self.settings.run_dir(run_id) / "sandboxes" / group_id
+            group = LocalGroup(
+                group_id=group_id,
+                run_id=run_id,
+                trial_id=trial_id,
+                recipe_id=recipe_id,
+                node_id=node_id,
+                purpose=purpose,
+                root=root,
+                memory_mb=int(resources.get("memory_mb") or 1024),
+                cpus=float(resources.get("cpus") or 1.0),
+                timeout_s=int(resources.get("timeout_s") or 900),
+            )
+            if seed_files:
+                group.seed(seed_files)
+        record.state = "READY"
+        try:
+            from benchy.network_policy import describe_runtime
+
+            record.stats = {
+                "driver": self.driver,
+                "isolated": self.isolated,
+                **describe_runtime(self.driver, network_policy),
+                "network_policy": network_policy.to_dict(),
+                "sandbox_hardening": hardening.to_dict(),
+            }
+        except Exception:
+            record.stats = {"driver": self.driver, "isolated": self.isolated}
+        self.store.save_group(record)
+        # Attach the effective policy so the executor/investigators can audit
+        # it without recomputing.  Local groups also carry the disclosure.
+        try:
+            group.network_policy = network_policy  # type: ignore[attr-defined]
+            group.sandbox_hardening = hardening  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        return group
+
+    def destroy(self, group: Any) -> None:
+        try:
+            group.destroy()
+        finally:
+            try:
+                records = self.store.list_groups(group.run_id)
+                for record in records:
+                    if record.group_id == group.group_id:
+                        record.state = "DESTROYED"
+                        record.destroyed_at = __import__("time").time()
+                        record.stats = {**record.stats, **group.stats().to_dict()}
+                        self.store.save_group(record)
+            except Exception:
+                pass
+
+    def gc(self) -> dict[str, Any]:
+        """Reconcile sandbox groups against live leases (startup/periodic).
+
+        A group whose trial has no active lease is dead. Local directories are
+        removed; Docker containers are removed by the provider reconcile path
+        when available. The operation is idempotent and label/run scoped.
+        """
+        removed: list[str] = []
+        updated: list[str] = []
+        for record in self.store.list_all_groups():
+            if record.state == "DESTROYED":
+                continue
+            lease = self.store.active_lease(record.trial_id)
+            if lease is not None:
+                continue
+            if self.driver != "docker":
+                root = self.settings.run_dir(record.run_id) / "sandboxes" / record.group_id
+                if root.exists():
+                    import shutil
+
+                    shutil.rmtree(root, ignore_errors=True)
+            record.state = "DESTROYED"
+            record.destroyed_at = __import__("time").time()
+            self.store.save_group(record)
+            removed.append(record.group_id)
+            updated.append(record.run_id)
+        if removed:
+            for run_id in set(updated):
+                self.store.append_event(
+                    run_id,
+                    "sandbox.gc",
+                    {"removed": len([g for g in removed]), "group_ids": removed[:50]},
+                )
+        if self.driver == "docker":
+            # Reconcile labelled containers for runs that have no live group.
+            runs = {
+                record.run_id
+                for record in self.store.list_all_groups()
+                if record.state == "DESTROYED"
+            }
+            for run_id in runs:
+                active = [
+                    record
+                    for record in self.store.list_groups(run_id)
+                    if record.state != "DESTROYED"
+                    and self.store.active_lease(record.trial_id) is not None
+                ]
+                if not active:
+                    try:
+                        self._docker().reconcile(run_id)
+                    except Exception:
+                        pass
+        return {"removed": len(removed), "group_ids": removed}

@@ -2,6 +2,100 @@
 
 All notable changes to this project are documented here.
 
+## Benchy 2.0.0 — handoff evaluation, repair, checkpoints + Phase 2–4
+
+### Added
+- **Handoff evaluation** (`benchy handoff evaluate`, `POST /api/v1/handoff/evaluate`):
+  repository URL in → isolate/clone → exact commit → deterministic scan + agent
+  proposal → nine gates → frozen manifest → task health → plan → run →
+  verifier repeats → bounded repair → verified evidence bundle. One command
+  replaces the manual onboarding→run→repair→verify chain.
+- **Full checkpoints** (`benchy/checkpointing.py`): workspace `fsdiff/1`
+  capture as a content-addressed artifact, fail-closed validation against
+  `env_digest` + `manifest_hash`, tree-hash-verified restore, worker startup
+  validation with `checkpoint.accepted`/`checkpoint.rejected` audit events,
+  and `benchy handoff checkpoints` preview-restore. Legacy workspace-less
+  checkpoints validate for trial-boundary resume but fail closed on restore.
+- **Repair** (`benchy/handoff.py`): bounded, audited executor for
+  `RESTART_TRIAL`/`REQUEUE`, `REBUILD_ENV` (checkpoint invalidated), `QUARANTINE_TASK`,
+  `RAISE_TIMEOUT` (recorded wall-clock extension), `ESCALATE` (human queue),
+  `PROPOSE_RECIPE_PATCH` (proposal-only; never mutates measurement).
+- **Egress allowlist** (`benchy/network_policy.py`): deny-by-default, gateway-only
+  agent bridge, metadata/private-range blocks, verifier `--network none`,
+  `policy.denied` audit, rate limits. Process runtime discloses host networking.
+- **Planted failures** (`benchy/planted.py`): 10 deterministic fixtures with
+  expected taxonomy + repair, agent metrics (detection, false-positive, repair),
+  Guardian Tier B drift heuristics, Tier C digest-only proposals, and the cost
+  dashboard (evaluated/internal split, per-task/per-trial, accuracy).
+- **Providers + autoscaling** (`benchy/nodes.py`, `benchy/autoscaling.py`):
+  `NodeManager` (capacity, reserve/release, drain/preempt with
+  checkpoint-before-preempt `NODE_LOST` requeue), autoscaler policy with
+  `node.*`/`action.*` events and run cost ceilings, Modal adapter (conformance
+  via fake transport; live conformance needs `MODAL_TOKEN_*`), Nebius registry
+  (explicitly unsupported), `benchy providers|nodes|autoscale` CLI, nightly CI
+  (docker/provider/agent-eval) + `.github/actions/benchy`.
+- **Productization seams** (`benchy/auth.py`, `benchy/storage.py`,
+  `benchy/observability.py`, `benchy/signing.py`): opt-in token auth
+  (`BENCHY_AUTH_TOKEN`) + GitHub OAuth helper, per-project isolation, Postgres/S3
+  adapters behind env flags, OTel spans/metrics/redaction (disabled = no-op),
+  HMAC/Ed25519/Sigstore signing + SBOM sidecars, OpenAPI + typed TS client,
+  and the multi-benchmark arm builder.
+
+### Changed
+- Worker recovery validates checkpoints on startup; `GET /api/v1/runs/{id}` and
+  the handoff routes expose checkpoint inventory. `benchy demo` and Docker mode
+  remain the isolated runtime; `BENCHY_RUNTIME=process` is disclosed as not a
+  security boundary.
+
+### Verification
+- `benchy handoff evaluate --repo fixture://demo-harness` → `COMPLETED`, 2/2
+  scored, bundle verified (15 artifacts).
+- `benchy demo` (Docker) → `COMPLETED`, 2/2, OOM recovered, bundle verified.
+- Full `pytest -q` with Docker active is the integration gate; see HANDOFF.md.
+
+## Benchy 1.2.0 — complete local-first product
+
+Benchy is now a complete end-to-end product on top of the evalops kernel: repo
+onboarding, nine deterministic gates, frozen manifests, planning, a durable
+worker with leases/fencing, isolated verifier repeats, a per-trial model gateway,
+Guardian recovery, live web console over SSE, reports, portable evidence bundles,
+and a CLI with CI exit codes.
+
+### Added
+- **Benchy control plane** (`benchy/`): FastAPI API, SQLite WAL event/queue
+  store, immutable run specs, deterministic planner, worker/leases, trial
+  executor, Guardian signals, task health gates, onboarding scanner + typed-tool
+  agent, benchmark registry, report/evidence export, Python SDK.
+- **Web control surface** (`benchy/web`): dependency-free SPA with onboarding
+  wizard, run console/trial grid/event timeline/live terminal, trial drawer
+  (terminal, transcript, verifier repeats, files, recovery), evidence viewer,
+  report, compare, benchmarks/models/harnesses/agents/settings.
+- **CLI** (`benchy`): `up`, `demo`, `init`, `verify`, run lifecycle, harness
+  scan/freeze, benchmarks, models, agents, settings, strict `ci`.
+- **Acceptance demo**: fixture repo → frozen manifest → 2 tasks → planted OOM
+  recovery → verifier repeats → verified bundle, with no Docker or API key.
+- **Evidence**: hash-chained manifest, content-addressed artifacts, events,
+  root reports, offline `benchy verify`, secret scan, verifier-repeat summary.
+- **Health**: reproducible environment, gold repeats, untouched-environment
+  failure gate; broken tasks excluded with reasons.
+- **Docker security profile**: cap drop, no-new-privileges, pids/memory/CPU
+  limits, metadata host pinning, label-scoped reconcile.
+
+### Changed
+- Root README rewritten for the Benchy product; design docs gain an
+  implementation map with acceptance coverage and honest deviations.
+- `pyproject.toml` adds FastAPI/Uvicorn runtime deps, the `benchy` console
+  script, package data, and the `benchy` package.
+
+### Verification
+- Before Docker became available: 307 passed (241 evalops kernel + 66 Benchy),
+  7 Docker integration tests skipped.
+- After Docker became available: the 7 Docker provider integration tests pass
+  (7/7) and the fixture demo passes in Docker mode.
+- Full `pytest -q` rerun with Docker active was interrupted at session pause;
+  run it first next session (expected 314 passed, 0 skipped) before claiming that
+  number.
+
 ## Unreleased
 
 Real-harness readiness: a free OpenRouter model completed the full pipeline and

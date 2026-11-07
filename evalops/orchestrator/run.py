@@ -29,6 +29,7 @@ from evalops.supervisor.digest import build_digest
 from evalops.supervisor.episodes import record_episode
 from evalops.supervisor.llm import LlmSupervisor
 from evalops.supervisor.sentinel import Sentinel, SentinelConfig
+from evalops.state.store import RunStateStore, StateStoreError
 
 
 @dataclass
@@ -100,7 +101,7 @@ class RunOrchestrator:
                     f"has network=False; set task.network=true (and document why)"
                 )
 
-    def execute(self, on_progress=None) -> RunResult:
+    def execute(self, on_progress=None, *, resume: bool = False) -> RunResult:
         config = self.config
         run_id = config.run_id
         run_dir = self.root_dir / run_id
@@ -109,29 +110,112 @@ class RunOrchestrator:
                 f"run_id {run_id!r} already exists in {run_dir}; runs are immutable — "
                 f"choose a new run_id or remove the directory"
             )
-        run_dir.mkdir(parents=True, exist_ok=True)
+
+        existing_run = run_dir.exists() and any(run_dir.iterdir())
+        recovered = 0
+        interrupted_rows: list[tuple[str, int, str]] = []
+        if existing_run:
+            if not resume:
+                raise ValueError(
+                    f"run directory {run_dir} contains an unfinished run; "
+                    f"pass --resume to continue it, or choose a new --run-id"
+                )
+            state_path = run_dir / "state.sqlite3"
+            if not state_path.exists():
+                raise ValueError(
+                    f"cannot resume {run_id!r}: no state.sqlite3 in {run_dir}. "
+                    f"This run predates durable state; start a new run."
+                )
+            state = RunStateStore(state_path)
+            record = state.get_run(run_id)
+            if record is None:
+                raise StateStoreError(
+                    f"state.sqlite3 exists but has no run {run_id!r}; refusing to guess"
+                )
+            stored = {key: value for key, value in record.config.items() if key != "created_at"}
+            current = {key: value for key, value in config.to_dict().items() if key != "created_at"}
+            if stored != current:
+                raise StateStoreError(
+                    f"run {run_id!r} was started with a different configuration; "
+                    f"a resumed run must measure the same thing"
+                )
+            # Keep the original timestamp for the report.
+            config.created_at = float(record.config.get("created_at", config.created_at))
+            interrupted_rows = state.interrupt_in_flight(
+                run_id,
+                reason="controller restarted before the trial reached a terminal state",
+            )
+            recovered = len(interrupted_rows)
+        else:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            state = RunStateStore(run_dir / "state.sqlite3")
+            state.begin_run(run_id, config.to_dict(), created_at=config.created_at)
 
         store = ArtifactStore(run_dir / "evidence")
-        events = EventLog(run_dir / "events.jsonl")
+        events = EventLog(run_dir / "events.jsonl", on_append=state.append_event)
+        if existing_run:
+            # The JSONL write is fsynced before the mirror; a crash can leave it
+            # ahead. Backfill rather than silently losing events.
+            state.sync_events(events.read_all())
+            for task_id, index, previous in interrupted_rows:
+                trial_id = f"{task_id}__t{index}"
+                events.append(
+                    run_id,
+                    "trial.state",
+                    {
+                        "from": previous,
+                        "to": "INFRA_FAILED",
+                        "reason": "controller restart",
+                        "recovered": True,
+                    },
+                    trial_id=trial_id,
+                )
+                events.append(
+                    run_id,
+                    "trial.interrupted",
+                    {"reason": "controller restarted mid-trial", "previous_state": previous},
+                    trial_id=trial_id,
+                )
         manifest = RunManifest(run_id, config.to_dict())
-        events.append(run_id, "run.started", {"config": config.to_dict(), "tasks": list(self.tasks)})
+        if existing_run:
+            events.append(
+                run_id,
+                "run.resumed",
+                {
+                    "tasks": list(self.tasks),
+                    "interrupted_trials": recovered,
+                    "completed_trials": len(state.completed_keys(run_id)),
+                },
+            )
+        else:
+            events.append(run_id, "run.started", {"config": config.to_dict(), "tasks": list(self.tasks)})
 
         order = [tid for tid in config.tasks]
         trials_total = len(order) * config.trials_per_task
 
-        results: list[TrialResult] = []
-        quarantined: set[str] = set()
+        stored_results = state.load_results(run_id) if existing_run else []
+        stored_by_key = {(r.task_id, r.trial_index): r for r in stored_results}
+        result_by_key: dict[tuple[str, int], TrialResult] = dict(stored_by_key)
+        results: list[TrialResult] = list(stored_results)
+        quarantined: set[str] = {
+            r.task_id for r in stored_results if "quarantined" in r.exclude_reason
+        }
         stop_all = False
         stop_reason = ""
-        spent = 0.0
+        spent = sum(r.cost_usd for r in stored_results)
 
         plan = [(task_id, index) for task_id in order for index in range(config.trials_per_task)]
         # Work is grouped by task: trials of one task stay sequential (they
         # share a quarantine and a budget), while different tasks may run on
         # different workers at the same time.
         groups: list[tuple[str, list[int]]] = [
-            (task_id, [index for index in range(config.trials_per_task)]) for task_id in order
+            (
+                task_id,
+                [index for index in range(config.trials_per_task) if (task_id, index) not in stored_by_key],
+            )
+            for task_id in order
         ]
+        groups = [(task_id, indices) for task_id, indices in groups if indices]
 
         def checks(task_id: str) -> Optional[tuple[str, FailureClass]]:
             """Sentinel, budget and quarantine — always evaluated on the main thread."""
@@ -144,7 +228,8 @@ class RunOrchestrator:
                     trials_total=trials_total,
                     quarantined=quarantined,
                 )
-                for action in self.sentinel.evaluate(digest):
+                actions = self.sentinel.evaluate(digest)
+                for action in actions:
                     record_episode(events, run_id, trigger="sentinel", action=action)
                     if action.type == ActionType.KILL:
                         stop_all, stop_reason = True, action.reason
@@ -153,9 +238,22 @@ class RunOrchestrator:
                     elif action.type == ActionType.QUARANTINE_TASK and action.task_id:
                         quarantined.add(action.task_id)
 
-                # Proposal-only LLM diagnosis. Never changes state; if the
-                # model is down, propose() returns [] and the run continues.
-                if self.llm_supervisor is not None and not stop_all:
+                # Proposal-only LLM diagnosis. Never changes state; if the model
+                # is down, propose() returns [] and the run continues.
+                #
+                # Ordering is deliberate: the deterministic sentinel is
+                # evaluated first, and an LLM call is only made when the run
+                # actually carries a signal. A healthy run costs zero supervisor
+                # tokens, and a rule that already fired is not second-guessed by
+                # a model.
+                deterministic_action = bool(actions)
+                should_diagnose = bool(digest.error_clusters or digest.anomalies)
+                if (
+                    self.llm_supervisor is not None
+                    and not stop_all
+                    and not deterministic_action
+                    and should_diagnose
+                ):
                     for proposal in self.llm_supervisor.propose(digest):
                         record_episode(events, run_id, trigger="llm-supervisor", action=proposal, status="proposed")
 
@@ -181,9 +279,13 @@ class RunOrchestrator:
                 {"reason": reason, "failure_class": failure_class.value},
                 trial_id=f"{task_id}__t{index}",
             )
+            state.save_result(run_id, result)
             return result
 
         def run_one(task_id: str, index: int) -> TrialResult:
+            key = (task_id, index)
+            if key in stored_by_key:
+                return stored_by_key[key]
             task = self.tasks[task_id]
             recipe = self.recipes[task_id]
             runner = TrialRunner(
@@ -197,6 +299,7 @@ class RunOrchestrator:
                 gateway_upstream=self.gateway_upstream,
                 gateway_api_key=self.gateway_api_key,
                 gateway_advertise_host=self.gateway_advertise_host,
+                state=state,
             )
             return runner.run(task, recipe, index)
 
@@ -215,15 +318,21 @@ class RunOrchestrator:
             # Sequential: every scheduling decision (sentinel, quarantine,
             # budget) is taken before each individual trial.
             for task_id, index in plan:
+                if (task_id, index) in stored_by_key:
+                    # Already terminal in a previous process; the checkpoint is
+                    # the result, and re-running would spend tokens for nothing.
+                    continue
                 skip = checks(task_id)
                 if skip:
                     result = exclude(task_id, index, skip[0], skip[1])
                     results.append(result)
+                    result_by_key[(task_id, index)] = result
                     if on_progress:
                         on_progress(task_id, index, result)
                     continue
                 result = run_one(task_id, index)
                 results.append(result)
+                result_by_key[(task_id, index)] = result
                 spent += result.cost_usd
                 if on_progress:
                     on_progress(task_id, index, result)
@@ -237,7 +346,7 @@ class RunOrchestrator:
             capacity = host_capacity()
             used_cpus = 0.0
             used_memory_mb = 0.0
-            collected: dict[tuple[str, int], TrialResult] = {}
+            collected: dict[tuple[str, int], TrialResult] = dict(stored_by_key)
             pending = list(groups)
             running: dict[Future, tuple[str, list[int], float, float]] = {}
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -294,6 +403,10 @@ class RunOrchestrator:
             results = [collected[key] for key in plan]
 
         # --- finalize ----------------------------------------------------------
+        if max_workers == 1 or len(groups) <= 1:
+            # Completion order (stored checkpoints first, then new work) is not
+            # the plan order; reports are deterministic, so restore it.
+            results = [result_by_key[key] for key in plan]
         summary = build_summary(results)
         audit = build_automation_audit(events, results)
         env_hashes = sorted({r.env_hash for r in results if r.env_hash})
@@ -303,6 +416,12 @@ class RunOrchestrator:
             "audit": audit,
             "env_hashes": env_hashes,
             "node": node_plan,
+            "recovery": {
+                "resumed": existing_run,
+                "interrupted_trials": recovered,
+                "resume_mode": "trial_boundary" if existing_run else "none",
+                "state_store": "sqlite",
+            },
         }
         results_artifact = store.put_json([r.to_dict() for r in results], "results.json")
         manifest.add(results_artifact)
@@ -331,6 +450,8 @@ class RunOrchestrator:
             "run.finished",
             {"summary": summary, "bundle_ok": bundle_ok, "manifest_digest": manifest_digest},
         )
+        state.set_status(run_id, "COMPLETED")
+        state.close()
 
         return RunResult(
             run_id=run_id,

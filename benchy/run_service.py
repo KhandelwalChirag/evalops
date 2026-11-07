@@ -1,0 +1,586 @@
+"""Run lifecycle: create → plan → start → pause/resume/cancel/retry → finalize.
+
+The run spec is immutable from creation. Planning resolves exactly what will be
+measured before a container exists; starting freezes the trial matrix; the
+worker owns execution; finalization writes the report and portable evidence.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any, Optional
+
+from benchy.artifacts import ArtifactStore
+from benchy.config import Settings
+from benchy.domain import (
+    Action,
+    Arm,
+    BenchmarkVersion,
+    Budget,
+    Concurrency,
+    Retries,
+    Run,
+    RunPlan,
+    RunSpec,
+    Trial,
+    VerificationPolicy,
+)
+from benchy.errors import Conflict, NotFound, ValidationError
+from benchy.execution.factory import GroupManager
+from benchy.hashing import now, sha256_json
+from benchy.ids import deterministic_id, new_id
+from benchy.planner import Planner, local_capacity
+from benchy.report import (
+    EvidenceService,
+    build_summary,
+    render_html,
+    render_markdown,
+)
+from benchy.states import (
+    ActionStatus,
+    ActionType,
+    FailureClass,
+    ManifestStatus,
+    RunStatus,
+    TrialState,
+    ensure_run,
+)
+from benchy.store import Store
+
+
+class RunService:
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        artifacts: ArtifactStore,
+        groups: GroupManager,
+        evidence: Optional[EvidenceService] = None,
+    ):
+        self.settings = settings
+        self.store = store
+        self.artifacts = artifacts
+        self.groups = groups
+        self.evidence = evidence or EvidenceService(settings, store, artifacts)
+        self._finalize_locks: dict[str, threading.RLock] = {}
+        self._lock_guard = threading.Lock()
+
+    def _lock(self, run_id: str) -> threading.RLock:
+        with self._lock_guard:
+            return self._finalize_locks.setdefault(run_id, threading.RLock())
+
+    # -- creation ---------------------------------------------------------
+
+    def create(
+        self,
+        *,
+        project_id: str,
+        harness_manifest_id: str,
+        arms: list[dict[str, Any]],
+        benchmark_version_id: str,
+        task_ids: list[str],
+        trials_per_task: int = 1,
+        budget: dict[str, Any] | None = None,
+        concurrency: dict[str, Any] | None = None,
+        retries: dict[str, Any] | None = None,
+        verification: dict[str, Any] | None = None,
+        baseline_run_id: str | None = None,
+        idempotency_key: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> Run:
+        project = self.store.get_project(project_id)
+        harness = self.store.get_harness(harness_manifest_id)
+        if harness.status is not ManifestStatus.FROZEN:
+            raise ValidationError(
+                "harness_manifest_id must reference a frozen manifest",
+                fields={"harness_manifest_id": harness.status.value},
+            )
+        bmv = self.store.get_benchmark_version(benchmark_version_id)
+        benchmark = self.store.get_benchmark(bmv.benchmark_id)
+        if benchmark.project_id != project_id and benchmark.project_id != "benchy:builtin":
+            # Built-ins are shared read-only fixtures; user benchmarks are
+            # project-scoped.
+            if benchmark.source.startswith("benchy://"):
+                pass
+            else:
+                raise ValidationError("benchmark does not belong to this project")
+
+        resolved_arms: list[dict[str, Any]] = []
+        if arms:
+            for raw in arms:
+                arm_bmv = str(raw.get("benchmark_version_id") or benchmark_version_id)
+                arm_version = self.store.get_benchmark_version(arm_bmv)
+                arm_benchmark = self.store.get_benchmark(arm_version.benchmark_id)
+                if arm_benchmark.project_id != project_id and not arm_benchmark.source.startswith(
+                    "benchy://"
+                ):
+                    raise ValidationError("benchmark does not belong to this project")
+                model_ids = raw.get("model_ids") or ([raw["model_id"]] if raw.get("model_id") else [])
+                if not model_ids:
+                    raise ValidationError("arm must name at least one model")
+                for model_ref in model_ids:
+                    model = self.store.resolve_model(str(model_ref), project_id)
+                    resolved_arms.append({"benchmark_version_id": arm_bmv, "model": model})
+        else:
+            raise ValidationError("arms must not be empty")
+
+        draft = RunSpec(
+            project_id=project_id,
+            harness_manifest_id=harness_manifest_id,
+            arms=[Arm(benchmark_version_id=a["benchmark_version_id"], model=a["model"]) for a in resolved_arms],
+            task_ids=task_ids,
+            trials_per_task=int(trials_per_task),
+            budget=Budget.from_dict(budget or {}),
+            concurrency=Concurrency.from_dict(concurrency or {}),
+            retries=Retries.from_dict(retries or {}),
+            verification=VerificationPolicy.from_dict(verification or {}),
+            baseline_run_id=baseline_run_id,
+            metadata=dict(metadata or {}),
+            idempotency_key=idempotency_key,
+        )
+        if idempotency_key:
+            run_id = deterministic_id("run", project_id, "idempotent", idempotency_key)
+        else:
+            run_id = deterministic_id("run", project_id, draft.digest(), new_id("evt"))
+        sealed = RunSpec(
+            project_id=draft.project_id,
+            harness_manifest_id=draft.harness_manifest_id,
+            arms=draft.arms,
+            task_ids=draft.task_ids,
+            trials_per_task=draft.trials_per_task,
+            budget=draft.budget,
+            concurrency=draft.concurrency,
+            retries=draft.retries,
+            verification=draft.verification,
+            run_id=run_id,
+            baseline_run_id=draft.baseline_run_id,
+            metadata=draft.metadata,
+            idempotency_key=idempotency_key,
+        ).seal()
+        try:
+            existing = self.store.get_run(run_id)
+            if existing.spec.spec_hash == sealed.spec_hash:
+                return existing
+            raise Conflict("run id collision with a different measurement")
+        except NotFound:
+            pass
+        run = Run(
+            run_id=run_id,
+            project_id=project_id,
+            status=RunStatus.DRAFT,
+            spec=sealed,
+            recovery={"preflight_exclusions": []},
+        )
+        self.store.create_run(run, [])
+        self.store.append_event(
+            run_id,
+            "run.created",
+            {
+                "project_id": project_id,
+                "harness_manifest_id": harness_manifest_id,
+                "benchmark_version_id": benchmark_version_id,
+                "tasks": len(task_ids),
+                "arms": len(resolved_arms),
+                "spec_hash": sealed.spec_hash,
+            },
+        )
+        return self.store.get_run(run_id)
+
+    # -- planning / start -------------------------------------------------
+
+    def plan(self, run_id: str) -> RunPlan:
+        run = self.store.get_run(run_id)
+        if run.status not in {RunStatus.DRAFT, RunStatus.PLANNED}:
+            if run.plan is not None:
+                return run.plan
+            raise Conflict(f"run is {run.status.value}; it cannot be planned")
+        manifest = self.store.get_harness(run.spec.harness_manifest_id)
+        if manifest.status is not ManifestStatus.FROZEN:
+            raise ValidationError("the harness manifest is not frozen")
+        bmv_ids = {arm.benchmark_version_id for arm in run.spec.arms}
+        bmvs = {bmv_id: self.store.get_benchmark_version(bmv_id) for bmv_id in bmv_ids}
+        health_by_bmv = {
+            bmv_id: {
+                task_id: row["status"]
+                for task_id, row in self.store.task_health(bmv_id).items()
+            }
+            for bmv_id in bmv_ids
+        }
+        planned = Planner(self.settings, self.store).plan(
+            run.spec,
+            benchmark_versions=bmvs,
+            manifest_hash=manifest.content_hash,
+            runtime=self.groups.driver,
+            health_by_bmv=health_by_bmv,
+        )
+        self.store.set_run_plan(run_id, planned.plan)
+        recovery = dict(run.recovery or {})
+        recovery["preflight_exclusions"] = planned.excluded
+        recovery["planned_at"] = now()
+        recovery["runtime"] = self.groups.driver
+        recovery["isolated"] = self.groups.isolated
+        self.store.set_run_recovery(run_id, recovery)
+        if run.status is RunStatus.DRAFT:
+            ensure_run(RunStatus.DRAFT, RunStatus.PLANNED)
+            self.store.set_run_status(run_id, RunStatus.PLANNED)
+        self.store.append_event(
+            run_id,
+            "run.planned",
+            {
+                "trials": planned.plan.trials,
+                "arms": planned.plan.arms,
+                "estimated_cost_usd": planned.plan.estimated_cost_usd,
+                "estimated_wall_clock_s": planned.plan.estimated_wall_clock_s,
+                "warnings": planned.plan.warnings,
+                "budget_ok": planned.plan.budget_ok,
+                "excluded_tasks": [item["task_id"] for item in planned.excluded],
+                "plan_hash": planned.plan.plan_hash,
+            },
+        )
+        return planned.plan
+
+    def start(self, run_id: str, *, reason: str = "user requested start") -> Run:
+        run = self.store.get_run(run_id)
+        if run.status is RunStatus.QUEUED or run.status is RunStatus.RUNNING:
+            return run
+        if run.status not in {RunStatus.DRAFT, RunStatus.PLANNED}:
+            raise Conflict(f"run is {run.status.value}; it cannot start")
+        plan = run.plan or self.plan(run_id)
+        run = self.store.get_run(run_id)
+        if not plan.budget_ok:
+            raise ValidationError(
+                "the plan is over budget; adjust the budget or task matrix",
+                fields={"plan": "; ".join(plan.warnings)},
+            )
+        manifest = self.store.get_harness(run.spec.harness_manifest_id)
+        if manifest.status is not ManifestStatus.FROZEN:
+            raise ValidationError("the harness manifest is not frozen")
+        runnable = {
+            (item["benchmark_version_id"], item["task_id"])
+            for item in plan.resolved_tasks
+            if item.get("health") not in {"broken", "excluded"}
+        }
+        trials: list[Trial] = []
+        seen: set[tuple[str, str, str, int]] = set()
+        for arm in run.spec.arms:
+            bmv = self.store.get_benchmark_version(arm.benchmark_version_id)
+            for task in bmv.tasks:
+                if (bmv.benchmark_version_id, task.task_id) not in runnable:
+                    continue
+                for index in range(1, run.spec.trials_per_task + 1):
+                    key = (bmv.benchmark_version_id, task.task_id, arm.model.model_id, index)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    trial_id = deterministic_id(
+                        "trial",
+                        run_id,
+                        task.task_id,
+                        arm.model.model_id,
+                        arm.benchmark_version_id,
+                        index,
+                    )
+                    trials.append(
+                        Trial(
+                            trial_id=trial_id,
+                            run_id=run_id,
+                            task_id=task.task_id,
+                            model_id=arm.model.model_id,
+                            trial_index=index,
+                            benchmark_version_id=arm.benchmark_version_id,
+                        )
+                    )
+        if not trials:
+            raise ValidationError("no runnable trials after preflight exclusions")
+        self.store.add_trials(run_id, trials)
+        for trial in trials:
+            self.store.append_event(
+                run_id,
+                "trial.created",
+                {
+                    "task_id": trial.task_id,
+                    "model_id": trial.model_id,
+                    "trial_index": trial.trial_index,
+                    "benchmark_version_id": trial.benchmark_version_id,
+                },
+                trial_id=trial.trial_id,
+            )
+        ensure_run(run.status, RunStatus.QUEUED)
+        self.store.set_run_status(run_id, RunStatus.QUEUED)
+        self.store.append_event(
+            run_id,
+            "run.queued",
+            {"reason": reason, "trials": len(trials), "plan_hash": plan.plan_hash},
+            actor={"type": "human", "id": "local"},
+        )
+        return self.store.get_run(run_id)
+
+    # -- actions ----------------------------------------------------------
+
+    def pause(self, run_id: str, *, reason: str) -> Run:
+        run = self.store.get_run(run_id)
+        if run.status is RunStatus.PAUSED:
+            return run
+        ensure_run(run.status, RunStatus.PAUSED)
+        self.store.set_run_status(run_id, RunStatus.PAUSED)
+        self.store.append_event(
+            run_id, "run.paused", {"reason": reason}, actor={"type": "human", "id": "local"}
+        )
+        return self.store.get_run(run_id)
+
+    def resume(self, run_id: str, *, reason: str) -> Run:
+        run = self.store.get_run(run_id)
+        if run.status in {RunStatus.QUEUED, RunStatus.RUNNING}:
+            return run
+        if run.status is not RunStatus.PAUSED:
+            raise Conflict(f"run is {run.status.value}; only a paused run can resume")
+        self.store.set_run_status(run_id, RunStatus.QUEUED)
+        recovery = dict(run.recovery or {})
+        recovery["resumes"] = int(recovery.get("resumes", 0)) + 1
+        recovery["last_resume_reason"] = reason
+        self.store.set_run_recovery(run_id, recovery)
+        self.store.append_event(
+            run_id, "run.resumed", {"reason": reason}, actor={"type": "human", "id": "local"}
+        )
+        return self.store.get_run(run_id)
+
+    def _exclusion_evidence(self, trial: Trial, reason: str, failure_class: FailureClass) -> Trial:
+        artifact = self.artifacts.put_run_json(
+            self.store,
+            trial.run_id,
+            {
+                "trial_id": trial.trial_id,
+                "task_id": trial.task_id,
+                "model_id": trial.model_id,
+                "reason": reason,
+                "failure_class": failure_class.value,
+                "recorded_at": now(),
+            },
+            f"trial/{trial.trial_id}/exclusion.json",
+            kind="exclusion",
+        )
+        trial.evidence = {**dict(trial.evidence or {}), "exclusion": artifact.sha256}
+        return trial
+
+    def _dead_trial(self, trial: Trial, reason: str, failure_class: FailureClass) -> None:
+        trial = self._exclusion_evidence(trial, reason, failure_class)
+        trial.excluded = True
+        trial.failure_class = failure_class
+        trial.verdict = None
+        trial.exclude_reason = reason
+        self.store.set_trial_state(
+            trial.trial_id,
+            TrialState.DEAD,
+            excluded=True,
+            verdict=None,
+            failure_class=failure_class,
+            exclude_reason=reason,
+            evidence=trial.evidence,
+            verification=trial.verification,
+        )
+        lease = self.store.active_lease(trial.trial_id)
+        if lease:
+            self.store.release_lease(lease.lease_id, fence=lease.fence)
+        self.store.append_event(
+            trial.run_id,
+            "trial.excluded",
+            {"reason": reason, "failure_class": failure_class.value},
+            trial_id=trial.trial_id,
+        )
+
+    def cancel(self, run_id: str, *, reason: str) -> Run:
+        run = self.store.get_run(run_id)
+        if run.status is RunStatus.CANCELLED:
+            return run
+        if run.status in {RunStatus.COMPLETED, RunStatus.FAILED}:
+            raise Conflict(f"run is already {run.status.value}")
+        ensure_run(run.status, RunStatus.CANCELLED)
+        for trial in self.store.list_trials(run_id):
+            if trial.state in {TrialState.VERDICT, TrialState.DEAD}:
+                continue
+            self._dead_trial(trial, f"run cancelled: {reason}", FailureClass.POLICY_BLOCKED)
+        self.store.set_run_status(run_id, RunStatus.CANCELLED)
+        recovery = dict(run.recovery or {})
+        recovery["cancelled_reason"] = reason
+        self.store.set_run_recovery(run_id, recovery)
+        self.store.append_event(
+            run_id, "run.cancelled", {"reason": reason}, actor={"type": "human", "id": "local"}
+        )
+        self.finalize(run_id)
+        return self.store.get_run(run_id)
+
+    def retry_trial(self, run_id: str, trial_id: str, *, reason: str) -> Run:
+        run = self.store.get_run(run_id)
+        trial = self.store.get_trial(trial_id)
+        if trial.run_id != run_id:
+            raise NotFound("trial does not belong to this run")
+        if run.status is RunStatus.CANCELLED:
+            raise Conflict("a cancelled run cannot retry a trial; start a new run")
+        action = Action.create(
+            run_id=run_id,
+            type=ActionType.RESTART_TRIAL,
+            actor="human",
+            actor_id="local",
+            reason=reason,
+            trial_id=trial_id,
+            task_id=trial.task_id,
+        )
+        action.status = ActionStatus.SUCCEEDED
+        action.result = {"retried": True, "reason": reason}
+        self.store.save_action(action)
+        self.store.append_event(run_id, "action.proposed", action.to_dict(), trial_id=trial_id)
+        self.store.requeue_trial(trial_id, reason=reason)
+        self.store.update_action(action.action_id, status=ActionStatus.SUCCEEDED, result=action.result)
+        self.store.append_event(run_id, "action.succeeded", action.to_dict(), trial_id=trial_id)
+        if run.status in {RunStatus.COMPLETED, RunStatus.PAUSED}:
+            self.store.set_run_status(run_id, RunStatus.QUEUED)
+        self.store.append_event(run_id, "trial.requeued", {"reason": reason}, trial_id=trial_id)
+        return self.store.get_run(run_id)
+
+    def quarantine_task(self, run_id: str, task_id: str, *, reason: str) -> Run:
+        run = self.store.get_run(run_id)
+        recovery = dict(run.recovery or {})
+        quarantined = list(recovery.get("quarantined_tasks") or [])
+        if task_id not in quarantined:
+            quarantined.append(task_id)
+        recovery["quarantined_tasks"] = quarantined
+        self.store.set_run_recovery(run_id, recovery)
+        action = Action.create(
+            run_id=run_id,
+            type=ActionType.QUARANTINE_TASK,
+            actor="human",
+            actor_id="local",
+            reason=reason,
+            task_id=task_id,
+        )
+        action.status = ActionStatus.SUCCEEDED
+        action.result = {"quarantined": task_id}
+        self.store.save_action(action)
+        self.store.append_event(
+            run_id, "action.succeeded", action.to_dict(), actor={"type": "human", "id": "local"}
+        )
+        for trial in self.store.list_trials(run_id, task_id=task_id):
+            if trial.state is TrialState.PENDING:
+                self._dead_trial(
+                    trial,
+                    f"task quarantined: {reason}",
+                    FailureClass.POLICY_BLOCKED,
+                )
+        return self.store.get_run(run_id)
+
+    def enforce_deadline(self, run_id: str) -> Optional[Run]:
+        run = self.store.get_run(run_id)
+        if run.status not in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.PAUSED}:
+            return run
+        if not run.started_at and not run.created_at:
+            return run
+        base = float(run.started_at or run.created_at)
+        deadline = base + float(run.spec.budget.max_wall_clock_s)
+        if now() < deadline:
+            return run
+        reason = (
+            f"BUDGET_EXHAUSTED: run wall-clock deadline exceeded "
+            f"({int(run.spec.budget.max_wall_clock_s)}s)"
+        )
+        for trial in self.store.list_trials(run_id):
+            if trial.state in {TrialState.VERDICT, TrialState.DEAD}:
+                continue
+            self._dead_trial(trial, reason, FailureClass.BUDGET_EXHAUSTED)
+        action = Action.create(
+            run_id=run_id,
+            type=ActionType.KILL,
+            actor="system",
+            actor_id="guardian",
+            reason=reason,
+        )
+        action.status = ActionStatus.SUCCEEDED
+        action.result = {"reason": reason}
+        self.store.save_action(action)
+        self.store.append_event(run_id, "budget.killed", {"reason": reason})
+        self.store.append_event(run_id, "action.succeeded", action.to_dict())
+        self.store.set_run_status(run_id, RunStatus.CANCELLED)
+        recovery = dict(run.recovery or {})
+        recovery["deadline_exceeded"] = reason
+        self.store.set_run_recovery(run_id, recovery)
+        self.finalize(run_id)
+        return self.store.get_run(run_id)
+
+    # -- finalization -----------------------------------------------------
+
+    def maybe_finalize(self, run_id: str) -> Optional[Run]:
+        with self._lock(run_id):
+            run = self.store.get_run(run_id)
+            if run.status in {RunStatus.FAILED}:
+                return run
+            report = self.store.get_report(run_id)
+            bundle = (run.recovery or {}).get("bundle") or {}
+            complete = bool(report["md"]) and bool(bundle.get("path"))
+            if run.status is RunStatus.CANCELLED:
+                if run.finished_at and complete:
+                    return run
+            if run.status is RunStatus.PAUSED:
+                # A paused run stays paused even if its in-flight trials finish.
+                return run
+            if not self.store.run_terminal(run_id):
+                return run
+            if run.status in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.PAUSED} or not complete:
+                return self.finalize(run_id)
+            return run
+
+    def finalize(self, run_id: str) -> Run:
+        with self._lock(run_id):
+            run = self.store.get_run(run_id)
+            if run.status is RunStatus.CANCELLED:
+                target = RunStatus.CANCELLED
+            else:
+                target = RunStatus.COMPLETED
+                if run.status not in {RunStatus.COMPLETED, RunStatus.FAILED}:
+                    self.store.set_run_status(run_id, target)
+            run = self.store.get_run(run_id)
+            if run.status is RunStatus.FAILED:
+                return run
+            summary = build_summary(self.store, self.settings, run)
+            markdown = render_markdown(summary, run)
+            html_report = render_html(summary, markdown)
+            from benchy.guardian import Guardian
+
+            signals = Guardian(self.settings, self.store).observe(run)
+            summary["recovery"] = {
+                **summary.get("recovery", {}),
+                "guardian_signals": [signal.to_dict() for signal in signals],
+            }
+            self.store.set_run_reports(run_id, json_report=summary, md=markdown, html=html_report)
+            recovery = dict(self.store.get_run(run_id).recovery or {})
+            try:
+                bundle = self.evidence.export_bundle(run_id, summary, markdown, html_report)
+                verification = self.evidence.verify_bundle(bundle, check_secrets=True)
+                recovery["bundle"] = {
+                    "path": str(bundle),
+                    "verified": verification.ok,
+                    "errors": verification.errors,
+                    "digest": (verification.manifest or {}).get("digest", ""),
+                }
+                if not verification.ok:
+                    self.store.set_run_status(run_id, RunStatus.FAILED)
+                    target = RunStatus.FAILED
+            except Exception as exc:  # noqa: BLE001 - disclose, do not pretend
+                recovery["bundle"] = {"path": "", "verified": False, "errors": [str(exc)]}
+                self.store.set_run_status(run_id, RunStatus.FAILED)
+                target = RunStatus.FAILED
+                self.store.append_event(run_id, "evidence.failed", {"error": str(exc)[:1000]})
+            recovery["finalized_at"] = now()
+            summary["recovery"] = {**summary.get("recovery", {}), **recovery}
+            self.store.set_run_summary(run_id, summary)
+            self.store.set_run_recovery(run_id, recovery)
+            self.store.append_event(
+                run_id,
+                "run.finished",
+                {
+                    "status": self.store.get_run(run_id).status.value,
+                    "denominator": summary["denominator"],
+                    "cost": summary["cost"],
+                    "bundle": recovery.get("bundle", {}),
+                },
+            )
+            return self.store.get_run(run_id)

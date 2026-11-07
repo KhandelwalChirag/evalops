@@ -40,6 +40,7 @@ specific than a pitch deck and less specific than code.
 | 17 | [Open questions](17-open-questions.md) | What is still unresolved? |
 | 18 | [Glossary](18-glossary.md) | What do the terms mean? |
 | 19 | [Core development plan](19-core-development-plan.md) | What do we build first, in what order? |
+| 20 | [Implementation map](20-implementation.md) | What was delivered, how is each acceptance criterion proven, and what is honestly deferred? |
 
 ---
 

@@ -393,7 +393,14 @@ class SSHProvider(ExecutionProvider):
                 return f"remote missing tool '{tool}': {check.stderr.strip()}"
         return None
 
-    def create(self, recipe: Recipe, purpose: str) -> SSHSandbox:
+    def create(
+        self,
+        recipe: Recipe,
+        purpose: str,
+        *,
+        run_id: str = "",
+        trial_id: str = "",
+    ) -> SSHSandbox:
         sandbox_id = f"evalops-{purpose}-{uuid.uuid4().hex[:10]}"
         # Each trial gets its own directory under the workdir for isolation.
         trial_workdir = f"{self.workdir.rstrip('/')}/{sandbox_id}"

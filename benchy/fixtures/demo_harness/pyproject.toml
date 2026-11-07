@@ -1,0 +1,10 @@
+[project]
+name = "benchy-demo-harness"
+version = "1.0.0"
+description = "A tiny fixture coding agent for Benchy acceptance tests"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+
+[tool.benchy]
+kind = "coding-agent"
+headless = true

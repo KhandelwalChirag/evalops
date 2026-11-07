@@ -157,7 +157,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
         tasks=setup.tasks,
         recipes=setup.recipes,
     )
-    result = orchestrator.execute(on_progress=_trial_progress)
+    result = orchestrator.execute(on_progress=_trial_progress, resume=getattr(args, "resume", False))
 
     print(f"run: {result.run_id}")
     print(
@@ -313,7 +313,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         gateway_advertise_host="host.docker.internal" if args.provider == "docker" else "",
         llm_supervisor=_llm_supervisor(args),
     )
-    result = orchestrator.execute(on_progress=_trial_progress)
+    result = orchestrator.execute(on_progress=_trial_progress, resume=getattr(args, "resume", False))
 
     print(f"run complete: {result.run_id}")
     print(
@@ -509,7 +509,7 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
         gateway_advertise_host="host.docker.internal" if args.provider == "docker" else "",
         llm_supervisor=_llm_supervisor(args),
     )
-    result = orchestrator.execute(on_progress=_trial_progress)
+    result = orchestrator.execute(on_progress=_trial_progress, resume=getattr(args, "resume", False))
 
     print(f"run complete: {result.run_id}")
     print(
@@ -760,7 +760,10 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
     for model in models:
         print(f"== run · {model} ==\n")
         result = _run_suite_once(
-            args, suite, provider, secrets, tasks, recipes, golds, model, key, key_source
+            args, suite, provider, secrets, tasks, recipes, golds, model, key, key_source,
+            run_id_override=(
+                f"{args.run_id}-{_slug(model)}" if args.run_id and len(models) > 1 else args.run_id
+            ),
         )
         outcomes.append((model, result))
         print()
@@ -783,7 +786,10 @@ def _cmd_suite_run(args: argparse.Namespace, suite) -> int:
     )
 
 
-def _run_suite_once(args, suite, provider, secrets, tasks, recipes, golds, model, key, key_source):
+def _run_suite_once(
+    args, suite, provider, secrets, tasks, recipes, golds, model, key, key_source,
+    *, run_id_override: str = "",
+):
     """One suite run against one model."""
     adapter = (
         FakeAdapter()
@@ -801,10 +807,12 @@ def _run_suite_once(args, suite, provider, secrets, tasks, recipes, golds, model
             else MiniSweAgentAdapter(max_steps=suite.max_steps)
         )
     )
-    run_id = args.run_id or f"suite-{suite.name}-{_slug(model)}-{time.strftime('%Y%m%d-%H%M%S')}"
+    run_id = run_id_override or f"suite-{suite.name}-{_slug(model)}-{time.strftime('%Y%m%d-%H%M%S')}"
     harness_config = {"suite": suite.name, "api_key_source": key_source}
     if suite.harness == "mini-swe-agent":
         harness_config["max_steps"] = suite.max_steps
+    if suite.timeout:
+        harness_config["agent_timeout_s"] = int(suite.timeout)
 
     config = RunConfig(
         run_id=run_id,
@@ -829,6 +837,11 @@ def _run_suite_once(args, suite, provider, secrets, tasks, recipes, golds, model
         )
         for task_id, task in tasks.items()
     }
+    if suite.timeout:
+        # A task may declare an 8-hour agent budget. For an iteration suite,
+        # cap it explicitly and disclose the cap in the run config.
+        for recipe in run_recipes.values():
+            recipe.timeout_seconds = int(suite.timeout)
     orchestrator = RunOrchestrator(
         provider=provider,
         adapter=adapter,
@@ -840,8 +853,9 @@ def _run_suite_once(args, suite, provider, secrets, tasks, recipes, golds, model
         gateway_upstream=suite.base_url if suite.harness == "mini-swe-agent" else "",
         gateway_api_key=key if suite.harness == "mini-swe-agent" else "",
         gateway_advertise_host="host.docker.internal" if provider.name == "docker" else "",
+        llm_supervisor=_llm_supervisor(args),
     )
-    result = orchestrator.execute(on_progress=_trial_progress)
+    result = orchestrator.execute(on_progress=_trial_progress, resume=getattr(args, "resume", False))
 
     print(f"run complete: {result.run_id}")
     print(
@@ -1039,6 +1053,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--tenant", default="", help="tenant isolation scope")
     p_run.add_argument("--skip-health", action="store_true")
     p_run.add_argument("--force", action="store_true", help="run even if health gates fail")
+    p_run.add_argument("--resume", action="store_true",
+                       help="continue an unfinished run from its SQLite checkpoints")
     p_run.add_argument("--llm-diagnosis", action="store_true", help="enable proposal-only LLM supervisor")
     p_run.add_argument("--llm-base-url", default="")
     p_run.add_argument("--llm-model", default="")
@@ -1101,6 +1117,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite_run.add_argument("--models", default="",
                              help="comma-separated model ids; one run per model")
     p_suite_run.add_argument("--force", action="store_true", help="run even if a task's health is BROKEN")
+    p_suite_run.add_argument("--resume", action="store_true",
+                             help="continue unfinished suite runs from SQLite checkpoints")
     p_suite_run.add_argument("--harness-commit", default="unknown")
     p_suite_run.set_defaults(func=cmd_suite)
 
@@ -1172,6 +1190,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbr.add_argument("--run-id", default="")
     p_tbr.add_argument("--secrets", default=".evalops/secrets")
     p_tbr.add_argument("--force", action="store_true", help="run even if the health report is BROKEN")
+    p_tbr.add_argument("--resume", action="store_true",
+                       help="continue an unfinished run from its SQLite checkpoints")
     p_tbr.add_argument("--llm-diagnosis", action="store_true", help="enable proposal-only LLM supervisor")
     p_tbr.add_argument("--llm-base-url", default="")
     p_tbr.add_argument("--llm-model", default="")

@@ -1,0 +1,1354 @@
+"""Trial executor: one trial, one fresh sandbox group, one isolated verifier.
+
+The executor is deliberately procedural and explicit. It owns the transition
+through the trial state machine, streams observable progress, routes every model
+call through the gateway, persists artifacts, runs verifier repeats, and hands
+recoverable failures to the Guardian. It never writes a score for an
+unreproducible verdict.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from benchy.artifacts import ArtifactStore
+from benchy.config import Settings
+from benchy.domain import (
+    Action,
+    Artifact,
+    Attempt,
+    BenchmarkVersion,
+    Checkpoint,
+    HarnessRecord,
+    ModelRef,
+    Run,
+    RunSpec,
+    SandboxGroupRecord,
+    TaskDef,
+    Trial,
+)
+from benchy.errors import BenchyError
+from benchy.execution.base import (
+    ExecResult,
+    LocalGroup,
+    SandboxError,
+    SandboxOOM,
+    SandboxTimeout,
+    build_fsdiff,
+    safe_relative,
+    snapshot_tree,
+)
+from benchy.execution.factory import GroupManager
+from benchy.fake_model import FakeModel
+from benchy.gateway import Gateway, GatewayConfig
+from benchy.hashing import canonical_json, sha256_json, sha256_text
+from benchy.states import (
+    ActionStatus,
+    ActionType,
+    FailureClass,
+    RunStatus,
+    TrialState,
+    Verdict,
+    ensure_trial,
+)
+from benchy.store import Claim, Store
+from benchy.verification import VerificationOutcome, VerificationService
+
+
+class StaleWorker(RuntimeError):
+    """The lease fence no longer belongs to this execution attempt."""
+
+
+class BudgetStop(RuntimeError):
+    pass
+
+
+@dataclass
+class InfraFailure(Exception):
+    failure_class: FailureClass
+    reason: str
+    retryable: bool = True
+    evidence: dict[str, str] | None = None
+
+    def __str__(self) -> str:  # pragma: no cover - display only
+        return f"{self.failure_class.value}: {self.reason}"
+
+
+def _substitute(template: str, values: dict[str, str]) -> str:
+    result = template
+    for key, value in values.items():
+        result = result.replace("{" + key + "}", value)
+    return result
+
+
+class TrialExecutor:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        store: Store,
+        artifacts: ArtifactStore,
+        groups: GroupManager,
+        verifier: VerificationService,
+        fake_model: Optional[FakeModel] = None,
+    ):
+        self.settings = settings
+        self.store = store
+        self.artifacts = artifacts
+        self.groups = groups
+        self.verifier = verifier
+        self.fake_model = fake_model
+        self._fences: dict[str, int] = {}
+
+    # -- public -----------------------------------------------------------
+
+    def execute(self, claim: Claim) -> Optional[Trial]:
+        trial = claim.trial
+        lease = claim.lease
+        run = self.store.get_run(trial.run_id)
+        if run.status is RunStatus.PAUSED:
+            self._release(claim)
+            return None
+        if run.status is RunStatus.CANCELLED:
+            self._finish_cancelled(claim, "run was cancelled")
+            return self.store.get_trial(trial.trial_id)
+        self._fences[trial.trial_id] = lease.fence
+        try:
+            return self._execute(claim, run)
+        except StaleWorker:
+            self._safe_destroy(claim)
+            return None
+        except Exception as exc:  # noqa: BLE001 - a trial must not kill the worker
+            return self._handle_unexpected(claim, run, exc)
+
+    # -- run context ------------------------------------------------------
+
+    def _manifest(self, run: Run) -> HarnessRecord:
+        return self.store.get_harness(run.spec.harness_manifest_id)
+
+    def _benchmark(self, trial: Trial) -> BenchmarkVersion:
+        return self.store.get_benchmark_version(trial.benchmark_version_id)
+
+    def _task(self, trial: Trial) -> TaskDef:
+        bmv = self._benchmark(trial)
+        for task in bmv.tasks:
+            if task.task_id == trial.task_id:
+                return task
+        raise BenchyError(f"task {trial.task_id} not found in {bmv.benchmark_version_id}")
+
+    def _model(self, run: Run, trial: Trial) -> ModelRef:
+        for arm in run.spec.arms:
+            if arm.model.model_id == trial.model_id:
+                return arm.model
+        raise BenchyError(f"model {trial.model_id} is not an arm of this run")
+
+    def _remaining_budget(self, run: Run, exclude_trial: str | None = None) -> dict[str, Any]:
+        trials = self.store.list_trials(run.run_id)
+        spent = sum(t.cost_usd for t in trials if t.trial_id != exclude_trial)
+        prompt = sum(t.prompt_tokens for t in trials if t.trial_id != exclude_trial)
+        completion = sum(t.completion_tokens for t in trials if t.trial_id != exclude_trial)
+        budget = run.spec.budget
+        return {
+            "max_usd": None if budget.max_usd is None else max(0.0, budget.max_usd - spent),
+            "max_prompt_tokens": max(0, budget.max_prompt_tokens - prompt),
+            "max_completion_tokens": max(0, budget.max_completion_tokens - completion),
+            "spent_usd": spent,
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+        }
+
+    # -- main pipeline ----------------------------------------------------
+
+    def _execute(self, claim: Claim, run: Run) -> Trial:
+        trial = claim.trial
+        lease = claim.lease
+        attempt = claim.attempt
+        manifest = self._manifest(run)
+        task = self._task(trial)
+        model = self._model(run, trial)
+        secrets = self.store.task_secrets(trial.benchmark_version_id, trial.task_id)
+        source = self.store.get_source(manifest.source_id) if manifest.source_id else None
+        quarantined = set((run.recovery or {}).get("quarantined_tasks") or [])
+        if trial.task_id in quarantined:
+            return self._dead(claim, FailureClass.POLICY_BLOCKED, "task is quarantined", retry=False)
+
+        self._event(trial, "trial.state", {
+            "from": TrialState.PENDING.value,
+            "to": TrialState.PROVISIONING.value,
+            "attempt": attempt.attempt,
+        })
+        self._event(trial, "trial.attempt", {"attempt": attempt.attempt, "state": "RUNNING"})
+        self._event(trial, "attempt.started", {"attempt": attempt.attempt})
+
+        # Checkpoint validity: fail closed, disclose, and restart clean.
+        checkpoint = self.store.latest_checkpoint(trial.trial_id)
+        if checkpoint is not None:
+            manifest_hash = manifest.content_hash
+            reason = checkpoint.compatibility_error(trial.env_digest, manifest_hash)
+            if reason:
+                self._event(
+                    trial,
+                    "checkpoint.rejected",
+                    {"checkpoint_id": checkpoint.checkpoint_id, "reason": reason},
+                )
+            else:
+                self._event(
+                    trial,
+                    "checkpoint.accepted",
+                    {"checkpoint_id": checkpoint.checkpoint_id, "kind": checkpoint.kind},
+                )
+
+        agent_group = None
+        gateway = None
+        staging = self.settings.run_dir(trial.run_id) / "staging" / trial.trial_id / "agent"
+        staging.mkdir(parents=True, exist_ok=True)
+        started = time.time()
+        try:
+            resources = dict(task.resources)
+            resources.setdefault("timeout_s", 900)
+            recipe_id = sha256_json(
+                {
+                    "task": task.fingerprint,
+                    "manifest": manifest.content_hash,
+                    "runtime": self.groups.driver,
+                }
+            )[:16]
+            agent_group = self.groups.create(
+                run_id=trial.run_id,
+                trial_id=trial.trial_id,
+                purpose="agent",
+                recipe_id=f"rec_{recipe_id}",
+                environment=task.environment,
+                resources=resources,
+                seed_files={str(k): str(v) for k, v in (task.environment.get("files") or {}).items()},
+                task_metadata=dict(getattr(task, "metadata", {}) or {}),
+                harness_manifest=dict(manifest.manifest or {}),
+            )
+            self._event(trial, "sandbox.created", {
+                "group_id": agent_group.group_id,
+                "purpose": "agent",
+                "driver": self.groups.driver,
+                "isolated": self.groups.isolated,
+                "network_policy": (
+                    getattr(agent_group, "network_policy", None).to_dict()
+                    if getattr(agent_group, "network_policy", None) is not None
+                    else {}
+                ),
+                "network_enforcement": (
+                    getattr(agent_group, "network_policy", None).disclosure(self.groups.driver)
+                    if getattr(agent_group, "network_policy", None) is not None
+                    else ("modeled (host networking)" if self.groups.driver == "process" else "docker-bridge")
+                ),
+            })
+            if source is not None and source.local_path:
+                agent_group.copy_harness(source.local_path, manifest.manifest.get("source", {}).get("subdir", "."))
+            if hasattr(agent_group, "take_baseline"):
+                agent_group.take_baseline()
+            self._install(agent_group, manifest, task)
+            env_digest = agent_group.tree_hash()
+            trial.env_digest = env_digest
+            trial.manifest_hash = manifest.content_hash
+            self._set(trial, TrialState.READY, "sandbox.ready", {
+                "group_id": agent_group.group_id,
+                "env_digest": env_digest,
+                "tree_hash": env_digest,
+            })
+
+            gateway = self._start_gateway(run, trial, model, manifest)
+            self._set(trial, TrialState.RUNNING, "trial.state", {
+                "from": TrialState.READY.value,
+                "to": TrialState.RUNNING.value,
+            })
+            self._event(trial, "agent.started", {
+                "harness": manifest.name,
+                "harness_hash": manifest.content_hash,
+                "model": model.model_id,
+                "runtime": self.groups.driver,
+            })
+
+            if self._inject_oom(run, trial, attempt.attempt):
+                for line in ("provisioned sandbox", "agent started", "allocating memory for task"):
+                    self._log(trial, line)
+                self._event(trial, "sandbox.oom", {
+                    "group_id": agent_group.group_id,
+                    "planted": True,
+                    "reason": "injected OOM in the first attempt",
+                })
+                raise SandboxOOM("planted OOM killed the agent sandbox")
+
+            if self.groups.driver == "process" and self.settings.runtime in {"simulated", "auto", "process"}:
+                # The fixture runtime is explicitly deterministic; real harness
+                # runs use the process/docker path below.
+                if self._is_simulated(task, run):
+                    self._run_simulated_agent(agent_group, gateway, task, trial, run, model, attempt)
+                else:
+                    self._run_process_agent(agent_group, gateway, manifest, task, trial, run, model)
+            else:
+                self._run_process_agent(agent_group, gateway, manifest, task, trial, run, model)
+
+            gateway.stop()
+            gateway = None
+            stats = self._gateway_stats(trial)
+            self._set(trial, TrialState.COLLECTING, "trial.state", {
+                "from": TrialState.RUNNING.value,
+                "to": TrialState.COLLECTING.value,
+            })
+            patch, artifacts_map, missing = self._collect(agent_group, task, trial, staging)
+            if missing:
+                raise InfraFailure(
+                    FailureClass.HARNESS_CRASH,
+                    f"declared artifact missing: {', '.join(missing)}",
+                    retryable=True,
+                )
+            if stats["calls"] == 0 and not task.metadata.get("allow_no_model_calls"):
+                raise InfraFailure(
+                    FailureClass.HARNESS_CRASH,
+                    "the harness completed without a model call; the gateway transcript is empty",
+                    retryable=True,
+                )
+
+            self._set(trial, TrialState.VERIFYING, "trial.state", {
+                "from": TrialState.COLLECTING.value,
+                "to": TrialState.VERIFYING.value,
+                "verifier_repeats": run.spec.verification.repeats,
+            })
+            self._event(trial, "verifier.started", {
+                "repeats": run.spec.verification.repeats,
+                "mode": task.verifier_mode,
+            })
+            flaky = self._flaky_sequence(run, task, secrets)
+            outcome = self.verifier.run(
+                run_id=trial.run_id,
+                trial_id=trial.trial_id,
+                task=task,
+                secrets=secrets,
+                patch=patch,
+                artifacts=artifacts_map,
+                repeats=run.spec.verification.repeats,
+                manifest_hash=manifest.content_hash,
+                flaky_sequence=flaky,
+                timeout_s=int(task.verification.get("timeout_s") or 300),
+            )
+            for repeat in outcome.repeats:
+                self._event(trial, "verifier.repeat", {
+                    "repeat": repeat.repeat,
+                    "verdict": repeat.verdict.value,
+                    "exit_code": repeat.exit_code,
+                    "duration_s": repeat.duration_s,
+                })
+            if outcome.failure_class is FailureClass.VERIFIER_UNSTABLE:
+                self._event(trial, "verifier.unstable", {
+                    "confidence": outcome.confidence,
+                    "verdicts": [r.verdict.value for r in outcome.repeats],
+                    "reason": outcome.detail,
+                })
+            return self._finish_verdict(claim, run, task, outcome, patch, stats, started)
+
+        except BudgetStop as exc:
+            return self._handle_budget(claim, run, str(exc))
+        except SandboxOOM as exc:
+            return self._handle_infra(claim, run, FailureClass.INFRA_SANDBOX, str(exc), retryable=True)
+        except SandboxTimeout as exc:
+            return self._handle_infra(claim, run, FailureClass.INFRA_SANDBOX, str(exc), retryable=True)
+        except InfraFailure as exc:
+            return self._handle_infra(
+                claim, run, exc.failure_class, exc.reason, retryable=exc.retryable
+            )
+        except SandboxError as exc:
+            return self._handle_infra(claim, run, FailureClass.INFRA_SANDBOX, str(exc), retryable=True)
+        finally:
+            if gateway is not None:
+                gateway.stop()
+            if agent_group is not None:
+                self._safe_destroy(claim, agent_group)
+
+    # -- agent paths ------------------------------------------------------
+
+    def _is_simulated(self, task: TaskDef, run: Run) -> bool:
+        if self.settings.runtime == "simulated":
+            return True
+        if self.settings.runtime in {"process", "local", "docker"}:
+            return False
+        # auto: use real subprocess execution for the fixture harness. The
+        # simulation is opt-in for deterministic fault-injection tests.
+        return False
+
+    def _install(self, group: Any, manifest: HarnessRecord, task: TaskDef) -> None:
+        install = manifest.manifest.get("install") or {}
+        kind = str(install.get("kind") or "none")
+        command = str(install.get("command") or "")
+        if kind == "none" or not command:
+            return
+        workdir = install.get("workdir") or "/workspace"
+        timeout = int(install.get("timeout_s") or 900)
+        if isinstance(group, LocalGroup):
+            cwd = group.map_path(workdir)
+        else:
+            cwd = workdir
+        result = group.exec(command, cwd=cwd, timeout=timeout, env={})
+        if not result.ok:
+            raise InfraFailure(
+                FailureClass.INFRA_ENV,
+                f"install command failed ({result.exit_code}): {result.combined()[:800]}",
+                retryable=True,
+            )
+
+    def _run_process_agent(
+        self,
+        group: Any,
+        gateway: Gateway,
+        manifest: HarnessRecord,
+        task: TaskDef,
+        trial: Trial,
+        run: Run,
+        model: ModelRef,
+    ) -> None:
+        entry = manifest.manifest.get("entrypoint") or {}
+        template = str(entry.get("command_template") or "")
+        if not template:
+            raise InfraFailure(FailureClass.INFRA_ENV, "manifest has no entrypoint command", retryable=False)
+        if isinstance(group, LocalGroup):
+            workdir = str(group.workspace)
+            harness_dir = str(group.harness_dir)
+        else:
+            workdir = "/workspace"
+            harness_dir = "/opt/benchy-harness"
+        values = {
+            "instruction": task.instruction,
+            "model": model.model_id,
+            "base_url": gateway.base_url,
+            "api_key": "benchy-gateway",
+            "max_steps": str(manifest.manifest.get("capabilities", {}).get("max_steps", 60)),
+            "workdir": workdir,
+            "task_dir": workdir,
+            "harness_dir": harness_dir,
+        }
+        quoted = {key: shlex.quote(value) for key, value in values.items()}
+        command = _substitute(template, quoted)
+        env = {
+            "BENCHY_TASK_ID": task.task_id,
+            "BENCHY_MODEL": model.model_id,
+            "BENCHY_MAX_STEPS": values["max_steps"],
+            "BENCHY_BASE_URL": gateway.base_url,
+            "OPENAI_API_BASE": gateway.base_url,
+            "OPENAI_API_KEY": "benchy-gateway",
+        }
+        for key, value in (entry.get("env") or {}).items():
+            env[str(key)] = _substitute(str(value), values)
+        entry_workdir = entry.get("workdir") or harness_dir
+        cwd = group.map_path(entry_workdir) if isinstance(group, LocalGroup) else entry_workdir
+        timeout = int(
+            (manifest.manifest.get("capabilities") or {}).get("timeout_s")
+            or (manifest.manifest.get("entrypoint") or {}).get("timeout_s")
+            or 900
+        )
+        oom_after = None
+        inject = (run.spec.metadata or {}).get("inject") or {}
+        if inject.get("oom_harness") and trial.attempts <= 1:
+            oom_after = 0.05
+
+        def on_line(line: str) -> None:
+            self._log(trial, line)
+
+        try:
+            result = group.exec(
+                command,
+                cwd=cwd,
+                env=env,
+                timeout=timeout,
+                on_line=on_line,
+                oom_after_s=oom_after,
+            )
+        except SandboxOOM:
+            raise
+        except SandboxTimeout as exc:
+            raise InfraFailure(FailureClass.INFRA_SANDBOX, str(exc), retryable=True) from exc
+
+        if not result.ok:
+            text = result.combined()
+            lowered = text.lower()
+            stats = self._gateway_stats(trial)
+            if stats.get("statuses") and any(code in {429, 500, 502, 503, 504} for code in stats["statuses"]):
+                raise InfraFailure(
+                    FailureClass.INFRA_MODEL,
+                    f"model endpoint returned {stats['statuses']}: {text[:500]}",
+                    retryable=True,
+                )
+            if "rate limit" in lowered or "429" in lowered or "502" in lowered or "503" in lowered:
+                raise InfraFailure(FailureClass.INFRA_MODEL, f"model endpoint failure: {text[:500]}", retryable=True)
+            raise InfraFailure(
+                FailureClass.HARNESS_CRASH,
+                f"harness exited {result.exit_code}: {text[:800]}",
+                retryable=True,
+            )
+
+    def _run_simulated_agent(
+        self,
+        group: LocalGroup,
+        gateway: Gateway,
+        task: TaskDef,
+        trial: Trial,
+        run: Run,
+        model: ModelRef,
+        attempt: Attempt,
+    ) -> None:
+        simulate = task.metadata.get("simulate") or {}
+        if simulate.get("crash"):
+            self._log(trial, "agent crashed before producing a plan")
+            raise InfraFailure(FailureClass.HARNESS_CRASH, "simulated harness crash", retryable=True)
+        calls = int(simulate.get("calls") or 2)
+        delay = float(simulate.get("delay_s") or self.settings.sim_delay)
+        plan_files: dict[str, str] = {}
+        for index in range(1, calls + 1):
+            self._log(trial, f"agent step {index}/{calls}: calling {model.model_id}")
+            prompt = (
+                f"BENCHY_TASK_ID={task.task_id}\n{task.instruction}\n"
+                "Return the fixture file plan."
+            )
+            if (run.spec.metadata or {}).get("inject", {}).get("token_cap"):
+                prompt = prompt + (" x" * 300_000)
+            try:
+                payload = self._chat(gateway, model, prompt)
+            except BudgetStop:
+                raise
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    if gateway.stats.budget_exceeded:
+                        raise BudgetStop(gateway.stats.budget_reason) from exc
+                    raise InfraFailure(FailureClass.INFRA_MODEL, f"model rate limit: {exc.code}", retryable=True) from exc
+                if exc.code >= 500:
+                    raise InfraFailure(FailureClass.INFRA_MODEL, f"model endpoint error: {exc.code}", retryable=True) from exc
+                raise InfraFailure(FailureClass.INFRA_MODEL, f"model call failed: {exc.code}", retryable=True) from exc
+            content = ""
+            try:
+                content = payload["choices"][0]["message"]["content"]
+                plan = json.loads(content)
+                plan_files.update({str(k): str(v) for k, v in (plan.get("files") or {}).items()})
+            except Exception:
+                pass
+            self._log(trial, f"agent step {index}/{calls}: model responded")
+            if delay:
+                time.sleep(delay)
+        if simulate.get("agent") == "fail":
+            for path in list(plan_files):
+                plan_files[path] = "wrong\n"
+            if not plan_files:
+                plan_files["wrong.txt"] = "wrong\n"
+        if not plan_files:
+            raise InfraFailure(FailureClass.HARNESS_CRASH, "simulated agent produced no files", retryable=True)
+        for relative, content in plan_files.items():
+            safe = safe_relative(relative)
+            group.put_text(safe, content)
+            self._log(trial, f"wrote {safe} ({len(content)} bytes)")
+
+    def _chat(self, gateway: Gateway, model: ModelRef, prompt: str) -> dict[str, Any]:
+        body = {
+            "model": model.model_id,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": "You are a coding agent. Return JSON."},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        request = urllib.request.Request(
+            gateway.base_url.rstrip("/") + "/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json", "Authorization": "Bearer benchy-gateway"},
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    # -- gateway ----------------------------------------------------------
+
+    def _start_gateway(
+        self, run: Run, trial: Trial, model: ModelRef, manifest: HarnessRecord
+    ) -> Gateway:
+        if model.provider == "benchy-fake":
+            if self.fake_model is None:
+                raise InfraFailure(FailureClass.INFRA_MODEL, "fixture model server is not running", retryable=True)
+            upstream = self.fake_model.base_url
+            key = ""
+        else:
+            upstream = model.base_url
+            key = self.settings.api_key_for(model.api_key_ref)
+            if not upstream:
+                raise InfraFailure(FailureClass.INFRA_MODEL, f"model {model.model_id} has no base URL", retryable=False)
+        log_dir = self.settings.run_dir(trial.run_id) / "trials" / trial.trial_id
+        log_dir.mkdir(parents=True, exist_ok=True)
+        remaining = self._remaining_budget(run, exclude_trial=trial.trial_id)
+        if trial.prompt_tokens or trial.completion_tokens:
+            remaining["max_prompt_tokens"] = max(
+                0, run.spec.budget.max_prompt_tokens - trial.prompt_tokens
+            )
+            remaining["max_completion_tokens"] = max(
+                0, run.spec.budget.max_completion_tokens - trial.completion_tokens
+            )
+        bind, advertise = self.groups.gateway_bind()
+        gateway = Gateway(
+            GatewayConfig(
+                run_id=trial.run_id,
+                trial_id=trial.trial_id,
+                model=model,
+                upstream_base_url=upstream,
+                upstream_api_key=key,
+                log_path=log_dir / "gateway.jsonl",
+                transcript_path=log_dir / "transcript.jsonl",
+                max_prompt_tokens=int(remaining["max_prompt_tokens"]),
+                max_completion_tokens=int(remaining["max_completion_tokens"]),
+                max_usd=remaining["max_usd"],
+                advertise_host=advertise,
+                bind_host=bind,
+                on_call=lambda call: self._on_gateway_call(run, trial, call),
+            )
+        )
+        gateway.start()
+        self._event(trial, "gateway.started", {
+            "model": model.model_id,
+            "price_known": model.price_known,
+            "pricing_source": model.pricing_source,
+            "max_prompt_tokens": remaining["max_prompt_tokens"],
+            "max_completion_tokens": remaining["max_completion_tokens"],
+            "max_usd": remaining["max_usd"],
+        })
+        return gateway
+
+    def _on_gateway_call(self, run: Run, trial: Trial, call: dict[str, Any]) -> None:
+        self._event(
+            trial,
+            "gateway.call",
+            {
+                "model": call.get("model"),
+                "prompt_tokens": call.get("prompt_tokens", 0),
+                "completion_tokens": call.get("completion_tokens", 0),
+                "cost_usd": call.get("cost_usd", 0.0),
+                "price_known": call.get("price_known", True),
+                "status": call.get("status", 200),
+                "duration_s": call.get("duration_s", 0.0),
+                "request_sha": call.get("request_sha", ""),
+            },
+        )
+        try:
+            current = self.store.get_trial(trial.trial_id)
+            prompt = current.prompt_tokens + int(call.get("prompt_tokens") or 0)
+            completion = current.completion_tokens + int(call.get("completion_tokens") or 0)
+            cost = current.cost_usd + float(call.get("cost_usd") or 0.0)
+            verification = dict(current.verification or {})
+            gateway = dict(verification.get("gateway") or {})
+            gateway["calls"] = int(gateway.get("calls", 0)) + 1
+            gateway["prompt_tokens"] = int(gateway.get("prompt_tokens", 0)) + int(
+                call.get("prompt_tokens") or 0
+            )
+            gateway["completion_tokens"] = int(gateway.get("completion_tokens", 0)) + int(
+                call.get("completion_tokens") or 0
+            )
+            if not call.get("price_known", True):
+                gateway["unknown_price_calls"] = int(gateway.get("unknown_price_calls", 0)) + 1
+            gateway["cost_usd"] = round(float(gateway.get("cost_usd", 0.0)) + float(call.get("cost_usd") or 0.0), 6)
+            gateway["price_known"] = int(gateway.get("unknown_price_calls", 0)) == 0
+            verification["gateway"] = gateway
+            self.store.set_trial_state(
+                trial.trial_id,
+                current.state,
+                fence=self._fences.get(trial.trial_id),
+                prompt_tokens=prompt,
+                completion_tokens=completion,
+                cost_usd=round(cost, 6),
+                verification=verification,
+            )
+        except Exception:
+            pass
+        self._event(
+            trial,
+            "budget.update",
+            {
+                "spent_usd": call.get("cost_usd", 0.0),
+                "prompt_tokens": call.get("prompt_tokens", 0),
+                "completion_tokens": call.get("completion_tokens", 0),
+                "price_known": call.get("price_known", True),
+            },
+        )
+
+    def _gateway_stats(self, trial: Trial) -> dict[str, Any]:
+        log_path = self.settings.run_dir(trial.run_id) / "trials" / trial.trial_id / "gateway.jsonl"
+        calls = 0
+        prompt = 0
+        completion = 0
+        cost = 0.0
+        unknown = 0
+        errors = 0
+        statuses: list[int] = []
+        budget_exceeded = False
+        if log_path.exists():
+            for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                calls += 1
+                prompt += int(row.get("prompt_tokens") or 0)
+                completion += int(row.get("completion_tokens") or 0)
+                cost += float(row.get("cost_usd") or 0.0)
+                status = int(row.get("status") or 200)
+                statuses.append(status)
+                if not row.get("price_known", True):
+                    unknown += 1
+                if status >= 400:
+                    errors += 1
+                if row.get("budget_exceeded"):
+                    budget_exceeded = True
+        return {
+            "calls": calls,
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "cost_usd": round(cost, 6),
+            "unknown_price_calls": unknown,
+            "errors": errors,
+            "statuses": statuses,
+            "budget_exceeded": budget_exceeded,
+            "price_known": unknown == 0,
+        }
+
+    # -- collect / verify -------------------------------------------------
+
+    def _collect(
+        self, group: Any, task: TaskDef, trial: Trial, staging: Path
+    ) -> tuple[str, dict[str, str], list[str]]:
+        mode = task.verifier_mode
+        artifacts_map: dict[str, str] = {}
+        missing: list[str] = []
+        patch = ""
+        if mode == "artifact":
+            copy_paths = task.verification.get("copy_paths") or []
+            for declared in copy_paths:
+                try:
+                    copied = group.copy_out(str(declared), str(staging))
+                except Exception as exc:
+                    copied = []
+                    missing.append(f"{declared} ({exc})")
+                if not copied:
+                    missing.append(str(declared))
+                for relative in copied:
+                    path = staging / relative
+                    if not path.is_file():
+                        continue
+                    normalized = relative
+                    if normalized.startswith("workspace/"):
+                        normalized = normalized[len("workspace/") :]
+                    declared_rel = safe_relative(str(declared))
+                    if str(declared).startswith("/") and not str(declared).startswith("/workspace"):
+                        suffix = (
+                            normalized[len(declared_rel) :].lstrip("/")
+                            if normalized.startswith(declared_rel)
+                            else normalized
+                        )
+                        key = str(declared).rstrip("/") + (f"/{suffix}" if suffix else "")
+                    else:
+                        key = normalized
+                    try:
+                        text = path.read_text(encoding="utf-8")
+                    except UnicodeDecodeError:
+                        text = f"<binary:{path.stat().st_size}>"
+                    artifacts_map[key] = text
+                    artifact = self.artifacts.put_run_text(
+                        self.store,
+                        trial.run_id,
+                        text,
+                        f"trial/{trial.trial_id}/artifacts/{normalized}",
+                        kind="artifact",
+                    )
+                    trial.evidence[f"artifact:{normalized}"] = artifact.sha256
+                    self._event(trial, "evidence.put", {
+                        "name": artifact.name,
+                        "sha256": artifact.sha256,
+                        "size": artifact.size,
+                    })
+        else:
+            try:
+                patch = group.diff()
+            except Exception as exc:
+                raise InfraFailure(FailureClass.INFRA_SANDBOX, f"patch collection failed: {exc}", retryable=True) from exc
+            artifact = self.artifacts.put_run_text(
+                self.store, trial.run_id, patch, f"trial/{trial.trial_id}/patch", kind="patch"
+            )
+            trial.evidence["patch"] = artifact.sha256
+            self._event(
+                trial,
+                "evidence.put",
+                {"name": artifact.name, "sha256": artifact.sha256, "size": artifact.size},
+            )
+        logs = group.logs(tail=1000) if hasattr(group, "logs") else ""
+        if logs:
+            artifact = self.artifacts.put_run_text(
+                self.store, trial.run_id, logs, f"trial/{trial.trial_id}/agent.log", kind="log"
+            )
+            trial.evidence["agent_log"] = artifact.sha256
+        # Gateway transcript is evidence, even when the run is excluded.
+        transcript = self.settings.run_dir(trial.run_id) / "trials" / trial.trial_id / "transcript.jsonl"
+        if transcript.exists():
+            artifact = self.artifacts.put_run_text(
+                self.store,
+                trial.run_id,
+                transcript.read_text(encoding="utf-8", errors="replace"),
+                f"trial/{trial.trial_id}/transcript.jsonl",
+                kind="transcript",
+            )
+            trial.evidence["transcript"] = artifact.sha256
+        return patch, artifacts_map, missing
+
+    def _finish_verdict(
+        self,
+        claim: Claim,
+        run: Run,
+        task: TaskDef,
+        outcome: VerificationOutcome,
+        patch: str,
+        gateway_stats: dict[str, Any],
+        started: float,
+    ) -> Trial:
+        trial = claim.trial
+        for repeat in outcome.repeats:
+            artifact = self.artifacts.put_run_text(
+                self.store,
+                trial.run_id,
+                repeat.output,
+                f"trial/{trial.trial_id}/verifier/run-{repeat.repeat}.log",
+                kind="verifier",
+            )
+            trial.evidence[f"verifier_run_{repeat.repeat}"] = artifact.sha256
+        verification_payload = outcome.to_dict()
+        verification_payload["gateway"] = gateway_stats
+        verification_payload["repeats_requested"] = run.spec.verification.repeats
+        artifact = self.artifacts.put_run_json(
+            self.store,
+            trial.run_id,
+            verification_payload,
+            f"trial/{trial.trial_id}/verification.json",
+            kind="verification",
+        )
+        trial.evidence["verification"] = artifact.sha256
+        trial.cost_usd = float(gateway_stats["cost_usd"])
+        trial.prompt_tokens = int(gateway_stats["prompt_tokens"])
+        trial.completion_tokens = int(gateway_stats["completion_tokens"])
+        trial.duration_s = time.time() - started
+        trial.env_digest = trial.env_digest or outcome.environment_digest
+        trial.verification = verification_payload
+        trial.evidence.update(
+            {f"repeat_{r.repeat}": r.verdict.value for r in outcome.repeats}
+        )
+        if outcome.excluded:
+            trial.verdict = None
+            trial.failure_class = outcome.failure_class
+            trial.excluded = True
+            trial.exclude_reason = (
+                f"{outcome.failure_class.value}: {outcome.detail or outcome.confidence}"
+            )
+            self._set(
+                trial,
+                TrialState.DEAD,
+                "trial.excluded",
+                {"reason": trial.exclude_reason, "failure_class": trial.failure_class.value,
+                 "confidence": outcome.confidence},
+            )
+        else:
+            trial.verdict = outcome.verdict
+            trial.failure_class = outcome.failure_class
+            trial.excluded = False
+            trial.exclude_reason = ""
+            self._set(trial, TrialState.VERDICT, "trial.state", {
+                "from": TrialState.VERIFYING.value,
+                "to": TrialState.VERDICT.value,
+                "verdict": outcome.verdict.value if outcome.verdict else None,
+                "confidence": outcome.confidence,
+            })
+        checkpoint = Checkpoint.create(
+            trial_id=trial.trial_id,
+            run_id=trial.run_id,
+            attempt=claim.attempt.attempt,
+            env_digest=trial.env_digest,
+            manifest_hash=trial.manifest_hash,
+            kind="TRIAL_BOUNDARY",
+            state={"phase": trial.state.value, "verdict": trial.verdict.value if trial.verdict else None},
+            workspace={"kind": "none", "artifact_sha": trial.evidence.get("patch", "")},
+            resume_mode="none",
+        )
+        self.store.save_checkpoint(checkpoint)
+        self._event(trial, "checkpoint.created", {
+            "checkpoint_id": checkpoint.checkpoint_id,
+            "kind": checkpoint.kind,
+        })
+        self.store.finish_attempt(
+            trial.trial_id,
+            claim.attempt.attempt,
+            state="SUCCEEDED" if not trial.excluded else "FAILED",
+            failure_class=trial.failure_class.value,
+            reason=trial.exclude_reason,
+        )
+        self._release(claim)
+        self.store.append_event(
+            trial.run_id,
+            "trial.result",
+            {
+                "state": trial.state.value,
+                "verdict": trial.verdict.value if trial.verdict else None,
+                "failure_class": trial.failure_class.value,
+                "excluded": trial.excluded,
+                "confidence": outcome.confidence,
+                "cost_usd": trial.cost_usd,
+                "prompt_tokens": trial.prompt_tokens,
+                "completion_tokens": trial.completion_tokens,
+            },
+            trial_id=trial.trial_id,
+        )
+        self._tier_b_early_check(run, trial)
+        return trial
+
+    # -- failure handling -------------------------------------------------
+
+    def _handle_infra(
+        self,
+        claim: Claim,
+        run: Run,
+        failure_class: FailureClass,
+        reason: str,
+        *,
+        retryable: bool,
+    ) -> Trial:
+        trial = claim.trial
+        trial.failure_class = failure_class
+        self._set(
+            trial,
+            TrialState.INFRA_FAILED,
+            "trial.interrupted",
+            {
+                "failure_class": failure_class.value,
+                "reason": reason[:1500],
+                "attempt": trial.attempts,
+                "retryable": retryable,
+            },
+        )
+        self.store.finish_attempt(
+            trial.trial_id,
+            claim.attempt.attempt,
+            state="FAILED",
+            failure_class=failure_class.value,
+            reason=reason,
+        )
+        max_attempts = 1 + max(0, run.spec.retries.max_infra)
+        can_retry = retryable and trial.attempts < max_attempts and run.status is not RunStatus.CANCELLED
+        if can_retry:
+            action = self._action(
+                trial,
+                ActionType.RESTART_TRIAL,
+                f"{failure_class.value}: {reason[:400]}; attempt {trial.attempts} failed, "
+                f"restarting in a fresh sandbox",
+                payload={"attempt": trial.attempts, "max_attempts": max_attempts},
+                status=ActionStatus.SUCCEEDED,
+            )
+            self._set(
+                trial,
+                TrialState.PENDING,
+                "trial.state",
+                {"from": TrialState.INFRA_FAILED.value, "to": TrialState.PENDING.value,
+                 "action_id": action.action_id, "reason": "bounded retry"},
+            )
+            self._release(claim)
+            return trial
+        # Terminal exclusion: disclose, never launder into a model failure.
+        trial.excluded = True
+        trial.verdict = None
+        trial.exclude_reason = (
+            f"{failure_class.value}: {reason[:800]}"
+            if retryable
+            else f"{failure_class.value}: {reason[:800]} (not retryable)"
+        )
+        self._record_exclusion(trial, trial.exclude_reason, failure_class)
+        self._set(
+            trial,
+            TrialState.DEAD,
+            "trial.excluded",
+            {
+                "reason": trial.exclude_reason,
+                "failure_class": failure_class.value,
+                "attempts": trial.attempts,
+            },
+        )
+        self._action(
+            trial,
+            ActionType.ESCALATE,
+            f"retry budget exhausted after {trial.attempts} attempt(s); excluded with reason",
+            payload={"failure_class": failure_class.value, "reason": reason[:1000]},
+            status=ActionStatus.SUCCEEDED,
+        )
+        self._release(claim)
+        self.store.append_event(
+            trial.run_id,
+            "trial.result",
+            {
+                "state": trial.state.value,
+                "verdict": None,
+                "failure_class": failure_class.value,
+                "excluded": True,
+                "reason": trial.exclude_reason,
+            },
+            trial_id=trial.trial_id,
+        )
+        self._tier_b_early_check(run, trial)
+        return trial
+
+    def _handle_budget(self, claim: Claim, run: Run, reason: str) -> Trial:
+        trial = claim.trial
+        trial.failure_class = FailureClass.BUDGET_EXHAUSTED
+        trial.excluded = True
+        trial.verdict = None
+        trial.exclude_reason = f"BUDGET_EXHAUSTED: {reason}"
+        self._record_exclusion(trial, trial.exclude_reason, FailureClass.BUDGET_EXHAUSTED)
+        self._set(
+            trial,
+            TrialState.DEAD,
+            "budget.killed",
+            {"reason": trial.exclude_reason, "attempt": trial.attempts},
+        )
+        self.store.finish_attempt(
+            trial.trial_id,
+            claim.attempt.attempt,
+            state="FAILED",
+            failure_class=FailureClass.BUDGET_EXHAUSTED.value,
+            reason=reason,
+        )
+        self._action(
+            trial,
+            ActionType.PAUSE,
+            f"budget killed the trial: {reason}",
+            payload={"reason": reason},
+            status=ActionStatus.SUCCEEDED,
+        )
+        if run.status in {RunStatus.RUNNING, RunStatus.QUEUED}:
+            self.store.set_run_status(run.run_id, RunStatus.PAUSED)
+            self.store.append_event(
+                run.run_id,
+                "run.paused",
+                {"reason": "budget exhausted", "trial_id": trial.trial_id},
+            )
+        self._release(claim)
+        self.store.append_event(
+            trial.run_id,
+            "trial.result",
+            {
+                "state": trial.state.value,
+                "verdict": None,
+                "failure_class": FailureClass.BUDGET_EXHAUSTED.value,
+                "excluded": True,
+                "reason": trial.exclude_reason,
+            },
+            trial_id=trial.trial_id,
+        )
+        self._tier_b_early_check(run, trial)
+        return trial
+
+    def _handle_unexpected(self, claim: Claim, run: Run, exc: Exception) -> Trial:
+        self.store.append_event(
+            claim.trial.run_id,
+            "trial.exception",
+            {"type": type(exc).__name__, "message": str(exc)[:800]},
+            trial_id=claim.trial.trial_id,
+        )
+        return self._handle_infra(
+            claim,
+            run,
+            FailureClass.INFRA_SANDBOX,
+            f"controller error: {type(exc).__name__}: {exc}",
+            retryable=True,
+        )
+
+    def _dead(self, claim: Claim, failure_class: FailureClass, reason: str, *, retry: bool) -> Trial:
+        trial = claim.trial
+        trial.excluded = True
+        trial.failure_class = failure_class
+        trial.exclude_reason = f"{failure_class.value}: {reason}"
+        self._record_exclusion(trial, trial.exclude_reason, failure_class)
+        self._set(trial, TrialState.DEAD, "trial.excluded", {
+            "reason": trial.exclude_reason, "failure_class": failure_class.value,
+        })
+        self._release(claim)
+        return trial
+
+    def _record_exclusion(self, trial: Trial, reason: str, failure_class: FailureClass) -> None:
+        artifact = self.artifacts.put_run_json(
+            self.store,
+            trial.run_id,
+            {
+                "trial_id": trial.trial_id,
+                "task_id": trial.task_id,
+                "model_id": trial.model_id,
+                "reason": reason,
+                "failure_class": failure_class.value,
+                "recorded_at": time.time(),
+            },
+            f"trial/{trial.trial_id}/exclusion.json",
+            kind="exclusion",
+        )
+        trial.evidence = {**dict(trial.evidence or {}), "exclusion": artifact.sha256}
+
+    def _finish_cancelled(self, claim: Claim, reason: str) -> None:
+        trial = claim.trial
+        trial.excluded = True
+        trial.failure_class = FailureClass.POLICY_BLOCKED
+        trial.exclude_reason = reason
+        self._record_exclusion(trial, reason, FailureClass.POLICY_BLOCKED)
+        self._set(trial, TrialState.DEAD, "trial.excluded", {"reason": reason})
+        self._release(claim)
+
+    # -- persistence / events ---------------------------------------------
+
+    def _set(self, trial: Trial, state: TrialState, event_kind: str, data: dict[str, Any]) -> None:
+        current = self.store.get_trial(trial.trial_id)
+        fence = current_state = current.state
+        if current_state is not state:
+            ensure_trial(current_state, state)
+        # The fence is carried through the lease on the claim; callers pass it
+        # by updating via _lease_fence. It is attached in _execute's claim.
+        trial.state = state
+        trial.updated_at = time.time()
+        fence_value = self._fence_for(trial.trial_id)
+        ok = self.store.set_trial_state(
+            trial.trial_id,
+            state,
+            fence=fence_value,
+            verdict=trial.verdict,
+            failure_class=trial.failure_class,
+            excluded=trial.excluded,
+            exclude_reason=trial.exclude_reason,
+            attempts=trial.attempts,
+            cost_usd=trial.cost_usd,
+            prompt_tokens=trial.prompt_tokens,
+            completion_tokens=trial.completion_tokens,
+            duration_s=trial.duration_s,
+            env_digest=trial.env_digest,
+            manifest_hash=trial.manifest_hash,
+            evidence=trial.evidence,
+            verification=trial.verification,
+        )
+        if not ok:
+            raise StaleWorker(f"stale lease for trial {trial.trial_id}")
+        self.store.append_event(
+            trial.run_id,
+            event_kind,
+            data,
+            trial_id=trial.trial_id,
+            actor={"type": "system", "id": "executor"},
+        )
+
+    def _fence_for(self, trial_id: str) -> Optional[int]:
+        known = self._fences.get(trial_id)
+        if known is not None:
+            return known
+        lease = self.store.active_lease(trial_id)
+        return lease.fence if lease else None
+
+    def _event(self, trial: Trial, kind: str, data: dict[str, Any]) -> None:
+        self.store.append_event(
+            trial.run_id, kind, data, trial_id=trial.trial_id, actor={"type": "system", "id": "executor"}
+        )
+
+    def _log(self, trial: Trial, line: str) -> None:
+        if not line:
+            return
+        self.store.append_event(
+            trial.run_id,
+            "sandbox.log",
+            {"chunk": line + "\n", "stream": "agent"},
+            trial_id=trial.trial_id,
+        )
+
+    def _action(
+        self,
+        trial: Trial,
+        action_type: ActionType,
+        reason: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        status: ActionStatus = ActionStatus.SUCCEEDED,
+    ) -> Action:
+        action = Action.create(
+            run_id=trial.run_id,
+            type=action_type,
+            actor="system",
+            actor_id="guardian",
+            reason=reason,
+            trial_id=trial.trial_id,
+            task_id=trial.task_id,
+            payload=payload,
+        )
+        self.store.save_action(action)
+        self.store.append_event(
+            trial.run_id, "action.proposed", action.to_dict(), trial_id=trial.trial_id,
+            actor={"type": "system", "id": "guardian"},
+        )
+        self.store.update_action(
+            action.action_id,
+            status=status.value,
+            result={"ok": status is ActionStatus.SUCCEEDED, "reason": reason},
+        )
+        event_kind = "action.succeeded" if status is ActionStatus.SUCCEEDED else "action.failed"
+        action.status = status
+        action.result = {"ok": status is ActionStatus.SUCCEEDED, "reason": reason}
+        self.store.append_event(
+            trial.run_id, event_kind, action.to_dict(), trial_id=trial.trial_id,
+            actor={"type": "system", "id": "guardian"},
+        )
+        return action
+
+    def _release(self, claim: Claim) -> None:
+        self.store.release_lease(claim.lease.lease_id, fence=claim.lease.fence)
+
+    def _safe_destroy(self, claim: Claim, group: Any = None) -> None:
+        try:
+            if group is not None:
+                driver = getattr(group, "driver", self.groups.driver)
+                self.groups.destroy(group)
+                self.store.append_event(
+                    claim.trial.run_id,
+                    "sandbox.destroyed",
+                    {"group_id": group.group_id, "purpose": getattr(group, "purpose", "agent"),
+                     "driver": driver},
+                    trial_id=claim.trial.trial_id,
+                )
+        except Exception:
+            pass
+
+    # -- injections (fixtures only) ---------------------------------------
+
+    def _inject_oom(self, run: Run, trial: Trial, attempt: int) -> bool:
+        inject = (run.spec.metadata or {}).get("inject") or {}
+        if not inject:
+            return False
+        if inject.get("oom"):
+            spec = inject["oom"]
+            if isinstance(spec, dict):
+                if spec.get("task_id") and spec["task_id"] != trial.task_id:
+                    return False
+                if spec.get("attempt") and int(spec["attempt"]) != attempt:
+                    return False
+                if spec.get("trial_index") and int(spec["trial_index"]) != trial.trial_index:
+                    return False
+                return attempt <= int(spec.get("times", 1))
+            if isinstance(spec, int):
+                return trial.trial_index == spec and attempt == 1
+        if inject.get("oom_trial_index"):
+            return trial.trial_index == int(inject["oom_trial_index"]) and attempt == 1
+        return False
+
+    def _flaky_sequence(
+        self, run: Run, task: TaskDef, secrets: dict[str, Any]
+    ) -> Optional[list[str]]:
+        sequence = secrets.get("verdict_sequence")
+        if sequence:
+            return [str(item) for item in sequence]
+        inject = (run.spec.metadata or {}).get("inject") or {}
+        flaky = inject.get("verifier_flaky") or []
+        if task.task_id in flaky or task.metadata.get("simulate", {}).get("verifier") == "flaky":
+            return ["PASS", "FAIL"]
+        return None
+
+    def _tier_b_early_check(self, run: Run, trial: Trial) -> None:
+        """Tier B early emission (additive, never changes the verdict).
+
+        Guardian.observe() remains the authoritative Tier B pass at finalize.
+        This helper emits the same ``health.gate`` codes mid-run so drift is
+        visible before the run ends. It never mutates trial state, scores, or
+        measurement material, and it skips codes already emitted for the run.
+        """
+        try:
+            trials = self.store.list_trials(run.run_id)
+            terminal = [t for t in trials if t.state in {TrialState.VERDICT, TrialState.DEAD}]
+            if not terminal and trial.state not in {TrialState.VERDICT, TrialState.DEAD}:
+                return
+            seen: set[str] = set()
+            try:
+                for event in self.store.list_events(run.run_id, kind="health.gate", limit=1000):
+                    code = str((event.data or {}).get("code") or "")
+                    if code:
+                        seen.add(code)
+            except Exception:
+                pass
+
+            def _emit(code: str, detail: str, level: str = "warn") -> None:
+                if code in seen:
+                    return
+                seen.add(code)
+                self.store.append_event(
+                    run.run_id,
+                    "health.gate",
+                    {"level": level, "code": code, "detail": detail, "tier": "B"},
+                    trial_id=trial.trial_id,
+                    actor={"type": "rule", "id": "guardian"},
+                )
+
+            # Unknown price fires as soon as any call is unpriced.
+            unknown = sum(
+                int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0))
+                for t in trials
+            )
+            if unknown:
+                _emit("UNKNOWN_PRICE", f"{unknown} model call(s) had no known price; cost is unknown")
+
+            # Cost doubling vs plan (unknown-price totals are excluded).
+            plan = run.plan
+            spent = round(sum(float(t.cost_usd or 0.0) for t in trials), 6)
+            if plan is not None and plan.estimated_cost_usd is not None:
+                estimated = float(plan.estimated_cost_usd or 0.0)
+                if estimated > 0 and unknown == 0 and spent > 2.0 * estimated and spent - estimated > 0.05:
+                    _emit(
+                        "COST_DOUBLING",
+                        f"actual ${spent:.4f} exceeds 2x plan estimate ${estimated:.4f}",
+                    )
+            # Intra-run drift needs >=3 terminal trials to avoid noisy 2-task demos.
+            if len(terminal) >= 3:
+                def _median(vals: list[float]) -> float:
+                    ordered = sorted(vals)
+                    mid = len(ordered) // 2
+                    return float(ordered[mid]) if len(ordered) % 2 else (float(ordered[mid - 1]) + float(ordered[mid])) / 2.0
+
+                durations = [float(t.duration_s or 0.0) for t in terminal if float(t.duration_s or 0.0) > 0]
+                if len(durations) >= 3:
+                    med = _median(durations)
+                    peak = max(durations)
+                    if med > 0 and peak > 2.0 * med and (peak - med) > 5.0:
+                        _emit("LATENCY_DRIFT", f"max trial latency {peak:.1f}s exceeds 2x median {med:.1f}s")
+                tok_counts = [
+                    int(t.prompt_tokens or 0) + int(t.completion_tokens or 0) for t in terminal
+                ]
+                tok_counts = [c for c in tok_counts if c > 0]
+                if len(tok_counts) >= 3:
+                    med_tok = _median([float(c) for c in tok_counts])
+                    peak_tok = max(tok_counts)
+                    if med_tok > 0 and peak_tok > 2.0 * med_tok and (peak_tok - med_tok) > 500:
+                        _emit(
+                            "TOKENS_PER_TRIAL_DRIFT",
+                            f"max tokens-per-trial {peak_tok} exceeds 2x median {int(med_tok)}",
+                        )
+                costs = [float(t.cost_usd or 0.0) for t in terminal]
+                pos = [c for c in costs if c > 0]
+                if len(pos) >= 3:
+                    med_c = _median(pos)
+                    peak_c = max(pos)
+                    if med_c > 0 and peak_c > 2.0 * med_c and peak_c > 0.01:
+                        _emit("COST_DOUBLING", f"max cost per trial ${peak_c:.4f} exceeds 2x median ${med_c:.4f}")
+
+            if trial.state in {TrialState.DEAD}:
+                _emit("EXCLUSIONS_DISCLOSED", "trial excluded; see trial.excluded for reason", level="info")
+            retries = sum(max(0, t.attempts - 1) for t in trials)
+            if retries and trials and retries / max(1, len(trials)) > 0.5:
+                _emit("RETRY_RATE_SPIKE", f"{retries} retries across {len(trials)} trials")
+        except Exception:
+            # Early Tier B is best-effort observability; it must never fail a trial.
+            return

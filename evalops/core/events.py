@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 
 @dataclass
@@ -58,11 +58,19 @@ class Event:
 
 
 class EventLog:
-    def __init__(self, path: str | os.PathLike[str]):
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        on_append: Optional[Callable[[Event], None]] = None,
+    ):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._seq = 0
         self._lock = threading.Lock()
+        # Durable, queryable mirror (SQLite). The JSONL write happens first and
+        # is fsynced; the mirror is idempotent and may be backfilled on resume.
+        self._on_append = on_append
         if self.path.exists():
             with open(self.path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -94,6 +102,8 @@ class EventLog:
                 f.write(event.to_json() + "\n")
                 f.flush()
                 os.fsync(f.fileno())
+            if self._on_append is not None:
+                self._on_append(event)
             return event
 
     def read_all(self) -> list[Event]:

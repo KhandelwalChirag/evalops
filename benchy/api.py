@@ -1,0 +1,1318 @@
+"""FastAPI control plane + SSE + static web.
+
+Rules enforced here: one schema source (Pydantic/OpenAPI), problem+json errors,
+idempotency on mutations, pagination on lists, and SSE backed by the event store.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.background import BackgroundTask
+
+from benchy import __version__
+from benchy.benchmarks import register_local_suite, register_terminal_bench
+from benchy.config import Settings
+from benchy.context import AppContext
+from benchy.demo import ensure_demo_harness, start_demo_run
+from benchy.domain import Action, Run
+from benchy.errors import BenchyError, Conflict, NotFound, ValidationError
+from benchy.hashing import canonical_json, sha256_json
+from benchy.ids import new_id
+from benchy.states import ActionStatus, ActionType, ManifestStatus, RunStatus, TrialState
+from benchy.store import Store
+
+API = "/api/v1"
+WEB_ROOT = Path(__file__).parent / "web"
+
+
+# ---------------------------------------------------------------------------
+# Request models
+# ---------------------------------------------------------------------------
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ProjectIn(Strict):
+    name: str = "default"
+
+
+class SourceIn(Strict):
+    project_id: Optional[str] = None
+    repo_url: str
+    commit: str = ""
+    subdir: str = "."
+
+
+class ScanIn(Strict):
+    source_id: str
+    benchmark_family: str = "terminal-bench"
+    hints: dict[str, Any] = Field(default_factory=dict)
+
+
+class FreezeIn(Strict):
+    reason: str = "all required gates passed"
+
+
+class RetryGatesIn(Strict):
+    reason: str = "manual manifest edit"
+    manifest: Optional[dict[str, Any]] = None
+
+
+class ArmIn(Strict):
+    benchmark_version_id: Optional[str] = None
+    model_ids: list[str] = Field(default_factory=list)
+    model_id: Optional[str] = None
+
+
+class RunIn(Strict):
+    project_id: Optional[str] = None
+    harness_manifest_id: str
+    benchmark_version_id: str
+    arms: list[ArmIn] = Field(default_factory=list)
+    task_ids: list[str]
+    trials_per_task: int = 1
+    budget: dict[str, Any] = Field(default_factory=dict)
+    concurrency: dict[str, Any] = Field(default_factory=dict)
+    retries: dict[str, Any] = Field(default_factory=dict)
+    verification: dict[str, Any] = Field(default_factory=dict)
+    baseline_run_id: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReasonIn(Strict):
+    reason: str = "user action"
+
+
+class RetryTrialIn(Strict):
+    trial_id: str
+    reason: str = "manual retry"
+
+
+class RerunVerifyIn(Strict):
+    repeats: int = 2
+
+
+class ActionIn(Strict):
+    type: str
+    trial_id: Optional[str] = None
+    task_id: Optional[str] = None
+    reason: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class EndpointIn(Strict):
+    project_id: Optional[str] = None
+    provider: str = "openai-compatible"
+    base_url: str = ""
+    label: str = ""
+    api_key_env: str = ""
+    api_key_ref: str = ""
+    models: list[dict[str, Any]] = Field(default_factory=list)
+    model_id: str = ""
+    pricing: dict[str, Any] = Field(default_factory=dict)
+
+
+class RotateKeyIn(Strict):
+    api_key_env: str = ""
+    api_key_ref: str = ""
+
+
+class RegisterBenchmarkIn(Strict):
+    name: str
+    source: str
+    license: str = "internal"
+    verifier_mode: str = "patch"
+    version: str = "1.0.0"
+    terminal_bench: bool = False
+    task_dirs: list[str] = Field(default_factory=list)
+    description: str = ""
+
+
+class HandoffIn(Strict):
+    repo_url: str
+    commit: str = ""
+    subdir: str = "."
+    benchmark_version_id: str = ""
+    task_ids: list[str] = Field(default_factory=list)
+    model_refs: list[str] = Field(default_factory=lambda: ["fixture-model"])
+    benchmark_family: str = "terminal-bench"
+    freeze: bool = True
+    trials_per_task: int = 1
+    verification_repeats: int = 2
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    wait: bool = True
+    timeout_s: float = 600.0
+
+
+class ProposalActionIn(Strict):
+    reason: str = "human review"
+
+
+class SettingsIn(Strict):
+    max_workers: Optional[int] = None
+    sim_delay: Optional[float] = None
+    demo_mode: Optional[bool] = None
+
+
+# ---------------------------------------------------------------------------
+# Serialization
+# ---------------------------------------------------------------------------
+
+
+def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
+    data = run.to_dict()
+    trials = context.store.list_trials(run.run_id)
+    counts: dict[str, int] = {}
+    for trial in trials:
+        counts[trial.state.value] = counts.get(trial.state.value, 0) + 1
+    passed = sum(1 for t in trials if t.verdict and t.verdict.value == "PASS" and not t.excluded)
+    failed = sum(1 for t in trials if t.verdict and t.verdict.value == "FAIL" and not t.excluded)
+    excluded = sum(1 for t in trials if t.excluded)
+    data["trial_counts"] = counts
+    data["totals"] = {
+        "trials": len(trials),
+        "passed": passed,
+        "failed": failed,
+        "excluded": excluded,
+        "scored": passed + failed,
+        "cost_usd": round(sum(t.cost_usd for t in trials), 6),
+        "prompt_tokens": sum(t.prompt_tokens for t in trials),
+        "completion_tokens": sum(t.completion_tokens for t in trials),
+        "unknown_price_calls": sum(
+            int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0))
+            for t in trials
+        ),
+    }
+    try:
+        harness = context.store.get_harness(run.spec.harness_manifest_id)
+        data["harness"] = {
+            "manifest_id": harness.manifest_id,
+            "name": harness.name,
+            "version": harness.version,
+            "content_hash": harness.content_hash,
+            "status": harness.status.value,
+        }
+    except BenchyError:
+        data["harness"] = None
+    try:
+        bmv = context.store.get_benchmark_version(
+            run.spec.arms[0].benchmark_version_id if run.spec.arms else ""
+        )
+        data["benchmark"] = {
+            "benchmark_version_id": bmv.benchmark_version_id,
+            "benchmark_id": bmv.benchmark_id,
+            "version": bmv.version,
+            "digest": bmv.digest,
+            "verifier_mode": bmv.verifier_mode,
+            "task_count": len(bmv.tasks),
+            "license": bmv.provenance.get("license", ""),
+        }
+        data["benchmarks"] = []
+        for bmv_id in dict.fromkeys(arm.benchmark_version_id for arm in run.spec.arms):
+            item = context.store.get_benchmark_version(bmv_id)
+            data["benchmarks"].append(
+                {
+                    "benchmark_version_id": item.benchmark_version_id,
+                    "benchmark_id": item.benchmark_id,
+                    "version": item.version,
+                    "digest": item.digest,
+                    "verifier_mode": item.verifier_mode,
+                    "task_count": len(item.tasks),
+                    "license": item.provenance.get("license", ""),
+                }
+            )
+    except BenchyError:
+        data["benchmark"] = None
+        data["benchmarks"] = []
+    data["models"] = [arm.model.to_dict() for arm in run.spec.arms]
+    data["report_ready"] = bool(context.store.get_report(run.run_id)["md"])
+    data["bundle"] = (run.recovery or {}).get("bundle")
+    return data
+
+
+def _harness_public(context: AppContext, harness: Any) -> dict[str, Any]:
+    data = harness.to_dict()
+    try:
+        source = context.store.get_source(harness.source_id)
+        data["source"] = source.to_dict()
+    except BenchyError:
+        data["source"] = None
+    data["gates"] = (harness.gate_report or {}).get("checks", [])
+    return data
+
+
+def _benchmark_public(context: AppContext, bmv: Any) -> dict[str, Any]:
+    benchmark = context.store.get_benchmark(bmv.benchmark_id)
+    health = context.store.task_health(bmv.benchmark_version_id)
+    return {
+        "benchmark": benchmark.to_dict(),
+        "version": bmv.to_dict(include_tasks=False),
+        "health": bmv.health,
+        "task_health": health,
+        "tasks": [
+            {
+                "task_id": task.task_id,
+                "instruction": task.instruction,
+                "verifier_mode": task.verifier_mode,
+                "resources": task.resources,
+                "metadata": {k: v for k, v in task.metadata.items() if not k.startswith("_")},
+                "fingerprint": task.fingerprint,
+                "health": health.get(task.task_id, {}).get("status", bmv.health),
+            }
+            for task in bmv.tasks
+        ],
+    }
+
+
+def _trial_public(context: AppContext, trial: Any) -> dict[str, Any]:
+    data = trial.to_dict()
+    data["attempts_detail"] = [a.to_dict() for a in context.store.list_attempts(trial.trial_id)]
+    data["actions"] = [
+        a.to_dict() for a in context.store.list_actions(trial.run_id) if a.trial_id == trial.trial_id
+    ]
+    checkpoint = context.store.latest_checkpoint(trial.trial_id)
+    data["checkpoint"] = checkpoint.to_dict() if checkpoint else None
+    data["events"] = [
+        e.to_dict()
+        for e in context.store.list_events(trial.run_id, trial_id=trial.trial_id, limit=2000)
+    ]
+    data["artifact_index"] = [
+        a
+        for a in context.store.list_artifacts(trial.run_id)
+        if trial.trial_id in a["name"]
+    ]
+    data["groups"] = [
+        g.to_dict() for g in context.store.list_groups(trial.run_id) if g.trial_id == trial.trial_id
+    ]
+    return data
+
+
+# ---------------------------------------------------------------------------
+# App factory
+# ---------------------------------------------------------------------------
+
+
+def create_app(
+    settings: Optional[Settings] = None,
+    *,
+    context: Optional[AppContext] = None,
+    start_worker: Optional[bool] = None,
+) -> FastAPI:
+    settings = settings or Settings.load()
+    ctx = context or AppContext.create(settings, start_worker=False)
+    if start_worker is None:
+        start_worker = settings.auto_worker and not settings.demo_mode
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if start_worker and not ctx.worker.running:
+            ctx.worker.start()
+        try:
+            yield
+        finally:
+            if context is None:
+                ctx.close()
+
+    app = FastAPI(
+        title="Benchy API",
+        version=__version__,
+        description="Hands-off benchmarking and evaluation for coding agents.",
+        lifespan=lifespan,
+    )
+    app.state.context = ctx
+
+    @app.middleware("http")
+    async def request_headers(request: Request, call_next):
+        # Opt-in auth (BENCHY_AUTH_TOKEN): local-open default means no
+        # enforcement unless the operator configured a token. Exempt paths
+        # (health/docs) never require a token.
+        try:
+            from benchy.auth import AuthConfig, require_auth
+
+            auth_config = AuthConfig.from_env()
+            if auth_config.enforcement_on:
+                require_auth(request, auth_config)
+        except Exception as exc:  # noqa: BLE001 - auth failures are 401s
+            from benchy.errors import BenchyError as _BE
+
+            if isinstance(exc, _BE):
+                return JSONResponse(
+                    status_code=exc.status,
+                    media_type="application/problem+json",
+                    content={
+                        "type": f"https://benchy.dev/errors/{exc.code.lower()}",
+                        "title": exc.title,
+                        "status": exc.status,
+                        "detail": exc.detail,
+                        "instance": request.url.path,
+                        "code": exc.code,
+                        "fields": exc.fields,
+                    },
+                )
+            raise
+        response = await call_next(request)
+        response.headers.setdefault(
+            "X-Request-Id", request.headers.get("X-Request-Id") or new_id("evt")
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
+    @app.exception_handler(BenchyError)
+    async def benchy_error(request: Request, exc: BenchyError):
+        return JSONResponse(
+            status_code=exc.status,
+            media_type="application/problem+json",
+            content={
+                "type": f"https://benchy.dev/errors/{exc.code.lower()}",
+                "title": exc.title,
+                "status": exc.status,
+                "detail": exc.detail,
+                "instance": request.url.path,
+                "code": exc.code,
+                "fields": exc.fields,
+            },
+        )
+
+    @app.exception_handler(ValueError)
+    async def value_error(request: Request, exc: ValueError):
+        return JSONResponse(
+            status_code=422,
+            media_type="application/problem+json",
+            content={
+                "type": "https://benchy.dev/errors/validation",
+                "title": "Validation failed",
+                "status": 422,
+                "detail": str(exc),
+                "instance": request.url.path,
+                "code": "VALIDATION_FAILED",
+                "fields": {},
+            },
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_error(request: Request, exc: RequestValidationError):
+        fields = {}
+        for error in exc.errors():
+            location = ".".join(str(part) for part in error.get("loc", []) if part != "body")
+            fields[location or "body"] = error.get("msg", "invalid")
+        return JSONResponse(
+            status_code=422,
+            media_type="application/problem+json",
+            content={
+                "type": "https://benchy.dev/errors/validation",
+                "title": "Validation failed",
+                "status": 422,
+                "detail": "; ".join(f"{key}: {value}" for key, value in fields.items())
+                or "request body is invalid",
+                "instance": request.url.path,
+                "code": "VALIDATION_FAILED",
+                "fields": fields,
+            },
+        )
+
+    # -- middleware-ish helpers -----------------------------------------
+
+    def idempotent(request: Request, scope: str, body: Any, action, *, status_code: int = 200):
+        key = request.headers.get("Idempotency-Key") or request.headers.get("idempotency-key")
+        if not key:
+            return action()
+        request_hash = sha256_json(body)
+        existing = ctx.store.get_idempotent(key, scope, request_hash)
+        if existing:
+            return JSONResponse(status_code=existing["status_code"], content=existing["body"])
+        result = action()
+        if isinstance(result, JSONResponse):
+            try:
+                payload = json.loads(result.body.decode("utf-8"))
+            except Exception:
+                payload = {"ok": True}
+            ctx.store.save_idempotent(key, scope, request_hash, payload, status_code=result.status_code)
+            return result
+        ctx.store.save_idempotent(key, scope, request_hash, result, status_code=status_code)
+        return result
+
+    def project_id_or_default(value: Optional[str]) -> str:
+        if value:
+            ctx.store.get_project(value)
+            return value
+        return ctx.project.project_id
+
+    # -- health / projects / stats --------------------------------------
+
+    @app.get(f"{API}/health")
+    def health():
+        return {
+            "status": "ok",
+            "product": "benchy",
+            "version": __version__,
+            "storage": "sqlite",
+            "runtime": ctx.groups.driver,
+            "isolated": ctx.groups.isolated,
+            "worker": {
+                "running": ctx.worker.running,
+                "holder_id": ctx.worker.holder_id,
+                "node_id": ctx.worker.node_id,
+                "executed": ctx.worker.executed,
+            },
+            "project_id": ctx.project.project_id,
+            "time": time.time(),
+        }
+
+    @app.get(f"{API}/stats")
+    def stats():
+        runs = ctx.store.list_runs(limit=1000)
+        trials = [t for run in runs for t in ctx.store.list_trials(run.run_id)]
+        return {
+            "runs": len(runs),
+            "active_runs": sum(
+                1 for run in runs if run.status in {RunStatus.RUNNING, RunStatus.QUEUED}
+            ),
+            "trials": len(trials),
+            "passed": sum(1 for t in trials if t.verdict and t.verdict.value == "PASS"),
+            "failed": sum(1 for t in trials if t.verdict and t.verdict.value == "FAIL"),
+            "excluded": sum(1 for t in trials if t.excluded),
+            "cost_usd": round(sum(t.cost_usd for t in trials), 6),
+            "unknown_price_calls": sum(
+                int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0))
+                for t in trials
+            ),
+        }
+
+    @app.get(f"{API}/projects")
+    def list_projects():
+        return {"items": [p.to_dict() for p in ctx.store.list_projects()], "next_cursor": None}
+
+    @app.post(f"{API}/projects", status_code=201)
+    def create_project(body: ProjectIn, request: Request):
+        return idempotent(
+            request,
+            "projects",
+            body.model_dump(),
+            lambda: ctx.store.create_project(body.name).to_dict(),
+            status_code=201,
+        )
+
+    @app.get(f"{API}/sources")
+    def list_sources(project_id: Optional[str] = None):
+        pid = project_id_or_default(project_id)
+        return {"items": [s.to_dict() for s in ctx.store.list_sources(pid)], "next_cursor": None}
+
+    @app.post(f"{API}/sources", status_code=201)
+    def create_source(body: SourceIn, request: Request):
+        pid = project_id_or_default(body.project_id)
+
+        def action():
+            source = ctx.onboarding.resolve_source(
+                project_id=pid,
+                repo_url=body.repo_url,
+                commit=body.commit,
+                subdir=body.subdir,
+            )
+            return source.to_dict()
+
+        return idempotent(request, "sources", body.model_dump(), action, status_code=201)
+
+    @app.post(f"{API}/harnesses:scan", status_code=201)
+    def scan(body: ScanIn, request: Request):
+        def action():
+            agent, record = ctx.onboarding.start_scan(
+                source_id=body.source_id,
+                benchmark_family=body.benchmark_family,
+                hints=body.hints,
+            )
+            return {
+                "agent_run_id": agent.agent_run_id,
+                "harness_id": record.manifest_id,
+                "status": record.status.value,
+                "confidence": record.confidence,
+                "gates_passed": bool((record.gate_report or {}).get("verdict") == "pass"),
+                "unresolved": record.unresolved,
+                "error": agent.error,
+            }
+
+        return idempotent(request, "harnesses-scan", body.model_dump(), action, status_code=201)
+
+    @app.get(f"{API}/harnesses")
+    def list_harnesses(project_id: Optional[str] = None):
+        pid = project_id_or_default(project_id)
+        return {
+            "items": [_harness_public(ctx, h) for h in ctx.store.list_harnesses(pid)],
+            "next_cursor": None,
+        }
+
+    @app.get(f"{API}/harnesses/{{harness_id}}")
+    def get_harness(harness_id: str):
+        return _harness_public(ctx, ctx.store.get_harness(harness_id))
+
+    @app.get(f"{API}/harnesses/{{harness_id}}/gates")
+    def get_gates(harness_id: str):
+        harness = ctx.store.get_harness(harness_id)
+        return {
+            "harness_id": harness_id,
+            "status": harness.status.value,
+            "verdict": (harness.gate_report or {}).get("verdict"),
+            "checks": (harness.gate_report or {}).get("checks", []),
+            "report_md": harness.report_md,
+        }
+
+    @app.get(f"{API}/harnesses/{{harness_id}}/gates/{{gate_id}}")
+    def get_gate_log(harness_id: str, gate_id: str):
+        harness = ctx.store.get_harness(harness_id)
+        check = next(
+            (item for item in (harness.gate_report or {}).get("checks", []) if item.get("id") == gate_id),
+            None,
+        )
+        if check is None:
+            raise NotFound(f"gate not found: {gate_id}")
+        sha = check.get("evidence", "")
+        if not sha or not ctx.artifacts.has(sha):
+            return PlainTextResponse(check.get("detail", "no gate log recorded"), media_type="text/plain")
+        return PlainTextResponse(ctx.artifacts.get_text(sha), media_type="text/plain")
+
+    @app.post(f"{API}/harnesses/{{harness_id}}:freeze")
+    def freeze(harness_id: str, request: Request, body: FreezeIn | None = None):
+        return idempotent(
+            request,
+            f"freeze:{harness_id}",
+            body.model_dump() if body else {},
+            lambda: _harness_public(ctx, ctx.onboarding.freeze(harness_id)),
+        )
+
+    @app.post(f"{API}/harnesses/{{harness_id}}:retry-gates")
+    def retry_gates(harness_id: str, request: Request, body: RetryGatesIn | None = None):
+        payload = body.model_dump() if body else {"reason": "manual manifest edit", "manifest": None}
+        return idempotent(
+            request,
+            f"retry-gates:{harness_id}",
+            payload,
+            lambda: _harness_public(
+                ctx,
+                ctx.onboarding.retry_gates(
+                    harness_id, manifest_override=(body.manifest if body else None)
+                ),
+            ),
+        )
+
+    # -- benchmarks ------------------------------------------------------
+
+    @app.get(f"{API}/benchmarks")
+    def list_benchmarks(project_id: Optional[str] = None):
+        items = []
+        for benchmark in ctx.store.list_benchmarks(project_id):
+            versions = ctx.store.list_benchmark_versions(benchmark.benchmark_id)
+            items.append(
+                {
+                    "benchmark": benchmark.to_dict(),
+                    "versions": [v.to_dict(include_tasks=False) for v in versions],
+                    "latest": _benchmark_public(ctx, versions[0]) if versions else None,
+                }
+            )
+        return {"items": items, "next_cursor": None}
+
+    @app.get(f"{API}/benchmarks/{{benchmark_id}}/versions/{{version}}")
+    def get_benchmark_version(benchmark_id: str, version: str):
+        benchmark = ctx.store.get_benchmark(benchmark_id)
+        versions = ctx.store.list_benchmark_versions(benchmark.benchmark_id)
+        for bmv in versions:
+            if version in {bmv.version, bmv.benchmark_version_id, bmv.digest}:
+                return _benchmark_public(ctx, bmv)
+        raise NotFound(f"benchmark version not found: {benchmark_id}@{version}")
+
+    @app.post(f"{API}/benchmarks:register", status_code=201)
+    def register_benchmark(body: RegisterBenchmarkIn, request: Request):
+        pid = ctx.project.project_id
+
+        def action():
+            if body.terminal_bench:
+                dirs = body.task_dirs or [body.source]
+                bmv = register_terminal_bench(
+                    ctx.store, pid, dirs, name=body.name, version=body.version
+                )
+            else:
+                bmv = register_local_suite(
+                    ctx.store,
+                    pid,
+                    body.source,
+                    name=body.name,
+                    license=body.license,
+                    verifier_mode=body.verifier_mode,
+                    version=body.version,
+                )
+            return _benchmark_public(ctx, bmv)
+
+        return idempotent(request, "benchmarks-register", body.model_dump(), action, status_code=201)
+
+    @app.post(f"{API}/benchmarks/{{benchmark_id}}/versions/{{version}}:health")
+    def benchmark_health(benchmark_id: str, version: str, request: Request, repeats: int = 3):
+        from benchy.health import HealthService
+
+        benchmark = ctx.store.get_benchmark(benchmark_id)
+        versions = ctx.store.list_benchmark_versions(benchmark.benchmark_id)
+        bmv = next(
+            (item for item in versions if version in {item.version, item.benchmark_version_id, item.digest}),
+            None,
+        )
+        if bmv is None:
+            raise NotFound(f"benchmark version not found: {benchmark_id}@{version}")
+
+        def action():
+            return HealthService(
+                settings=ctx.settings, store=ctx.store, groups=ctx.groups, verifier=ctx.verifier
+            ).check_benchmark(bmv, repeats=max(1, min(10, repeats)))
+
+        return idempotent(request, f"health:{bmv.benchmark_version_id}", {"repeats": repeats}, action)
+
+    @app.get(f"{API}/benchmarks/{{benchmark_id}}/versions/{{version}}/health")
+    def get_benchmark_health(benchmark_id: str, version: str):
+        benchmark = ctx.store.get_benchmark(benchmark_id)
+        versions = ctx.store.list_benchmark_versions(benchmark.benchmark_id)
+        bmv = next(
+            (item for item in versions if version in {item.version, item.benchmark_version_id, item.digest}),
+            None,
+        )
+        if bmv is None:
+            raise NotFound(f"benchmark version not found: {benchmark_id}@{version}")
+        return {
+            "benchmark_version_id": bmv.benchmark_version_id,
+            "health": bmv.health,
+            "tasks": ctx.store.task_health(bmv.benchmark_version_id),
+        }
+
+    # -- models / endpoints ---------------------------------------------
+
+    @app.get(f"{API}/models")
+    def list_models(provider: Optional[str] = None):
+        items = []
+        for endpoint in ctx.store.list_endpoints():
+            if provider and endpoint.provider != provider:
+                continue
+            for model in endpoint.models:
+                pricing = dict(endpoint.pricing)
+                pricing.update(model.pricing or {})
+                items.append(
+                    {
+                        "endpoint_id": endpoint.endpoint_id,
+                        "provider": endpoint.provider,
+                        "label": endpoint.label,
+                        "base_url": endpoint.base_url,
+                        "key_present": bool(endpoint.api_key_ref),
+                        "model_id": model.model_id,
+                        "model_label": model.label,
+                        "context_length": model.context_length,
+                        "tools": model.tools,
+                        "reasoning": model.reasoning,
+                        "tags": model.tags,
+                        "pricing": pricing,
+                        "price_known": bool(pricing.get("known", False))
+                        and pricing.get("input_per_1m") is not None,
+                        "pricing_source": pricing.get("source", "unknown"),
+                        "ref": f"{endpoint.endpoint_id}::{model.model_id}",
+                    }
+                )
+        return {"items": items, "next_cursor": None}
+
+    @app.get(f"{API}/endpoints")
+    def list_endpoints():
+        return {
+            "items": [e.to_dict() for e in ctx.store.list_endpoints()],
+            "next_cursor": None,
+        }
+
+    @app.post(f"{API}/endpoints", status_code=201)
+    def create_endpoint(body: EndpointIn, request: Request):
+        from benchy.domain import ModelEndpoint, ModelInfo
+
+        pid = project_id_or_default(body.project_id)
+
+        def action():
+            key_ref = body.api_key_ref
+            if not key_ref and body.api_key_env:
+                key_ref = f"env://{body.api_key_env}"
+            models = [ModelInfo.from_dict(m) for m in body.models]
+            if not models and body.model_id:
+                models = [ModelInfo(model_id=body.model_id, label=body.model_id)]
+            if not models:
+                raise ValidationError("at least one model is required")
+            endpoint = ModelEndpoint(
+                endpoint_id=new_id("mep"),
+                project_id=pid,
+                provider=body.provider,
+                base_url=body.base_url,
+                api_key_ref=key_ref,
+                label=body.label or body.provider,
+                models=models,
+                pricing=body.pricing,
+            )
+            ctx.store.save_endpoint(endpoint)
+            return endpoint.to_dict()
+
+        return idempotent(request, "endpoints", body.model_dump(), action, status_code=201)
+
+    @app.post(f"{API}/endpoints/{{endpoint_id}}:rotate-key")
+    def rotate_endpoint_key(endpoint_id: str, body: RotateKeyIn, request: Request):
+        endpoint = ctx.store.get_endpoint(endpoint_id)
+        new_ref = body.api_key_ref or (f"env://{body.api_key_env}" if body.api_key_env else "")
+        if not new_ref:
+            raise ValidationError("api_key_env or api_key_ref is required")
+        payload = endpoint.to_dict()
+        payload["api_key_ref"] = new_ref
+        endpoint = type(endpoint).from_dict(payload)
+        ctx.store.save_endpoint(endpoint)
+        return {
+            "endpoint_id": endpoint.endpoint_id,
+            "api_key_ref": endpoint.api_key_ref,
+            "key_present": True,
+            "rotated_at": time.time(),
+        }
+
+    @app.post(f"{API}/models:probe")
+    def probe_models(body: dict[str, Any]):
+        import urllib.request
+
+        endpoint_id = str(body.get("endpoint_id") or "")
+        endpoint = ctx.store.get_endpoint(endpoint_id)
+        if endpoint.provider == "benchy-fake":
+            return {"endpoint_id": endpoint_id, "ok": True, "models": [m.model_id for m in endpoint.models]}
+        key = ctx.settings.api_key_for(endpoint.api_key_ref)
+        url = endpoint.base_url.rstrip("/") + "/models"
+        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"} if key else {})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            models = [item.get("id") for item in payload.get("data", []) if isinstance(item, dict)]
+            return {"endpoint_id": endpoint_id, "ok": True, "models": models}
+        except Exception as exc:  # noqa: BLE001
+            return {"endpoint_id": endpoint_id, "ok": False, "error": str(exc)[:500]}
+
+    # -- runs ------------------------------------------------------------
+
+    @app.post(f"{API}/runs", status_code=201)
+    def create_run(body: RunIn, request: Request):
+        pid = project_id_or_default(body.project_id)
+        arms = [a.model_dump() for a in body.arms]
+
+        def action():
+            run = ctx.runs.create(
+                project_id=pid,
+                harness_manifest_id=body.harness_manifest_id,
+                arms=arms,
+                benchmark_version_id=body.benchmark_version_id,
+                task_ids=body.task_ids,
+                trials_per_task=body.trials_per_task,
+                budget=body.budget,
+                concurrency=body.concurrency,
+                retries=body.retries,
+                verification=body.verification,
+                baseline_run_id=body.baseline_run_id,
+                idempotency_key=request.headers.get("Idempotency-Key", ""),
+                metadata=body.metadata,
+            )
+            return _run_public(ctx, run)
+
+        return idempotent(request, "runs", body.model_dump(), action, status_code=201)
+
+    @app.post(f"{API}/runs/{{run_id}}:plan")
+    def plan_run(run_id: str, request: Request):
+        def action():
+            plan = ctx.runs.plan(run_id)
+            return {"run": _run_public(ctx, ctx.store.get_run(run_id)), "plan": plan.to_dict()}
+
+        return idempotent(request, f"plan:{run_id}", {}, action)
+
+    @app.post(f"{API}/runs/{{run_id}}:start")
+    def start_run(run_id: str, request: Request, body: ReasonIn | None = None):
+        reason = body.reason if body else "user requested start"
+
+        def action():
+            ctx.runs.start(run_id, reason=reason)
+            return _run_public(ctx, ctx.store.get_run(run_id))
+
+        return idempotent(request, f"start:{run_id}", body.model_dump() if body else {}, action)
+
+    @app.post(f"{API}/runs/{{run_id}}:pause")
+    def pause_run(run_id: str, request: Request, body: ReasonIn | None = None):
+        reason = body.reason if body else "paused"
+        return idempotent(
+            request,
+            f"pause:{run_id}",
+            body.model_dump() if body else {},
+            lambda: _run_public(ctx, ctx.runs.pause(run_id, reason=reason)),
+        )
+
+    @app.post(f"{API}/runs/{{run_id}}:resume")
+    def resume_run(run_id: str, request: Request, body: ReasonIn | None = None):
+        reason = body.reason if body else "resumed"
+        return idempotent(
+            request,
+            f"resume:{run_id}",
+            body.model_dump() if body else {},
+            lambda: _run_public(ctx, ctx.runs.resume(run_id, reason=reason)),
+        )
+
+    @app.post(f"{API}/runs/{{run_id}}:cancel")
+    def cancel_run(run_id: str, request: Request, body: ReasonIn | None = None):
+        reason = body.reason if body else "cancelled"
+        return idempotent(
+            request,
+            f"cancel:{run_id}",
+            body.model_dump() if body else {},
+            lambda: _run_public(ctx, ctx.runs.cancel(run_id, reason=reason)),
+        )
+
+    @app.post(f"{API}/runs/{{run_id}}:retry-trial")
+    def retry_trial(run_id: str, body: RetryTrialIn, request: Request):
+        def action():
+            ctx.runs.retry_trial(run_id, body.trial_id, reason=body.reason)
+            return _run_public(ctx, ctx.store.get_run(run_id))
+
+        return idempotent(request, f"retry-trial:{run_id}:{body.trial_id}", body.model_dump(), action)
+
+    @app.get(f"{API}/runs")
+    def list_runs(
+        project_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = Query(50, ge=1, le=200),
+        cursor: Optional[str] = None,
+    ):
+        runs = ctx.store.list_runs(
+            project_id=project_id,
+            status=status.upper() if status else None,
+            limit=limit,
+            cursor=cursor,
+        )
+        next_cursor = str(runs[-1].created_at) if len(runs) == limit else None
+        return {"items": [_run_public(ctx, run) for run in runs], "next_cursor": next_cursor}
+
+    @app.get(f"{API}/runs/{{run_id}}")
+    def get_run(run_id: str):
+        return _run_public(ctx, ctx.store.get_run(run_id))
+
+    @app.get(f"{API}/runs/{{run_id}}/plan")
+    def get_plan(run_id: str):
+        run = ctx.store.get_run(run_id)
+        if run.plan is None:
+            raise NotFound("run has not been planned")
+        return run.plan.to_dict()
+
+    @app.get(f"{API}/runs/{{run_id}}/trials")
+    def list_trials(
+        run_id: str,
+        state: Optional[str] = None,
+        model_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        limit: int = Query(500, ge=1, le=2000),
+        offset: int = 0,
+    ):
+        trials = ctx.store.list_trials(
+            run_id, state=state, model_id=model_id, task_id=task_id, limit=limit, offset=offset
+        )
+        return {
+            "items": [_trial_public(ctx, trial) for trial in trials],
+            "next_cursor": str(offset + limit) if len(trials) == limit else None,
+        }
+
+    @app.get(f"{API}/runs/{{run_id}}/trials/{{trial_id}}")
+    def get_trial(run_id: str, trial_id: str):
+        trial = ctx.store.get_trial(trial_id)
+        if trial.run_id != run_id:
+            raise NotFound("trial does not belong to this run")
+        return _trial_public(ctx, trial)
+
+    @app.post(f"{API}/runs/{{run_id}}/trials/{{trial_id}}:verify")
+    def rerun_verifier(
+        run_id: str, trial_id: str, body: RerunVerifyIn, request: Request
+    ):
+        trial = ctx.store.get_trial(trial_id)
+        if trial.run_id != run_id:
+            raise NotFound("trial does not belong to this run")
+        bmv = ctx.store.get_benchmark_version(trial.benchmark_version_id)
+        task = next((task for task in bmv.tasks if task.task_id == trial.task_id), None)
+        if task is None:
+            raise NotFound("task not found in the frozen benchmark version")
+        secrets = ctx.store.task_secrets(trial.benchmark_version_id, trial.task_id)
+        patch = ""
+        if trial.evidence.get("patch"):
+            patch = ctx.artifacts.get_text(trial.evidence["patch"])
+        artifacts_map = {}
+        for key, sha in trial.evidence.items():
+            if key.startswith("artifact:") and ctx.artifacts.has(sha):
+                artifacts_map[key.split(":", 1)[1]] = ctx.artifacts.get_text(sha)
+
+        def action():
+            outcome = ctx.verifier.run(
+                run_id=run_id,
+                trial_id=trial_id,
+                task=task,
+                secrets=secrets,
+                patch=patch,
+                artifacts=artifacts_map,
+                repeats=max(1, min(10, body.repeats)),
+                manifest_hash=trial.manifest_hash,
+            )
+            payload = outcome.to_dict()
+            artifact = ctx.artifacts.put_run_json(
+                ctx.store,
+                run_id,
+                payload,
+                f"trial/{trial_id}/verification-rerun-{int(time.time())}.json",
+                kind="verification",
+            )
+            ctx.store.append_event(
+                run_id,
+                "verifier.result",
+                {"rerun": True, "verdict": payload.get("verdict"),
+                 "confidence": payload.get("confidence"), "evidence": artifact.sha256},
+                trial_id=trial_id,
+            )
+            payload["evidence"] = artifact.sha256
+            payload["trial_id"] = trial_id
+            payload["note"] = (
+                "Re-run on stored artifacts; the original run's score is immutable."
+            )
+            return payload
+
+        return idempotent(request, f"rerun-verify:{trial_id}", body.model_dump(), action)
+
+    @app.get(f"{API}/runs/{{run_id}}/events")
+    def list_events(
+        run_id: str,
+        after_seq: int = 0,
+        limit: int = Query(500, ge=1, le=2000),
+        kind: Optional[str] = None,
+        trial_id: Optional[str] = None,
+    ):
+        events = ctx.store.list_events(
+            run_id, after_seq=after_seq, limit=limit, kind=kind, trial_id=trial_id
+        )
+        return {
+            "items": [event.to_dict() for event in events],
+            "next_cursor": str(events[-1].seq) if events else None,
+            "last_seq": ctx.store.event_seq(run_id),
+        }
+
+    @app.get(f"{API}/runs/{{run_id}}/stream")
+    async def stream_run(
+        run_id: str,
+        request: Request,
+        last_event_id: Optional[str] = Header(None, alias="Last-Event-ID"),
+        after: int = Query(0, alias="after"),
+    ):
+        ctx.store.get_run_row(run_id)
+        start = int(last_event_id or after or 0)
+
+        async def event_generator():
+            seq = start
+            idle = 0.0
+            yield "retry: 1500\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                events = await asyncio.to_thread(
+                    ctx.store.list_events, run_id, after_seq=seq, limit=1000
+                )
+                if events:
+                    idle = 0.0
+                    for event in events:
+                        seq = event.seq
+                        payload = json.dumps(event.to_dict(), separators=(",", ":"))
+                        yield f"id: {event.seq}\nevent: {event.kind}\ndata: {payload}\n\n"
+                else:
+                    idle += 0.4
+                    if idle >= 15:
+                        idle = 0.0
+                        yield ": heartbeat\n\n"
+                    run = await asyncio.to_thread(ctx.store.get_run, run_id)
+                    if run.status.value in {"COMPLETED", "FAILED", "CANCELLED"}:
+                        last_seq = await asyncio.to_thread(ctx.store.event_seq, run_id)
+                        if seq >= last_seq:
+                            yield f"event: stream.end\ndata: {{\"seq\":{seq}}}\n\n"
+                            break
+                await asyncio.sleep(0.4)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
+
+    @app.get(f"{API}/runs/{{run_id}}/terminal")
+    def terminal(run_id: str, trial_id: Optional[str] = None):
+        events = ctx.store.list_events(run_id, limit=100000, kind="sandbox.log", trial_id=trial_id)
+        return {"items": [event.to_dict() for event in events], "text": "".join(
+            str(event.data.get("chunk", "")) for event in events
+        )}
+
+    @app.get(f"{API}/runs/{{run_id}}/transcript")
+    def transcript(run_id: str, trial_id: str):
+        trial = ctx.store.get_trial(trial_id)
+        if trial.run_id != run_id:
+            raise NotFound("trial does not belong to this run")
+        sha = trial.evidence.get("transcript", "")
+        if not sha:
+            raise NotFound("no transcript has been recorded for this trial")
+        text = ctx.artifacts.get_text(sha)
+        return PlainTextResponse(text, media_type="application/x-ndjson")
+
+    @app.get(f"{API}/runs/{{run_id}}/report")
+    def report(run_id: str, format: str = "md"):
+        report_data = ctx.store.get_report(run_id)
+        if not report_data["json"]:
+            raise Conflict("the report is not ready; the run is not finished")
+        if format == "json":
+            return JSONResponse(report_data["json"])
+        if format == "html":
+            return HTMLResponse(report_data["html"])
+        return PlainTextResponse(report_data["md"], media_type="text/markdown")
+
+    @app.get(f"{API}/runs/{{run_id}}/evidence")
+    def evidence(run_id: str):
+        run = ctx.store.get_run(run_id)
+        return {
+            "run_id": run_id,
+            "artifacts": ctx.store.list_artifacts(run_id),
+            "bundle": (run.recovery or {}).get("bundle"),
+            "verify_command": f"benchy verify {ctx.settings.run_bundle_dir(run_id)}",
+        }
+
+    @app.get(f"{API}/runs/{{run_id}}/evidence/{{sha256}}")
+    def evidence_blob(run_id: str, sha256: str):
+        artifact = ctx.store.get_artifact(run_id, sha256)
+        data = ctx.artifacts.get_bytes(sha256)
+        filename = artifact["name"].replace("/", "_")
+        return StreamingResponse(
+            iter([data]),
+            media_type=artifact.get("media_type") or "application/octet-stream",
+            headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        )
+
+    @app.post(f"{API}/runs/{{run_id}}:verify")
+    def verify_run(run_id: str, request: Request):
+        def action():
+            run = ctx.store.get_run(run_id)
+            recovery = dict(run.recovery or {})
+            bundle_info = recovery.get("bundle") or {}
+            bundle_path = Path(bundle_info.get("path") or ctx.settings.run_bundle_dir(run_id))
+            if not (bundle_path / "manifest.json").exists():
+                if not ctx.store.run_terminal(run_id):
+                    raise Conflict("the run is not finished and has no bundle to verify")
+                ctx.runs.finalize(run_id)
+                run = ctx.store.get_run(run_id)
+                bundle_info = (run.recovery or {}).get("bundle") or {}
+                bundle_path = Path(bundle_info.get("path") or ctx.settings.run_bundle_dir(run_id))
+            result = ctx.evidence.verify_bundle(bundle_path, check_secrets=True)
+            ctx.store.append_event(
+                run_id, "evidence.verify", {"ok": result.ok, "errors": result.errors}
+            )
+            return {
+                "run_id": run_id,
+                "path": str(bundle_path),
+                "ok": result.ok,
+                "errors": result.errors,
+                "warnings": result.warnings,
+                "artifacts_checked": result.artifacts_checked,
+                "manifest_digest": (result.manifest or {}).get("digest", ""),
+            }
+
+        return idempotent(request, f"verify:{run_id}", {}, action)
+
+    @app.post(f"{API}/runs/{{run_id}}/actions")
+    def run_action(run_id: str, body: ActionIn, request: Request):
+        action_type = body.type.upper()
+
+        def action():
+            if action_type == "PAUSE":
+                ctx.runs.pause(run_id, reason=body.reason)
+            elif action_type == "RESUME":
+                ctx.runs.resume(run_id, reason=body.reason)
+            elif action_type == "CANCEL":
+                ctx.runs.cancel(run_id, reason=body.reason)
+            elif action_type in {"RETRY_TRIAL", "RESTART_TRIAL"}:
+                if not body.trial_id:
+                    raise ValidationError("trial_id is required for a trial retry")
+                ctx.runs.retry_trial(run_id, body.trial_id, reason=body.reason)
+            elif action_type == "QUARANTINE_TASK":
+                if not body.task_id:
+                    raise ValidationError("task_id is required for a quarantine")
+                ctx.runs.quarantine_task(run_id, body.task_id, reason=body.reason)
+            else:
+                raise ValidationError(f"unsupported human action: {body.type}")
+            return _run_public(ctx, ctx.store.get_run(run_id))
+
+        return idempotent(request, f"action:{run_id}", body.model_dump(), action)
+
+    @app.get(f"{API}/runs/{{run_id}}/actions")
+    def list_run_actions(run_id: str):
+        ctx.store.get_run(run_id)
+        return {"items": [action.to_dict() for action in ctx.store.list_actions(run_id)], "next_cursor": None}
+
+    # -- agents ----------------------------------------------------------
+
+    @app.get(f"{API}/agents/runs")
+    def list_agent_runs(project_id: Optional[str] = None):
+        pid = project_id_or_default(project_id)
+        return {"items": [a.to_dict() for a in ctx.store.list_agent_runs(pid)], "next_cursor": None}
+
+    @app.get(f"{API}/agents/runs/{{agent_run_id}}")
+    def get_agent_run(agent_run_id: str):
+        agent = ctx.store.get_agent_run(agent_run_id)
+        payload = agent.to_dict()
+        if agent.proposal_id:
+            payload["proposal"] = ctx.store.get_proposal(agent.proposal_id).to_dict()
+        return payload
+
+    @app.get(f"{API}/agents/runs/{{agent_run_id}}/trace")
+    def get_agent_trace(agent_run_id: str):
+        agent = ctx.store.get_agent_run(agent_run_id)
+        if not agent.trace_sha or not ctx.artifacts.has(agent.trace_sha):
+            raise NotFound("no trace artifact recorded for this agent run")
+        return PlainTextResponse(
+            ctx.artifacts.get_text(agent.trace_sha), media_type="application/json"
+        )
+
+    @app.get(f"{API}/agents/proposals/{{proposal_id}}")
+    def get_proposal(proposal_id: str):
+        return ctx.store.get_proposal(proposal_id).to_dict()
+
+    @app.post(f"{API}/agents/proposals/{{proposal_id}}:approve")
+    def approve_proposal(proposal_id: str, body: ProposalActionIn, request: Request):
+        proposal = ctx.store.get_proposal(proposal_id)
+        ctx.store.set_proposal_status(proposal_id, "APPROVED")
+        return {"proposal_id": proposal_id, "status": "APPROVED", "reason": body.reason}
+
+    @app.post(f"{API}/agents/proposals/{{proposal_id}}:reject")
+    def reject_proposal(proposal_id: str, body: ProposalActionIn, request: Request):
+        proposal = ctx.store.get_proposal(proposal_id)
+        ctx.store.set_proposal_status(proposal_id, "REJECTED")
+        return {"proposal_id": proposal_id, "status": "REJECTED", "reason": body.reason}
+
+    # -- demo / settings -------------------------------------------------
+
+    @app.post(f"{API}/demo/onboard")
+    def demo_onboard(request: Request):
+        return idempotent(
+            request,
+            "demo-onboard",
+            {},
+            lambda: _harness_public(ctx, ensure_demo_harness(ctx)),
+        )
+
+    @app.post(f"{API}/demo/run", status_code=201)
+    def demo_run(request: Request, inject_oom: bool = True):
+        def action():
+            run = start_demo_run(ctx, inject_oom=inject_oom)
+            return _run_public(ctx, run)
+
+        return idempotent(request, "demo-run", {"inject_oom": inject_oom}, action, status_code=201)
+
+    # -- handoff evaluation -------------------------------------------------
+
+    @app.post(f"{API}/handoff/evaluate", status_code=201)
+    def handoff_evaluate(body: HandoffIn, request: Request):
+        def action():
+            return ctx.handoff().evaluate(
+                repo_url=body.repo_url,
+                commit=body.commit,
+                subdir=body.subdir,
+                benchmark_version_id=body.benchmark_version_id,
+                task_ids=body.task_ids,
+                model_refs=body.model_refs,
+                benchmark_family=body.benchmark_family,
+                freeze=body.freeze,
+                trials_per_task=body.trials_per_task,
+                verification_repeats=body.verification_repeats,
+                metadata=body.metadata,
+                wait=body.wait,
+                timeout_s=body.timeout_s,
+            )
+
+        return idempotent(request, "handoff-evaluate", body.model_dump(), action, status_code=201)
+
+    @app.get(f"{API}/handoff/runs/{{run_id}}/checkpoints")
+    def handoff_checkpoints(run_id: str):
+        return ctx.handoff().checkpoints_for_run(run_id)
+
+    @app.get(
+        f"{API}/handoff/runs/{{run_id}}/checkpoints/{{trial_id}}/restore"
+    )
+    def handoff_restore(run_id: str, trial_id: str):
+        return ctx.handoff().restore_preview(run_id, trial_id)
+
+    @app.post(f"{API}/handoff/runs/{{run_id}}:repair")
+    def handoff_repair(run_id: str, request: Request):
+        def action():
+            return ctx.handoff().repair_run(run_id, auto=True)
+
+        return idempotent(request, f"repair:{run_id}", {}, action)
+
+    @app.get(f"{API}/settings")
+    def get_settings():
+        return {
+            "runtime": ctx.groups.driver,
+            "runtime_setting": ctx.settings.runtime,
+            "isolated": ctx.groups.isolated,
+            "max_workers": ctx.settings.max_workers,
+            "lease_ttl_s": ctx.settings.lease_ttl_s,
+            "worker_poll_s": ctx.settings.worker_poll_s,
+            "home": str(ctx.settings.home),
+            "db": str(ctx.settings.db_path),
+            "runs_dir": str(ctx.settings.runs_dir),
+            "project_id": ctx.project.project_id,
+            "demo_mode": ctx.settings.demo_mode,
+            "worker_running": ctx.worker.running,
+        }
+
+    @app.post(f"{API}/settings")
+    def update_settings(body: SettingsIn):
+        if body.max_workers is not None:
+            ctx.settings.max_workers = max(1, min(64, int(body.max_workers)))
+            ctx.store.set_setting("max_workers", ctx.settings.max_workers)
+        if body.sim_delay is not None:
+            ctx.settings.sim_delay = max(0.0, float(body.sim_delay))
+        if body.demo_mode is not None:
+            ctx.settings.demo_mode = bool(body.demo_mode)
+        return get_settings()
+
+    # -- static web ------------------------------------------------------
+
+    if (WEB_ROOT / "assets").exists():
+        app.mount("/assets", StaticFiles(directory=WEB_ROOT / "assets"), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        path = WEB_ROOT / "index.html"
+        if not path.exists():
+            return HTMLResponse("<h1>Benchy API is running</h1><p>The web build is missing.</p>")
+        return FileResponse(path)
+
+    @app.get("/app", include_in_schema=False)
+    @app.get("/app/", include_in_schema=False)
+    @app.get("/app/{path:path}", include_in_schema=False)
+    def spa(path: str = ""):
+        index_path = WEB_ROOT / "index.html"
+        if not index_path.exists():
+            return HTMLResponse("<h1>Benchy API is running</h1>")
+        return FileResponse(index_path)
+
+    return app
+
+
+app = create_app() if os.environ.get("BENCHY_EAGER_APP", "0") == "1" else None

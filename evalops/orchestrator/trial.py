@@ -33,6 +33,7 @@ from evalops.gateway.base import read_costs
 from evalops.gateway.proxy import GatewayConfig, GatewayProxy
 from evalops.orchestrator.artifact_verify import run_artifact_verifier
 from evalops.orchestrator.verify import detect_tampering, run_verifier
+from evalops.state.store import RunStateStore
 
 
 class _AttemptInfraError(Exception):
@@ -92,6 +93,7 @@ class TrialRunner:
         gateway_upstream: str = "",
         gateway_api_key: str = "",
         gateway_advertise_host: str = "",
+        state: Optional[RunStateStore] = None,
     ):
         self.provider = provider
         self.adapter = adapter
@@ -103,6 +105,9 @@ class TrialRunner:
         self.gateway_upstream = gateway_upstream
         self.gateway_api_key = gateway_api_key
         self.gateway_advertise_host = gateway_advertise_host
+        self.state = state
+        self._task_id = ""
+        self._trial_index = 0
 
     # -- events / state machine -------------------------------------------------
 
@@ -118,14 +123,27 @@ class TrialRunner:
         self.events.append(
             self.config.run_id, "trial.state", {"from": current, "to": to_state.value, **data}, trial_id=trial_id
         )
+        if self.state is not None and self._task_id:
+            self.state.mark_trial_state(
+                self.config.run_id,
+                self._task_id,
+                self._trial_index,
+                to_state,
+                attempts=int(data.get("attempt") or 0),
+            )
 
     # -- entry point --------------------------------------------------------------
 
     def run(self, task: Task, recipe: Recipe, trial_index: int) -> TrialResult:
         trial_id = f"{task.task_id}__t{trial_index}"
+        self._task_id = task.task_id
+        self._trial_index = trial_index
         self._transition(trial_id, TrialState.PENDING, phase="created")
         result = self._run_attempts(task, recipe, trial_id, trial_index)
         self.events.append(self.config.run_id, "trial.result", result.to_dict(), trial_id=trial_id)
+        if self.state is not None:
+            self.state.save_result(self.config.run_id, result)
+            self.state.checkpoint_boundary(self.config.run_id, result)
         return result
 
     # -- attempts -------------------------------------------------------------------
@@ -139,6 +157,29 @@ class TrialRunner:
         artifact_mode = task.verification_mode == "artifact"
         gold_tests = {} if artifact_mode else self.secrets.get_gold_tests(task.task_id)
 
+        def dead_result(exc: _AttemptInfraError) -> TrialResult:
+            """Terminal exclusion: disclosed, never counted as a model failure."""
+            reason = f"{exc.failure_class.value}: {exc.reason[:300]}"
+            self._transition(trial_id, TrialState.DEAD, reason=reason)
+            self.events.append(
+                self.config.run_id,
+                "trial.excluded",
+                {"reason": reason, "failure_class": exc.failure_class.value},
+                trial_id=trial_id,
+            )
+            return TrialResult(
+                task_id=task.task_id,
+                trial_index=trial_index,
+                state=TrialState.DEAD,
+                failure_class=exc.failure_class,
+                attempts=attempts,
+                excluded=True,
+                exclude_reason=reason,
+                cost_usd=total_cost,
+                duration_s=time.time() - started,
+                resume_mode=self.adapter.capabilities().resume_mode,
+            )
+
         while attempts < max_attempts:
             attempts += 1
             if self.events.trial_state(trial_id) == TrialState.INFRA_FAILED.value:
@@ -150,7 +191,9 @@ class TrialRunner:
             gateway: Optional[GatewayProxy] = None
             gateway_log: Optional[Path] = None
             try:
-                sandbox = self.provider.create(recipe, purpose="agent")
+                sandbox = self.provider.create(
+                    recipe, purpose="agent", run_id=self.config.run_id, trial_id=trial_id
+                )
                 env_hash = sandbox.tree_hash()
                 self._transition(trial_id, TrialState.READY, env_hash=env_hash)
 
@@ -343,26 +386,32 @@ class TrialRunner:
                     attempt=attempts,
                 )
                 if not exc.retryable or attempts >= max_attempts:
-                    reason = f"{exc.failure_class.value}: {exc.reason[:300]}"
-                    self._transition(trial_id, TrialState.DEAD, reason=reason)
-                    self.events.append(
-                        self.config.run_id,
-                        "trial.excluded",
-                        {"reason": reason, "failure_class": exc.failure_class.value},
-                        trial_id=trial_id,
-                    )
-                    return TrialResult(
-                        task_id=task.task_id,
-                        trial_index=trial_index,
-                        state=TrialState.DEAD,
-                        failure_class=exc.failure_class,
-                        attempts=attempts,
-                        excluded=True,
-                        exclude_reason=reason,
-                        cost_usd=total_cost,
-                        duration_s=time.time() - started,
-                        resume_mode=self.adapter.capabilities().resume_mode,
-                    )
+                    return dead_result(exc)
+            except Exception as exc:  # noqa: BLE001 - a trial must not kill the run
+                # A controller-side exception (a store error, a provider bug, an
+                # unexpected gateway failure) is an infrastructure event, not a
+                # model result. Catch it, disclose it, and let the bounded retry
+                # policy decide. KeyboardInterrupt/SystemExit still propagate.
+                last_error = _AttemptInfraError(
+                    FailureClass.INFRA_SANDBOX,
+                    True,
+                    f"unexpected controller error: {type(exc).__name__}: {exc}",
+                )
+                self.events.append(
+                    self.config.run_id,
+                    "trial.exception",
+                    {"type": type(exc).__name__, "message": str(exc)[:500], "attempt": attempts},
+                    trial_id=trial_id,
+                )
+                self._transition(
+                    trial_id,
+                    TrialState.INFRA_FAILED,
+                    failure_class=last_error.failure_class.value,
+                    reason=last_error.reason[:500],
+                    attempt=attempts,
+                )
+                if attempts >= max_attempts:
+                    return dead_result(last_error)
             finally:
                 if gateway:
                     gateway.stop()

@@ -1,313 +1,275 @@
-# evalops
+# Benchy
 
-**Trustworthy benchmark ops for coding agents.** Not another benchmark — the
-infrastructure that makes a benchmark run *reproducible, auditable, and
-statistically honest*.
+**Hands-off benchmarking and evaluation for coding agents.** Connect a repository,
+pick benchmarks and models, and get a reproducible, defensible result — locally,
+with the evidence to prove it.
 
-Most harness runners sell runs. evalops sells **numbers you can defend**: an
-evidence bundle you can hand to someone who doesn't trust you, and a report
-that shows exactly what was attempted, what was excluded and why, what an
-agent tampered with, and what it all cost.
+Benchy is the product. **evalops** remains the measurement kernel underneath it
+(task/recipe/trial, verifier isolation, gateway, taxonomy, evidence hashes). The
+product adds onboarding, planning, a durable queue, Guardian recovery, the live
+API/web console, reports, and portable bundles.
 
-> **Benchy** is the end-to-end product built around evalops. Start with
-> [`docs/benchy/README.md`](docs/benchy/README.md). evalops remains the
-> measurement kernel; Benchy adds onboarding, scheduling, recovery, the live
-> control plane, and the web experience.
-
-Design corpus: [`../benchmark-product-doc/`](../benchmark-product-doc/)
-(product definition, domain research, architecture, supervision, spike spec).
+![Benchy run console](docs/benchy/images/run-console.png)
 
 ---
 
-## What it does
+## Why
 
-```
-Bring:   a harness (repo/SDK) or a model endpoint
-Pick:    a benchmark (public or your own suite)
-Get:     environment provisioning → task health gates → paired sweeps with
-         checkpoints and bounded retries → isolated verification → evidence
-         bundle → report
-```
+Agent teams change prompts, models, tools, and scaffolding every week. They need
+to know whether the change made the agent better, whether the environment or
+verifier changed the answer, whether a failure was real, and whether they can
+prove it to someone who does not trust them.
 
-**Two verification modes, both isolated:**
+Benchy's answer is not a leaderboard. It is **private regression infrastructure**
+built around four non-negotiables:
 
-| Mode | Benchmark family | How it grades |
-|---|---|---|
-| `patch` | SWE-bench style | Agent patch extracted, applied in a **fresh** sandbox, gold tests restored *after* the patch, test command run |
-| `artifact` | Terminal-Bench / Harbor | Declared artifacts copied into a fresh verifier image built from `tests/Dockerfile`, `test.sh` run, `reward.txt` read |
+1. **The verifier is isolated.** It runs in a fresh sandbox, on declared
+   artifacts or a patch, with gold material restored after the patch. An agent
+   cannot edit its way to a pass.
+2. **The denominator is honest.** Every exclusion has a class, a reason, and
+   evidence. Infrastructure failures are never counted as model losses.
+3. **A failure is a measurement only when it is reproducible.** Verifier repeats
+   run on identical artifacts; disagreement becomes `VERIFIER_UNSTABLE` and is
+   excluded, not scored.
+4. **Cost is a measurement.** Unknown price is shown as **unknown**, never
+   `$0.00` known. Token caps enforce a budget even without a price.
 
-The verifier never grades inside the agent's workspace. That one decision is
-the product.
+Agents propose. Deterministic gates, the scheduler, and typed recovery actions
+dispose.
 
-## Trust guarantees (each enforced by a test — see [docs/TRUST.md](docs/TRUST.md))
+---
 
-- **Verifier isolation** — tampered test files cannot change a verdict. Proven
-  by a test where sabotage would pass a naive runner and fails here.
-- **Tamper forensics** — modified *or deleted* protected files are detected,
-  reported, and cannot influence grading.
-- **Task health gates** — reproducible tree hash, deterministic baseline, gold
-  passes, untouched env fails. Broken tasks are caught before spending tokens.
-- **Denominator integrity** — every exclusion is reported with a reason;
-  infrastructure failures are never counted as model failures.
-- **Bounded, disclosed retries** — retry-until-green is structurally impossible.
-- **Tamper-evident evidence** — content-addressed artifacts, hash-chained
-  manifests, portable bundles verified by recomputation.
-- **Typed supervision** — the supervisor's action enum has no verb for editing
-  tasks, tests, or verifiers. Automation is auditable from the event log.
+## Quickstart
 
-## Quickstart (offline; no Docker, no API keys)
+Requires Python 3.11+ and `git`. Docker is optional for local runs and recommended
+for isolated scored runs. No external service, database server, or API key is
+required for the acceptance demo.
 
 ```bash
 cd evalops
 uv venv --python 3.12
 uv pip install -e ".[dev]"
-uv run python -m evalops init          # guided setup: keys, provider check, example suite
-uv run python -m evalops suite run examples/suite.json
+
+# full acceptance demo: fixture repo → onboarding gates → 2 tasks → planted OOM
+# recovery → verifier repeats → report → portable evidence → verification
+uv run benchy demo
 ```
 
-The demo runs the entire pipeline against a faithful in-memory provider:
-health gates (including a deliberately broken task), a pass, a failure, a
-tamper attempt that isolation defeats, a flake that is retried and disclosed,
-an evidence bundle, and a verified HTML/Markdown report **plus a local
-dashboard** at `runs-demo/site/index.html`.
+The demo prints the run, denominator, cost, the recovery action, and the report,
+then exits `0` only if the bundle verifies.
+
+Start the product:
 
 ```bash
-uv run pytest -q          # 181 offline tests (+ 7 Docker integration when available)
+uv run benchy up            # API + worker + web at http://127.0.0.1:8787
 ```
 
-## View everything
+Then open the web app and press **Run the 2-task demo**, or connect a repository
+in **Onboard**.
 
-```bash
-uv run python -m evalops site --runs runs --out site     # static dashboard
-uv run python -m evalops serve --runs runs --port 8000 --open
-```
+> **Runtime note.** `BENCHY_RUNTIME=auto` uses Docker when the daemon is reachable
+> and otherwise a local process sandbox. The run report always labels which
+> runtime was used. Local process mode is a convenience runtime, **not a security
+> boundary**; Docker mode is the isolated runtime. Docker is available in this
+> workspace: the fixture demo has been validated in Docker mode. The profile
+> keeps `no-new-privileges`, pids/memory/CPU limits, no host mounts/socket and
+> metadata pinning, with only the narrow capabilities needed for staged files
+> and package installers (`DAC_OVERRIDE`, `CHOWN`, `FOWNER`, `SETUID`, `SETGID`).
 
-The dashboard is dependency-free and generated from run artifacts: aggregate
-KPIs, filterable run table, per-run score with denominator integrity, every
-trial and verdict, exclusions with reasons, integrity/tamper signals, the
-automation audit, the full event log, and every evidence artifact rendered and
-downloadable. See [progress.md](progress.md) for current state.
+---
 
-## Suites: one command, many tasks
+## The demo scenario (AC-1 … AC-12)
 
-A suite manifest describes a whole benchmark run: the tasks, the harness, the
-model, the endpoint, the budget, and how many workers to use. Credentials never
-live in the manifest — the key is read from the environment or from a `.env`
-file next to it, and the run records only *where* the key came from.
+`benchy demo` and the web demo execute the same path:
 
-```json
-{
-  "name": "example-suite",
-  "harness": "mini-swe-agent",
-  "model": "openai/cohere/north-mini-code:free",
-  "base_url": "https://openrouter.ai/api/v1",
-  "api_key_env": "OPENROUTER_API_KEY",
-  "max_steps": 40,
-  "max_workers": 4,
-  "tasks": [
-    {"kind": "local", "path": "tasks/write-hello.json", "gold": "tasks/write-hello.gold.json"},
-    {"kind": "terminal-bench", "path": "/path/to/terminal-bench/tasks/session-window-debug"}
-  ]
-}
-```
+1. Start locally; a default project and built-in catalog are created.
+2. Resolve the fixture harness repo to a 40-hex commit and scan it.
+3. A bounded onboarding agent proposes a headless manifest; nine required gates
+   run (clone, install, reproducible build, headless boot, one task, gateway
+   transcript, clean exit, no task mutation, resources).
+4. Freeze the manifest.
+5. Plan two Terminal-Bench-style tasks, one model, two verifier repeats.
+6. Run each trial in a fresh group, through a per-trial model gateway.
+7. A planted OOM kills the first attempt; Guardian classifies `INFRA_SANDBOX`,
+   records a `RESTART_TRIAL` action, and retries in a fresh sandbox.
+8. Both trials pass reproducibly; cost and tokens are recorded.
+9. The run exports a content-addressed bundle with report, events, verification,
+   and artifacts.
+10. `benchy verify <bundle>` recomputes the manifest digest and every artifact
+    hash without the API or the original database.
 
-```bash
-evalops suite validate examples/suite.json    # what would run, and is the key there?
-evalops suite run examples/suite.json         # health-gate, run, bundle, report
-```
+Each acceptance test in [16-mvp-acceptance.md](docs/benchy/16-mvp-acceptance.md)
+maps to an executable test; see
+[20-implementation.md](docs/benchy/20-implementation.md).
 
-`validate` prints the plan and the credential source without spending anything.
-`run` health-gates every task (in parallel when `max_workers > 1`), refuses to
-score a broken task unless `--force`, and writes one auditable run.
+---
 
-## Local multi-node
+## The web control surface
 
-Independent tasks can run in parallel on the local machine: `--workers N` on
-`run`/`tb-run`, or `max_workers` in a suite. Trials of the same task stay
-sequential, so retries, quarantine, and the event log keep their semantics; the
-scheduler, the sentinel, and the budget stay on the main thread.
+| | |
+|---|---|
+| ![Home](docs/benchy/images/home.png) | ![Onboarding](docs/benchy/images/onboarding.png) |
+| **Home** — the promise, live trust strip, recent runs, demo. | **Onboarding** — connect, inventory, agent proposal, nine gates, edit, freeze. |
+| ![Plan a run](docs/benchy/images/new-run.png) | ![Report](docs/benchy/images/report.png) |
+| **New run** — harness, benchmark version, deterministic task subset, model arms, budget, plan warnings. | **Report** — denominator integrity, per-task table, cost truth, verifier repeats, recovery audit, export. |
 
-The node is capacity-aware: a task is admitted only when the machine still has
-room for the `cpus`/`memory_mb` it declares, and a task that asks for more than
-the box has is **excluded** with the numbers in the reason — never run
-under-provisioned. The node plan is recorded in the run manifest. The execution
-provider is an interface (`docker` today), so a remote provider slots into the
-same contract later.
+The SPA is served by the API and uses only `/api/v1`. It has no build step and no
+runtime dependency; the source is [`benchy/web`](benchy/web). It includes:
 
-## Adding an execution provider later
+- onboarding wizard with gate checklist and report;
+- live run console: KPI strip, trial grid, event timeline, SSE live terminal;
+- trial drawer: overview, terminal, transcript, verifier repeats, files, events,
+  recovery/attempts/checkpoints;
+- evidence viewer with hashes, downloads, and bundle verification;
+- markdown/JSON/HTML report;
+- paired run comparison with unpaired tasks called out;
+- benchmark, model, harness, agent, and settings pages;
+- keyboard escape/overlay behavior, responsive layout, reduced-motion support.
 
-`ExecutionProvider` is the whole surface: create a sandbox, exec, read and
-write files, copy out and in, hash the tree, destroy. A remote provider
-(Modal, E2B, a rented node) implements it — and must first pass the
-conformance contract, which is about observable behaviour rather than
-implementation:
-
-```bash
-evalops provider check --provider docker
-```
-
-```
-provider: docker
-  [ok] startup_check_reports_readiness: provider reachable
-  [ok] sandbox_is_fresh_per_trial: sandboxes are isolated
-  [ok] writes_create_parent_directories: nested writes work
-  [ok] tree_hash_is_content_addressed: hashes reflect content, not identity
-  [ok] copy_out_preserves_the_declared_path: copy-out mirrors the declared path
-  [ok] destroy_is_idempotent_and_final: a destroyed sandbox stays destroyed
-  [ok] missing_paths_fail_loudly: absence is reported as absence
-  7/7 checks passed
-```
-
-A provider that cannot prove isolation, content-addressed hashing, and honest
-failures should not be trusted to produce a score.
-
-## Models: ask the provider, don't remember
-
-Every OpenAI-compatible provider exposes `GET /v1/models`. evalops asks it, so
-a benchmark never names a model from memory:
-
-```bash
-evalops models list --provider nvidia-nim        # what NIM serves right now
-evalops models list --provider nvidia-nim --probe  # ...and does each one answer?
-evalops models list --provider openrouter --json
-```
-
-Models are classified (chat / coder / reasoning / fast), and non-chat models —
-guards, embeddings, parsers, reward models — are filtered out by default: they
-accept a chat request and then produce nothing an agent can act on.
-
-## Comparing models on the same task
-
-A suite can name several models. The same tasks, the same verifier, one run
-per model — which is what makes `evalops compare` a real comparison:
-
-```json
-{
-  "name": "nim-sweep",
-  "harness": "mini-swe-agent",
-  "base_url": "https://integrate.api.nvidia.com/v1",
-  "api_key_env": "NVIDIA_NIM_API_KEY",
-  "models": ["nvidia/nemotron-3-super-120b-a12b", "openai/gpt-oss-20b"],
-  "tasks": [{"kind": "local", "path": "tasks/write-hello.json", "gold": "tasks/write-hello.gold.json"}]
-}
-```
-
-```bash
-evalops suite run examples/suite-sweep.json
-evalops compare runs/suite-nim-sweep-<model-a>-<ts> runs/suite-nim-sweep-<model-b>-<ts>
-```
-
-## Comparing two runs
-
-`compare` pairs two runs task by task and refuses to count unmeasured work as a
-loss: a task that was excluded (infra failure, quota) or simply not selected in
-a subset run is reported as **unpaired**, outside the win/loss arithmetic.
-
-```bash
-uv run python -m evalops compare runs/model-a-1 runs/model-b-1
-uv run python -m evalops compare runs/model-a-1 runs/model-b-1 --json --out cmp.json
-```
-
-With one trial per task the output states plainly that it is a description, not
-a significance claim.
-
-## Real Terminal-Bench task
-
-```bash
-uv run python -m evalops tb-health \
-    --task-dir /path/to/terminal-bench/tasks/wal-recovery-ordering
-
-uv run python -m evalops tb-run \
-    --task-dir /path/to/terminal-bench/tasks/wal-recovery-ordering \
-    --harness oracle            # validation only: replays the task's gold solution
-```
-
-`tb-run` with `--harness mini-swe-agent --base-url <OpenAI-compatible endpoint>
---model <id>` runs a real agent through the evalops gateway (transcripts, usage,
-cost, budget kill-switch). Model ids carry litellm's provider prefix, e.g.
-`openai/vendor/model:free` — `openai/` keeps traffic on the gateway; an
-`openrouter/` prefix would bypass it.
-
-### Subsets
-
-A whole benchmark is the wrong unit for iteration: each task's health gates
-sample gold twice before any agent token is spent. Repeat `--task-dir` (and
-optionally `--limit N`) to run a deterministic subset; tasks are sorted by id,
-so the same command selects the same subset every time.
-
-```bash
-uv run python -m evalops tb-health \
-    --task-dir .../tasks/session-window-debug \
-    --task-dir .../tasks/embedding-drift-monitor
-
-uv run python -m evalops tb-run \
-    --task-dir .../tasks/session-window-debug \
-    --task-dir .../tasks/embedding-drift-monitor \
-    --harness mini-swe-agent --base-url "$OPENROUTER_BASE_URL" \
-    --model openai/cohere/north-mini-code:free --api-key "$OPENROUTER_API_KEY"
-```
+---
 
 ## CLI
 
-```
-evalops demo                      # full offline demonstration (+ dashboard)
-evalops site    --runs runs       # build the static dashboard
-evalops serve   --runs runs       # build + serve the dashboard locally
-evalops health  --task TASK.json  # health gates for a local task
-evalops run     --task TASK.json  # benchmark run (docker + adapter)
-evalops tb-health --task-dir DIR [--task-dir DIR2 ...] [--limit N]
-evalops tb-run    --task-dir DIR [--task-dir DIR2 ...] [--limit N]
-evalops verify  BUNDLE_DIR        # recompute every hash in an evidence bundle
-evalops report  --run RUN_DIR     # print the Markdown report
-evalops compare RUN_A RUN_B       # paired comparison (exclusions stay unpaired)
-evalops suite   validate SUITE    # check a suite manifest and the credential
-evalops suite   run SUITE         # run every task in the suite
-evalops provider check            # conformance contract for the execution provider
-```
+```text
+benchy up                         # API + worker + web
+benchy demo                       # full acceptance demo
+benchy init                       # initialise local state and built-ins
+benchy verify BUNDLE              # verify offline, without the API or DB
+benchy health                     # API health
 
-## What a report contains
+benchy run start --harness ID --benchmark ID --tasks a,b --model MODEL [--wait]
+benchy run watch RUN
+benchy run list / show / report / verify / pause / resume / cancel / retry
+benchy ci RUN                     # strict CI exit code
 
-- Score with **denominator integrity**: attempted / scored / passed / failed /
-  excluded, with every exclusion and its reason.
-- Per-task table and per-trial states.
-- Integrity signals (protected-file tampering, restored before grading).
-- **Automation audit**: retries, quarantines, escalations, budget kills,
-  tamper events, `semantic mutations detected (must be 0)`, agent spend.
-- Reproducibility block: manifest digest, environment tree hashes, bundle
-  verification status.
-- Self-contained **HTML** for human review, **JSON** for machines, **evidence
-  bundle** for auditors.
-
-## Architecture in one screen
-
-```
-core/        models · events · hashing · recipes · evidence · secrets · taxonomy
-exec/        Sandbox + provider contracts · fake (in-memory) · docker
-adapters/    harness contract · mini-swe-agent · oracle (validation) · fake
-gateway/     OpenAI-compatible logging proxy · usage · cost · budget stop
-health/      task health gates (patch and artifact modes)
-orchestrator/trial state machine · patch verifier · artifact verifier · run
-supervisor/  capability lattice · digest · deterministic sentinel · episodes
-report/      summary · exclusions · automation audit · md/json/html
-tasks/       local JSON tasks · demo fixture · Terminal-Bench 2.x loader
+benchy harness scan --repo URL [--commit SHA] [--freeze]
+benchy harness list / show / freeze
+benchy benchmarks list / register / health
+benchy models list / probe / endpoint
+benchy agents list
+benchy settings
 ```
 
-Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The control-plane
-contracts (harness manifest, environment recipe, run spec, sandbox group, lease
-and checkpoint, action and event) are specified in
-[docs/CONTRACTS.md](docs/CONTRACTS.md). Real-task engineering log:
-[docs/FINDINGS.md](docs/FINDINGS.md) — including a genuine verifier flake the
-platform surfaced rather than retried away.
+Every data command supports `--json`. Exit codes are stable: `0` success, `1`
+failed measurement or failed verification, `2` usage/API error, `3` infrastructure
+error. `benchy ci` returns nonzero if any scored trial failed, anything was
+excluded, evidence is missing, or the bundle does not verify.
 
-## Status: v1.1.0
+---
 
-Complete for its stated scope: a CLI engine for trustworthy coding-agent
-benchmark runs, two verification modes, reproducible evidence, deterministic
-supervision, a proposal-only LLM diagnosis layer, and a zero-dependency
-dashboard. Deliberately **not** included: web app, multi-tenancy, billing,
-BYOC, mid-trial resume. See [progress.md](progress.md) for the live status and
-[docs/LIMITS.md](docs/LIMITS.md) before trusting any claim.
+## What is in the box
+
+```text
+benchy/
+  api.py            FastAPI control plane, SSE, problem+json, static web
+  domain.py         projects, sources, benchmarks, tasks, runs, trials, actions, agents
+  states.py         one validated state machine per entity
+  store.py          SQLite (WAL) repositories, event store, queue, leases, idempotency
+  planner.py        deterministic task subset, cost/time/capacity plan
+  run_service.py    create → plan → start → pause/resume/cancel/retry → finalize
+  worker.py         durable claim/heartbeat/lease/fencing loop and startup recovery
+  executor.py       one trial: fresh group → gateway → collect → verifier repeats
+  guardian.py       deterministic signals, recovery audit, proposal-only diagnosis hook
+  health.py         reproducible env, gold passes repeatedly, untouched env fails
+  verification.py   isolated verifier, repeats, disagreement exclusion
+  gateway.py        per-trial OpenAI-compatible proxy, transcripts, cost, token caps
+  onboarding/       scanner, typed-tool agent, nine deterministic gates, freeze
+  benchmarks.py     Terminal-Bench-style, patch-mode, custom suite loaders
+  report.py         projections, Markdown/JSON/HTML, portable bundle + offline verify
+  cli.py            product CLI
+  web/              dependency-free SPA (no build step)
+  fixtures/         demo harness (a real subprocess agent) and fixture material
+```
+
+The `evalops/` package underneath supplies the hardened primitives: canonical
+hashing, sandbox contracts, the existing Docker provider, pricing helpers, and
+the original benchmark harness adapters.
+
+### Runtime modes
+
+| Mode | `BENCHY_RUNTIME` | Behavior |
+|---|---|---|
+| Auto (default) | `auto` | Docker if reachable, otherwise local process. Labeled in the report. |
+| Docker | `docker` | Isolation profile: no host mounts/socket, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU limits, metadata hosts pinned. Verifier containers are network-less; the agent container needs a route to the per-trial gateway. Host-level egress allowlisting is a Phase 2 item. |
+| Process | `process` | Local subprocess with sanitized env and `ulimit`; **not a security boundary**. |
+| Simulated | `simulated` | Deterministic fault-injection path for tests; still uses the real verifier commands and gateway. |
+
+### Credentials
+
+Endpoints store a **reference**, never a key:
+`env://OPENROUTER_API_KEY` (or `secret://…`). A local `.env` next to the working
+directory or in `BENCHY_HOME` may name the variable. The gateway owns the real
+value; the harness receives `benchy-gateway`. Keys never enter a sandbox, event,
+report, or evidence bundle, and the bundle verifier scans for configured values.
+
+---
+
+## Trust guarantees, and where they are enforced
+
+| Guarantee | Mechanism | Test |
+|---|---|---|
+| Verifier isolation / gold restore | fresh verifier group; verifier files written after patch | `test_benchy_execution.py::test_verifier_isolation_restores_gold_after_patch` |
+| Denominator integrity | `Trial.excluded`, failure class, reason, evidence; report projection | `test_benchy_execution.py` flaky-verifier tests |
+| Verifier repeatability | `verification.repeats`, confidence `n/m PASS`, `VERIFIER_UNSTABLE` | `test_benchy_execution.py`, `test_benchy_evidence.py` |
+| Cost truth | `price_known`, `unknown_price_calls`, token caps | `test_benchy_execution.py::test_unknown_price…` |
+| Bounded recovery | lease/fence, retry budget, typed actions, OOM test | `test_benchy_worker.py`, `test_benchy_e2e.py` |
+| No duplicate completed trials | terminal trial is the resume unit; deterministic ids | `test_benchy_worker.py` |
+| Evidence tamper detection | manifest digest + artifact hashes + root report hashes | `test_benchy_evidence.py` |
+| No secrets in sandbox/bundle | sanitized process env, gateway placeholder, bundle secret scan | `test_benchy_security.py`, `test_benchy_evidence.py` |
+| Agent cannot mutate measurement | typed tool allowlist; no write/test/verifier/gold verbs | `test_benchy_onboarding.py` |
+| Checkpoints fail closed | digest/hash compatibility; reject and restart clean | `test_benchy_worker.py::test_corrupt_checkpoint…` |
+| Task health before scoring | reproducible env, gold 3×, untouched fails | `test_benchy_health.py` |
+
+---
+
+## Testing
+
+```bash
+uv run pytest -q
+```
+
+Current suite: **307 passed, 7 skipped when Docker is unavailable**. Docker became
+available later in this workspace; the 7 Docker provider integration tests then
+passed individually (**7/7**), and the fixture demo passed in Docker mode. A full
+`pytest -q` rerun with Docker active was interrupted at the end of the session;
+run it first next time (expected **314 passed, 0 skipped**) before recording that
+number as a release result.
+
+The Benchy acceptance suite lives in
+[`tests/benchy`](tests/benchy) and covers contracts, state machines, queue/leases,
+planner, onboarding tools and gates, health, execution, verifier isolation,
+recovery, evidence, security, API/SSE, CLI, and the full demo end to end.
+
+---
+
+## Deploying
+
+Local mode is the target for v1:
+
+- SQLite WAL + filesystem artifacts under `BENCHY_HOME` (default `~/.benchy`);
+- one API process and one worker (`benchy up` supervises both);
+- API binds loopback by default. There is **no auth in v1**; do not expose it to
+  an untrusted network. Postgres, S3, OIDC/GitHub OAuth, multi-tenancy, and remote
+  providers are the documented v2/v1.1 work.
+
+Remote compute providers (Modal/Nebius/SSH) and Postgres/S3 are behind the same
+interfaces but are not part of this v1 delivery.
+
+---
+
+## Documentation
+
+The complete product corpus is in [`docs/benchy/`](docs/benchy/README.md), starting
+with the [product brief](docs/benchy/00-product-brief.md) and
+[MVP acceptance](docs/benchy/16-mvp-acceptance.md). The implementation map and
+honest deviations are in
+[20-implementation.md](docs/benchy/20-implementation.md). For a session handoff
+and prioritized next steps, see [`HANDOFF.md`](HANDOFF.md).
+
+The original evalops engineering log and trust notes remain in
+[`docs/TRUST.md`](docs/TRUST.md), [`docs/LIMITS.md`](docs/LIMITS.md), and
+[`docs/FINDINGS.md`](docs/FINDINGS.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT.

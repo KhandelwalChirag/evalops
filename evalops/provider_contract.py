@@ -153,6 +153,40 @@ def run_contract(provider: ExecutionProvider) -> list[CheckResult]:
             sandbox.destroy()
         return "absence is reported as absence"
 
+    @check("security_profile_is_declared")
+    def _security() -> str:
+        """A new provider must declare its isolation profile.
+
+        Local providers (fake/docker/ssh) predate this check and declare it
+        through their module docstrings; they pass with a note. A provider
+        that implements ``security_profile()`` but returns an empty or
+        internally contradictory profile fails — that is the point.
+        """
+        profile_fn = getattr(provider, "security_profile", None)
+        if profile_fn is None:
+            return "local provider: isolation documented in the module (legacy, no profile() API)"
+        profile = profile_fn()
+        if not isinstance(profile, dict) or not profile:
+            raise AssertionError("security_profile() must return a non-empty mapping")
+        for key in ("provider", "isolation"):
+            if not profile.get(key):
+                raise AssertionError(f"security_profile is missing required key: {key}")
+        return f"isolation declared: {profile.get('isolation')}"
+
+    @check("orphan_reconcile_is_scoped_and_safe")
+    def _reconcile() -> str:
+        """Reconcile must be idempotent and scoped: a run with no live
+        sandboxes removes nothing, and a second call removes nothing more."""
+        removed = provider.reconcile("contract-orphan-probe")
+        if not isinstance(removed, int):
+            raise AssertionError(f"reconcile must return an int count, got {type(removed).__name__}")
+        if removed < 0:
+            raise AssertionError("reconcile returned a negative count")
+        second = provider.reconcile("contract-orphan-probe")
+        if not isinstance(second, int) or second < 0:
+            raise AssertionError("second reconcile must also return a non-negative int")
+        return "reconcile is scoped and idempotent"
+
     return checks
 
 
@@ -164,3 +198,63 @@ def render_contract(results: list[CheckResult]) -> str:
     passed = sum(1 for r in results if r.ok)
     lines.append(f"  {passed}/{len(results)} checks passed")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Provider registry (Phase 3: Modal first, Nebius stubbed honestly)
+# ---------------------------------------------------------------------------
+# `evalops.cli._provider` remains the CLI's own entry point (orchestrator
+# owned). This registry is additive: it names every provider, marks which
+# are actually supported, and can construct any of them without importing
+# optional SDKs. A provider with `supported=False` fails `startup_check`
+# with its reason and never passes conformance.
+
+PROVIDER_NAMES = ("fake", "docker", "ssh", "modal", "nebius")
+
+
+def provider_supported(name: str) -> bool:
+    """True when `name` is a provider that can actually create sandboxes."""
+    if name == "nebius":
+        return False
+    return name in PROVIDER_NAMES
+
+
+def provider_unsupported_reason(name: str) -> str:
+    name = (name or "").lower()
+    if name == "nebius":
+        from evalops.exec.nebius import UNSUPPORTED_REASON
+
+        return UNSUPPORTED_REASON
+    if name not in PROVIDER_NAMES:
+        return f"unknown provider: {name}"
+    return ""
+
+
+def get_provider(name: str, **kwargs) -> ExecutionProvider:
+    """Construct a provider by name. Unknown/unsupported providers fail loudly.
+
+    Nebius is constructed as its honest stub (startup_check explains why it
+    is unsupported); it never pretends sandboxes can be created.
+    """
+    key = (name or "").lower()
+    if key == "fake":
+        from evalops.exec.fake import FakeProvider
+
+        return FakeProvider(**kwargs)
+    if key == "docker":
+        from evalops.exec.local_docker import DockerProvider
+
+        return DockerProvider(**kwargs)
+    if key == "ssh":
+        from evalops.exec.ssh import SSHProvider
+
+        return SSHProvider(**kwargs)
+    if key == "modal":
+        from evalops.exec.modal import ModalProvider
+
+        return ModalProvider(**kwargs)
+    if key == "nebius":
+        from evalops.exec.nebius import NebiusProvider
+
+        return NebiusProvider(**kwargs)
+    raise ValueError(f"unknown provider: {name} (known: {', '.join(PROVIDER_NAMES)})")

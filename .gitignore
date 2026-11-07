@@ -3,9 +3,14 @@ __pycache__/
 *.pyc
 *.egg-info/
 .pytest_cache/
+dist/
+build/
 runs/
 runs-*/
 site/
 site-*/
 .evalops/
+.benchy/
+benchy.db
+probes/
 .env

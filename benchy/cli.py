@@ -1,0 +1,1027 @@
+"""`benchy` command-line interface.
+
+Lifecycle commands drive the HTTP API. `demo`, `verify`, `init`, and `worker`
+work locally without a running API. Machine-readable output is available on
+every command that returns data; exit codes are stable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Any, Optional
+
+from benchy import __version__
+from benchy.benchmarks import ensure_builtins, register_local_suite, register_terminal_bench
+from benchy.config import Settings
+from benchy.context import AppContext
+from benchy.demo import run_demo, wait_for_run
+from benchy.errors import BenchyError
+from benchy.hashing import canonical_json
+from benchy.report import EvidenceService
+from benchy.states import RunStatus
+
+EXIT_OK = 0
+EXIT_FAILED_MEASUREMENT = 1
+EXIT_USAGE = 2
+EXIT_INFRA = 3
+
+
+def _print(value: Any, as_json: bool = False) -> None:
+    if as_json:
+        print(json.dumps(value, indent=2, sort_keys=True, default=str))
+    elif isinstance(value, str):
+        print(value)
+    else:
+        print(json.dumps(value, indent=2, sort_keys=True, default=str))
+
+
+class ApiError(RuntimeError):
+    def __init__(self, status: int, payload: Any):
+        self.status = status
+        self.payload = payload
+        super().__init__(str(payload))
+
+
+class ApiClient:
+    def __init__(self, base_url: str):
+        self.base_url = base_url.rstrip("/")
+
+    def request(self, method: str, path: str, body: Any = None, *, idempotency_key: str = "") -> Any:
+        url = self.base_url + "/api/v1" + path
+        data = canonical_json(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+        request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                raw = response.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                payload = {"detail": raw}
+            raise ApiError(exc.code, payload) from exc
+        except urllib.error.URLError as exc:
+            raise ApiError(0, {"detail": f"API unreachable at {self.base_url}: {exc.reason}"}) from exc
+
+    def get(self, path: str) -> Any:
+        return self.request("GET", path)
+
+    def post(self, path: str, body: Any = None, *, key: str = "") -> Any:
+        return self.request("POST", path, body if body is not None else {}, idempotency_key=key)
+
+
+def _client(args: argparse.Namespace) -> ApiClient:
+    return ApiClient(args.url or os.environ.get("BENCHY_URL", "http://127.0.0.1:8787"))
+
+
+def _local_context(args: argparse.Namespace, *, worker: bool = False) -> AppContext:
+    home = getattr(args, "home", None)
+    settings = Settings.load(home)
+    return AppContext.create(settings, start_worker=worker)
+
+
+def _run_exit(run: dict[str, Any], report: Optional[dict[str, Any]] = None) -> int:
+    if run.get("status") != RunStatus.COMPLETED.value:
+        return EXIT_FAILED_MEASUREMENT
+    totals = run.get("totals") or {}
+    if totals.get("failed") or totals.get("excluded"):
+        return EXIT_FAILED_MEASUREMENT
+    if report:
+        denominator = report.get("denominator") or {}
+        integrity = report.get("integrity") or {}
+        if denominator.get("failed") or denominator.get("excluded"):
+            return EXIT_FAILED_MEASUREMENT
+        if integrity.get("unknown_prices_are_known_zero"):
+            return EXIT_FAILED_MEASUREMENT
+        if not integrity.get("all_terminal_trials_have_evidence", False):
+            return EXIT_FAILED_MEASUREMENT
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    settings = Settings.load(args.home)
+    context = AppContext.create(settings)
+    try:
+        builtins = ensure_builtins(context.store, settings, context.project.project_id)
+        payload = {
+            "home": str(settings.home),
+            "database": str(settings.db_path),
+            "project_id": context.project.project_id,
+            "runtime": context.groups.driver,
+            "isolated": context.groups.isolated,
+            "benchmarks": [b.benchmark_version_id for b in builtins["benchmarks"]],
+            "endpoint": builtins["endpoint"].endpoint_id,
+            "next": ["benchy demo", "benchy up", "benchy --help"],
+        }
+        if args.json:
+            _print(payload, True)
+        else:
+            print("Benchy is initialised.\n")
+            print(f"  home       {settings.home}")
+            print(f"  database   {settings.db_path}")
+            print(f"  project    {context.project.project_id}")
+            print(f"  runtime    {context.groups.driver}" + (" (isolated)" if context.groups.isolated else " (local process)"))
+            print(f"  benchmarks {', '.join(payload['benchmarks'])}")
+            print("\nNext: run `benchy demo` for the full acceptance scenario, or `benchy up` for the web app.")
+        return EXIT_OK
+    finally:
+        context.close()
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from benchy.api import create_app
+
+    settings = Settings.load(args.home)
+    host = args.host or settings.host
+    port = args.port or settings.port
+    app = create_app(settings, start_worker=True)
+    url = f"http://{host}:{port}"
+    print(f"Benchy {__version__} starting at {url}")
+    print(f"Runtime: {app.state.context.groups.driver} · database: {settings.db_path}")
+    print("Press Ctrl-C to stop.")
+    if args.open:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    return EXIT_OK
+
+
+def cmd_worker(args: argparse.Namespace) -> int:
+    context = _local_context(args, worker=True)
+    print(f"Benchy worker {context.worker.holder_id} on {context.groups.driver}; Ctrl-C to stop.")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        context.close()
+    return EXIT_OK
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    context = _local_context(args, worker=True)
+    try:
+        if args.json:
+            run = run_demo(context, timeout_s=args.timeout)
+            report = context.store.get_report(run.run_id)
+            bundle = (run.recovery or {}).get("bundle") or {}
+            _print(
+                {
+                    "run_id": run.run_id,
+                    "status": run.status.value,
+                    "report_ready": bool(report["json"]),
+                    "bundle": bundle,
+                    "report": report["json"],
+                    "verify": context.evidence.verify_bundle(bundle.get("path", "")).to_dict()
+                    if bundle.get("path")
+                    else None,
+                },
+                True,
+            )
+        else:
+            print("Benchy demo: fixture repo → onboarding gates → 2 tasks → planted OOM → evidence\n")
+            run = run_demo(context, timeout_s=args.timeout)
+            print(f"run       {run.run_id}")
+            print(f"status    {run.status.value}")
+            print(f"runtime   {context.groups.driver}")
+            report = context.store.get_report(run.run_id)
+            summary = report["json"] or {}
+            denominator = summary.get("denominator", {})
+            print(
+                f"score     {denominator.get('passed', 0)}/{denominator.get('scored', 0)} scored "
+                f"({denominator.get('excluded', 0)} excluded)"
+            )
+            cost = summary.get("cost", {})
+            print(f"cost      {cost.get('display', 'unknown')} · {cost.get('calls', 0)} calls "
+                  f"· {cost.get('unknown_price_calls', 0)} unknown-price")
+            print(f"bundle    {(run.recovery or {}).get('bundle', {}).get('path', 'missing')}")
+            print("")
+            print(report["md"])
+        report = context.store.get_report(run.run_id)
+        bundle = (run.recovery or {}).get("bundle") or {}
+        verification_ok = False
+        if bundle.get("path"):
+            verification_ok = context.evidence.verify_bundle(bundle["path"]).ok
+        if not verification_ok:
+            print("evidence verification FAILED", file=sys.stderr)
+            return EXIT_FAILED_MEASUREMENT
+        return _run_exit(run.to_dict(), report["json"])
+    finally:
+        context.close()
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    settings = Settings.load(args.home)
+    # Verification is local and does not read the original run database.
+    service = EvidenceService(settings, None, None)
+    result = service.verify_bundle(args.bundle, check_secrets=not args.no_secret_scan)
+    if args.json:
+        _print(result.to_dict(), True)
+    else:
+        if result.ok:
+            print(f"OK  {args.bundle}")
+            print(f"    artifacts checked: {result.artifacts_checked}")
+            print(f"    manifest digest:   {(result.manifest or {}).get('digest', '')}")
+        else:
+            print(f"FAILED  {args.bundle}", file=sys.stderr)
+            for error in result.errors:
+                print(f"  - {error}", file=sys.stderr)
+        for warning in result.warnings:
+            print(f"  warning: {warning}", file=sys.stderr)
+    return EXIT_OK if result.ok else EXIT_FAILED_MEASUREMENT
+
+
+def cmd_run_start(args: argparse.Namespace) -> int:
+    client = _client(args)
+    models = [item.strip() for item in args.model.split(",") if item.strip()]
+    tasks = [item.strip() for item in args.tasks.split(",") if item.strip()]
+    body = {
+        "harness_manifest_id": args.harness,
+        "benchmark_version_id": args.benchmark,
+        "arms": [{"benchmark_version_id": args.benchmark, "model_ids": models}],
+        "task_ids": tasks,
+        "trials_per_task": args.trials,
+        "budget": {
+            "max_usd": args.max_usd,
+            "max_prompt_tokens": args.max_prompt_tokens,
+            "max_completion_tokens": args.max_completion_tokens,
+            "max_wall_clock_s": args.max_seconds,
+        },
+        "concurrency": {"max_trials": args.concurrency, "max_per_node": args.concurrency},
+        "retries": {"max_infra": 2, "max_verifier": 1},
+        "verification": {"repeats": args.repeats},
+        "metadata": json.loads(args.metadata) if args.metadata else {},
+    }
+    key = args.idempotency_key or f"cli-{time.time_ns()}"
+    created = client.post("/runs", body, key=key)
+    run_id = created["run_id"]
+    planned = client.post(f"/runs/{run_id}:plan", {}, key=f"plan-{run_id}")
+    if not planned["plan"]["budget_ok"]:
+        print("plan is over budget:", "; ".join(planned["plan"]["warnings"]), file=sys.stderr)
+        return EXIT_USAGE
+    started = client.post(f"/runs/{run_id}:start", {"reason": "CLI start"}, key=f"start-{run_id}")
+    if args.json and not args.wait:
+        _print(started, True)
+        return EXIT_OK
+    print(f"run {started['run_id']} {started['status']}")
+    if not args.wait:
+        print(f"watch: benchy run watch {started['run_id']}")
+        return EXIT_OK
+    return _wait_and_report(client, started["run_id"], args)
+
+
+def _wait_and_report(client: ApiClient, run_id: str, args: argparse.Namespace) -> int:
+    last = 0
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        events = client.get(f"/runs/{run_id}/events?after_seq={last}&limit=200")
+        for event in events.get("items", []):
+            last = event["seq"]
+            if event["kind"] in {"trial.state", "trial.result", "action.succeeded", "run.finished",
+                                 "budget.killed", "verifier.unstable"}:
+                print(_event_line(event))
+        run = client.get(f"/runs/{run_id}")
+        if run["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
+            break
+        time.sleep(0.75)
+    run = client.get(f"/runs/{run_id}")
+    report = None
+    try:
+        report = client.get(f"/runs/{run_id}/report?format=json")
+    except ApiError:
+        report = None
+    if args.json:
+        _print({"run": run, "report": report}, True)
+    else:
+        totals = run.get("totals", {})
+        print(f"\n{run['status']}  passed={totals.get('passed')} failed={totals.get('failed')} "
+              f"excluded={totals.get('excluded')} cost=${totals.get('cost_usd')}")
+        if report:
+            print(client.get(f"/runs/{run_id}/report?format=md"))
+    if args.verify:
+        result = client.post(f"/runs/{run_id}:verify", {})
+        print(f"evidence: {'OK' if result['ok'] else 'FAILED'} {result['path']}")
+        if not result["ok"]:
+            return EXIT_FAILED_MEASUREMENT
+    return _run_exit(run, report)
+
+
+def _event_line(event: dict[str, Any]) -> str:
+    stamp = time.strftime("%H:%M:%S", time.localtime(event.get("ts", time.time())))
+    kind = event.get("kind")
+    data = event.get("data") or {}
+    trial = event.get("trial_id") or ""
+    if kind == "trial.state":
+        return f"{stamp}  {trial}  {data.get('from')} → {data.get('to')}"
+    if kind == "trial.result":
+        return f"{stamp}  {trial}  verdict={data.get('verdict')} class={data.get('failure_class')}"
+    if kind == "action.succeeded":
+        return f"{stamp}  action {data.get('type')}: {str(data.get('reason'))[:120]}"
+    if kind == "verifier.unstable":
+        return f"{stamp}  {trial}  VERIFIER_UNSTABLE {data.get('confidence')}"
+    if kind == "budget.killed":
+        return f"{stamp}  {trial}  budget killed: {str(data.get('reason'))[:120]}"
+    if kind == "run.finished":
+        return f"{stamp}  run finished: {data.get('status')}"
+    return f"{stamp}  {kind} {trial}"
+
+
+def cmd_run_watch(args: argparse.Namespace) -> int:
+    client = _client(args)
+    return _wait_and_report(
+        client,
+        args.run_id,
+        argparse.Namespace(json=args.json, timeout=args.timeout, verify=False),
+    )
+
+
+def cmd_run_list(args: argparse.Namespace) -> int:
+    client = _client(args)
+    query = urllib.parse.urlencode(
+        {k: v for k, v in {"status": (args.status or "").upper(), "limit": args.limit}.items() if v}
+    )
+    data = client.get(f"/runs?{query}")
+    if args.json:
+        _print(data, True)
+    else:
+        for run in data["items"]:
+            totals = run.get("totals", {})
+            print(
+                f"{run['run_id']}  {run['status']:<10}  "
+                f"{totals.get('passed', 0)}/{totals.get('scored', 0)}  "
+                f"excluded={totals.get('excluded', 0)}  ${totals.get('cost_usd', 0):.4f}  "
+                f"{run.get('harness', {}).get('name', '') if run.get('harness') else ''}"
+            )
+    return EXIT_OK
+
+
+def cmd_run_show(args: argparse.Namespace) -> int:
+    client = _client(args)
+    _print(client.get(f"/runs/{args.run_id}"), args.json)
+    return EXIT_OK
+
+
+def cmd_run_report(args: argparse.Namespace) -> int:
+    client = _client(args)
+    if args.out:
+        content = client.get(f"/runs/{args.run_id}/report?format={args.format}")
+        path = Path(args.out)
+        path.write_text(content if isinstance(content, str) else json.dumps(content, indent=2))
+        print(str(path))
+    else:
+        try:
+            data = client.get(f"/runs/{args.run_id}/report?format={args.format}")
+        except ApiError as exc:
+            print(exc.payload.get("detail", str(exc)), file=sys.stderr)
+            return EXIT_FAILED_MEASUREMENT
+        if isinstance(data, (dict, list)):
+            _print(data, True)
+        else:
+            print(data)
+    return EXIT_OK
+
+
+def cmd_run_verify(args: argparse.Namespace) -> int:
+    client = _client(args)
+    result = client.post(f"/runs/{args.run_id}:verify", {})
+    _print(result, args.json)
+    return EXIT_OK if result["ok"] else EXIT_FAILED_MEASUREMENT
+
+
+def cmd_run_lifecycle(args: argparse.Namespace) -> int:
+    client = _client(args)
+    action = args.lifecycle
+    body = {"reason": args.reason}
+    if action == "pause":
+        data = client.post(f"/runs/{args.run_id}:pause", body, key=f"pause-{args.run_id}")
+    elif action == "resume":
+        data = client.post(f"/runs/{args.run_id}:resume", body, key=f"resume-{args.run_id}")
+    elif action == "cancel":
+        data = client.post(f"/runs/{args.run_id}:cancel", body, key=f"cancel-{args.run_id}")
+    elif action == "retry":
+        if not args.trial_id:
+            print("--trial-id is required for retry", file=sys.stderr)
+            return EXIT_USAGE
+        data = client.post(
+            f"/runs/{args.run_id}:retry-trial",
+            {"trial_id": args.trial_id, "reason": args.reason},
+            key=f"retry-{args.run_id}-{args.trial_id}",
+        )
+    else:
+        print(f"unknown lifecycle action: {action}", file=sys.stderr)
+        return EXIT_USAGE
+    _print(data, args.json)
+    return EXIT_OK
+
+
+def cmd_ci(args: argparse.Namespace) -> int:
+    client = _client(args)
+    run = client.get(f"/runs/{args.run_id}")
+    report = client.get(f"/runs/{args.run_id}/report?format=json")
+    verify = client.post(f"/runs/{args.run_id}:verify", {})
+    ok = _run_exit(run, report) == EXIT_OK and verify["ok"]
+    if args.json:
+        _print({"ok": ok, "run": run, "report": report, "verify": verify}, True)
+    else:
+        print(f"{'PASS' if ok else 'FAIL'}  {args.run_id}")
+        print(f"  status={run['status']} passed={report['denominator']['passed']} "
+              f"failed={report['denominator']['failed']} excluded={report['denominator']['excluded']}")
+        print(f"  evidence={'verified' if verify['ok'] else 'FAILED'}")
+    return EXIT_OK if ok else EXIT_FAILED_MEASUREMENT
+
+
+def cmd_harness_scan(args: argparse.Namespace) -> int:
+    context = _local_context(args)
+    try:
+        source = context.onboarding.resolve_source(
+            project_id=context.project.project_id,
+            repo_url=args.repo,
+            commit=args.commit,
+            subdir=args.subdir,
+        )
+        agent, harness = context.onboarding.start_scan(
+            source_id=source.source_id, benchmark_family=args.family
+        )
+        frozen = None
+        if harness.status.value == "gated" and args.freeze:
+            harness = context.onboarding.freeze(harness.manifest_id)
+        payload = {
+            "source": source.to_dict(),
+            "agent_run_id": agent.agent_run_id,
+            "harness": harness.to_dict(),
+            "gates": (harness.gate_report or {}).get("checks", []),
+            "frozen": harness.status.value == "frozen",
+        }
+        if args.json:
+            _print(payload, True)
+        else:
+            print(f"harness   {harness.manifest_id} ({harness.status.value})")
+            print(f"source    {source.repo_url} @ {source.commit}")
+            print(f"confidence {harness.confidence:.0%}")
+            for check in (harness.gate_report or {}).get("checks", []):
+                print(f"  [{check.get('status'):>4}] {check.get('id')}: {str(check.get('detail'))[:120]}")
+            for item in harness.unresolved:
+                print(f"  ? {item}")
+            if harness.unsupported_reason:
+                print(f"UNSUPPORTED: {harness.unsupported_reason}")
+            print("\n" + harness.report_md)
+        return EXIT_OK if harness.status.value in {"gated", "frozen"} else EXIT_FAILED_MEASUREMENT
+    finally:
+        context.close()
+
+
+def cmd_harness_list(args: argparse.Namespace) -> int:
+    client = _client(args)
+    data = client.get("/harnesses")
+    if args.json:
+        _print(data, True)
+    else:
+        for harness in data["items"]:
+            print(f"{harness['manifest_id']}  {harness['status']:<10}  {harness['name']}  "
+                  f"{harness['content_hash'][:12]}")
+    return EXIT_OK
+
+
+def cmd_harness_show(args: argparse.Namespace) -> int:
+    client = _client(args)
+    _print(client.get(f"/harnesses/{args.harness_id}"), args.json)
+    return EXIT_OK
+
+
+def cmd_harness_freeze(args: argparse.Namespace) -> int:
+    client = _client(args)
+    data = client.post(
+        f"/harnesses/{args.harness_id}:freeze",
+        {"reason": args.reason},
+        key=f"freeze-{args.harness_id}",
+    )
+    _print(data, args.json)
+    return EXIT_OK if data["status"] == "frozen" else EXIT_FAILED_MEASUREMENT
+
+
+def cmd_benchmarks_list(args: argparse.Namespace) -> int:
+    client = _client(args)
+    data = client.get("/benchmarks")
+    if args.json:
+        _print(data, True)
+    else:
+        for item in data["items"]:
+            for version in item["versions"]:
+                print(f"{version['benchmark_version_id']}  {item['benchmark']['name']}@{version['version']}  "
+                      f"{version['verifier_mode']}  {version['task_count']} tasks  "
+                      f"health={version['health']}  license={item['benchmark']['license']}")
+    return EXIT_OK
+
+
+def cmd_benchmarks_register(args: argparse.Namespace) -> int:
+    client = _client(args)
+    body = {
+        "name": args.name,
+        "source": args.source,
+        "license": args.license,
+        "verifier_mode": args.verifier_mode,
+        "version": args.version,
+        "terminal_bench": args.terminal_bench,
+        "task_dirs": args.task_dir or [],
+    }
+    data = client.post("/benchmarks:register", body, key=f"register-{args.name}")
+    _print(data, args.json)
+    return EXIT_OK
+
+
+def cmd_benchmarks_health(args: argparse.Namespace) -> int:
+    client = _client(args)
+    body = {"repeats": args.repeats}
+    data = client.post(
+        f"/benchmarks/{urllib.parse.quote(args.benchmark_id)}/versions/"
+        f"{urllib.parse.quote(args.version)}:health",
+        body,
+        key=f"health-{args.benchmark_id}-{args.version}",
+    )
+    if args.json:
+        _print(data, True)
+    else:
+        print(f"benchmark {data['benchmark_version_id']}: {data['health']}")
+        for task in data["tasks"]:
+            print(f"  [{task['status']:>7}] {task['task_id']}: {task['detail']}")
+    return EXIT_OK if data["health"] == "healthy" else EXIT_FAILED_MEASUREMENT
+
+
+def cmd_models_list(args: argparse.Namespace) -> int:
+    client = _client(args)
+    query = f"?provider={urllib.parse.quote(args.provider)}" if args.provider else ""
+    data = client.get(f"/models{query}")
+    if args.json:
+        _print(data, True)
+    else:
+        for model in data["items"]:
+            price = "unknown" if not model["price_known"] else "known"
+            print(f"{model['ref']:<42}  {model['model_id']:<32}  price={price:<7} "
+                  f"{'tools' if model['tools'] else ''}  {model['pricing_source']}")
+    return EXIT_OK
+
+
+def cmd_models_probe(args: argparse.Namespace) -> int:
+    client = _client(args)
+    data = client.post("/models:probe", {"endpoint_id": args.endpoint_id})
+    _print(data, args.json)
+    return EXIT_OK if data.get("ok") else EXIT_FAILED_MEASUREMENT
+
+
+def cmd_models_endpoint(args: argparse.Namespace) -> int:
+    client = _client(args)
+    body = {
+        "provider": args.provider,
+        "base_url": args.base_url,
+        "label": args.label,
+        "api_key_env": args.api_key_env,
+        "api_key_ref": args.api_key_ref,
+        "model_id": args.model,
+        "pricing": json.loads(args.pricing) if args.pricing else {},
+    }
+    data = client.post("/endpoints", body, key=f"endpoint-{args.label}")
+    _print(data, args.json)
+    return EXIT_OK
+
+
+def cmd_agents_list(args: argparse.Namespace) -> int:
+    client = _client(args)
+    data = client.get("/agents/runs")
+    if args.json:
+        _print(data, True)
+    else:
+        for agent in data["items"]:
+            print(f"{agent['agent_run_id']}  {agent['status']:<18} {agent['kind']:<12} "
+                  f"steps={len(agent['steps'])}  {agent['error'][:80]}")
+    return EXIT_OK
+
+
+def cmd_settings(args: argparse.Namespace) -> int:
+    client = _client(args)
+    _print(client.get("/settings"), args.json)
+    return EXIT_OK
+
+
+def cmd_health(args: argparse.Namespace) -> int:
+    client = _client(args)
+    data = client.get("/health")
+    _print(data, args.json)
+    return EXIT_OK if data.get("status") == "ok" else EXIT_INFRA
+
+
+# ---------------------------------------------------------------------------
+# Parser
+# ---------------------------------------------------------------------------
+
+
+def _providers_nodes_list(args: argparse.Namespace) -> int:
+    from benchy.providers_cli import cmd_nodes_list
+
+    return cmd_nodes_list(args)
+
+
+def _providers_nodes_drain(args: argparse.Namespace) -> int:
+    from benchy.providers_cli import cmd_nodes_drain
+
+    return cmd_nodes_drain(args)
+
+
+def _providers_nodes_preempt(args: argparse.Namespace) -> int:
+    from benchy.providers_cli import cmd_nodes_preempt
+
+    return cmd_nodes_preempt(args)
+
+
+def _providers_autoscale_status(args: argparse.Namespace) -> int:
+    from benchy.providers_cli import cmd_autoscale_status
+
+    return cmd_autoscale_status(args)
+
+
+def _providers_autoscale_tick(args: argparse.Namespace) -> int:
+    from benchy.providers_cli import cmd_autoscale_tick
+
+    return cmd_autoscale_tick(args)
+
+
+def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
+    context = _local_context(args)
+    try:
+        handoff = context.handoff()
+        models = [m.strip() for m in args.model.split(",") if m.strip()]
+        payload = handoff.evaluate(
+            repo_url=args.repo,
+            commit=args.commit,
+            subdir=args.subdir,
+            benchmark_version_id=args.benchmark,
+            task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
+            model_refs=models,
+            freeze=not args.no_freeze,
+            trials_per_task=args.trials,
+            verification_repeats=args.repeats,
+            wait=not args.no_wait,
+            timeout_s=args.timeout,
+        )
+        _print(payload, args.json)
+        run = payload["run"]
+        if args.json:
+            return EXIT_OK
+        totals = run.get("totals", {})
+        print(f"run      {run['run_id']}  status={run['status']}")
+        print(f"totals   {totals}")
+        print(f"harness  {payload['harness']['manifest_id']} {payload['harness']['status']}")
+        if payload.get("verification"):
+            print(f"bundle   ok={payload['verification']['ok']} errors={payload['verification']['errors']}")
+        return EXIT_OK if run["status"] == "COMPLETED" else EXIT_FAILED_MEASUREMENT
+    finally:
+        context.close()
+
+
+def cmd_handoff_checkpoints(args: argparse.Namespace) -> int:
+    context = _local_context(args)
+    try:
+        handoff = context.handoff()
+        if args.trial_id:
+            payload = handoff.restore_preview(args.run_id, args.trial_id)
+        else:
+            payload = handoff.checkpoints_for_run(args.run_id)
+        _print(payload, args.json)
+        if not args.json:
+            for item in payload.get("checkpoints", []):
+                print(f"{item['checkpoint_id']}  trial={item['trial_id']}  kind={item['kind']}")
+        return EXIT_OK if payload.get("restorable", True) is not False else EXIT_FAILED_MEASUREMENT
+    finally:
+        context.close()
+
+
+def cmd_handoff_repair(args: argparse.Namespace) -> int:
+    context = _local_context(args)
+    try:
+        payload = context.handoff().repair_run(args.run_id, auto=not args.manual)
+        _print(payload, args.json)
+        if not args.json:
+            print(f"executed={len(payload['executed'])} escalated={len(payload['escalated'])}")
+            for row in payload["executed"] + payload["escalated"]:
+                print(f"  {row['type']:<22} {row['status']} {row.get('action_id','')}")
+        return EXIT_OK
+    finally:
+        context.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="benchy", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"benchy {__version__}")
+    sub = parser.add_subparsers(dest="command")
+
+    def common(p: argparse.ArgumentParser, *, needs_api: bool = True) -> None:
+        p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+        p.add_argument("--home", default=None, help="BENCHY_HOME override (local commands)")
+        if needs_api:
+            p.add_argument("--url", default=None, help="API base URL (default http://127.0.0.1:8787)")
+
+    # up / worker / demo / init / verify
+    p = sub.add_parser("up", help="start the API, worker, and web app")
+    p.add_argument("--host", default=None)
+    p.add_argument("--port", type=int, default=None)
+    p.add_argument("--home", default=None)
+    p.add_argument("--open", action="store_true", help="open the browser")
+    p.add_argument("--log-level", default="info")
+    p.set_defaults(func=cmd_up)
+
+    p = sub.add_parser("worker", help="run a durable worker process")
+    common(p, needs_api=False)
+    p.set_defaults(func=cmd_worker)
+
+    p = sub.add_parser("init", help="create local state and built-in fixtures")
+    common(p, needs_api=False)
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("demo", help="run the full acceptance demo")
+    common(p, needs_api=False)
+    p.add_argument("--timeout", type=float, default=180.0)
+    p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser("verify", help="verify an evidence bundle without the API")
+    p.add_argument("bundle")
+    p.add_argument("--home", default=None)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-secret-scan", action="store_true")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("health", help="check the API")
+    common(p)
+    p.set_defaults(func=cmd_health)
+
+    # run
+    run_parser = sub.add_parser("run", help="run lifecycle")
+    run_sub = run_parser.add_subparsers(dest="run_command")
+    p = run_sub.add_parser("start", help="create, plan, and start a run")
+    common(p)
+    p.add_argument("--harness", required=True)
+    p.add_argument("--benchmark", required=True)
+    p.add_argument("--tasks", required=True, help="comma-separated task ids")
+    p.add_argument("--model", required=True, help="comma-separated model references")
+    p.add_argument("--trials", type=int, default=1)
+    p.add_argument("--repeats", type=int, default=2)
+    p.add_argument("--concurrency", type=int, default=2)
+    p.add_argument("--max-usd", type=float, default=5.0)
+    p.add_argument("--max-prompt-tokens", type=int, default=2_000_000)
+    p.add_argument("--max-completion-tokens", type=int, default=200_000)
+    p.add_argument("--max-seconds", type=int, default=3600)
+    p.add_argument("--metadata", default="", help="JSON metadata (fault injection for fixtures)")
+    p.add_argument("--idempotency-key", default="")
+    p.add_argument("--wait", action="store_true")
+    p.add_argument("--verify", action="store_true")
+    p.add_argument("--timeout", type=float, default=900.0)
+    p.set_defaults(func=cmd_run_start)
+
+    p = run_sub.add_parser("watch", help="watch a run")
+    common(p)
+    p.add_argument("run_id")
+    p.add_argument("--timeout", type=float, default=3600.0)
+    p.set_defaults(func=cmd_run_watch)
+
+    p = run_sub.add_parser("list", help="list runs")
+    common(p)
+    p.add_argument("--status", default="")
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_run_list)
+
+    p = run_sub.add_parser("show", help="show a run")
+    common(p)
+    p.add_argument("run_id")
+    p.set_defaults(func=cmd_run_show)
+
+    p = run_sub.add_parser("report", help="print or save a run report")
+    common(p)
+    p.add_argument("run_id")
+    p.add_argument("--format", choices=["md", "json", "html"], default="md")
+    p.add_argument("--out", default="")
+    p.set_defaults(func=cmd_run_report)
+
+    p = run_sub.add_parser("verify", help="verify a run's evidence bundle")
+    common(p)
+    p.add_argument("run_id")
+    p.set_defaults(func=cmd_run_verify)
+
+    for lifecycle in ("pause", "resume", "cancel"):
+        p = run_sub.add_parser(lifecycle, help=f"{lifecycle} a run")
+        common(p)
+        p.add_argument("run_id")
+        p.add_argument("--reason", default=f"{lifecycle} from CLI")
+        p.set_defaults(func=cmd_run_lifecycle, lifecycle=lifecycle, trial_id=None)
+
+    p = run_sub.add_parser("retry", help="retry one terminal trial")
+    common(p)
+    p.add_argument("run_id")
+    p.add_argument("--trial-id", required=True)
+    p.add_argument("--reason", default="retry from CLI")
+    p.set_defaults(func=cmd_run_lifecycle, lifecycle="retry")
+
+    p = sub.add_parser("ci", help="strict CI gate for a completed run")
+    common(p)
+    p.add_argument("run_id")
+    p.set_defaults(func=cmd_ci)
+
+    # harness
+    harness = sub.add_parser("harness", help="harness onboarding")
+    h_sub = harness.add_subparsers(dest="harness_command")
+    p = h_sub.add_parser("scan", help="clone, scan, propose, and gate a repo")
+    common(p, needs_api=False)
+    p.add_argument("--repo", required=True, help="HTTPS repo URL or fixture://demo-harness")
+    p.add_argument("--commit", default="")
+    p.add_argument("--subdir", default=".")
+    p.add_argument("--family", default="terminal-bench")
+    p.add_argument("--freeze", action="store_true", help="freeze if all gates pass")
+    p.set_defaults(func=cmd_harness_scan)
+
+    p = h_sub.add_parser("list", help="list harness manifests")
+    common(p)
+    p.set_defaults(func=cmd_harness_list)
+
+    p = h_sub.add_parser("show", help="show a harness")
+    common(p)
+    p.add_argument("harness_id")
+    p.set_defaults(func=cmd_harness_show)
+
+    p = h_sub.add_parser("freeze", help="freeze a gated manifest")
+    common(p)
+    p.add_argument("harness_id")
+    p.add_argument("--reason", default="all required gates passed")
+    p.set_defaults(func=cmd_harness_freeze)
+
+    # benchmarks
+    benchmarks = sub.add_parser("benchmarks", help="benchmark catalog")
+    b_sub = benchmarks.add_subparsers(dest="benchmarks_command")
+    p = b_sub.add_parser("list", help="list benchmark versions")
+    common(p)
+    p.set_defaults(func=cmd_benchmarks_list)
+    p = b_sub.add_parser("register", help="register a local or Terminal-Bench suite")
+    common(p)
+    p.add_argument("--name", required=True)
+    p.add_argument("--source", required=True, help="suite directory or task directory")
+    p.add_argument("--license", default="internal")
+    p.add_argument("--verifier-mode", default="patch", choices=["patch", "artifact"])
+    p.add_argument("--version", default="1.0.0")
+    p.add_argument("--terminal-bench", action="store_true")
+    p.add_argument("--task-dir", action="append", default=[])
+    p.set_defaults(func=cmd_benchmarks_register)
+    p = b_sub.add_parser("health", help="run task health gates for a benchmark version")
+    common(p)
+    p.add_argument("--benchmark-id", required=True)
+    p.add_argument("--version", required=True)
+    p.add_argument("--repeats", type=int, default=3)
+    p.set_defaults(func=cmd_benchmarks_health)
+
+    # models
+    models = sub.add_parser("models", help="model catalog and endpoints")
+    m_sub = models.add_subparsers(dest="models_command")
+    p = m_sub.add_parser("list", help="list models")
+    common(p)
+    p.add_argument("--provider", default="")
+    p.set_defaults(func=cmd_models_list)
+    p = m_sub.add_parser("probe", help="probe an endpoint")
+    common(p)
+    p.add_argument("--endpoint-id", required=True)
+    p.set_defaults(func=cmd_models_probe)
+    p = m_sub.add_parser("endpoint", help="register an OpenAI-compatible endpoint")
+    common(p)
+    p.add_argument("--provider", default="openai-compatible")
+    p.add_argument("--base-url", required=True)
+    p.add_argument("--label", required=True)
+    p.add_argument("--api-key-env", default="")
+    p.add_argument("--api-key-ref", default="")
+    p.add_argument("--model", default="")
+    p.add_argument("--pricing", default="", help="JSON pricing, e.g. '{\"known\":true,\"input_per_1m\":1}'")
+    p.set_defaults(func=cmd_models_endpoint)
+
+    # agents / settings
+    agents = sub.add_parser("agents", help="onboarding agent traces")
+    a_sub = agents.add_subparsers(dest="agents_command")
+    p = a_sub.add_parser("list", help="list agent runs")
+    common(p)
+    p.set_defaults(func=cmd_agents_list)
+
+    p = sub.add_parser("settings", help="show runtime settings")
+    common(p)
+    p.set_defaults(func=cmd_settings)
+
+    handoff = sub.add_parser("handoff", help="repository evaluation handoff (repo -> run -> checkpoints -> repair)")
+    hf_sub = handoff.add_subparsers(dest="handoff_command")
+    p = hf_sub.add_parser("evaluate", help="clone, gate, freeze, plan, run, repair, and verify a repo")
+    common(p, needs_api=False)
+    p.add_argument("--repo", required=True, help="HTTPS repo URL, file path, or fixture://demo-harness")
+    p.add_argument("--commit", default="")
+    p.add_argument("--subdir", default=".")
+    p.add_argument("--benchmark", default="")
+    p.add_argument("--tasks", default="")
+    p.add_argument("--model", default="fixture-model")
+    p.add_argument("--trials", type=int, default=1)
+    p.add_argument("--repeats", type=int, default=2)
+    p.add_argument("--timeout", type=float, default=600.0)
+    p.add_argument("--no-freeze", action="store_true")
+    p.add_argument("--no-wait", action="store_true")
+    p.set_defaults(func=cmd_handoff_evaluate)
+
+    p = hf_sub.add_parser("checkpoints", help="list or preview-restore checkpoints for a run")
+    common(p, needs_api=False)
+    p.add_argument("run_id")
+    p.add_argument("--trial-id", default="")
+    p.set_defaults(func=cmd_handoff_checkpoints)
+
+    p = hf_sub.add_parser("repair", help="execute bounded guardian repair actions for a run")
+    common(p, needs_api=False)
+    p.add_argument("run_id")
+    p.add_argument("--manual", action="store_true", help="require human approval for auto actions")
+    p.set_defaults(func=cmd_handoff_repair)
+
+    # providers / nodes / autoscaling (handlers live in benchy.providers_cli)
+    from benchy.providers_cli import register_providers_subcommands
+
+    providers = sub.add_parser("providers", help="execution providers and conformance")
+    pr_sub = providers.add_subparsers(dest="providers_command")
+    register_providers_subcommands(pr_sub)
+
+    nodes = sub.add_parser("nodes", help="execution nodes (drain/preempt)")
+    nd_sub = nodes.add_subparsers(dest="nodes_command")
+    nd_sub._register_providers = None  # placeholder for symmetry
+    # Reuse Track-V handlers under the nodes namespace.
+    p = nd_sub.add_parser("list", help="list registered nodes")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda args: _providers_nodes_list(args))
+    p = nd_sub.add_parser("drain", help="drain a node")
+    p.add_argument("node")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda args: _providers_nodes_drain(args))
+    p = nd_sub.add_parser("preempt", help="checkpoint + preempt a node")
+    p.add_argument("node")
+    p.add_argument("--reason", default="preemption requested")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda args: _providers_nodes_preempt(args))
+
+    autoscale = sub.add_parser("autoscale", help="autoscaling status and policy")
+    as_sub = autoscale.add_subparsers(dest="autoscale_command")
+
+    p = as_sub.add_parser("status", help="show autoscaling state")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda args: _providers_autoscale_status(args))
+    p = as_sub.add_parser("tick", help="evaluate one autoscale tick")
+    p.add_argument("--queued", type=int, default=0)
+    p.add_argument("--idle-slots", type=int, default=0)
+    p.add_argument("--spent-usd", type=float, default=0.0)
+    p.add_argument("--queued-age-s", type=float, default=0.0)
+    p.add_argument("--idle-since-s", type=float, default=0.0)
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=lambda args: _providers_autoscale_tick(args))
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return EXIT_OK
+    try:
+        return int(args.func(args))
+    except ApiError as exc:
+        print(f"API error ({exc.status}): {exc.payload.get('detail', exc.payload)}", file=sys.stderr)
+        return EXIT_INFRA if exc.status == 0 else EXIT_USAGE
+    except BenchyError as exc:
+        print(f"{exc.code}: {exc.detail}", file=sys.stderr)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001 - CLI must be honest
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_INFRA
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

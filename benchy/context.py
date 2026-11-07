@@ -1,0 +1,132 @@
+"""Application context: one composition root for API, worker, CLI, and demo."""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+from typing import Optional
+
+from benchy.artifacts import ArtifactStore
+from benchy.benchmarks import ensure_builtins
+from benchy.checkpointing import CheckpointManager
+from benchy.config import Settings
+from benchy.domain import Project
+from benchy.execution.factory import GroupManager
+from benchy.fake_model import FakeModel
+from benchy.onboarding.service import OnboardingService
+from benchy.report import EvidenceService
+from benchy.run_service import RunService
+from benchy.store import Store
+from benchy.verification import VerificationService
+from benchy.worker import Worker
+from benchy.executor import TrialExecutor
+
+
+@dataclass
+class AppContext:
+    settings: Settings
+    store: Store
+    artifacts: ArtifactStore
+    fake_model: FakeModel
+    groups: GroupManager
+    verifier: VerificationService
+    evidence: EvidenceService
+    runs: RunService
+    executor: TrialExecutor
+    worker: Worker
+    onboarding: OnboardingService
+    project: Project
+    checkpoints: CheckpointManager
+    _closed: bool = False
+    _lock: threading.RLock = field(default_factory=threading.RLock)
+
+    @classmethod
+    def create(
+        cls,
+        settings: Optional[Settings] = None,
+        *,
+        runtime: Optional[str] = None,
+        start_worker: bool = False,
+    ) -> "AppContext":
+        settings = settings or Settings.load()
+        store = Store(settings)
+        project = store.default_project()
+        fake_model = FakeModel().start()
+        artifacts = ArtifactStore(settings)
+        groups = GroupManager(settings, store, runtime=runtime or settings.runtime)
+        verifier = VerificationService(settings, store, groups)
+        evidence = EvidenceService(settings, store, artifacts)
+        runs = RunService(settings, store, artifacts, groups, evidence)
+        executor = TrialExecutor(
+            settings=settings,
+            store=store,
+            artifacts=artifacts,
+            groups=groups,
+            verifier=verifier,
+            fake_model=fake_model,
+        )
+        worker = Worker(
+            settings=settings,
+            store=store,
+            groups=groups,
+            executor=executor,
+            runs=runs,
+        )
+        onboarding = OnboardingService(
+            settings=settings,
+            store=store,
+            artifacts=artifacts,
+            groups=groups,
+            fake_model=fake_model,
+            runtime=runtime or settings.runtime,
+        )
+        ensure_builtins(store, settings, project.project_id)
+        checkpoints = CheckpointManager(store, artifacts)
+        context = cls(
+            settings=settings,
+            store=store,
+            artifacts=artifacts,
+            fake_model=fake_model,
+            groups=groups,
+            verifier=verifier,
+            evidence=evidence,
+            runs=runs,
+            executor=executor,
+            worker=worker,
+            onboarding=onboarding,
+            project=project,
+            checkpoints=checkpoints,
+        )
+        if start_worker:
+            context.worker.start()
+        return context
+
+    def handoff(self):
+        """Lazily-built handoff evaluator (avoids a context ↔ handoff cycle)."""
+        from benchy.handoff import HandoffService
+
+        return HandoffService(self)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self.worker.stop()
+        except Exception:
+            pass
+        try:
+            self.fake_model.stop()
+        except Exception:
+            pass
+        try:
+            self.store.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "AppContext":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()

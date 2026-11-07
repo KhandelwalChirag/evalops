@@ -1,0 +1,2047 @@
+"""Durable local state: SQLite (WAL) + a content-addressed artifact store.
+
+The event table is the truth for a run. Trials, leases, and projections are
+operational tables in the same transaction domain so a crash cannot claim work
+that was never committed. A per-run JSONL mirror is written for portable
+evidence and offline replay.
+
+Local mode uses one writer (``BEGIN IMMEDIATE``); the repository layer is the
+only place SQL lives.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Optional
+
+from benchy.config import Settings
+from benchy.domain import (
+    Action,
+    AgentRun,
+    Artifact,
+    Attempt,
+    Benchmark,
+    BenchmarkVersion,
+    Checkpoint,
+    Event,
+    HarnessRecord,
+    Lease,
+    ModelEndpoint,
+    ModelRef,
+    Project,
+    Proposal,
+    Run,
+    RunPlan,
+    RunSpec,
+    SandboxGroupRecord,
+    SourceRepo,
+    TaskDef,
+    Trial,
+)
+from benchy.errors import Conflict, NotFound
+from benchy.hashing import canonical_json, now
+from benchy.states import LeaseStatus, RunStatus, TrialState
+
+_SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS projects (
+  project_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  settings_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS sources (
+  source_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  repo_url TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  subdir TEXT NOT NULL DEFAULT '.',
+  license TEXT NOT NULL DEFAULT '',
+  tree_hash TEXT NOT NULL DEFAULT '',
+  local_path TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS harnesses (
+  manifest_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  source_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  manifest_json TEXT NOT NULL,
+  gate_report_json TEXT,
+  confidence REAL NOT NULL DEFAULT 0,
+  unresolved_json TEXT NOT NULL DEFAULT '[]',
+  report_md TEXT NOT NULL DEFAULT '',
+  engine TEXT NOT NULL DEFAULT 'process',
+  unsupported_reason TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  frozen_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_harnesses_project ON harnesses(project_id, status);
+
+CREATE TABLE IF NOT EXISTS benchmarks (
+  benchmark_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL,
+  source TEXT NOT NULL,
+  license TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS benchmark_versions (
+  benchmark_version_id TEXT PRIMARY KEY,
+  benchmark_id TEXT NOT NULL,
+  version TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  verifier_mode TEXT NOT NULL,
+  requirements_json TEXT NOT NULL DEFAULT '{}',
+  provenance_json TEXT NOT NULL DEFAULT '{}',
+  health TEXT NOT NULL DEFAULT 'unknown',
+  created_at REAL NOT NULL,
+  UNIQUE(benchmark_id, digest)
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  benchmark_version_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  instruction TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  PRIMARY KEY (benchmark_version_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS task_secrets (
+  benchmark_version_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  secrets_json TEXT NOT NULL,
+  PRIMARY KEY (benchmark_version_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS task_health (
+  benchmark_version_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  report_json TEXT NOT NULL DEFAULT '{}',
+  checked_at REAL NOT NULL,
+  PRIMARY KEY (benchmark_version_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS endpoints (
+  endpoint_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  api_key_ref TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL,
+  models_json TEXT NOT NULL DEFAULT '[]',
+  pricing_json TEXT NOT NULL DEFAULT '{}',
+  rate_limits_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+  run_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  spec_json TEXT NOT NULL,
+  spec_hash TEXT NOT NULL,
+  plan_json TEXT,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  recovery_json TEXT NOT NULL DEFAULT '{}',
+  report_json TEXT,
+  report_md TEXT NOT NULL DEFAULT '',
+  report_html TEXT NOT NULL DEFAULT '',
+  labels_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL,
+  started_at REAL,
+  finished_at REAL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, created_at);
+
+CREATE TABLE IF NOT EXISTS trials (
+  trial_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  trial_index INTEGER NOT NULL,
+  benchmark_version_id TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  verdict TEXT,
+  failure_class TEXT NOT NULL DEFAULT 'NONE',
+  excluded INTEGER NOT NULL DEFAULT 0,
+  exclude_reason TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  duration_s REAL NOT NULL DEFAULT 0,
+  env_digest TEXT NOT NULL DEFAULT '',
+  manifest_hash TEXT NOT NULL DEFAULT '',
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  verification_json TEXT NOT NULL DEFAULT '{}',
+  lease_fence INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE(run_id, task_id, model_id, benchmark_version_id, trial_index)
+);
+CREATE INDEX IF NOT EXISTS idx_trials_run ON trials(run_id, state);
+CREATE INDEX IF NOT EXISTS idx_trials_queue ON trials(state, created_at);
+
+CREATE TABLE IF NOT EXISTS attempts (
+  attempt_id TEXT PRIMARY KEY,
+  trial_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  state TEXT NOT NULL,
+  failure_class TEXT NOT NULL DEFAULT 'NONE',
+  reason TEXT NOT NULL DEFAULT '',
+  started_at REAL NOT NULL,
+  finished_at REAL,
+  idempotency_key TEXT NOT NULL,
+  UNIQUE(trial_id, attempt)
+);
+
+CREATE TABLE IF NOT EXISTS leases (
+  lease_id TEXT PRIMARY KEY,
+  trial_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  holder_id TEXT NOT NULL,
+  fence INTEGER NOT NULL,
+  attempt INTEGER NOT NULL,
+  acquired_at REAL NOT NULL,
+  heartbeat_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  status TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_leases_active ON leases(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_leases_trial ON leases(trial_id, status);
+
+CREATE TABLE IF NOT EXISTS events (
+  run_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  event_id TEXT NOT NULL,
+  ts REAL NOT NULL,
+  kind TEXT NOT NULL,
+  trial_id TEXT,
+  node_id TEXT,
+  actor_json TEXT NOT NULL DEFAULT '{}',
+  data_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (run_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_events_kind ON events(run_id, kind, seq);
+CREATE INDEX IF NOT EXISTS idx_events_trial ON events(run_id, trial_id, seq);
+
+CREATE TABLE IF NOT EXISTS actions (
+  action_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  trial_id TEXT,
+  task_id TEXT,
+  type TEXT NOT NULL,
+  actor_json TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL,
+  result_json TEXT,
+  evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+  episode_id TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_actions_run ON actions(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+  checkpoint_id TEXT PRIMARY KEY,
+  trial_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  env_digest TEXT NOT NULL DEFAULT '',
+  manifest_hash TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  state_json TEXT NOT NULL DEFAULT '{}',
+  workspace_json TEXT NOT NULL DEFAULT '{}',
+  resume_mode TEXT NOT NULL DEFAULT 'none',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  sha256 TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  media_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS run_artifacts (
+  run_id TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'artifact',
+  PRIMARY KEY (run_id, sha256, name)
+);
+CREATE INDEX IF NOT EXISTS idx_run_artifacts ON run_artifacts(run_id, name);
+
+CREATE TABLE IF NOT EXISTS sandbox_groups (
+  group_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  trial_id TEXT NOT NULL,
+  recipe_id TEXT NOT NULL DEFAULT '',
+  node_id TEXT NOT NULL DEFAULT '',
+  purpose TEXT NOT NULL DEFAULT 'agent',
+  state TEXT NOT NULL,
+  driver TEXT NOT NULL DEFAULT '',
+  stats_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL,
+  destroyed_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_groups_run ON sandbox_groups(run_id);
+
+CREATE TABLE IF NOT EXISTS idempotency (
+  key TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  status_code INTEGER NOT NULL DEFAULT 200,
+  created_at REAL NOT NULL,
+  PRIMARY KEY(key, scope)
+);
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+  agent_run_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  spec_name TEXT NOT NULL DEFAULT '',
+  spec_version TEXT NOT NULL DEFAULT '1.0.0',
+  model TEXT NOT NULL DEFAULT '',
+  steps_json TEXT NOT NULL DEFAULT '[]',
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  proposal_id TEXT,
+  trace_sha TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_project ON agent_runs(project_id, created_at);
+
+CREATE TABLE IF NOT EXISTS proposals (
+  proposal_id TEXT PRIMARY KEY,
+  agent_run_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  confidence REAL NOT NULL DEFAULT 0,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  unresolved_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'PROPOSED',
+  idempotency_key TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings_kv (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL
+);
+"""
+
+
+@dataclass
+class Claim:
+    trial: Trial
+    lease: Lease
+    attempt: Attempt
+
+
+class Store:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        settings.ensure()
+        self.path = settings.db_path
+        self._lock = threading.RLock()
+        self._change = threading.Condition(self._lock)
+        self._conn = sqlite3.connect(
+            str(self.path), timeout=30.0, check_same_thread=False, isolation_level=None
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout=30000")
+        self._conn.executescript(_SCHEMA)
+        # Artifact blobs are written by the bundle/evidence service, but the
+        # index lives here so every reference is queryable.
+        self.settings.artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    # -- plumbing ---------------------------------------------------------
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
+
+    def _one(self, sql: str, params: Iterable[Any] = ()) -> Optional[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, tuple(params)).fetchone()
+
+    def _all(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return list(self._conn.execute(sql, tuple(params)).fetchall())
+
+    # -- projects ---------------------------------------------------------
+
+    def create_project(self, name: str) -> Project:
+        project = Project.create(name)
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO projects(project_id,name,created_at,settings_json) VALUES(?,?,?,?)",
+                (project.project_id, project.name, project.created_at, canonical_json(project.settings)),
+            )
+        return project
+
+    def get_project(self, project_id: str) -> Project:
+        row = self._one("SELECT * FROM projects WHERE project_id=?", (project_id,))
+        if row is None:
+            raise NotFound(f"project not found: {project_id}")
+        return Project(
+            project_id=row["project_id"],
+            name=row["name"],
+            created_at=row["created_at"],
+            settings=json.loads(row["settings_json"] or "{}"),
+        )
+
+    def list_projects(self) -> list[Project]:
+        return [
+            Project(
+                project_id=r["project_id"],
+                name=r["name"],
+                created_at=r["created_at"],
+                settings=json.loads(r["settings_json"] or "{}"),
+            )
+            for r in self._all("SELECT * FROM projects ORDER BY created_at")
+        ]
+
+    def default_project(self) -> Project:
+        projects = self.list_projects()
+        if projects:
+            return projects[0]
+        return self.create_project("default")
+
+    # -- sources ----------------------------------------------------------
+
+    def save_source(self, source: SourceRepo) -> SourceRepo:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO sources(source_id,project_id,repo_url,commit_sha,subdir,"
+                "license,tree_hash,local_path,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    source.source_id,
+                    source.project_id,
+                    source.repo_url,
+                    source.commit,
+                    source.subdir,
+                    source.license,
+                    source.tree_hash,
+                    source.local_path,
+                    source.created_at,
+                ),
+            )
+        return source
+
+    def get_source(self, source_id: str) -> SourceRepo:
+        row = self._one("SELECT * FROM sources WHERE source_id=?", (source_id,))
+        if row is None:
+            raise NotFound(f"source not found: {source_id}")
+        return SourceRepo(
+            source_id=row["source_id"],
+            project_id=row["project_id"],
+            repo_url=row["repo_url"],
+            commit=row["commit_sha"],
+            subdir=row["subdir"],
+            license=row["license"],
+            tree_hash=row["tree_hash"],
+            local_path=row["local_path"],
+            created_at=row["created_at"],
+        )
+
+    def list_sources(self, project_id: str) -> list[SourceRepo]:
+        return [
+            SourceRepo(
+                source_id=r["source_id"],
+                project_id=r["project_id"],
+                repo_url=r["repo_url"],
+                commit=r["commit_sha"],
+                subdir=r["subdir"],
+                license=r["license"],
+                tree_hash=r["tree_hash"],
+                local_path=r["local_path"],
+                created_at=r["created_at"],
+            )
+            for r in self._all(
+                "SELECT * FROM sources WHERE project_id=? ORDER BY created_at DESC", (project_id,)
+            )
+        ]
+
+    # -- harnesses --------------------------------------------------------
+
+    def save_harness(self, harness: HarnessRecord) -> HarnessRecord:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO harnesses(manifest_id,project_id,source_id,status,name,version,"
+                "content_hash,manifest_json,gate_report_json,confidence,unresolved_json,report_md,"
+                "engine,unsupported_reason,created_at,frozen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    harness.manifest_id,
+                    harness.project_id,
+                    harness.source_id,
+                    harness.status.value,
+                    harness.name,
+                    harness.version,
+                    harness.content_hash,
+                    canonical_json(harness.manifest),
+                    canonical_json(harness.gate_report) if harness.gate_report else None,
+                    harness.confidence,
+                    canonical_json(harness.unresolved),
+                    harness.report_md,
+                    harness.engine,
+                    harness.unsupported_reason,
+                    harness.created_at,
+                    harness.frozen_at,
+                ),
+            )
+        return harness
+
+    def get_harness(self, manifest_id: str) -> HarnessRecord:
+        row = self._one("SELECT * FROM harnesses WHERE manifest_id=?", (manifest_id,))
+        if row is None:
+            raise NotFound(f"harness not found: {manifest_id}")
+        return self._harness_row(row)
+
+    @staticmethod
+    def _harness_row(row: sqlite3.Row) -> HarnessRecord:
+        return HarnessRecord(
+            manifest_id=row["manifest_id"],
+            project_id=row["project_id"],
+            source_id=row["source_id"],
+            status=__import__("benchy.states", fromlist=["ManifestStatus"]).ManifestStatus(row["status"]),
+            name=row["name"],
+            version=row["version"],
+            content_hash=row["content_hash"],
+            manifest=json.loads(row["manifest_json"]),
+            gate_report=json.loads(row["gate_report_json"]) if row["gate_report_json"] else None,
+            confidence=row["confidence"],
+            unresolved=json.loads(row["unresolved_json"] or "[]"),
+            report_md=row["report_md"],
+            engine=row["engine"],
+            unsupported_reason=row["unsupported_reason"],
+            created_at=row["created_at"],
+            frozen_at=row["frozen_at"],
+        )
+
+    def list_harnesses(self, project_id: str) -> list[HarnessRecord]:
+        return [
+            self._harness_row(r)
+            for r in self._all(
+                "SELECT * FROM harnesses WHERE project_id=? ORDER BY created_at DESC", (project_id,)
+            )
+        ]
+
+    def delete_harness(self, manifest_id: str) -> None:
+        with self._tx() as c:
+            c.execute("DELETE FROM harnesses WHERE manifest_id=?", (manifest_id,))
+
+    # -- benchmarks -------------------------------------------------------
+
+    def save_benchmark(self, benchmark: Benchmark) -> Benchmark:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO benchmarks(benchmark_id,project_id,name,version,source,license,"
+                "description,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    benchmark.benchmark_id,
+                    benchmark.project_id,
+                    benchmark.name,
+                    benchmark.version,
+                    benchmark.source,
+                    benchmark.license,
+                    benchmark.description,
+                    benchmark.created_at,
+                ),
+            )
+        return benchmark
+
+    def get_benchmark(self, benchmark_id: str) -> Benchmark:
+        row = self._one("SELECT * FROM benchmarks WHERE benchmark_id=?", (benchmark_id,))
+        if row is None:
+            raise NotFound(f"benchmark not found: {benchmark_id}")
+        return Benchmark(
+            benchmark_id=row["benchmark_id"],
+            project_id=row["project_id"],
+            name=row["name"],
+            version=row["version"],
+            source=row["source"],
+            license=row["license"],
+            description=row["description"],
+            created_at=row["created_at"],
+        )
+
+    def list_benchmarks(self, project_id: str | None = None) -> list[Benchmark]:
+        sql = "SELECT * FROM benchmarks"
+        params: tuple[Any, ...] = ()
+        if project_id:
+            sql += " WHERE project_id=?"
+            params = (project_id,)
+        sql += " ORDER BY name"
+        return [
+            Benchmark(
+                benchmark_id=r["benchmark_id"],
+                project_id=r["project_id"],
+                name=r["name"],
+                version=r["version"],
+                source=r["source"],
+                license=r["license"],
+                description=r["description"],
+                created_at=r["created_at"],
+            )
+            for r in self._all(sql, params)
+        ]
+
+    def save_benchmark_version(
+        self, version: BenchmarkVersion, secrets: dict[str, dict[str, Any]] | None = None
+    ) -> BenchmarkVersion:
+        secrets = secrets or {}
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO benchmark_versions(benchmark_version_id,benchmark_id,version,"
+                "digest,verifier_mode,requirements_json,provenance_json,health,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    version.benchmark_version_id,
+                    version.benchmark_id,
+                    version.version,
+                    version.digest,
+                    version.verifier_mode,
+                    canonical_json(version.requirements),
+                    canonical_json(version.provenance),
+                    version.health,
+                    version.created_at,
+                ),
+            )
+            for task in version.tasks:
+                c.execute(
+                    "INSERT OR REPLACE INTO tasks(benchmark_version_id,task_id,instruction,payload_json,"
+                    "fingerprint) VALUES(?,?,?,?,?)",
+                    (
+                        version.benchmark_version_id,
+                        task.task_id,
+                        task.instruction,
+                        canonical_json(task.to_dict()),
+                        task.fingerprint,
+                    ),
+                )
+                if task.task_id in secrets:
+                    c.execute(
+                        "INSERT OR REPLACE INTO task_secrets(benchmark_version_id,task_id,secrets_json) "
+                        "VALUES(?,?,?)",
+                        (
+                            version.benchmark_version_id,
+                            task.task_id,
+                            canonical_json(secrets[task.task_id]),
+                        ),
+                    )
+        return version
+
+    def get_benchmark_version(
+        self, benchmark_version_id: str, *, include_tasks: bool = True
+    ) -> BenchmarkVersion:
+        row = self._one(
+            "SELECT * FROM benchmark_versions WHERE benchmark_version_id=?",
+            (benchmark_version_id,),
+        )
+        if row is None:
+            raise NotFound(f"benchmark version not found: {benchmark_version_id}")
+        tasks: list[TaskDef] = []
+        if include_tasks:
+            tasks = [
+                TaskDef.from_dict(json.loads(r["payload_json"]))
+                for r in self._all(
+                    "SELECT * FROM tasks WHERE benchmark_version_id=? ORDER BY task_id",
+                    (benchmark_version_id,),
+                )
+            ]
+        return BenchmarkVersion(
+            benchmark_version_id=row["benchmark_version_id"],
+            benchmark_id=row["benchmark_id"],
+            version=row["version"],
+            digest=row["digest"],
+            verifier_mode=row["verifier_mode"],
+            tasks=tasks,
+            requirements=json.loads(row["requirements_json"] or "{}"),
+            provenance=json.loads(row["provenance_json"] or "{}"),
+            health=row["health"],
+            created_at=row["created_at"],
+        )
+
+    def list_benchmark_versions(self, benchmark_id: str) -> list[BenchmarkVersion]:
+        return [
+            self.get_benchmark_version(r["benchmark_version_id"])
+            for r in self._all(
+                "SELECT benchmark_version_id FROM benchmark_versions WHERE benchmark_id=? "
+                "ORDER BY created_at DESC",
+                (benchmark_id,),
+            )
+        ]
+
+    def task_secrets(self, benchmark_version_id: str, task_id: str) -> dict[str, Any]:
+        row = self._one(
+            "SELECT secrets_json FROM task_secrets WHERE benchmark_version_id=? AND task_id=?",
+            (benchmark_version_id, task_id),
+        )
+        return json.loads(row["secrets_json"]) if row else {}
+
+    def set_benchmark_health(self, benchmark_version_id: str, health: str) -> None:
+        with self._tx() as c:
+            c.execute(
+                "UPDATE benchmark_versions SET health=? WHERE benchmark_version_id=?",
+                (health, benchmark_version_id),
+            )
+
+    def save_task_health(
+        self,
+        benchmark_version_id: str,
+        task_id: str,
+        status: str,
+        detail: str,
+        report: dict[str, Any],
+    ) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO task_health(benchmark_version_id,task_id,status,detail,"
+                "report_json,checked_at) VALUES(?,?,?,?,?,?)",
+                (benchmark_version_id, task_id, status, detail, canonical_json(report), now()),
+            )
+
+    def task_health(self, benchmark_version_id: str) -> dict[str, dict[str, Any]]:
+        rows = self._all(
+            "SELECT * FROM task_health WHERE benchmark_version_id=? ORDER BY task_id",
+            (benchmark_version_id,),
+        )
+        return {
+            row["task_id"]: {
+                "task_id": row["task_id"],
+                "status": row["status"],
+                "detail": row["detail"],
+                "report": json.loads(row["report_json"] or "{}"),
+                "checked_at": row["checked_at"],
+            }
+            for row in rows
+        }
+
+    # -- endpoints / models ----------------------------------------------
+
+    def save_endpoint(self, endpoint: ModelEndpoint) -> ModelEndpoint:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO endpoints(endpoint_id,project_id,provider,base_url,api_key_ref,"
+                "label,models_json,pricing_json,rate_limits_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    endpoint.endpoint_id,
+                    endpoint.project_id,
+                    endpoint.provider,
+                    endpoint.base_url,
+                    endpoint.api_key_ref,
+                    endpoint.label,
+                    canonical_json([m.to_dict() for m in endpoint.models]),
+                    canonical_json(endpoint.pricing),
+                    canonical_json(endpoint.rate_limits),
+                    endpoint.created_at,
+                ),
+            )
+        return endpoint
+
+    def get_endpoint(self, endpoint_id: str) -> ModelEndpoint:
+        row = self._one("SELECT * FROM endpoints WHERE endpoint_id=?", (endpoint_id,))
+        if row is None:
+            raise NotFound(f"endpoint not found: {endpoint_id}")
+        return self._endpoint_row(row)
+
+    @staticmethod
+    def _endpoint_row(row: sqlite3.Row) -> ModelEndpoint:
+        from benchy.domain import ModelInfo
+
+        return ModelEndpoint(
+            endpoint_id=row["endpoint_id"],
+            project_id=row["project_id"],
+            provider=row["provider"],
+            base_url=row["base_url"],
+            api_key_ref=row["api_key_ref"],
+            label=row["label"],
+            models=[ModelInfo.from_dict(x) for x in json.loads(row["models_json"] or "[]")],
+            pricing=json.loads(row["pricing_json"] or "{}"),
+            rate_limits=json.loads(row["rate_limits_json"] or "{}"),
+            created_at=row["created_at"],
+        )
+
+    def list_endpoints(self, project_id: str | None = None) -> list[ModelEndpoint]:
+        sql = "SELECT * FROM endpoints"
+        params: tuple[Any, ...] = ()
+        if project_id:
+            sql += " WHERE project_id=?"
+            params = (project_id,)
+        return [self._endpoint_row(r) for r in self._all(sql + " ORDER BY created_at", params)]
+
+    def resolve_model(self, ref: str, project_id: str | None = None) -> ModelRef:
+        """Resolve a model reference (mdl_ id, endpoint/model, or raw model id)."""
+        endpoints = self.list_endpoints(project_id)
+        for endpoint in endpoints:
+            for model in endpoint.models:
+                candidate = f"{endpoint.endpoint_id}::{model.model_id}"
+                if ref in {
+                    model.model_id,
+                    endpoint.endpoint_id,
+                    candidate,
+                    f"{endpoint.endpoint_id}/{model.model_id}",
+                }:
+                    pricing = dict(endpoint.pricing)
+                    pricing.update(model.pricing or {})
+                    known = bool(pricing.get("known", False)) and pricing.get("input_per_1m") is not None
+                    return ModelRef(
+                        endpoint_id=endpoint.endpoint_id,
+                        model_id=model.model_id,
+                        label=model.label,
+                        price_known=known,
+                        input_per_1m=float(pricing.get("input_per_1m") or 0.0),
+                        output_per_1m=float(pricing.get("output_per_1m") or 0.0),
+                        pricing_source=str(pricing.get("source", "unknown")),
+                        provider=endpoint.provider,
+                        base_url=endpoint.base_url,
+                        api_key_ref=endpoint.api_key_ref,
+                    )
+        raise NotFound(f"model not found: {ref}")
+
+    # -- runs -------------------------------------------------------------
+
+    def create_run(self, run: Run, trials: list[Trial]) -> Run:
+        with self._tx() as c:
+            existing = c.execute("SELECT run_id FROM runs WHERE run_id=?", (run.run_id,)).fetchone()
+            if existing:
+                raise Conflict(f"run id already exists: {run.run_id}")
+            c.execute(
+                "INSERT INTO runs(run_id,project_id,status,spec_json,spec_hash,plan_json,summary_json,"
+                "recovery_json,labels_json,created_at,started_at,finished_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run.run_id,
+                    run.project_id,
+                    run.status.value,
+                    canonical_json(run.spec.to_dict()),
+                    run.spec.spec_hash,
+                    canonical_json(run.plan.to_dict()) if run.plan else None,
+                    canonical_json(run.summary),
+                    canonical_json(run.recovery),
+                    canonical_json(run.labels),
+                    run.created_at,
+                    run.started_at,
+                    run.finished_at,
+                    now(),
+                ),
+            )
+            for trial in trials:
+                self._insert_trial(c, trial)
+        return run
+
+    @staticmethod
+    def _insert_trial(c: sqlite3.Connection, trial: Trial) -> None:
+        c.execute(
+            "INSERT OR IGNORE INTO trials(trial_id,run_id,task_id,model_id,trial_index,"
+            "benchmark_version_id,state,verdict,failure_class,excluded,exclude_reason,attempts,"
+            "cost_usd,prompt_tokens,completion_tokens,duration_s,env_digest,manifest_hash,"
+            "evidence_json,verification_json,lease_fence,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                trial.trial_id,
+                trial.run_id,
+                trial.task_id,
+                trial.model_id,
+                trial.trial_index,
+                trial.benchmark_version_id,
+                trial.state.value,
+                trial.verdict.value if trial.verdict else None,
+                trial.failure_class.value,
+                1 if trial.excluded else 0,
+                trial.exclude_reason,
+                trial.attempts,
+                trial.cost_usd,
+                trial.prompt_tokens,
+                trial.completion_tokens,
+                trial.duration_s,
+                trial.env_digest,
+                trial.manifest_hash,
+                canonical_json(trial.evidence),
+                canonical_json(trial.verification),
+                0,
+                trial.created_at,
+                trial.updated_at,
+            ),
+        )
+
+    def get_run_row(self, run_id: str) -> sqlite3.Row:
+        row = self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))
+        if row is None:
+            raise NotFound(f"run not found: {run_id}")
+        return row
+
+    def get_run(self, run_id: str) -> Run:
+        row = self.get_run_row(run_id)
+        return Run(
+            run_id=row["run_id"],
+            project_id=row["project_id"],
+            status=RunStatus(row["status"]),
+            spec=RunSpec.from_dict(json.loads(row["spec_json"])),
+            plan=RunPlan.from_dict(json.loads(row["plan_json"])) if row["plan_json"] else None,
+            summary=json.loads(row["summary_json"] or "{}"),
+            recovery=json.loads(row["recovery_json"] or "{}"),
+            created_at=row["created_at"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+            labels=json.loads(row["labels_json"] or "{}"),
+        )
+
+    def list_runs(
+        self,
+        *,
+        project_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> list[Run]:
+        sql = "SELECT run_id FROM runs WHERE 1=1"
+        params: list[Any] = []
+        if project_id:
+            sql += " AND project_id=?"
+            params.append(project_id)
+        if status:
+            sql += " AND status=?"
+            params.append(status)
+        if cursor:
+            sql += " AND created_at < ?"
+            params.append(float(cursor))
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(int(limit))
+        return [self.get_run(r["run_id"]) for r in self._all(sql, params)]
+
+    def add_trials(self, run_id: str, trials: list[Trial]) -> None:
+        with self._tx() as c:
+            for trial in trials:
+                self._insert_trial(c, trial)
+        self._notify()
+
+    def revoke_active_leases(self, *, reason: str = "worker restarted", max_infra_retries: int = 2) -> list[dict[str, Any]]:
+        """Local-mode startup recovery: no other worker exists in this process.
+
+        Active leases belong to a dead controller and are reclaimed. In a
+        multi-worker deployment leases expire by TTL instead; this method is only
+        called by a single local worker on startup.
+        """
+        recovered: list[dict[str, Any]] = []
+        ts = now()
+        with self._tx() as c:
+            rows = c.execute("SELECT * FROM leases WHERE status='ACTIVE'").fetchall()
+            for row in rows:
+                c.execute(
+                    "UPDATE leases SET status='EXPIRED', heartbeat_at=? WHERE lease_id=?",
+                    (ts, row["lease_id"]),
+                )
+                trial = c.execute(
+                    "SELECT * FROM trials WHERE trial_id=?", (row["trial_id"],)
+                ).fetchone()
+                if trial is None or trial["state"] in {"VERDICT", "DEAD"}:
+                    continue
+                attempts = int(trial["attempts"] or 0)
+                retryable = attempts <= max_infra_retries
+                c.execute(
+                    "UPDATE trials SET state=?, failure_class='LEASE_LOST', excluded=?, "
+                    "exclude_reason=?, verdict=NULL, lease_fence=0, updated_at=? WHERE trial_id=?",
+                    (
+                        "PENDING" if retryable else "DEAD",
+                        0 if retryable else 1,
+                        f"LEASE_LOST: {reason}; restarting from a clean environment",
+                        ts,
+                        row["trial_id"],
+                    ),
+                )
+                c.execute(
+                    "UPDATE attempts SET state='INTERRUPTED', failure_class='LEASE_LOST', "
+                    "reason=?, finished_at=? WHERE trial_id=? AND attempt=?",
+                    (reason, ts, row["trial_id"], row["attempt"]),
+                )
+                recovered.append(
+                    {"trial_id": row["trial_id"], "run_id": row["run_id"],
+                     "lease_id": row["lease_id"]}
+                )
+        if recovered:
+            self._notify()
+            for item in recovered:
+                self.append_event(
+                    item["run_id"],
+                    "trial.interrupted",
+                    {
+                        "reason": f"LEASE_LOST: {reason}",
+                        "failure_class": "LEASE_LOST",
+                        "lease_id": item["lease_id"],
+                    },
+                    trial_id=item["trial_id"],
+                )
+                self.append_event(
+                    item["run_id"],
+                    "lease.expired",
+                    {"lease_id": item["lease_id"], "reason": reason},
+                    trial_id=item["trial_id"],
+                )
+        return recovered
+
+
+    def set_run_status(self, run_id: str, status: RunStatus | str, *, reason: str = "") -> None:
+        status = RunStatus(status)
+        with self._tx() as c:
+            row = c.execute("SELECT status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"run not found: {run_id}")
+            fields = ["status=?", "updated_at=?"]
+            params: list[Any] = [status.value, now()]
+            if status is RunStatus.RUNNING:
+                fields.append("started_at=COALESCE(started_at, ?)")
+                params.append(now())
+            if status in {RunStatus.QUEUED, RunStatus.RUNNING}:
+                fields.append("finished_at=NULL")
+            if status in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}:
+                fields.append("finished_at=?")
+                params.append(now())
+            params.append(run_id)
+            c.execute(f"UPDATE runs SET {', '.join(fields)} WHERE run_id=?", tuple(params))
+        self._notify()
+
+    def set_run_plan(self, run_id: str, plan: RunPlan) -> None:
+        with self._tx() as c:
+            c.execute(
+                "UPDATE runs SET plan_json=?, updated_at=? WHERE run_id=?",
+                (canonical_json(plan.to_dict()), now(), run_id),
+            )
+
+    def set_run_summary(self, run_id: str, summary: dict[str, Any]) -> None:
+        with self._tx() as c:
+            c.execute(
+                "UPDATE runs SET summary_json=?, updated_at=? WHERE run_id=?",
+                (canonical_json(summary), now(), run_id),
+            )
+
+    def set_run_recovery(self, run_id: str, recovery: dict[str, Any]) -> None:
+        with self._tx() as c:
+            c.execute(
+                "UPDATE runs SET recovery_json=?, updated_at=? WHERE run_id=?",
+                (canonical_json(recovery), now(), run_id),
+            )
+
+    def set_run_reports(self, run_id: str, *, json_report: dict, md: str, html: str) -> None:
+        with self._tx() as c:
+            c.execute(
+                "UPDATE runs SET report_json=?, report_md=?, report_html=?, updated_at=? WHERE run_id=?",
+                (canonical_json(json_report), md, html, now(), run_id),
+            )
+
+    def get_report(self, run_id: str) -> dict[str, Any]:
+        row = self.get_run_row(run_id)
+        return {
+            "json": json.loads(row["report_json"]) if row["report_json"] else None,
+            "md": row["report_md"],
+            "html": row["report_html"],
+        }
+
+    # -- trials -----------------------------------------------------------
+
+    def _trial_row(self, row: sqlite3.Row) -> Trial:
+        return Trial(
+            trial_id=row["trial_id"],
+            run_id=row["run_id"],
+            task_id=row["task_id"],
+            model_id=row["model_id"],
+            trial_index=row["trial_index"],
+            benchmark_version_id=row["benchmark_version_id"],
+            state=TrialState(row["state"]),
+            verdict=(__import__("benchy.states", fromlist=["Verdict"]).Verdict(row["verdict"]) if row["verdict"] else None),
+            failure_class=__import__("benchy.states", fromlist=["FailureClass"]).FailureClass(
+                row["failure_class"]
+            ),
+            excluded=bool(row["excluded"]),
+            exclude_reason=row["exclude_reason"],
+            attempts=row["attempts"],
+            cost_usd=row["cost_usd"],
+            prompt_tokens=row["prompt_tokens"],
+            completion_tokens=row["completion_tokens"],
+            duration_s=row["duration_s"],
+            env_digest=row["env_digest"],
+            manifest_hash=row["manifest_hash"],
+            evidence=json.loads(row["evidence_json"] or "{}"),
+            verification=json.loads(row["verification_json"] or "{}"),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_trial(self, trial_id: str) -> Trial:
+        row = self._one("SELECT * FROM trials WHERE trial_id=?", (trial_id,))
+        if row is None:
+            raise NotFound(f"trial not found: {trial_id}")
+        return self._trial_row(row)
+
+    def list_trials(
+        self,
+        run_id: str,
+        *,
+        state: str | None = None,
+        model_id: str | None = None,
+        task_id: str | None = None,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> list[Trial]:
+        sql = "SELECT * FROM trials WHERE run_id=?"
+        params: list[Any] = [run_id]
+        if state:
+            sql += " AND state=?"
+            params.append(state)
+        if model_id:
+            sql += " AND model_id=?"
+            params.append(model_id)
+        if task_id:
+            sql += " AND task_id=?"
+            params.append(task_id)
+        sql += " ORDER BY task_id, model_id, trial_index LIMIT ? OFFSET ?"
+        params.extend([int(limit), int(offset)])
+        return [self._trial_row(r) for r in self._all(sql, params)]
+
+    def save_trial(self, trial: Trial, *, fence: int | None = None) -> bool:
+        """Persist a trial. With ``fence``, a stale worker write is rejected."""
+        with self._tx() as c:
+            where = "trial_id=?"
+            params_tail: list[Any] = [trial.trial_id]
+            if fence is not None:
+                where += " AND lease_fence=?"
+                params_tail.append(int(fence))
+            cur = c.execute(
+                "UPDATE trials SET state=?, verdict=?, failure_class=?, excluded=?, exclude_reason=?,"
+                "attempts=?, cost_usd=?, prompt_tokens=?, completion_tokens=?, duration_s=?,"
+                "env_digest=?, manifest_hash=?, evidence_json=?, verification_json=?, updated_at=? "
+                f"WHERE {where}",
+                (
+                    trial.state.value,
+                    trial.verdict.value if trial.verdict else None,
+                    trial.failure_class.value,
+                    1 if trial.excluded else 0,
+                    trial.exclude_reason,
+                    trial.attempts,
+                    trial.cost_usd,
+                    trial.prompt_tokens,
+                    trial.completion_tokens,
+                    trial.duration_s,
+                    trial.env_digest,
+                    trial.manifest_hash,
+                    canonical_json(trial.evidence),
+                    canonical_json(trial.verification),
+                    now(),
+                    *params_tail,
+                ),
+            )
+            ok = cur.rowcount > 0
+        if ok:
+            self._notify()
+        return ok
+
+    def set_trial_state(
+        self,
+        trial_id: str,
+        state: TrialState,
+        *,
+        fence: int | None = None,
+        **fields: Any,
+    ) -> bool:
+        allowed = {
+            "verdict",
+            "failure_class",
+            "excluded",
+            "exclude_reason",
+            "attempts",
+            "cost_usd",
+            "prompt_tokens",
+            "completion_tokens",
+            "duration_s",
+            "env_digest",
+            "manifest_hash",
+            "evidence",
+            "verification",
+            "lease_fence",
+        }
+        sets = ["state=?", "updated_at=?"]
+        params: list[Any] = [state.value, now()]
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f"unknown trial field: {key}")
+            if key in {"evidence", "verification"}:
+                sets.append(f"{key}_json=?")
+                params.append(canonical_json(value))
+            elif key in {"excluded"}:
+                sets.append("excluded=?")
+                params.append(1 if value else 0)
+            elif key == "verdict":
+                sets.append("verdict=?")
+                params.append(value.value if value else None)
+            elif key == "failure_class":
+                sets.append("failure_class=?")
+                params.append(value.value if value else "NONE")
+            else:
+                sets.append(f"{key}=?")
+                params.append(value)
+        where = "trial_id=?"
+        params.append(trial_id)
+        if fence is not None:
+            where += " AND lease_fence=?"
+            params.append(int(fence))
+        with self._tx() as c:
+            cur = c.execute(f"UPDATE trials SET {', '.join(sets)} WHERE {where}", tuple(params))
+            ok = cur.rowcount > 0
+        if ok:
+            self._notify()
+        return ok
+
+    def requeue_trial(self, trial_id: str, *, reason: str) -> bool:
+        trial = self.get_trial(trial_id)
+        if trial.state in {TrialState.PENDING, TrialState.PROVISIONING, TrialState.READY,
+                           TrialState.RUNNING, TrialState.COLLECTING, TrialState.VERIFYING}:
+            raise Conflict(f"trial {trial_id} is already active ({trial.state.value})")
+        with self._tx() as c:
+            c.execute(
+                "UPDATE trials SET state='PENDING', verdict=NULL, failure_class='NONE', excluded=0,"
+                "exclude_reason='', lease_fence=0, updated_at=? WHERE trial_id=?",
+                (now(), trial_id),
+            )
+            c.execute(
+                "UPDATE leases SET status='RELEASED' WHERE trial_id=? AND status='ACTIVE'",
+                (trial_id,),
+            )
+        self._notify()
+        return True
+
+    def run_trial_counts(self, run_id: str) -> dict[str, int]:
+        rows = self._all(
+            "SELECT state, COUNT(*) AS n FROM trials WHERE run_id=? GROUP BY state", (run_id,)
+        )
+        return {r["state"]: int(r["n"]) for r in rows}
+
+    def run_terminal(self, run_id: str) -> bool:
+        row = self._one(
+            "SELECT COUNT(*) AS n FROM trials WHERE run_id=? AND state NOT IN ('VERDICT','DEAD')",
+            (run_id,),
+        )
+        return int(row["n"] or 0) == 0
+
+    # -- queue / leases ---------------------------------------------------
+
+    def claim_next_trial(
+        self,
+        *,
+        holder_id: str,
+        node_id: str,
+        ttl_s: int = 60,
+    ) -> Optional[Claim]:
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT t.* FROM trials t JOIN runs r ON r.run_id=t.run_id "
+                "WHERE t.state='PENDING' AND t.excluded=0 AND r.status IN ('QUEUED','RUNNING') "
+                "AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.trial_id=t.trial_id AND l.status='ACTIVE') "
+                "AND (SELECT COUNT(*) FROM leases l2 WHERE l2.run_id=t.run_id AND l2.status='ACTIVE') "
+                "    < CAST(COALESCE(json_extract(r.spec_json, '$.concurrency.max_trials'), 2) AS INTEGER) "
+                "ORDER BY t.created_at, t.trial_id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            trial_id = row["trial_id"]
+            run_id = row["run_id"]
+            fence_row = c.execute(
+                "SELECT COALESCE(MAX(fence),0) AS f FROM leases WHERE trial_id=?", (trial_id,)
+            ).fetchone()
+            fence = int(fence_row["f"] or 0) + 1
+            attempt_no = int(row["attempts"] or 0) + 1
+            ts = now()
+            group_id = f"grp_{__import__('uuid').uuid4().hex[:12]}"
+            lease = Lease(
+                lease_id=f"lease_{__import__('uuid').uuid4().hex[:12]}",
+                trial_id=trial_id,
+                run_id=run_id,
+                node_id=node_id,
+                group_id=group_id,
+                holder_id=holder_id,
+                fence=fence,
+                attempt=attempt_no,
+                acquired_at=ts,
+                heartbeat_at=ts,
+                expires_at=ts + ttl_s,
+            )
+            c.execute(
+                "INSERT INTO leases(lease_id,trial_id,run_id,node_id,group_id,holder_id,fence,attempt,"
+                "acquired_at,heartbeat_at,expires_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    lease.lease_id,
+                    lease.trial_id,
+                    lease.run_id,
+                    lease.node_id,
+                    lease.group_id,
+                    lease.holder_id,
+                    lease.fence,
+                    lease.attempt,
+                    lease.acquired_at,
+                    lease.heartbeat_at,
+                    lease.expires_at,
+                    lease.status.value,
+                ),
+            )
+            c.execute(
+                "UPDATE trials SET state='PROVISIONING', attempts=?, lease_fence=?, updated_at=? "
+                "WHERE trial_id=? AND state='PENDING'",
+                (attempt_no, fence, ts, trial_id),
+            )
+            c.execute(
+                "INSERT INTO attempts(attempt_id,trial_id,attempt,state,failure_class,reason,started_at,"
+                "idempotency_key) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    f"att_{__import__('uuid').uuid4().hex[:12]}",
+                    trial_id,
+                    attempt_no,
+                    "RUNNING",
+                    "NONE",
+                    "",
+                    ts,
+                    f"{trial_id}:{attempt_no}",
+                ),
+            )
+            c.execute(
+                "UPDATE runs SET status=CASE WHEN status='QUEUED' THEN 'RUNNING' ELSE status END, "
+                "started_at=COALESCE(started_at, ?), updated_at=? WHERE run_id=?",
+                (ts, ts, run_id),
+            )
+        self._notify()
+        attempt_row = self._one(
+            "SELECT * FROM attempts WHERE trial_id=? AND attempt=?", (trial_id, attempt_no)
+        )
+        attempt = Attempt.from_dict(
+            {
+                "attempt_id": attempt_row["attempt_id"],
+                "trial_id": attempt_row["trial_id"],
+                "attempt": attempt_row["attempt"],
+                "state": attempt_row["state"],
+                "failure_class": attempt_row["failure_class"],
+                "reason": attempt_row["reason"],
+                "started_at": attempt_row["started_at"],
+                "finished_at": attempt_row["finished_at"],
+                "idempotency_key": attempt_row["idempotency_key"],
+            }
+        )
+        return Claim(trial=self.get_trial(trial_id), lease=lease, attempt=attempt)
+
+    def heartbeat(self, lease_id: str, fence: int, *, ttl_s: int = 60) -> bool:
+        ts = now()
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE leases SET heartbeat_at=?, expires_at=? "
+                "WHERE lease_id=? AND fence=? AND status='ACTIVE'",
+                (ts, ts + ttl_s, lease_id, fence),
+            )
+            return cur.rowcount > 0
+
+    def release_lease(self, lease_id: str, *, fence: int | None = None) -> bool:
+        with self._tx() as c:
+            sql = "UPDATE leases SET status='RELEASED' WHERE lease_id=? AND status='ACTIVE'"
+            params: list[Any] = [lease_id]
+            if fence is not None:
+                sql += " AND fence=?"
+                params.append(fence)
+            return c.execute(sql, tuple(params)).rowcount > 0
+
+    def active_lease(self, trial_id: str) -> Optional[Lease]:
+        row = self._one(
+            "SELECT * FROM leases WHERE trial_id=? AND status='ACTIVE' ORDER BY fence DESC LIMIT 1",
+            (trial_id,),
+        )
+        if row is None:
+            return None
+        return Lease(
+            lease_id=row["lease_id"],
+            trial_id=row["trial_id"],
+            run_id=row["run_id"],
+            node_id=row["node_id"],
+            group_id=row["group_id"],
+            holder_id=row["holder_id"],
+            fence=row["fence"],
+            attempt=row["attempt"],
+            acquired_at=row["acquired_at"],
+            heartbeat_at=row["heartbeat_at"],
+            expires_at=row["expires_at"],
+            status=LeaseStatus(row["status"]),
+        )
+
+    def expire_leases(self, *, max_infra_retries: int = 2) -> list[dict[str, Any]]:
+        expired: list[dict[str, Any]] = []
+        ts = now()
+        with self._tx() as c:
+            rows = c.execute(
+                "SELECT * FROM leases WHERE status='ACTIVE' AND expires_at < ?", (ts,)
+            ).fetchall()
+            for row in rows:
+                c.execute("UPDATE leases SET status='EXPIRED' WHERE lease_id=?", (row["lease_id"],))
+                trial = c.execute(
+                    "SELECT * FROM trials WHERE trial_id=?", (row["trial_id"],)
+                ).fetchone()
+                if trial is None or trial["state"] in {"VERDICT", "DEAD"}:
+                    continue
+                attempts = int(trial["attempts"] or 0)
+                retryable = attempts <= max_infra_retries
+                new_state = "PENDING" if retryable else "DEAD"
+                c.execute(
+                    "UPDATE trials SET state=?, failure_class='LEASE_LOST', excluded=?, exclude_reason=?, "
+                    "verdict=NULL, lease_fence=0, updated_at=? WHERE trial_id=?",
+                    (
+                        new_state,
+                        0 if retryable else 1,
+                        f"LEASE_LOST: worker heartbeat expired after {attempts} attempt(s)",
+                        ts,
+                        row["trial_id"],
+                    ),
+                )
+                try:
+                    c.execute(
+                        "UPDATE attempts SET state='INTERRUPTED', failure_class='LEASE_LOST', "
+                        "reason=?, finished_at=? WHERE trial_id=? AND attempt=?",
+                        ("lease expired", ts, row["trial_id"], row["attempt"]),
+                    )
+                except sqlite3.Error:
+                    pass
+                expired.append(
+                    {
+                        "trial_id": row["trial_id"],
+                        "run_id": row["run_id"],
+                        "lease_id": row["lease_id"],
+                        "retryable": retryable,
+                    }
+                )
+        if expired:
+            self._notify()
+            for item in expired:
+                self.append_event(
+                    item["run_id"],
+                    "trial.interrupted",
+                    {
+                        "reason": "LEASE_LOST: worker heartbeat expired",
+                        "failure_class": "LEASE_LOST",
+                        "retryable": item["retryable"],
+                    },
+                    trial_id=item["trial_id"],
+                )
+        return expired
+
+    def active_lease_count(self, run_id: str) -> int:
+        row = self._one(
+            "SELECT COUNT(*) AS n FROM leases WHERE run_id=? AND status='ACTIVE'", (run_id,)
+        )
+        return int(row["n"] or 0)
+
+    # -- attempts ---------------------------------------------------------
+
+    def finish_attempt(
+        self,
+        trial_id: str,
+        attempt: int,
+        *,
+        state: str,
+        failure_class: str = "NONE",
+        reason: str = "",
+    ) -> None:
+        with self._tx() as c:
+            c.execute(
+                "UPDATE attempts SET state=?, failure_class=?, reason=?, finished_at=? "
+                "WHERE trial_id=? AND attempt=?",
+                (state, failure_class, reason[:1000], now(), trial_id, attempt),
+            )
+
+    def list_attempts(self, trial_id: str) -> list[Attempt]:
+        rows = self._all(
+            "SELECT * FROM attempts WHERE trial_id=? ORDER BY attempt", (trial_id,)
+        )
+        return [
+            Attempt.from_dict(
+                {
+                    "attempt_id": r["attempt_id"],
+                    "trial_id": r["trial_id"],
+                    "attempt": r["attempt"],
+                    "state": r["state"],
+                    "failure_class": r["failure_class"],
+                    "reason": r["reason"],
+                    "started_at": r["started_at"],
+                    "finished_at": r["finished_at"],
+                    "idempotency_key": r["idempotency_key"],
+                }
+            )
+            for r in rows
+        ]
+
+    # -- events -----------------------------------------------------------
+
+    def append_event(
+        self,
+        run_id: str,
+        kind: str,
+        data: Optional[dict[str, Any]] = None,
+        *,
+        trial_id: Optional[str] = None,
+        node_id: Optional[str] = None,
+        actor: Optional[dict[str, str]] = None,
+    ) -> Event:
+        actor = actor or {"type": "system", "id": "benchy"}
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT COALESCE(MAX(seq),0) AS s FROM events WHERE run_id=?", (run_id,)
+            ).fetchone()
+            seq = int(row["s"] or 0) + 1
+            event = Event(
+                seq=seq,
+                run_id=run_id,
+                kind=kind,
+                data=dict(data or {}),
+                trial_id=trial_id,
+                node_id=node_id,
+                actor=actor,
+            )
+            c.execute(
+                "INSERT INTO events(run_id,seq,event_id,ts,kind,trial_id,node_id,actor_json,data_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    seq,
+                    event.event_id,
+                    event.ts,
+                    kind,
+                    trial_id,
+                    node_id,
+                    canonical_json(event.actor),
+                    canonical_json(event.data),
+                ),
+            )
+        self._append_jsonl(event)
+        self._notify()
+        return event
+
+    def _append_jsonl(self, event: Event) -> None:
+        try:
+            path = self.settings.run_events_path(event.run_id)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(canonical_json(event.to_dict()) + "\n")
+                f.flush()
+                import os
+
+                os.fsync(f.fileno())
+        except OSError:
+            # The DB remains the source of truth; a bundle export regenerates
+            # the JSONL from the DB. Never let a mirror failure kill a worker.
+            pass
+
+    def list_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+        kind: str | None = None,
+        trial_id: str | None = None,
+    ) -> list[Event]:
+        sql = "SELECT * FROM events WHERE run_id=? AND seq>?"
+        params: list[Any] = [run_id, int(after_seq)]
+        if kind:
+            sql += " AND kind=?"
+            params.append(kind)
+        if trial_id:
+            sql += " AND trial_id=?"
+            params.append(trial_id)
+        sql += " ORDER BY seq LIMIT ?"
+        params.append(int(limit))
+        return [
+            Event(
+                seq=r["seq"],
+                run_id=r["run_id"],
+                kind=r["kind"],
+                data=json.loads(r["data_json"] or "{}"),
+                event_id=r["event_id"],
+                ts=r["ts"],
+                trial_id=r["trial_id"],
+                node_id=r["node_id"],
+                actor=json.loads(r["actor_json"] or "{}"),
+            )
+            for r in self._all(sql, params)
+        ]
+
+    def event_seq(self, run_id: str) -> int:
+        row = self._one("SELECT COALESCE(MAX(seq),0) AS s FROM events WHERE run_id=?", (run_id,))
+        return int(row["s"] or 0)
+
+    def wait_for_events(self, run_id: str, after_seq: int, timeout: float = 1.0) -> list[Event]:
+        deadline = time.time() + timeout
+        while True:
+            events = self.list_events(run_id, after_seq=after_seq, limit=1000)
+            if events:
+                return events
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return []
+            with self._change:
+                self._change.wait(min(remaining, 0.5))
+
+    def _notify(self) -> None:
+        with self._change:
+            self._change.notify_all()
+
+    # -- actions ----------------------------------------------------------
+
+    def save_action(self, action: Action) -> Action:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO actions(action_id,run_id,trial_id,task_id,type,actor_json,"
+                "reason,payload_json,status,result_json,evidence_refs_json,episode_id,idempotency_key,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    action.action_id,
+                    action.run_id,
+                    action.trial_id,
+                    action.task_id,
+                    action.type.value,
+                    canonical_json(action.actor),
+                    action.reason,
+                    canonical_json(action.payload),
+                    action.status.value,
+                    canonical_json(action.result) if action.result is not None else None,
+                    canonical_json(action.evidence_refs),
+                    action.episode_id,
+                    action.idempotency_key,
+                    action.created_at,
+                    action.updated_at,
+                ),
+            )
+        return action
+
+    def update_action(
+        self, action_id: str, *, status: str, result: Optional[dict[str, Any]] = None
+    ) -> None:
+        with self._tx() as c:
+            c.execute(
+                "UPDATE actions SET status=?, result_json=?, updated_at=? WHERE action_id=?",
+                (status, canonical_json(result) if result is not None else None, now(), action_id),
+            )
+
+    def get_action(self, action_id: str) -> Action:
+        row = self._one("SELECT * FROM actions WHERE action_id=?", (action_id,))
+        if row is None:
+            raise NotFound(f"action not found: {action_id}")
+        return self._action_row(row)
+
+    @staticmethod
+    def _action_row(row: sqlite3.Row) -> Action:
+        return Action.from_dict(
+            {
+                "action_id": row["action_id"],
+                "run_id": row["run_id"],
+                "trial_id": row["trial_id"],
+                "task_id": row["task_id"],
+                "type": row["type"],
+                "actor": json.loads(row["actor_json"] or "{}"),
+                "reason": row["reason"],
+                "payload": json.loads(row["payload_json"] or "{}"),
+                "status": row["status"],
+                "result": json.loads(row["result_json"]) if row["result_json"] else None,
+                "evidence_refs": json.loads(row["evidence_refs_json"] or "[]"),
+                "episode_id": row["episode_id"],
+                "idempotency_key": row["idempotency_key"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+        )
+
+    def list_actions(self, run_id: str) -> list[Action]:
+        return [
+            self._action_row(r)
+            for r in self._all(
+                "SELECT * FROM actions WHERE run_id=? ORDER BY created_at", (run_id,)
+            )
+        ]
+
+    # -- checkpoints ------------------------------------------------------
+
+    def save_checkpoint(self, checkpoint: Checkpoint) -> Checkpoint:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO checkpoints(checkpoint_id,trial_id,run_id,attempt,env_digest,"
+                "manifest_hash,kind,state_json,workspace_json,resume_mode,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    checkpoint.checkpoint_id,
+                    checkpoint.trial_id,
+                    checkpoint.run_id,
+                    checkpoint.attempt,
+                    checkpoint.env_digest,
+                    checkpoint.manifest_hash,
+                    checkpoint.kind,
+                    canonical_json(checkpoint.state),
+                    canonical_json(checkpoint.workspace),
+                    checkpoint.resume_mode,
+                    checkpoint.created_at,
+                ),
+            )
+        return checkpoint
+
+    def latest_checkpoint(self, trial_id: str) -> Optional[Checkpoint]:
+        row = self._one(
+            "SELECT * FROM checkpoints WHERE trial_id=? ORDER BY created_at DESC LIMIT 1",
+            (trial_id,),
+        )
+        if row is None:
+            return None
+        return Checkpoint.from_dict(
+            {
+                "checkpoint_id": row["checkpoint_id"],
+                "trial_id": row["trial_id"],
+                "run_id": row["run_id"],
+                "attempt": row["attempt"],
+                "env_digest": row["env_digest"],
+                "manifest_hash": row["manifest_hash"],
+                "kind": row["kind"],
+                "state": json.loads(row["state_json"] or "{}"),
+                "workspace": json.loads(row["workspace_json"] or "{}"),
+                "resume_mode": row["resume_mode"],
+                "created_at": row["created_at"],
+            }
+        )
+
+    def list_checkpoints(self, run_id: str) -> list[Checkpoint]:
+        return [
+            Checkpoint.from_dict(
+                {
+                    "checkpoint_id": r["checkpoint_id"],
+                    "trial_id": r["trial_id"],
+                    "run_id": r["run_id"],
+                    "attempt": r["attempt"],
+                    "env_digest": r["env_digest"],
+                    "manifest_hash": r["manifest_hash"],
+                    "kind": r["kind"],
+                    "state": json.loads(r["state_json"] or "{}"),
+                    "workspace": json.loads(r["workspace_json"] or "{}"),
+                    "resume_mode": r["resume_mode"],
+                    "created_at": r["created_at"],
+                }
+            )
+            for r in self._all(
+                "SELECT * FROM checkpoints WHERE run_id=? ORDER BY created_at", (run_id,)
+            )
+        ]
+
+    # -- artifacts --------------------------------------------------------
+
+    def record_artifact(
+        self, run_id: str, artifact: Artifact, *, kind: str = "artifact", name: str | None = None
+    ) -> Artifact:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO artifacts(sha256,name,size,media_type,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    artifact.sha256,
+                    artifact.name,
+                    artifact.size,
+                    artifact.media_type,
+                    artifact.created_at,
+                ),
+            )
+            c.execute(
+                "INSERT OR REPLACE INTO run_artifacts(run_id,sha256,name,kind) VALUES(?,?,?,?)",
+                (run_id, artifact.sha256, name or artifact.name, kind),
+            )
+        return artifact
+
+    def list_artifacts(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self._all(
+            "SELECT a.sha256,a.name,a.size,a.media_type,a.created_at,r.kind "
+            "FROM run_artifacts r JOIN artifacts a ON a.sha256=r.sha256 "
+            "WHERE r.run_id=? ORDER BY r.name",
+            (run_id,),
+        )
+        return [dict(r) for r in rows]
+
+    def get_artifact(self, run_id: str, sha256: str) -> dict[str, Any]:
+        row = self._one(
+            "SELECT a.*,r.kind FROM run_artifacts r JOIN artifacts a ON a.sha256=r.sha256 "
+            "WHERE r.run_id=? AND a.sha256=?",
+            (run_id, sha256),
+        )
+        if row is None:
+            raise NotFound(f"artifact not found: {sha256}")
+        return dict(row)
+
+    # -- sandbox groups ---------------------------------------------------
+
+    def save_group(self, group: SandboxGroupRecord) -> SandboxGroupRecord:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO sandbox_groups(group_id,run_id,trial_id,recipe_id,node_id,"
+                "purpose,state,driver,stats_json,created_at,destroyed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    group.group_id,
+                    group.run_id,
+                    group.trial_id,
+                    group.recipe_id,
+                    group.node_id,
+                    group.purpose,
+                    group.state,
+                    group.driver,
+                    canonical_json(group.stats),
+                    group.created_at,
+                    group.destroyed_at,
+                ),
+            )
+        return group
+
+    def list_groups(self, run_id: str) -> list[SandboxGroupRecord]:
+        return [
+            SandboxGroupRecord(
+                group_id=r["group_id"],
+                run_id=r["run_id"],
+                trial_id=r["trial_id"],
+                recipe_id=r["recipe_id"],
+                node_id=r["node_id"],
+                purpose=r["purpose"],
+                state=r["state"],
+                driver=r["driver"],
+                stats=json.loads(r["stats_json"] or "{}"),
+                created_at=r["created_at"],
+                destroyed_at=r["destroyed_at"],
+            )
+            for r in self._all(
+                "SELECT * FROM sandbox_groups WHERE run_id=? ORDER BY created_at", (run_id,)
+            )
+        ]
+
+    def list_all_groups(self) -> list[SandboxGroupRecord]:
+        return [
+            SandboxGroupRecord(
+                group_id=r["group_id"],
+                run_id=r["run_id"],
+                trial_id=r["trial_id"],
+                recipe_id=r["recipe_id"],
+                node_id=r["node_id"],
+                purpose=r["purpose"],
+                state=r["state"],
+                driver=r["driver"],
+                stats=json.loads(r["stats_json"] or "{}"),
+                created_at=r["created_at"],
+                destroyed_at=r["destroyed_at"],
+            )
+            for r in self._all("SELECT * FROM sandbox_groups ORDER BY created_at")
+        ]
+
+    # -- idempotency ------------------------------------------------------
+
+    def get_idempotent(self, key: str, scope: str, request_hash: str) -> Optional[dict[str, Any]]:
+        row = self._one(
+            "SELECT * FROM idempotency WHERE key=? AND scope=?", (key, scope)
+        )
+        if row is None:
+            return None
+        if row["request_hash"] != request_hash:
+            raise Conflict(
+                "Idempotency-Key was already used with a different request body"
+            )
+        return {
+            "status_code": row["status_code"],
+            "body": json.loads(row["response_json"]),
+        }
+
+    def save_idempotent(
+        self,
+        key: str,
+        scope: str,
+        request_hash: str,
+        response: dict[str, Any],
+        *,
+        status_code: int = 200,
+    ) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO idempotency(key,scope,request_hash,response_json,status_code,"
+                "created_at) VALUES(?,?,?,?,?,?)",
+                (key, scope, request_hash, canonical_json(response), status_code, now()),
+            )
+
+    # -- agents / proposals ----------------------------------------------
+
+    def save_agent_run(self, agent: AgentRun) -> AgentRun:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO agent_runs(agent_run_id,project_id,kind,status,spec_name,"
+                "spec_version,model,steps_json,prompt_tokens,completion_tokens,cost_usd,proposal_id,"
+                "trace_sha,error,created_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    agent.agent_run_id,
+                    agent.project_id,
+                    agent.kind,
+                    agent.status.value,
+                    agent.spec_name,
+                    agent.spec_version,
+                    agent.model,
+                    canonical_json([s.to_dict() for s in agent.steps]),
+                    agent.prompt_tokens,
+                    agent.completion_tokens,
+                    agent.cost_usd,
+                    agent.proposal_id,
+                    agent.trace_sha,
+                    agent.error,
+                    agent.created_at,
+                    agent.finished_at,
+                ),
+            )
+        return agent
+
+    def get_agent_run(self, agent_run_id: str) -> AgentRun:
+        row = self._one("SELECT * FROM agent_runs WHERE agent_run_id=?", (agent_run_id,))
+        if row is None:
+            raise NotFound(f"agent run not found: {agent_run_id}")
+        from benchy.domain import AgentStep
+        from benchy.states import AgentRunStatus
+
+        return AgentRun(
+            agent_run_id=row["agent_run_id"],
+            project_id=row["project_id"],
+            kind=row["kind"],
+            status=AgentRunStatus(row["status"]),
+            spec_name=row["spec_name"],
+            spec_version=row["spec_version"],
+            model=row["model"],
+            steps=[AgentStep.from_dict(x) for x in json.loads(row["steps_json"] or "[]")],
+            prompt_tokens=row["prompt_tokens"],
+            completion_tokens=row["completion_tokens"],
+            cost_usd=row["cost_usd"],
+            proposal_id=row["proposal_id"],
+            trace_sha=row["trace_sha"],
+            error=row["error"],
+            created_at=row["created_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def list_agent_runs(self, project_id: str) -> list[AgentRun]:
+        rows = self._all(
+            "SELECT agent_run_id FROM agent_runs WHERE project_id=? ORDER BY created_at DESC",
+            (project_id,),
+        )
+        return [self.get_agent_run(r["agent_run_id"]) for r in rows]
+
+    def save_proposal(self, proposal: Proposal) -> Proposal:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO proposals(proposal_id,agent_run_id,kind,payload_json,"
+                "confidence,evidence_json,unresolved_json,status,idempotency_key,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    proposal.proposal_id,
+                    proposal.agent_run_id,
+                    proposal.kind,
+                    canonical_json(proposal.payload),
+                    proposal.confidence,
+                    canonical_json(proposal.evidence),
+                    canonical_json(proposal.unresolved),
+                    proposal.status,
+                    proposal.idempotency_key,
+                    proposal.created_at,
+                ),
+            )
+        return proposal
+
+    def get_proposal(self, proposal_id: str) -> Proposal:
+        row = self._one("SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,))
+        if row is None:
+            raise NotFound(f"proposal not found: {proposal_id}")
+        return Proposal.from_dict(
+            {
+                "proposal_id": row["proposal_id"],
+                "agent_run_id": row["agent_run_id"],
+                "kind": row["kind"],
+                "payload": json.loads(row["payload_json"]),
+                "confidence": row["confidence"],
+                "evidence": json.loads(row["evidence_json"] or "[]"),
+                "unresolved": json.loads(row["unresolved_json"] or "[]"),
+                "status": row["status"],
+                "idempotency_key": row["idempotency_key"],
+                "created_at": row["created_at"],
+            }
+        )
+
+    def set_proposal_status(self, proposal_id: str, status: str) -> None:
+        with self._tx() as c:
+            c.execute("UPDATE proposals SET status=? WHERE proposal_id=?", (status, proposal_id))
+
+    # -- settings KV ------------------------------------------------------
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        row = self._one("SELECT value_json FROM settings_kv WHERE key=?", (key,))
+        return json.loads(row["value_json"]) if row else default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO settings_kv(key,value_json) VALUES(?,?)",
+                (key, canonical_json(value)),
+            )
+
+    # -- projections ------------------------------------------------------
+
+    def rebuild_projections(self, run_id: str) -> None:
+        """Derive run status/summary from events + trial rows (idempotent)."""
+        trials = self.list_trials(run_id)
+        counts: dict[str, int] = {}
+        for trial in trials:
+            counts[trial.state.value] = counts.get(trial.state.value, 0) + 1
+        terminal = all(t.state in {TrialState.VERDICT, TrialState.DEAD} for t in trials)
+        run = self.get_run(run_id)
+        if terminal and trials and run.status not in {
+            RunStatus.CANCELLED,
+            RunStatus.FAILED,
+            RunStatus.COMPLETED,
+        }:
+            self.set_run_status(run_id, RunStatus.COMPLETED)
+        self.set_run_summary(run_id, {"counts": counts, "trials": len(trials)})

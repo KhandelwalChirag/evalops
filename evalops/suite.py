@@ -69,7 +69,14 @@ class Suite:
         return {
             "name": self.name,
             "description": self.description,
-            "tasks": [t.describe() for t in self.tasks],
+            "tasks": [
+                {
+                    "kind": task.kind,
+                    "path": str(task.path),
+                    **({"gold": str(task.gold)} if task.gold else {}),
+                }
+                for task in self.tasks
+            ],
             "harness": self.harness,
             "model": self.model,
             "models": list(self.models),
