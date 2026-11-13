@@ -35,6 +35,22 @@ def solution_for(task_id: str) -> dict[str, str]:
     return dict(_SOLUTIONS.get(task_id, _UNKNOWN_SOLUTION))
 
 
+def _aider_file_listing(solution: dict[str, str]) -> str:
+    """Aider's deterministic whole-file edit protocol (``--edit-format whole``)."""
+    lines: list[str] = []
+    for path, content in solution.items():
+        lines.extend([path, "```", content.rstrip("\n"), "```", ""])
+    return "\n".join(lines)
+
+
+def _tool_call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+
+
 def _estimate(text: str) -> int:
     return max(1, len(text) // 4)
 
@@ -81,17 +97,110 @@ class FakeModel:
         )
         match = re.search(r"BENCHY_TASK_ID[=:]\s*([A-Za-z0-9_.-]+)", text)
         task_id = match.group(1) if match else ""
-        solution = solution_for(task_id)
-        content = json.dumps(
-            {
-                "summary": f"Fixture solution for {task_id or 'task'}",
-                "files": solution,
-            },
-            sort_keys=True,
+        solution = solution_for(task_id or "smoke-check")
+        artifact, artifact_content = next(iter(solution.items()))
+        tools = [tool for tool in (body.get("tools") or []) if isinstance(tool, dict)]
+        tool_names = {
+            str(((tool.get("function") or {}).get("name")) or tool.get("name") or "")
+            for tool in tools
+        }
+        has_tool_result = any(
+            isinstance(m, dict) and m.get("role") == "tool" for m in messages
         )
         model = body.get("model") or "fixture-model"
+        message: dict[str, Any]
+        finish = "stop"
+        kind = "text"
+
+        if tools:
+            # OpenCode (and other tool-calling agents): drive one real write
+            # through the harness, then finish on the tool result.
+            if has_tool_result:
+                message = {"role": "assistant", "content": "smoke complete"}
+                kind = "tool-result"
+            elif "write" in tool_names:
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        _tool_call(
+                            f"call_fake_{len(self.calls) + 1}",
+                            "write",
+                            {
+                                "filePath": f"/workspace/{artifact}",
+                                "content": artifact_content,
+                            },
+                        )
+                    ],
+                }
+                finish = "tool_calls"
+                kind = "write-tool"
+            elif "bash" in tool_names:
+                command = (
+                    f"mkdir -p /workspace && printf %b "
+                    f"{json.dumps(artifact_content)} > {artifact}"
+                )
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        _tool_call(
+                            f"call_fake_{len(self.calls) + 1}",
+                            "bash",
+                            {"command": command, "description": "write smoke artifact"},
+                        )
+                    ],
+                }
+                finish = "tool_calls"
+                kind = "bash-tool"
+            else:
+                # Unknown tool contract: say so instead of pretending the task
+                # succeeded.  The gate will report the missing artifact.
+                message = {
+                    "role": "assistant",
+                    "content": "no deterministic tool protocol for this harness",
+                }
+                kind = "unsupported-tools"
+        elif "mswea_bash_command" in text.lower():
+            # mini-swe-agent speaks a text "one bash action per reply" format.
+            if "<returncode>" in text or "<output>" in text:
+                command = "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+            else:
+                command = (
+                    f"mkdir -p /workspace && printf %b "
+                    f"{json.dumps(artifact_content)} > {artifact}"
+                )
+            message = {
+                "role": "assistant",
+                "content": (
+                    "THOUGHT: deterministic smoke action.\n\n"
+                    f"```mswea_bash_command\n{command}\n```\n"
+                ),
+            }
+            kind = "mini-swe-agent"
+        elif "expert software developer" in text.lower() or "file listing" in text.lower():
+            message = {"role": "assistant", "content": _aider_file_listing(solution)}
+            kind = "aider-whole-file"
+        elif (
+            "return only json" in text.lower()
+            or "return the fixture file plan" in text.lower()
+        ):
+            content = json.dumps(
+                {
+                    "summary": f"Fixture solution for {task_id or 'task'}",
+                    "files": solution,
+                },
+                sort_keys=True,
+            )
+            message = {"role": "assistant", "content": content}
+            kind = "fixture-json"
+        else:
+            message = {"role": "assistant", "content": "ok"}
+        content = str(message.get("content") or "")
         prompt_tokens = _estimate(text)
-        completion_tokens = _estimate(content)
+        completion_tokens = _estimate(
+            content or json.dumps(message.get("tool_calls") or [])
+        )
         response = {
             "id": f"chatcmpl-fake-{len(self.calls) + 1}",
             "object": "chat.completion",
@@ -100,8 +209,8 @@ class FakeModel:
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": content},
-                    "finish_reason": "stop",
+                    "message": message,
+                    "finish_reason": finish,
                 }
             ],
             "usage": {
@@ -111,8 +220,13 @@ class FakeModel:
             },
         }
         self.calls.append(
-            {"model": model, "task_id": task_id, "prompt_tokens": prompt_tokens,
-             "completion_tokens": completion_tokens}
+            {
+                "model": model,
+                "task_id": task_id,
+                "kind": kind,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            }
         )
         return response, prompt_tokens, completion_tokens, content
 
@@ -177,19 +291,56 @@ def _handler(model: FakeModel):
                 "created": response["created"],
                 "model": response["model"],
             }
-            for i in range(0, len(content), 40):
+            choice = (response.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            tool_calls = message.get("tool_calls") or []
+            if tool_calls:
+                delta_calls = []
+                for index, call in enumerate(tool_calls):
+                    function = call.get("function") or {}
+                    delta_calls.append(
+                        {
+                            "index": index,
+                            "id": call.get("id") or f"call_fake_{index}",
+                            "type": "function",
+                            "function": {
+                                "name": function.get("name") or "",
+                                "arguments": function.get("arguments") or "{}",
+                            },
+                        }
+                    )
                 chunk = dict(base)
                 chunk["choices"] = [
-                    {"index": 0, "delta": {"content": content[i : i + 40]}, "finish_reason": None}
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "tool_calls": delta_calls},
+                        "finish_reason": None,
+                    }
                 ]
                 data = f"data: {json.dumps(chunk)}\n\n".encode()
                 self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
                 self.wfile.flush()
-            final = dict(base)
-            final["choices"] = [{"index": 0, "delta": {}, "finish_reason": "stop"}]
-            final["usage"] = response["usage"]
-            data = f"data: {json.dumps(final)}\n\n".encode()
-            self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+                final = dict(base)
+                final["choices"] = [
+                    {"index": 0, "delta": {}, "finish_reason": "tool_calls"}
+                ]
+                final["usage"] = response["usage"]
+                data = f"data: {json.dumps(final)}\n\n".encode()
+                self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+            else:
+                for i in range(0, len(content), 40):
+                    chunk = dict(base)
+                    chunk["choices"] = [
+                        {"index": 0, "delta": {"content": content[i : i + 40]}, "finish_reason": None}
+                    ]
+                    data = f"data: {json.dumps(chunk)}\n\n".encode()
+                    self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+                    self.wfile.flush()
+                final = dict(base)
+                final["choices"] = [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                final["usage"] = response["usage"]
+                data = f"data: {json.dumps(final)}\n\n".encode()
+                self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
             done = b"data: [DONE]\n\n"
             self.wfile.write(f"{len(done):X}\r\n".encode() + done + b"\r\n")
             self.wfile.write(b"0\r\n\r\n")

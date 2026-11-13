@@ -39,8 +39,11 @@ def ensure_demo_harness(context: AppContext) -> HarnessRecord:
     if record.status is not ManifestStatus.GATED:
         raise Conflict(
             "the demo harness did not pass its gates: "
-            + "; ".join(check.detail for check in (record.gate_report or {}).get("checks", [])
-                        if check.get("status") != "pass")[:800]
+            + "; ".join(
+                str(check.get("detail", ""))
+                for check in (record.gate_report or {}).get("checks", [])
+                if check.get("status") != "pass"
+            )[:800]
         )
     return context.onboarding.freeze(record.manifest_id)
 

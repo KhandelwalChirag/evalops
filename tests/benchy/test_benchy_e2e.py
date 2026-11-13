@@ -67,3 +67,37 @@ def test_demo_records_cost_tokens_and_internal_spend(process_context):
     assert report["cost"]["completion_tokens"] > 0
     assert report["cost"]["internal_agent_usd"] >= 0.0
     assert report["cost"]["price_known"] is True
+
+
+def _docker_available() -> bool:
+    from benchy.execution.factory import docker_available
+
+    return docker_available()
+
+
+@pytest.mark.skipif(not _docker_available(), reason="docker daemon not available")
+def test_docker_mode_demo_onboards_harness_and_completes_verified_bundle(tmp_path):
+    """Issue #1 regression: BENCHY_RUNTIME=docker must reach the smoke gateway."""
+    from benchy.states import ManifestStatus
+
+    settings = Settings.load(tmp_path / "docker-home")
+    settings.runtime = "docker"
+    settings.sim_delay = 0.0
+    settings.max_workers = 2
+    settings.auto_worker = False
+    ctx = AppContext.create(settings, runtime="docker", start_worker=False)
+    try:
+        run = run_demo(ctx, timeout_s=300)
+        assert run.status is RunStatus.COMPLETED, run.recovery
+        harnesses = ctx.store.list_harnesses(ctx.project.project_id)
+        assert harnesses
+        harness = harnesses[-1]
+        assert harness.status is ManifestStatus.FROZEN
+        checks = {check["id"]: check for check in harness.gate_report["checks"]}
+        assert checks["one_task"]["status"] == "pass", checks["one_task"]["detail"]
+        assert checks["gateway_transcript"]["status"] == "pass"
+        assert int(checks["gateway_transcript"]["detail"].split()[0]) > 0
+        bundle = Path(run.recovery["bundle"]["path"])
+        assert ctx.evidence.verify_bundle(bundle).ok
+    finally:
+        ctx.close()
