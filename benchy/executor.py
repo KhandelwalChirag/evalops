@@ -20,6 +20,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from benchy.artifacts import ArtifactStore
 from benchy.checkpointing import CheckpointManager
@@ -377,6 +378,7 @@ class TrialExecutor:
             })
 
             gateway = self._start_gateway(run, trial, model, manifest)
+            self._wait_for_gateway(agent_group, gateway, trial)
             self._set(trial, TrialState.RUNNING, "trial.state", {
                 "from": TrialState.READY.value,
                 "to": TrialState.RUNNING.value,
@@ -815,6 +817,51 @@ class TrialExecutor:
             return json.loads(response.read().decode("utf-8"))
 
     # -- gateway ----------------------------------------------------------
+
+    def _wait_for_gateway(self, group: Any, gateway: Gateway, trial: Trial) -> None:
+        """Best-effort TCP preflight for the per-trial gateway route.
+
+        Docker Desktop can briefly reject the host-gateway route while the
+        bridge/port proxy is being wired. The harness still retries and the
+        failure is classified as INFRA_MODEL, but waiting here avoids burning
+        an attempt on a route that is about to become reachable.
+        """
+        try:
+            parsed = urlparse(gateway.base_url)
+            host = parsed.hostname or ""
+            port = parsed.port
+        except Exception:
+            host, port = "", None
+        if not host or not port:
+            return
+        command = (
+            "for i in 1 2 3 4 5 6 7 8; do "
+            f"(exec 3<>/dev/tcp/{host}/{port}) 2>/dev/null && exit 0; "
+            "sleep 0.5; done; exit 1"
+        )
+        try:
+            probe = group.exec(
+                command, cwd=None, timeout=15, env={}, stdin_closed=True
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort only
+            self._event(
+                trial,
+                "gateway.route_preflight_error",
+                {"host": host, "port": port, "error": f"{type(exc).__name__}: {exc}"[:300]},
+            )
+            return
+        if not probe.ok:
+            self._event(
+                trial,
+                "gateway.route_unreachable",
+                {"host": host, "port": port, "route": gateway.base_url},
+            )
+        else:
+            self._event(
+                trial,
+                "gateway.route_ready",
+                {"host": host, "port": port},
+            )
 
     def _start_gateway(
         self, run: Run, trial: Trial, model: ModelRef, manifest: HarnessRecord
