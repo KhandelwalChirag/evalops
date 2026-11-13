@@ -128,6 +128,36 @@ def test_guardian_tier_c_returns_none_without_signals(context):
     assert Guardian(context.settings, context.store).diagnose(run_obj, []) is None
 
 
+def test_finalize_wires_tier_c_and_exposes_the_proposal(context, run_factory, api_client):
+    """#9: Guardian.diagnose runs after observe and its proposal is persisted."""
+    run = run_factory(tasks=["write-greeting"])
+    context.worker.drain(timeout_s=40)
+    trial = context.store.list_trials(run.run_id)[0]
+    # Remove evidence so Tier B emits a critical MISSING_EVIDENCE signal,
+    # which deterministically warrants a proposal.
+    context.store.set_trial_state(trial.trial_id, trial.state, evidence={})
+    context.runs.finalize(run.run_id)
+    final = context.store.get_run(run.run_id)
+    proposal = final.recovery.get("guardian_proposal")
+    assert proposal is not None, final.recovery
+    assert final.recovery["guardian_tier_c"]["mode"] == "deterministic"
+    assert proposal["kind"] == "ESCALATE"
+    assert proposal["payload"]["diagnosis_mode"] == "deterministic"
+    stored = context.store.get_proposal(proposal["proposal_id"])
+    assert stored.status == "PROPOSED"
+    # Existing proposal API plus run-scoped listing expose it for review.
+    by_id = api_client.get(f"/api/v1/agents/proposals/{proposal['proposal_id']}")
+    assert by_id.status_code == 200, by_id.text
+    assert by_id.json()["status"] == "PROPOSED"
+    listed = api_client.get(f"/api/v1/runs/{run.run_id}/proposals")
+    assert listed.status_code == 200, listed.text
+    body = listed.json()
+    assert body["tier_c_mode"] == "deterministic"
+    assert [item["proposal_id"] for item in body["items"]] == [proposal["proposal_id"]]
+    run_payload = api_client.get(f"/api/v1/runs/{run.run_id}").json()
+    assert run_payload["proposals"][0]["proposal_id"] == proposal["proposal_id"]
+
+
 def test_cost_dashboard_extends_report_without_losing_keys(context, run_factory):
     run = run_factory(tasks=["write-greeting", "add-two-numbers"])
     context.worker.drain(timeout_s=40)

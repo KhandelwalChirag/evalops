@@ -67,3 +67,92 @@ def test_demo_records_cost_tokens_and_internal_spend(process_context):
     assert report["cost"]["completion_tokens"] > 0
     assert report["cost"]["internal_agent_usd"] >= 0.0
     assert report["cost"]["price_known"] is True
+
+
+def test_run_checkpoints_are_full_workspace_fsdiff_and_restorable(process_context):
+    """#5: real runs capture restorable fsdiff/1 checkpoints, not kind=none."""
+    ctx = process_context
+    run = run_demo(ctx, timeout_s=90)
+    assert run.status is RunStatus.COMPLETED, run.recovery
+    trials = ctx.store.list_trials(run.run_id)
+    assert trials
+    all_checkpoints = ctx.store.list_checkpoints(run.run_id)
+    # The planted OOM retry captures a checkpoint before preemption, not only
+    # at the final trial boundary.
+    assert any(checkpoint.kind == "MID_TRIAL" for checkpoint in all_checkpoints)
+    assert all(
+        checkpoint.workspace.get("kind") == "fsdiff" for checkpoint in all_checkpoints
+    )
+    for trial in trials:
+        checkpoints = [
+            checkpoint
+            for checkpoint in all_checkpoints
+            if checkpoint.trial_id == trial.trial_id
+        ]
+        assert checkpoints, f"{trial.trial_id} has no checkpoint"
+        latest = max(checkpoints, key=lambda item: item.created_at)
+        assert latest.workspace.get("kind") == "fsdiff"
+        assert latest.env_digest == trial.env_digest
+        assert latest.manifest_hash == trial.manifest_hash
+        assert latest.resume_mode != "none"
+        assert ctx.checkpoints.validate(
+            latest, trial.env_digest, trial.manifest_hash
+        ).ok
+        preview = ctx.handoff().restore_preview(run.run_id, trial.trial_id)
+        assert preview["restorable"] is True, preview
+        assert preview["restored_count"] >= 1
+        expected = "greeting.txt" if trial.task_id == "write-greeting" else "answer.txt"
+        assert expected in preview["restored_files"]
+    # Stale env/manifest digests fail closed rather than restoring.
+    first = trials[0]
+    latest = ctx.store.latest_checkpoint(first.trial_id)
+    assert latest is not None
+    assert not ctx.checkpoints.validate(latest, "0" * 64, first.manifest_hash).ok
+    assert not ctx.checkpoints.validate(latest, first.env_digest, "0" * 64).ok
+
+
+def test_health_blocked_run_returns_a_health_error(api_client, context, frozen_harness, builtins):
+    """#19: all-broken tasks are a health error, not CAPACITY_IMPOSSIBLE."""
+    bmv = builtins["terminal_bench"]
+    context.store.save_task_health(
+        bmv.benchmark_version_id,
+        "write-greeting",
+        "broken",
+        "fixture health failure: gold solution does not pass",
+        {
+            "checks": {
+                "reproducible_env": {"status": "pass"},
+                "gold_passes": {"status": "fail", "detail": "FAIL"},
+                "untouched_env_fails": {"status": "pass"},
+            }
+        },
+    )
+    response = api_client.post(
+        "/api/v1/runs",
+        json={
+            "harness_manifest_id": frozen_harness.manifest_id,
+            "benchmark_version_id": bmv.benchmark_version_id,
+            "arms": [
+                {
+                    "benchmark_version_id": bmv.benchmark_version_id,
+                    "model_ids": ["fixture-model"],
+                }
+            ],
+            "task_ids": ["write-greeting"],
+            "budget": {"max_usd": 5.0},
+        },
+    )
+    assert response.status_code == 201, response.text
+    run_id = response.json()["run_id"]
+    started = api_client.post(f"/api/v1/runs/{run_id}:start", json={"reason": "test"})
+    assert started.status_code == 422, started.text
+    payload = started.json()
+    assert payload["code"] == "HEALTH_BLOCKED"
+    assert payload["type"].endswith("/health_blocked")
+    assert payload["title"] == "No healthy tasks"
+    assert "write-greeting" in payload["detail"]
+    assert "benchmarks health" in payload["detail"]
+    assert "fixture health failure" in payload["detail"]
+    assert "write-greeting" in payload["fields"]
+    # No trial was created for a health-blocked matrix.
+    assert context.store.list_trials(run_id) == []

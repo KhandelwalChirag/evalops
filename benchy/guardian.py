@@ -2,9 +2,11 @@
 
 Tier A (deterministic) failure classification is enforced by the executor. Tier B
 heuristics run when a run finishes and are recorded as health signals. Tier C is
-an optional LLM diagnosis that can only *propose*; it has no executor and cannot
-touch a score. The run continues under deterministic policy when no model is
-configured.
+wired after Tier B at finalize and is currently a **deterministic** proposal
+generator (no LLM call): it can only *propose*; it has no executor and cannot
+touch a score. The v1 ``evalops.supervisor.llm.LlmSupervisor`` is not wired in
+this branch, so the UI/docs must not claim LLM monitoring here. The run
+continues under deterministic policy in all cases.
 """
 
 from __future__ import annotations
@@ -285,6 +287,7 @@ class Guardian:
             "signal_counts": digest_payload["signal_counts"],
             "failure_classes": digest_payload["failure_classes"],
             "proposal_only": True,
+            "diagnosis_mode": "deterministic",
             "note": "Tier C proposal; deterministic policy remains authoritative; no action executed.",
         }
         proposal = Proposal(

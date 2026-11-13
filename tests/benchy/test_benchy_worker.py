@@ -105,6 +105,28 @@ def test_wall_clock_deadline_cancels_and_discloses(context, run_factory, monkeyp
     assert "budget.killed" in events
 
 
+def test_worker_startup_accepts_full_fsdiff_checkpoints(context, run_factory):
+    run = run_factory(tasks=["add-two-numbers"])
+    context.worker.drain(timeout_s=30)
+    checkpoint = context.store.latest_checkpoint(
+        context.store.list_trials(run.run_id)[0].trial_id
+    )
+    assert checkpoint is not None
+    assert checkpoint.workspace.get("kind") == "fsdiff"
+    # A restarted worker validates (does not reject) the full checkpoint.
+    context.worker._recovered = False
+    result = context.worker.recover()
+    validations = result["checkpoint_validations"][run.run_id]
+    assert validations and all(item["ok"] for item in validations)
+    kinds = [
+        event.kind
+        for event in context.store.list_events(run.run_id)
+        if event.kind.startswith("checkpoint.")
+    ]
+    assert "checkpoint.accepted" in kinds
+    assert "checkpoint.rejected" not in kinds
+
+
 def test_cancel_writes_exclusion_evidence_and_a_report(context, run_factory):
     run = run_factory(tasks=["add-two-numbers"], start=False)
     context.runs.start(run.run_id)
@@ -114,3 +136,81 @@ def test_cancel_writes_exclusion_evidence_and_a_report(context, run_factory):
     assert trial.evidence.get("exclusion")
     report = context.store.get_report(run.run_id)["json"]
     assert report["integrity"]["all_terminal_trials_have_evidence"] is True
+
+
+class _UnreachableGatewayGroup:
+    """Stand-in agent group whose harness cannot reach the per-trial gateway."""
+
+    driver = "process"
+    group_id = "grp_unreachable"
+    purpose = "agent"
+    workspace = "/workspace"
+    harness_dir = "/opt/benchy-harness"
+
+    def __init__(self, error: str):
+        self.error = error
+
+    def exec(self, *args, **kwargs):
+        from benchy.execution.base import ExecResult
+
+        return ExecResult(exit_code=1, stdout="", stderr=self.error)
+
+
+class _GatewayStub:
+    base_url = "http://host.docker.internal:47123/v1"
+
+
+def test_gateway_connection_error_is_infra_model_not_harness_crash(context, run_factory):
+    from benchy.executor import InfraFailure
+    from benchy.states import FailureClass
+
+    run = run_factory(tasks=["write-greeting"], start=True)
+    trial = context.store.list_trials(run.run_id)[0]
+    manifest = context.store.get_harness(run.spec.harness_manifest_id)
+    task = context.executor._task(trial)
+    model = context.executor._model(run, trial)
+    group = _UnreachableGatewayGroup("[Errno 101] Network is unreachable")
+    try:
+        context.executor._run_process_agent(
+            group, _GatewayStub(), manifest, task, trial, run, model
+        )
+    except InfraFailure as exc:
+        assert exc.failure_class is FailureClass.INFRA_MODEL
+        assert exc.retryable is True
+        assert "gateway route unreachable" in exc.reason
+        assert exc.evidence and exc.evidence["route"].startswith("http://")
+    else:
+        raise AssertionError("expected a gateway route InfraFailure")
+
+
+def test_gateway_network_error_is_retried_boundedly_then_excluded(context, run_factory):
+    from benchy.states import FailureClass, TrialState
+
+    run = run_factory(tasks=["write-greeting"], start=True)
+    trial = context.store.list_trials(run.run_id)[0]
+    for attempt in (1, 2, 3):
+        claim = context.store.claim_next_trial(
+            holder_id="w", node_id="node", ttl_s=10
+        )
+        assert claim is not None, f"missing claim for attempt {attempt}"
+        assert claim.attempt.attempt == attempt
+        context.executor._fences[trial.trial_id] = claim.lease.fence
+        result = context.executor._handle_infra(
+            claim,
+            run,
+            FailureClass.INFRA_MODEL,
+            "gateway route unreachable at host.docker.internal:47123: "
+            "[Errno 101] Network is unreachable",
+            retryable=True,
+        )
+        if attempt < 3:
+            assert result.state is TrialState.PENDING
+            assert result.excluded is False
+        else:
+            assert result.state is TrialState.DEAD
+            assert result.excluded is True
+            assert result.failure_class is FailureClass.INFRA_MODEL
+            assert result.exclude_reason.startswith("INFRA_MODEL:")
+    actions = context.store.list_actions(run.run_id)
+    assert sum(a.type.value == "RESTART_TRIAL" for a in actions) == 2
+    assert any(a.type.value == "ESCALATE" for a in actions)
