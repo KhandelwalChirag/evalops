@@ -680,6 +680,26 @@ def test_container_providers_must_declare_security_profile():
     assert len(REQUIRED_SECURITY_PROFILE_KEYS) == 7
 
 
+def test_docker_provider_declares_truthful_security_profile():
+    from evalops.exec.local_docker import DockerProvider
+    from evalops.provider_contract import (
+        REQUIRED_SECURITY_PROFILE_KEYS,
+        security_profile_check,
+    )
+
+    provider = DockerProvider()
+    profile = provider.security_profile()
+    assert set(REQUIRED_SECURITY_PROFILE_KEYS) <= set(profile)
+    assert profile["provider"] == "docker"
+    assert profile["hard_boundary"] is True
+    assert profile["host_mounts"] is False
+    assert profile["docker_socket"] is False
+    assert "--network none" in profile["network"]
+    assert "modeled" in profile["network"]
+    assert "iptables" in profile["network"]
+    assert security_profile_check(provider).startswith("isolation declared")
+
+
 def test_network_policy_disclosure_says_modeled_vs_network_none():
     from benchy.network_policy import build_policy
 

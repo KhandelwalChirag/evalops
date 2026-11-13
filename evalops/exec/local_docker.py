@@ -506,6 +506,40 @@ class DockerSandbox(Sandbox):
 class DockerProvider(ExecutionProvider):
     name = "docker"
 
+    def security_profile(self) -> dict[str, Any]:
+        """Declared isolation profile (mirrors ``docker_run_flags``).
+
+        The container boundary is real: fresh container per trial, no host
+        mounts or Docker socket, dropped capabilities with only the narrow
+        staged-file/installer set added, ``no-new-privileges``, and
+        pids/memory/CPU limits. Verifier containers are ``--network none``.
+        Agent egress uses the dedicated bridge with controlled DNS and
+        metadata pinning, but destination filtering is modeled by the policy
+        checker — host iptables/NAT rules are not installed.
+        """
+        return {
+            "provider": "docker",
+            "isolation": (
+                "fresh container per trial; no host mounts or Docker socket; "
+                "--cap-drop ALL with narrow cap-add; no-new-privileges; "
+                "pids/memory/CPU limits"
+            ),
+            "hard_boundary": True,
+            "host_mounts": False,
+            "docker_socket": False,
+            "non_root": False,  # image USER is respected; not forced non-root
+            "network": (
+                "verifier containers --network none; agent uses the "
+                "benchy-egress bridge with controlled DNS and metadata "
+                "pinning; agent destination filtering is modeled by the "
+                "policy checker, not host iptables/NAT"
+            ),
+            "metadata_pinning": True,
+            "cap_drop": ["ALL"],
+            "cap_add": list(ALLOWED_CAP_ADD),
+            "no_new_privileges": True,
+        }
+
     def startup_check(self) -> Optional[str]:
         try:
             proc = _run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=30)
