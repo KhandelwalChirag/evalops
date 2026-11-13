@@ -58,13 +58,21 @@ def record_gateway_log(
     Artifact-mode trials used to compute cost but drop the transcript, so their
     bundles had a number with no receipts. The transcript is an artifact in both
     modes; a report can only be audited if the calls are in the bundle.
+
+    Cost truth travels with the receipt: the same transcript that proves the
+    spend also proves whether a zero means "$0.00" or "this model has no price".
     """
     if not gateway_log or not gateway_log.exists():
         return 0.0
     artifact = store.put_text(gateway_log.read_text(encoding="utf-8"), f"trial/{trial_id}/gateway.jsonl")
     manifest.add(artifact)
     evidence["gateway_log"] = artifact.sha256
-    return read_costs(gateway_log)["total_usd"]
+    costs = read_costs(gateway_log)
+    unknown = int(costs["unknown_price_calls"])
+    evidence["gateway_calls"] = str(int(costs["calls"]))
+    evidence["unknown_price_calls"] = str(unknown)
+    evidence["price_known"] = "1" if unknown == 0 else "0"
+    return float(costs["total_usd"])
 
 
 @dataclass
@@ -152,10 +160,20 @@ class TrialRunner:
         max_attempts = 1 + max(0, self.config.max_infra_retries)
         attempts = 0
         total_cost = 0.0
+        total_gateway_calls = 0
+        total_unknown_price_calls = 0
         started = time.time()
         last_error: Optional[_AttemptInfraError] = None
         artifact_mode = task.verification_mode == "artifact"
         gold_tests = {} if artifact_mode else self.secrets.get_gold_tests(task.task_id)
+
+        def cost_truth_evidence() -> dict[str, str]:
+            """Trial-level cost truth, including calls from earlier attempts."""
+            return {
+                "gateway_calls": str(total_gateway_calls),
+                "unknown_price_calls": str(total_unknown_price_calls),
+                "price_known": "1" if total_unknown_price_calls == 0 else "0",
+            }
 
         def dead_result(exc: _AttemptInfraError) -> TrialResult:
             """Terminal exclusion: disclosed, never counted as a model failure."""
@@ -178,6 +196,7 @@ class TrialRunner:
                 cost_usd=total_cost,
                 duration_s=time.time() - started,
                 resume_mode=self.adapter.capabilities().resume_mode,
+                evidence=cost_truth_evidence(),
             )
 
         while attempts < max_attempts:
@@ -247,9 +266,25 @@ class TrialRunner:
                     cost = record_gateway_log(
                         self.store, self.manifest, evidence, gateway_log, trial_id
                     )
+                    total_gateway_calls += int(evidence.get("gateway_calls", "0") or 0)
+                    total_unknown_price_calls += int(
+                        evidence.get("unknown_price_calls", "0") or 0
+                    )
+                    evidence.update(cost_truth_evidence())
                 total_cost += cost
                 self.events.append(
-                    self.config.run_id, "trial.cost", {"attempt": attempts, "cost_usd": cost}, trial_id=trial_id
+                    self.config.run_id,
+                    "trial.cost",
+                    {
+                        "attempt": attempts,
+                        "cost_usd": cost,
+                        # A zero cost with unknown prices is not a zero price.
+                        "unknown_price_calls": int(
+                            evidence.get("unknown_price_calls", "0") or 0
+                        ),
+                        "price_known": evidence.get("price_known", "1") == "1",
+                    },
+                    trial_id=trial_id,
                 )
 
                 if agent_result.stdout or agent_result.stderr:
@@ -308,6 +343,7 @@ class TrialRunner:
                         )
 
                     self._transition(trial_id, TrialState.VERDICT, verdict=outcome.verdict.value)
+                    evidence.update(cost_truth_evidence())
                     return TrialResult(
                         task_id=task.task_id,
                         trial_index=trial_index,
@@ -361,6 +397,7 @@ class TrialRunner:
                     raise _AttemptInfraError(FailureClass.VERIFIER, True, f"verifier could not judge: {outcome.output[:200]}")
 
                 self._transition(trial_id, TrialState.VERDICT, verdict=outcome.verdict.value)
+                evidence.update(cost_truth_evidence())
                 return TrialResult(
                     task_id=task.task_id,
                     trial_index=trial_index,
@@ -428,4 +465,5 @@ class TrialRunner:
             exclude_reason=reason,
             cost_usd=total_cost,
             duration_s=time.time() - started,
+            evidence=cost_truth_evidence(),
         )

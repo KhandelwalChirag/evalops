@@ -156,3 +156,46 @@ def test_loads_real_run_report_shape(tmp_path):
     comparison = compare_runs(a, a)
     assert comparison.a.harness == "oracle"
     assert comparison.a.bundle_ok is True
+
+
+def test_unknown_price_is_not_rendered_as_a_known_zero(tmp_path):
+    a = write_run(tmp_path, "a", [result("t1", "PASS")])
+    b = write_run(tmp_path, "b", [result("t1", "PASS")])
+    report_a = json.loads((a / "report.json").read_text())
+    report_a["summary"] = {
+        "cost_usd": 0.0,
+        "unknown_price_calls": 2,
+        "price_known": False,
+    }
+    report_a["results"][0]["evidence"] = {
+        "unknown_price_calls": "2",
+        "price_known": "0",
+    }
+    (a / "report.json").write_text(json.dumps(report_a), encoding="utf-8")
+
+    comparison = compare_runs(a, b)
+    assert comparison.a.price_known is False
+    assert comparison.a.unknown_price_calls == 2
+
+    markdown = render_markdown(comparison)
+    a_line = next(line for line in markdown.splitlines() if line.startswith("- **A**"))
+    assert "unknown (2 unknown-price calls)" in a_line
+    assert "$0.0000" not in a_line
+
+    payload = to_dict(comparison)
+    assert payload["a"]["price_known"] is False
+    assert payload["a"]["unknown_price_calls"] == 2
+    assert payload["b"]["price_known"] is True
+
+
+def test_unknown_price_falls_back_to_trial_evidence(tmp_path):
+    """Older reports without summary price truth still carry trial receipts."""
+    a = write_run(tmp_path, "a", [result("t1", "PASS")])
+    report = json.loads((a / "report.json").read_text())
+    report["results"][0]["evidence"] = {"unknown_price_calls": "1", "price_known": "0"}
+    (a / "report.json").write_text(json.dumps(report), encoding="utf-8")
+
+    comparison = compare_runs(a, a)
+    assert comparison.a.unknown_price_calls == 1
+    assert comparison.a.price_known is False
+    assert "unknown (1 unknown-price call)" in render_markdown(comparison)

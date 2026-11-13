@@ -14,7 +14,12 @@ from collections import Counter
 from pathlib import Path
 
 from evalops.core.models import RunConfig, TrialResult, TrialState, Verdict
-from evalops.report.audit import build_automation_audit, render_automation_audit
+from evalops.report.audit import (
+    build_automation_audit,
+    render_automation_audit,
+    trial_price_known,
+    trial_unknown_price_calls,
+)
 
 
 def build_summary(
@@ -43,7 +48,12 @@ def build_summary(
                 row["failed"] += 1
 
     pass_rate = (len(passed) / len(scored)) if scored else None
-    unknown = int(unknown_price_calls or 0)
+    # Cost truth travels in each trial's gateway receipt (and survives resume).
+    # An explicit count is still accepted for callers building a summary from
+    # results that predate that evidence key.
+    receipt_unknown = sum(trial_unknown_price_calls(r) for r in results)
+    unknown = max(int(unknown_price_calls or 0), receipt_unknown)
+    receipt_known = all(trial_price_known(r) for r in results)
     return {
         "attempted": len(results),
         "scored": len(scored),
@@ -57,7 +67,7 @@ def build_summary(
         # A zero cost from an unknown-price model is not a price. Carry the
         # truth next to the number so no renderer can silently print $0.0000.
         "unknown_price_calls": unknown,
-        "price_known": unknown == 0,
+        "price_known": unknown == 0 and receipt_known,
         "duration_s": round(sum(r.duration_s for r in results), 3),
         "per_task": per_task,
     }
@@ -104,7 +114,7 @@ def _with_cost_truth(
     detected = count_unknown_price_calls(results, Path(run_dir) / "bundle" / "artifacts")
     unknown = max(int(summary.get("unknown_price_calls") or 0), detected)
     summary["unknown_price_calls"] = unknown
-    summary["price_known"] = unknown == 0
+    summary["price_known"] = unknown == 0 and bool(summary.get("price_known", True))
     return summary
 
 
@@ -113,24 +123,20 @@ def _cost_truth(summary: dict) -> str:
     if unknown:
         calls = "call" if unknown == 1 else "calls"
         return f"**unknown** — {unknown} unknown-price {calls} (not $0.0000)"
+    if summary.get("price_known") is False:
+        return "**unknown** — price unavailable (not $0.0000)"
     return f"**${summary['cost_usd']:.4f}**"
 
 
 def _render_audit_text(audit: dict, summary: dict) -> str:
-    text = render_automation_audit(audit)
+    """Render audit spend from the same price truth as the report summary."""
+    enriched = dict(audit)
     unknown = int(summary.get("unknown_price_calls") or 0)
-    if not unknown:
-        return text
-    calls = "call" if unknown == 1 else "calls"
-    lines: list[str] = []
-    for line in text.splitlines():
-        if line.strip().startswith("agent spend:"):
-            line = (
-                "  agent spend:                   "
-                f"unknown ({unknown} unknown-price {calls}; not $0.0000)"
-            )
-        lines.append(line)
-    return "\n".join(lines)
+    enriched["unknown_price_calls"] = max(
+        int(enriched.get("unknown_price_calls") or 0), unknown
+    )
+    enriched["price_known"] = int(enriched["unknown_price_calls"]) == 0
+    return render_automation_audit(enriched)
 
 
 def _per_task_table(summary: dict) -> str:
@@ -283,12 +289,17 @@ def render_report_html(
     audit_text = _render_audit_text(audit, summary)
     config_json = esc(json.dumps(config.to_dict(), indent=2, sort_keys=True))
     unknown_prices = int(summary.get("unknown_price_calls") or 0)
-    if unknown_prices:
+    if unknown_prices or summary.get("price_known") is False:
         calls = "call" if unknown_prices == 1 else "calls"
+        note = (
+            f"{unknown_prices} unknown-price {calls}"
+            if unknown_prices
+            else "price unavailable"
+        )
         cost_card = (
             "<div class=\"card\"><div class=\"k\">cost</div>"
             "<div class=\"v\">unknown</div>"
-            f"<div class=\"note\">{unknown_prices} unknown-price {calls}</div></div>"
+            f"<div class=\"note\">{note}</div></div>"
         )
     else:
         cost_card = (

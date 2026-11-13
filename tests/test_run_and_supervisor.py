@@ -505,3 +505,152 @@ def test_write_report_reads_unknown_price_truth_from_bundled_transcript(tmp_path
     cost_section = text.split("## Cost")[1].split("##")[0]
     assert "agent spend **$0.0000**" not in cost_section
     assert "not $0.0000" in cost_section
+
+
+def test_gateway_receipt_records_unknown_price_truth(tmp_path):
+    from evalops.core.evidence import ArtifactStore, RunManifest
+    from evalops.gateway.base import GatewayRecorder
+    from evalops.orchestrator.trial import record_gateway_log
+
+    store = ArtifactStore(tmp_path / "store")
+    manifest = RunManifest("run-1", {})
+    log = tmp_path / "gateway.jsonl"
+    GatewayRecorder(log).record(
+        run_id="run-1",
+        trial_id="t1",
+        model="mystery-model-unpriced",
+        prompt_tokens=1000,
+        completion_tokens=500,
+    )
+    evidence: dict[str, str] = {}
+
+    cost = record_gateway_log(store, manifest, evidence, log, "t1")
+
+    assert cost == 0.0
+    assert evidence["gateway_calls"] == "1"
+    assert evidence["unknown_price_calls"] == "1"
+    assert evidence["price_known"] == "0"
+    assert "gateway_log" in evidence
+
+
+def test_summary_audit_and_cli_use_trial_price_truth(tmp_path, capsys):
+    from evalops.cli import _trial_progress
+    from evalops.core.events import EventLog
+    from evalops.report.audit import build_automation_audit, render_automation_audit
+    from evalops.report.report import build_summary
+
+    result = _cost_result()
+    result.evidence.update(
+        {"unknown_price_calls": "2", "price_known": "0", "gateway_calls": "2"}
+    )
+
+    summary = build_summary([result])
+    assert summary["price_known"] is False
+    assert summary["unknown_price_calls"] == 2
+
+    audit = build_automation_audit(EventLog(tmp_path / "events.jsonl"), [result])
+    assert audit["price_known"] is False
+    assert audit["unknown_price_calls"] == 2
+    audit_text = render_automation_audit(audit)
+    assert "agent spend:                   unknown (2 unknown-price calls)" in audit_text
+    assert "agent spend:                   $0.0000" not in audit_text
+
+    _trial_progress("unknown-price-task", 0, result)
+    progress = capsys.readouterr().out
+    assert "unknown (2 unknown-price calls)" in progress
+    assert "$0.0000" not in progress
+
+
+def test_manifest_summary_keeps_unknown_price_truth(tmp_path):
+    import json
+    import threading
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pathlib import Path
+
+    class _Upstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            payload = json.dumps(
+                {
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 1000, "completion_tokens": 500},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    class _GatewayCallingAdapter(FakeAdapter):
+        def run(self, sandbox, task, *, model, model_base_url, api_key="", timeout=900):
+            request = urllib.request.Request(
+                model_base_url.rstrip("/") + "/chat/completions",
+                data=json.dumps({"model": model, "messages": []}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                response.read()
+            return super().run(
+                sandbox,
+                task,
+                model=model,
+                model_base_url=model_base_url,
+                api_key=api_key,
+                timeout=timeout,
+            )
+
+    demo = build_demo(tmp_path / "demo")
+    adapter = _GatewayCallingAdapter(scripts=demo.scripts)
+    config = RunConfig(
+        run_id="cost-truth",
+        tasks=["write-hello"],
+        harness="fake",
+        model="mystery-model-unpriced",
+        provider="fake",
+        trials_per_task=1,
+        budget_usd=5.0,
+    )
+    try:
+        result = RunOrchestrator(
+            provider=FakeProvider(),
+            adapter=adapter,
+            secrets=demo.secrets,
+            root_dir=tmp_path / "runs",
+            config=config,
+            tasks=demo.tasks,
+            recipes=demo.recipes,
+            gateway_upstream=f"http://127.0.0.1:{server.server_address[1]}",
+        ).execute()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    trial = result.results[0]
+    assert trial.evidence["unknown_price_calls"] == "1"
+    assert trial.evidence["price_known"] == "0"
+    assert result.summary["price_known"] is False
+    assert result.summary["unknown_price_calls"] == 1
+
+    manifest = json.loads((Path(result.run_dir) / "manifest.json").read_text())
+    assert manifest["extra"]["summary"]["price_known"] is False
+    assert manifest["extra"]["summary"]["unknown_price_calls"] == 1
+    assert manifest["extra"]["audit"]["unknown_price_calls"] == 1
+    report = json.loads(Path(result.report_json).read_text())
+    assert report["summary"]["price_known"] is False
+    assert report["summary"]["unknown_price_calls"] == 1
+    markdown = Path(result.report_md).read_text()
+    assert "agent spend **unknown**" in markdown
+    assert "1 unknown-price call" in markdown
