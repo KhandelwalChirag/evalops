@@ -50,6 +50,14 @@ class CapacityImpossible(BenchyError):
     title = "Requirements cannot be placed"
 
 
+class HealthBlocked(BenchyError):
+    """Every selected task is excluded by its health gate, not by capacity."""
+
+    status = 422
+    code = "HEALTH_BLOCKED"
+    title = "No healthy tasks"
+
+
 class CheckpointRejected(BenchyError):
     status = 409
     code = "CHECKPOINT_REJECTED"

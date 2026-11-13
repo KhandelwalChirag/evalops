@@ -7,9 +7,20 @@ const API = "/api/v1";
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
+/* Async renders capture the route generation they started with. Any write
+ * after an await goes through pageHost()/isCurrent() so a slow request cannot
+ * clobber a newer route or a closed drawer. */
+const isCurrent = (gen) => gen === state.generation;
+const pageHost = (gen) => {
+  if (!isCurrent(gen)) return null;
+  return $("#app");
+};
+
 const state = {
   health: null,
   route: "",
+  generation: 0,
+  drawerGeneration: 0,
   runs: [],
   benchmarks: [],
   models: [],
@@ -19,6 +30,7 @@ const state = {
   trials: [],
   events: [],
   artifacts: [],
+  checkpoints: [],
   stream: null,
   lastSeq: 0,
   refreshTimer: null,
@@ -27,6 +39,13 @@ const state = {
   filter: "all",
   tab: "overview",
   wizard: { step: 1, source: null, agent: null, harness: null, busy: false, edit: false, extraGate: false },
+  handoff: {
+    repoUrl: "", commit: "", subdir: ".", family: "terminal-bench",
+    benchmark: "", tasks: [], models: [], trials: 1, repeats: 2,
+    timeout: 600, autoRepair: true, autoVerify: true,
+    busy: false, stage: "", result: null, run: null, repair: null, verification: null,
+    error: "", poll: null,
+  },
   compare: { left: "", right: "" },
   liveLog: "",
 };
@@ -118,10 +137,20 @@ function copy(text) {
 /* modal + drawer                                                     */
 /* ------------------------------------------------------------------ */
 function closeOverlay() {
+  // Invalidate any in-flight drawer render. A second close (route change plus
+  // scrim click) must not dereference an already-removed drawer.
+  state.drawerGeneration += 1;
   $$(".scrim").forEach((el) => el.remove());
   $$(".modal").forEach((el) => el.remove());
-  const drawer = $("#drawer-root .drawer");
-  if (drawer) { drawer.classList.remove("show"); setTimeout(() => { drawer.parentElement.innerHTML = ""; }, 180); }
+  const root = $("#drawer-root");
+  const drawer = root ? $(".drawer", root) : null;
+  if (drawer && root) {
+    drawer.classList.remove("show");
+    setTimeout(() => {
+      // Only clear the drawer we closed; a new drawer may have opened since.
+      if (root.isConnected && $(".drawer", root) === drawer) root.innerHTML = "";
+    }, 180);
+  }
 }
 
 function modal({ title, body, confirm = "Confirm", cancel = "Cancel", danger = false, requireReason = false, reasonLabel = "Reason", extra = "", collect = false }) {
@@ -229,8 +258,9 @@ function mdToHtml(md) {
 /* shell / router                                                     */
 /* ------------------------------------------------------------------ */
 const NAV = [
-  ["", "home"], ["runs", "runs"], ["onboard", "onboard"], ["benchmarks", "benchmarks"],
-  ["models", "models"], ["harnesses", "harnesses"], ["agents", "agents"], ["settings", "settings"],
+  ["", "home"], ["runs", "runs"], ["onboard", "onboard"], ["handoff", "handoff"],
+  ["benchmarks", "benchmarks"], ["models", "models"], ["harnesses", "harnesses"],
+  ["agents", "agents"], ["settings", "settings"],
 ];
 
 function setActiveNav(section) {
@@ -249,6 +279,8 @@ function parseRoute() {
 }
 
 async function route() {
+  const generation = ++state.generation;
+  stopHandoffPoll();
   closeStream();
   closeOverlay();
   const r = parseRoute();
@@ -256,6 +288,7 @@ async function route() {
   state.tab = r.tab || "overview";
   setActiveNav(r.page === "run" || r.page === "trial" ? "runs" : r.page);
   const app = $("#app");
+  if (!app || !isCurrent(generation)) return;
   app.innerHTML = `<div class="loading-line"><span class="spinner"></span> loading</div>`;
   try {
     if (r.page === "home") await renderHome();
@@ -263,6 +296,7 @@ async function route() {
     else if (r.page === "run") await renderRun(r.runId);
     else if (r.page === "trial") await renderRun(r.runId, r.trialId);
     else if (r.page === "onboard") renderOnboard();
+    else if (r.page === "handoff") await renderHandoff();
     else if (r.page === "new-run") renderNewRun(parseQuery());
     else if (r.page === "benchmarks") await renderBenchmarks();
     else if (r.page === "models") await renderModels();
@@ -273,6 +307,7 @@ async function route() {
     else app.innerHTML = `<div class="empty"><div class="icon">404</div><h3>No such page</h3><p>The route <code class="code">${esc(location.hash)}</code> does not exist.</p><a class="btn" href="#/">Go home</a></div>`;
   } catch (err) {
     console.error(err);
+    if (!isCurrent(generation) || !app.isConnected) return;
     app.innerHTML = `<div class="empty"><div class="icon">!</div><h3>Something went wrong</h3><p>${esc(err.message || String(err))}</p><button class="btn" onclick="location.reload()">Reload</button></div>`;
   }
   window.scrollTo({ top: 0, behavior: "instant" });
@@ -306,15 +341,18 @@ async function loadHealth() {
 /* home                                                               */
 /* ------------------------------------------------------------------ */
 async function renderHome() {
+  const gen = state.generation;
   const [stats, runsData, harnesses, benchmarks] = await Promise.all([
     api("/stats"), api("/runs?limit=8"), api("/harnesses"), api("/benchmarks"),
   ]);
+  const app = pageHost(gen);
+  if (!app) return;
   state.runs = runsData.items; state.harnesses = harnesses.items; state.benchmarks = benchmarks.items;
   const frozen = harnesses.items.filter((h) => h.status === "frozen");
   const latest = runsData.items[0];
   const hasRun = !!latest;
   const demoBusy = state.wizard.busy;
-  $("#app").innerHTML = `
+  app.innerHTML = `
     <section class="hero">
       <div>
         <div class="eyebrow">Benchmark ops for coding agents</div>
@@ -431,10 +469,13 @@ async function runDemo() {
 /* runs list                                                          */
 /* ------------------------------------------------------------------ */
 async function renderRuns() {
+  const gen = state.generation;
   const status = state.filter === "all" ? "" : state.filter.toUpperCase();
   const data = await api(`/runs?limit=100${status ? `&status=${encodeURIComponent(status)}` : ""}`);
+  const app = pageHost(gen);
+  if (!app) return;
   state.runs = data.items;
-  $("#app").innerHTML = `
+  app.innerHTML = `
     <div class="page-head">
       <div><div class="eyebrow">Measurements</div><h1>Runs</h1><div class="sub">Every run is a frozen spec, a trial matrix, and a portable bundle. Nothing is deleted; exclusions are shown, not hidden.</div></div>
       <div class="flex gap-8"><a class="btn" href="#/compare">Compare runs</a><button class="btn btn-primary" id="new-run">New run</button></div>
@@ -454,25 +495,29 @@ async function renderRuns() {
 /* run console                                                        */
 /* ------------------------------------------------------------------ */
 async function renderRun(runId, openTrialId = null) {
+  const gen = state.generation;
   const [run, trialsData, eventsData, artifacts] = await Promise.all([
     api(`/runs/${encodeURIComponent(runId)}`),
     api(`/runs/${encodeURIComponent(runId)}/trials?limit=2000`),
     api(`/runs/${encodeURIComponent(runId)}/events?limit=2000`),
     api(`/runs/${encodeURIComponent(runId)}/evidence`).catch(() => ({ artifacts: [] })),
   ]);
+  if (!pageHost(gen)) return;
   state.run = run; state.trials = trialsData.items; state.events = eventsData.items;
   state.lastSeq = eventsData.items.length ? eventsData.items[eventsData.items.length - 1].seq : 0;
   state.artifacts = artifacts.artifacts || [];
   state.selectedTrial = openTrialId || state.selectedTrial || (state.trials.find((t) => t.state === "RUNNING") || state.trials[0])?.trial_id || null;
   state.liveLog = buildLogText(runId, state.selectedTrial);
-  renderRunShell();
+  renderRunShell(gen);
   connectStream(runId);
   if (openTrialId) openTrialDrawer(runId, openTrialId);
 }
 
-function renderRunShell() {
+function renderRunShell(gen = state.generation) {
   const run = state.run;
-  if (!run) return;
+  if (!run || !isCurrent(gen)) return;
+  const app = pageHost(gen);
+  if (!app) return;
   const totals = run.totals || {};
   const unknown = run.summary?.cost?.unknown_price_calls
     ?? run.totals?.unknown_price_calls
@@ -483,7 +528,7 @@ function renderRunShell() {
   const total = state.trials.length;
   const active = ["QUEUED", "RUNNING", "PAUSED"].includes(run.status);
   const pct = total ? Math.round(100 * done / total) : 0;
-  $("#app").innerHTML = `
+  app.innerHTML = `
     <div class="run-head">
       <div>
         <div class="flex center gap-10 wrap"><h1>${esc(run.run_id)}</h1>${badge(run.status)}${run.bundle && run.bundle.verified ? '<span class="badge pass">evidence verified</span>' : ""}</div>
@@ -500,6 +545,7 @@ function renderRunShell() {
         ${run.status === "PAUSED" ? `<button class="btn btn-small" data-run-act="resume">Resume</button>` : ""}
         ${active ? `<button class="btn btn-small btn-danger" data-run-act="cancel">Cancel</button>` : ""}
         ${run.status === "COMPLETED" || run.status === "FAILED" || run.status === "CANCELLED" ? `<button class="btn btn-small" data-run-act="verify">Verify evidence</button>` : ""}
+        <button class="btn btn-small" data-run-act="repair" title="Execute proposed/approved guardian repair actions">Repair</button>
         <a class="btn btn-small" href="#/runs/${encodeURIComponent(run.run_id)}/report">Report</a>
       </div>
     </div>
@@ -517,7 +563,7 @@ function renderRunShell() {
     ${run.bundle && !run.bundle.verified ? `<div class="notice danger mt-16"><div><strong>Evidence verification failed.</strong> ${esc((run.bundle.errors || []).join("; "))}</div></div>` : ""}
 
     <div class="tabs" role="tablist">
-      ${[["overview", "Overview"], ["trials", "Trials"], ["timeline", "Timeline"], ["terminal", "Live terminal"], ["evidence", "Evidence"], ["report", "Report"]].map(([id, label]) => `<button role="tab" class="${state.tab === id ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}
+      ${[["overview", "Overview"], ["trials", "Trials"], ["timeline", "Timeline"], ["terminal", "Live terminal"], ["evidence", "Evidence"], ["checkpoints", "Checkpoints"], ["report", "Report"]].map(([id, label]) => `<button role="tab" class="${state.tab === id ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}
     </div>
     <div id="run-tab"></div>
   `;
@@ -534,6 +580,7 @@ function renderRunTab() {
   else if (state.tab === "timeline") host.innerHTML = viewTimeline(1000);
   else if (state.tab === "terminal") host.innerHTML = viewTerminalLarge();
   else if (state.tab === "evidence") host.innerHTML = viewEvidence();
+  else if (state.tab === "checkpoints") { host.innerHTML = viewCheckpoints(); loadRunCheckpoints(host); return; }
   else if (state.tab === "report") { host.innerHTML = `<div class="loading-line"><span class="spinner"></span> loading report</div>`; loadReport(host); return; }
   bindRunTab();
 }
@@ -661,6 +708,65 @@ function viewEvidence() {
   </div>`).join("")}</div>` : `<div class="empty"><h3>No artifacts yet</h3><p>Artifacts are written as trials progress.</p></div>`}`;
 }
 
+function viewCheckpoints() {
+  return `<div class="flex between center mb-16 wrap gap-12">
+    <div><div class="kicker">Checkpoints</div><div class="card-sub">Per-trial checkpoint records captured before execution. Preview validates a checkpoint against the trial's environment and manifest. Applying a restore is not exposed by the API.</div></div>
+    <button class="btn btn-small" data-cp-reload>Refresh</button>
+  </div>
+  <div id="checkpoint-host"><div class="loading-line"><span class="spinner"></span> loading checkpoints</div></div>`;
+}
+
+async function loadRunCheckpoints(host) {
+  const checkpointHost = $("#checkpoint-host", host);
+  if (!checkpointHost) return;
+  const reload = $("[data-cp-reload]", host);
+  if (reload && !reload.dataset.bound) {
+    reload.dataset.bound = "1";
+    reload.addEventListener("click", () => { if (reload.isConnected) loadRunCheckpoints(host); });
+  }
+  const runId = state.run?.run_id;
+  if (!runId) return;
+  try {
+    const data = await api(`/handoff/runs/${encodeURIComponent(runId)}/checkpoints`);
+    if (!checkpointHost.isConnected) return;
+    state.checkpoints = data.checkpoints || [];
+    checkpointHost.innerHTML = state.checkpoints.length ? `<div class="panel flush"><div class="table-wrap"><table>
+      <thead><tr><th>Checkpoint</th><th>Trial</th><th>Attempt</th><th>Kind</th><th>Resume</th><th>Created</th><th></th></tr></thead>
+      <tbody>${state.checkpoints.map((c) => `<tr>
+        <td class="mono tiny">${short(c.checkpoint_id, 22)}</td>
+        <td class="mono tiny"><a class="link" href="#/runs/${encodeURIComponent(runId)}/trials/${encodeURIComponent(c.trial_id)}">${short(c.trial_id, 18)}</a></td>
+        <td class="mono">${c.attempt}</td><td>${badge(c.kind)}</td><td class="mono tiny">${esc(c.resume_mode)}</td>
+        <td class="mono tiny">${relTime(c.created_at)}</td>
+        <td class="right"><button class="btn btn-small" data-cp-preview="${esc(c.trial_id)}">Preview restore</button></td>
+      </tr>`).join("")}</tbody></table></div></div>` : `<div class="empty"><h3>No checkpoints</h3><p>Checkpoints are recorded when the runtime captures trial state. Completed runs may legitimately have none.</p></div>`;
+    $$("[data-cp-preview]", checkpointHost).forEach((b) => b.addEventListener("click", () => previewCheckpoint(runId, b.dataset.cpPreview)));
+  } catch (err) {
+    if (checkpointHost.isConnected) checkpointHost.innerHTML = `<div class="notice danger"><div>${esc(err.message)}</div></div>`;
+  }
+}
+
+async function previewCheckpoint(runId, trialId) {
+  const gen = state.generation;
+  try {
+    const data = await api(`/handoff/runs/${encodeURIComponent(runId)}/checkpoints/${encodeURIComponent(trialId)}/restore`);
+    if (!isCurrent(gen)) return;
+    const checkpoint = data.checkpoint || {};
+    const validation = data.validation || {};
+    const body = `<div class="flex gap-6 wrap">${badge(data.restorable ? "restorable" : "blocked")}<span class="badge plain">${esc(checkpoint.kind || "checkpoint")}</span><span class="badge plain">${esc(checkpoint.resume_mode || "none")}</span></div>
+      <div class="small mt-12">
+        <div class="flex between gap-8"><span class="muted">checkpoint</span><span class="hash">${esc(checkpoint.checkpoint_id || "—")}</span></div>
+        <div class="flex between gap-8 mt-4"><span class="muted">trial</span><span class="mono tiny">${esc(checkpoint.trial_id || trialId)}</span></div>
+        <div class="flex between gap-8 mt-4"><span class="muted">attempt</span><span class="mono">${checkpoint.attempt ?? "—"}</span></div>
+        <div class="flex between gap-8 mt-4"><span class="muted">env digest</span><span class="hash">${short(checkpoint.env_digest, 32)}</span></div>
+        <div class="flex between gap-8 mt-4"><span class="muted">manifest hash</span><span class="hash">${short(checkpoint.manifest_hash, 32)}</span></div>
+      </div>
+      <div class="notice ${data.restorable ? "ok" : "danger"} mt-16"><div>${data.restorable ? "Checkpoint validates against this trial's environment and manifest." : "Checkpoint cannot be restored: " + esc(validation.reason || data.restore_error || "validation failed")}</div></div>
+      ${data.restored_count != null ? `<div class="muted small mt-8">${fmtNum(data.restored_count)} files in the restored snapshot preview${data.restored_files?.length ? " (paths shown below)" : ""}.</div><pre class="codeblock mt-8" style="max-height:220px">${esc((data.restored_files || []).join("\n"))}</pre>` : ""}
+      <div class="muted tiny mt-8">This is a read-only preview. Applying a restore is not exposed by the API in v2.</div>`;
+    await modal({ title: "Checkpoint preview", body, confirm: "Close", cancel: "Close" });
+  } catch (err) { toast(err.message, "error", 7000); }
+}
+
 function fmtBytes(n) {
   const v = Number(n || 0);
   if (v < 1024) return v + " B";
@@ -669,10 +775,13 @@ function fmtBytes(n) {
 }
 
 async function loadReport(host) {
+  const runId = state.run?.run_id;
+  if (!host || !runId) return;
   try {
-    const response = await fetch(`${API}/runs/${encodeURIComponent(state.run.run_id)}/report?format=md`);
+    const response = await fetch(`${API}/runs/${encodeURIComponent(runId)}/report?format=md`);
     if (!response.ok) throw new Error("Report is not ready yet");
     const md = await response.text();
+    if (!host.isConnected || state.tab !== "report" || state.run?.run_id !== runId) return;
     host.innerHTML = `<div class="flex between center mb-16 wrap gap-8">
       <div class="kicker">Final report</div>
       <div class="flex gap-6">
@@ -680,19 +789,21 @@ async function loadReport(host) {
         <button class="btn btn-small" data-download="json">Download .json</button>
         <button class="btn btn-small" data-download="html">Download .html</button>
       </div></div>${mdToHtml(md)}`;
-    $$("[data-download]", host).forEach((b) => b.addEventListener("click", () => downloadReport(b.dataset.download)));
+    $$("[data-download]", host).forEach((b) => b.addEventListener("click", () => downloadReport(b.dataset.download, runId)));
   } catch (err) {
+    if (!host.isConnected || state.tab !== "report") return;
     host.innerHTML = `<div class="empty"><div class="icon">◷</div><h3>Report not ready</h3><p>${esc(err.message)}. The report is generated when every trial is terminal and the evidence bundle verifies.</p></div>`;
   }
 }
 
-async function downloadReport(format) {
-  const response = await fetch(`${API}/runs/${encodeURIComponent(state.run.run_id)}/report?format=${format}`);
+async function downloadReport(format, runId = state.run?.run_id) {
+  if (!runId) return;
+  const response = await fetch(`${API}/runs/${encodeURIComponent(runId)}/report?format=${format}`);
   if (!response.ok) { toast("Report not ready", "error"); return; }
   const blob = await response.blob();
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = `${state.run.run_id}-report.${format}`;
+  a.download = `${runId}-report.${format}`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
@@ -724,20 +835,28 @@ async function pickTrial() {
 
 async function runAction(action) {
   if (!state.run) return;
-  const labels = { pause: ["Pause run", "New trials stop claiming; in-flight trials finish."], resume: ["Resume run", "Requeued trials continue."], cancel: ["Cancel run", "Non-terminal trials are excluded with a reason."], verify: ["Verify evidence", "Recompute the manifest and every artifact hash."] };
+  const gen = state.generation;
+  const runId = state.run.run_id;
+  const labels = { pause: ["Pause run", "New trials stop claiming; in-flight trials finish."], resume: ["Resume run", "Requeued trials continue."], cancel: ["Cancel run", "Non-terminal trials are excluded with a reason."], verify: ["Verify evidence", "Recompute the manifest and every artifact hash."], repair: ["Run guardian repair", "Executes proposed or approved bounded repair actions and records each outcome. Recipe-patch proposals still need human review."] };
   const [title, body] = labels[action] || [action, ""];
   const result = await modal({ title, body, confirm: action === "cancel" ? "Cancel run" : title, danger: action === "cancel", requireReason: ["pause", "cancel"].includes(action) });
-  if (!result) return;
+  if (!result || !isCurrent(gen)) return;
   try {
     if (action === "verify") {
-      const res = await api(`/runs/${encodeURIComponent(state.run.run_id)}:verify`, { method: "POST", body: {} });
+      const res = await api(`/runs/${encodeURIComponent(runId)}:verify`, { method: "POST", body: {} });
       toast(res.ok ? `Verified ${res.artifacts_checked} artifacts` : "Verification failed", res.ok ? "ok" : "error", 7000);
-      await renderRun(state.run.run_id);
+      if (isCurrent(gen)) await renderRun(runId);
       return;
     }
-    await api(`/runs/${encodeURIComponent(state.run.run_id)}/actions`, { method: "POST", body: { type: action.toUpperCase(), reason: result.reason || "user action" }, idempotencyKey: uid() });
+    if (action === "repair") {
+      const res = await api(`/handoff/runs/${encodeURIComponent(runId)}:repair`, { method: "POST", body: {}, idempotencyKey: uid() });
+      toast(`Repair: ${res.executed.length} executed · ${res.escalated.length} escalated`, res.escalated.length ? "info" : "ok", 7000);
+      if (isCurrent(gen)) await renderRun(runId);
+      return;
+    }
+    await api(`/runs/${encodeURIComponent(runId)}/actions`, { method: "POST", body: { type: action.toUpperCase(), reason: result.reason || "user action" }, idempotencyKey: uid() });
     toast("Action accepted", "ok");
-    await renderRun(state.run.run_id);
+    if (isCurrent(gen)) await renderRun(runId);
   } catch (err) { toast(err.message, "error", 6000); }
 }
 
@@ -752,6 +871,7 @@ function connectStream(runId) {
   const es = new EventSource(`${API}/runs/${encodeURIComponent(runId)}/stream?after=${state.lastSeq}`);
   state.stream = es;
   const handle = (e) => {
+    if (state.run?.run_id !== runId) return;
     let event;
     try { event = JSON.parse(e.data); } catch { return; }
     if (!event || !event.seq) return;
@@ -780,18 +900,21 @@ function closeStream() {
 
 function scheduleRunRefresh(runId) {
   clearTimeout(state.runRefreshTimer);
+  const gen = state.generation;
   state.runRefreshTimer = setTimeout(async () => {
-    if (state.run?.run_id !== runId) return;
+    if (gen !== state.generation || state.run?.run_id !== runId) return;
     try {
       const [run, trials] = await Promise.all([api(`/runs/${encodeURIComponent(runId)}`), api(`/runs/${encodeURIComponent(runId)}/trials?limit=2000`)]);
+      if (gen !== state.generation || state.run?.run_id !== runId) return;
       state.run = run; state.trials = trials.items;
       if (state.tab === "evidence" || ["COMPLETED", "FAILED", "CANCELLED"].includes(run.status)) {
         const evidence = await api(`/runs/${encodeURIComponent(runId)}/evidence`).catch(() => ({ artifacts: [] }));
+        if (gen !== state.generation || state.run?.run_id !== runId) return;
         state.artifacts = evidence.artifacts || [];
       }
       if (!state.selectedTrial) state.selectedTrial = state.trials[0]?.trial_id || null;
       if (["COMPLETED", "FAILED", "CANCELLED"].includes(run.status)) closeStream();
-      renderRunShell();
+      renderRunShell(gen);
     } catch { /* stream survives a transient API error */ }
   }, 350);
 }
@@ -801,38 +924,75 @@ function scheduleRunRefresh(runId) {
 /* ------------------------------------------------------------------ */
 async function openTrialDrawer(runId, trialId) {
   const root = $("#drawer-root");
+  if (!root) return;
+  const drawerGen = ++state.drawerGeneration;
   root.innerHTML = `<div class="scrim show"></div><div class="drawer" role="dialog" aria-modal="true"><div class="loading-line"><span class="spinner"></span> loading trial</div></div>`;
   const drawer = $(".drawer", root);
-  requestAnimationFrame(() => drawer.classList.add("show"));
-  $(".scrim", root).addEventListener("click", closeOverlay);
+  if (!drawer) return;
+  requestAnimationFrame(() => { if (drawer.isConnected) drawer.classList.add("show"); });
+  $(".scrim", root)?.addEventListener("click", closeOverlay);
+  const current = () => drawerGen === state.drawerGeneration && drawer.isConnected;
   try {
     const trial = await api(`/runs/${encodeURIComponent(runId)}/trials/${encodeURIComponent(trialId)}`);
+    if (!current()) return;
     let tab = "overview";
     const render = () => {
+      if (!current()) return;
       drawer.innerHTML = `
         <div class="drawer-head">
           <div><div class="kicker">Trial detail</div><h2>${esc(trial.task_id)} <span class="faint">· ${short(trial.trial_id, 18)}</span></h2><div class="flex gap-6 mt-8 wrap">${badge(trial.state)}${trial.verdict ? badge(trial.verdict) : ""}${trial.excluded ? badge("excluded") : ""}<span class="badge plain">${esc(trial.model_id)}</span></div></div>
           <button class="drawer-close" data-close aria-label="Close">×</button>
         </div>
-        <div class="drawer-tabs">${[["overview", "Overview"], ["terminal", "Terminal"], ["transcript", "Transcript"], ["verifier", "Verifier"], ["files", "Files"], ["events", "Events"], ["recovery", "Recovery"]].map(([id, label]) => `<button class="${tab === id ? "active" : ""}" data-dtab="${id}">${label}</button>`).join("")}</div>
+        <div class="drawer-tabs">${[["overview", "Overview"], ["terminal", "Terminal"], ["transcript", "Transcript"], ["verifier", "Verifier"], ["files", "Files"], ["events", "Events"], ["recovery", "Recovery"], ["checkpoints", "Checkpoints"]].map(([id, label]) => `<button class="${tab === id ? "active" : ""}" data-dtab="${id}">${label}</button>`).join("")}</div>
         <div class="drawer-body" id="drawer-body">${drawerBody(trial, tab)}</div>`;
       $$("[data-close]", drawer).forEach((b) => b.addEventListener("click", closeOverlay));
-      $$("[data-dtab]", drawer).forEach((b) => b.addEventListener("click", () => { tab = b.dataset.dtab; render(); }));
+      $$("[data-dtab]", drawer).forEach((b) => b.addEventListener("click", () => { if (!current()) return; tab = b.dataset.dtab; render(); }));
       $$("[data-copy]", drawer).forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy)));
+      $$("[data-drawer-cp-preview]", drawer).forEach((b) => b.addEventListener("click", () => previewCheckpoint(runId, trialId)));
       const retry = $("[data-retry-trial]", drawer);
       if (retry) retry.addEventListener("click", async () => {
+        const pageGen = state.generation;
         const result = await modal({ title: "Retry trial", body: "A retry is an explicit action, recorded with a reason. Completed terminal trials are not otherwise re-executed on resume.", confirm: "Retry", requireReason: true });
         if (!result) return;
         try {
           await api(`/runs/${encodeURIComponent(runId)}/actions`, { method: "POST", body: { type: "RETRY_TRIAL", trial_id: trialId, reason: result.reason }, idempotencyKey: uid() });
-          toast("Trial requeued", "ok"); closeOverlay(); renderRun(runId);
+          toast("Trial requeued", "ok"); closeOverlay(); if (isCurrent(pageGen)) renderRun(runId);
         } catch (err) { toast(err.message, "error"); }
       });
+      const repair = $("[data-drawer-repair]", drawer);
+      if (repair) repair.addEventListener("click", async () => {
+        const pageGen = state.generation;
+        const result = await modal({ title: "Run guardian repair", body: "Executes proposed or approved bounded repair actions for this run and records each outcome. Recipe-patch proposals still need human review.", confirm: "Repair" });
+        if (!result) return;
+        try {
+          const res = await api(`/handoff/runs/${encodeURIComponent(runId)}:repair`, { method: "POST", body: {}, idempotencyKey: uid() });
+          toast(`Repair: ${res.executed.length} executed · ${res.escalated.length} escalated`, res.escalated.length ? "info" : "ok", 7000);
+          closeOverlay();
+          if (isCurrent(pageGen)) renderRun(runId);
+        } catch (err) { toast(err.message, "error", 7000); }
+      });
       if (tab === "transcript") loadTranscript(drawer, runId, trialId);
+      if (tab === "checkpoints") loadTrialCheckpoints(drawer, runId, trialId);
     };
     render();
   } catch (err) {
-    drawer.innerHTML = `<div class="drawer-head"><h2>Trial</h2><button class="drawer-close" onclick="document.querySelector('#drawer-root').innerHTML=''">×</button></div><div class="drawer-body"><div class="notice danger">${esc(err.message)}</div></div>`;
+    if (!current()) return;
+    drawer.innerHTML = `<div class="drawer-head"><h2>Trial</h2><button class="drawer-close" data-close aria-label="Close">×</button></div><div class="drawer-body"><div class="notice danger">${esc(err.message)}</div></div>`;
+    $$("[data-close]", drawer).forEach((b) => b.addEventListener("click", closeOverlay));
+  }
+}
+
+async function loadTrialCheckpoints(drawer, runId, trialId) {
+  const host = $("#trial-checkpoint-host", drawer);
+  if (!host) return;
+  try {
+    const data = await api(`/handoff/runs/${encodeURIComponent(runId)}/checkpoints`);
+    if (!host.isConnected) return;
+    const items = (data.checkpoints || []).filter((c) => c.trial_id === trialId);
+    host.innerHTML = items.length ? `<div class="panel flush"><table><thead><tr><th>Checkpoint</th><th>Attempt</th><th>Kind</th><th>Resume</th><th>Created</th><th></th></tr></thead><tbody>${items.map((c) => `<tr><td class="mono tiny">${short(c.checkpoint_id, 22)}</td><td class="mono">${c.attempt}</td><td>${badge(c.kind)}</td><td class="mono tiny">${esc(c.resume_mode)}</td><td class="mono tiny">${relTime(c.created_at)}</td><td class="right"><button class="btn btn-small" data-drawer-cp-preview>Preview restore</button></td></tr>`).join("")}</tbody></table></div><div class="muted tiny mt-8">Preview is read-only. Applying a restore is not exposed by the API in v2.</div>` : `<div class="empty"><h3>No checkpoint for this trial</h3><p>Checkpoints are recorded when the runtime captures trial state; not every trial has one.</p></div>`;
+    $$("[data-drawer-cp-preview]", host).forEach((b) => b.addEventListener("click", () => previewCheckpoint(runId, trialId)));
+  } catch (err) {
+    if (host.isConnected) host.innerHTML = `<div class="notice danger"><div>${esc(err.message)}</div></div>`;
   }
 }
 
@@ -876,10 +1036,14 @@ function drawerBody(t, tab) {
   if (tab === "events") {
     return `<div class="timeline">${(d.events || []).slice().reverse().map((e) => `<div class="tl-row"><div class="t">${clock(e.ts)}</div><div class="m"><span class="k">${esc(e.kind)}</span>${e.data && Object.keys(e.data).length ? ` · ${esc(JSON.stringify(e.data).slice(0, 400))}` : ""}</div></div>`).join("") || '<div class="muted small">No events.</div>'}</div>`;
   }
+  if (tab === "checkpoints") {
+    return `<div class="kicker">Checkpoint inventory</div><div class="card-sub">Latest checkpoint for this trial, plus the full run inventory via the handoff endpoint.</div><div id="trial-checkpoint-host" class="mt-12"><div class="loading-line"><span class="spinner"></span> loading checkpoints</div></div>`;
+  }
   if (tab === "recovery") {
     return `<div class="kicker">Attempts</div>${attempts.length ? `<div class="panel flush mt-8"><table><thead><tr><th>#</th><th>State</th><th>Class</th><th>Reason</th><th>Started</th></tr></thead><tbody>${attempts.map((a) => `<tr><td class="mono">${a.attempt}</td><td>${badge(a.state)}</td><td class="mono tiny">${esc(a.failure_class)}</td><td class="small">${esc(String(a.reason || "").slice(0, 160))}</td><td class="mono tiny">${dateTime(a.started_at)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="muted small mt-8">No attempts.</div>`}
       <div class="kicker mt-24">Actions</div>${(d.actions || []).length ? d.actions.map((a) => `<div class="card mt-8"><div class="flex between"><span class="mono tiny">${esc(a.type)}</span><span class="badge ${a.status === "SUCCEEDED" ? "pass" : "warn"}">${esc(a.status)}</span></div><div class="small muted mt-4">${esc(a.reason)}</div></div>`).join("") : `<div class="muted small mt-8">No actions.</div>`}
-      <div class="kicker mt-24">Checkpoint</div>${d.checkpoint ? `<div class="card mt-8"><div class="small"><div class="flex between"><span class="muted">id</span><span class="hash">${esc(d.checkpoint.checkpoint_id)}</span></div><div class="flex between mt-4"><span class="muted">kind</span><span class="mono">${esc(d.checkpoint.kind)}</span></div><div class="flex between mt-4"><span class="muted">resume</span><span class="mono">${esc(d.checkpoint.resume_mode)}</span></div></div></div>` : `<div class="muted small mt-8">No checkpoint.</div>`}`;
+      <div class="kicker mt-24">Checkpoint</div>${d.checkpoint ? `<div class="card mt-8"><div class="small"><div class="flex between"><span class="muted">id</span><span class="hash">${esc(d.checkpoint.checkpoint_id)}</span></div><div class="flex between mt-4"><span class="muted">kind</span><span class="mono">${esc(d.checkpoint.kind)}</span></div><div class="flex between mt-4"><span class="muted">resume</span><span class="mono">${esc(d.checkpoint.resume_mode)}</span></div></div><button class="btn btn-small mt-12" data-drawer-cp-preview>Preview restore</button><div class="muted tiny mt-8">Read-only validation; applying a restore is not exposed by the API in v2.</div></div>` : `<div class="muted small mt-8">No checkpoint.</div>`}
+      <div class="kicker mt-24">Repair</div><button class="btn btn-small mt-8" data-drawer-repair>Run guardian repair</button><div class="muted tiny mt-8">Executes proposed or approved run-level repair actions. Recipe patches remain review-only.</div>`;
   }
   return "";
 }
@@ -891,20 +1055,23 @@ async function loadTranscript(drawer, runId, trialId) {
     const response = await fetch(`${API}/runs/${encodeURIComponent(runId)}/transcript?trial_id=${encodeURIComponent(trialId)}`);
     if (!response.ok) throw new Error("No transcript recorded");
     const text = await response.text();
+    if (!host.isConnected) return;
     const calls = text.split("\n").filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
     host.innerHTML = calls.length ? calls.map((c) => `<div class="card mb-8"><div class="flex between"><span class="mono tiny">${esc(c.model)} · HTTP ${c.status} · ${c.usage?.prompt_tokens || 0}+${c.usage?.completion_tokens || 0} tok</span><span class="badge ${c.price_known ? "pass" : "warn"}">${c.price_known ? fmtMoney(c.cost_usd) : "price unknown"}</span></div><details class="mt-8"><summary class="muted small">request</summary><pre class="codeblock">${esc((c.request?.messages || []).map((m) => `[${m.role}]\n${m.content}`).join("\n\n"))}</pre></details><details class="mt-4"><summary class="muted small">response</summary><pre class="codeblock">${esc(c.response || "")}</pre></details></div>`).join("") : `<div class="empty"><h3>Empty transcript</h3></div>`;
   } catch (err) {
-    host.innerHTML = `<div class="empty"><h3>No transcript</h3><p>${esc(err.message)}</p></div>`;
+    if (host.isConnected) host.innerHTML = `<div class="empty"><h3>No transcript</h3><p>${esc(err.message)}</p></div>`;
   }
 }
 
 /* ------------------------------------------------------------------ */
 /* onboarding wizard                                                  */
 /* ------------------------------------------------------------------ */
-function renderOnboard() {
+function renderOnboard(gen = state.generation) {
   const w = state.wizard;
+  const app = pageHost(gen);
+  if (!app) return;
   const step = w.harness ? (w.harness.status === "frozen" ? 4 : 3) : w.source ? 2 : 1;
-  $("#app").innerHTML = `
+  app.innerHTML = `
     <div class="page-head"><div><div class="eyebrow">Hands-off onboarding</div><h1>Connect a harness</h1><div class="sub">Benchy clones the exact commit, inventories the repo, proposes a headless manifest, and runs nine deterministic gates. The agent never writes the repo, tests, or verifier.</div></div><div class="flex gap-8"><a class="btn" href="#/harnesses">All harnesses</a></div></div>
     <div class="stepper">${[["1", "Connect"], ["2", "Review"], ["3", "Gates"], ["4", "Freeze"]].map(([n, label], i) => `<div class="step ${step === i + 1 ? "active" : step > i + 1 ? "done" : ""}"><span class="n">${step > i + 1 ? "✓" : n}</span>${label}</div>`).join("")}</div>
     <div id="wizard-host">${wizardView(step)}</div>
@@ -1005,58 +1172,328 @@ function bindWizard(step) {
 
 async function scanRepo() {
   const w = state.wizard;
+  const gen = state.generation;
   const repo = $("#repo-url").value.trim();
   if (!repo) { toast("Repository URL is required", "error"); return; }
   w.repoUrl = repo; w.commit = $("#repo-commit").value.trim(); w.subdir = $("#repo-subdir").value.trim() || "."; w.family = $("#repo-family").value;
   w.busy = true; w.busyLabel = "cloning and onboarding";
-  renderOnboard();
+  renderOnboard(gen);
   try {
     const source = await api("/sources", { method: "POST", body: { repo_url: repo, commit: w.commit, subdir: w.subdir }, idempotencyKey: uid() });
+    if (!isCurrent(gen)) return;
     w.source = source;
     w.busyLabel = "scanning and running gates";
-    renderOnboard();
+    renderOnboard(gen);
     const scan = await api("/harnesses:scan", { method: "POST", body: { source_id: source.source_id, benchmark_family: w.family, hints: {} }, idempotencyKey: uid() });
+    if (!isCurrent(gen)) return;
     w.agent = scan;
     const harness = await api(`/harnesses/${encodeURIComponent(scan.harness_id)}`);
+    if (!isCurrent(gen)) return;
     w.harness = harness;
     w.busy = false;
     toast(scan.gates_passed ? "Gates passed — review and freeze" : "Onboarding finished with failed gates", scan.gates_passed ? "ok" : "error", 6000);
   } catch (err) {
+    if (!isCurrent(gen)) return;
     w.busy = false;
     toast(err.message, "error", 8000);
   }
-  renderOnboard();
+  if (isCurrent(gen)) renderOnboard(gen);
 }
 
 async function retryGates(manifest) {
   const w = state.wizard;
-  w.busy = true; w.busyLabel = "re-running gates"; renderOnboard();
+  const gen = state.generation;
+  w.busy = true; w.busyLabel = "re-running gates"; renderOnboard(gen);
   try {
     const body = { reason: "manual edit", manifest };
     const harness = await api(`/harnesses/${encodeURIComponent(w.harness.manifest_id)}:retry-gates`, { method: "POST", body, idempotencyKey: uid() });
+    if (!isCurrent(gen)) return;
     w.harness = harness;
     w.edit = false;
     toast(harness.status === "gated" ? "Gates passed" : "Gates still failing", harness.status === "gated" ? "ok" : "error", 6000);
-  } catch (err) { toast(err.message, "error", 7000); }
-  w.busy = false; renderOnboard();
+  } catch (err) { if (isCurrent(gen)) toast(err.message, "error", 7000); }
+  if (!isCurrent(gen)) return;
+  w.busy = false; renderOnboard(gen);
 }
 
 async function freezeHarness() {
   const w = state.wizard;
+  const gen = state.generation;
   try {
     const harness = await api(`/harnesses/${encodeURIComponent(w.harness.manifest_id)}:freeze`, { method: "POST", body: { reason: "all required gates passed" }, idempotencyKey: uid() });
+    if (!isCurrent(gen)) return;
     w.harness = harness;
     toast("Manifest frozen", "ok");
-    renderOnboard();
-  } catch (err) { toast(err.message, "error", 7000); }
+    renderOnboard(gen);
+  } catch (err) { if (isCurrent(gen)) toast(err.message, "error", 7000); }
+}
+
+/* ------------------------------------------------------------------ */
+/* handoff evaluation                                                 */
+/* ------------------------------------------------------------------ */
+function handoffDone(run) {
+  return ["COMPLETED", "FAILED", "CANCELLED"].includes(run?.status);
+}
+
+function handoffProgress(run) {
+  const counts = run?.trial_counts || {};
+  const total = Object.values(counts).reduce((n, v) => n + Number(v || 0), 0) || run?.totals?.trials || 0;
+  const done = (counts.VERDICT || 0) + (counts.DEAD || 0);
+  const pct = total ? Math.round(100 * done / total) : 0;
+  return { total, done, pct };
+}
+
+async function handoffTasksFor(version) {
+  if (version?.tasks?.length) return version.tasks;
+  if (!version) return [];
+  const data = await api(`/benchmarks/${encodeURIComponent(version.benchmark_id)}/versions/${encodeURIComponent(version.version)}`);
+  return data.tasks || [];
+}
+
+async function renderHandoff() {
+  const gen = state.generation;
+  const h = state.handoff;
+  if (!h.versions?.length || !state.models.length) {
+    const [benchData, modelData] = await Promise.all([api("/benchmarks"), api("/models")]);
+    if (!isCurrent(gen)) return;
+    state.models = modelData.items;
+    h.versions = benchData.items.flatMap((b) => b.versions.map((v) => ({
+      ...v,
+      benchmark: b.benchmark,
+      tasks: b.latest?.version?.benchmark_version_id === v.benchmark_version_id ? (b.latest.tasks || []) : [],
+    })));
+    if (!h.benchmark) h.benchmark = h.versions[0]?.benchmark_version_id || "";
+    const selected = h.versions.find((v) => v.benchmark_version_id === h.benchmark) || h.versions[0];
+    if (!h.taskOptions) h.taskOptions = selected?.tasks || [];
+    if (!h.tasks.length) h.tasks = (h.taskOptions || []).map((t) => t.task_id);
+    if (!h.models.length) {
+      const fixture = state.models.filter((m) => m.model_id === "fixture-model").map((m) => m.ref);
+      h.models = fixture.length ? fixture : (state.models[0] ? [state.models[0].ref] : []);
+    }
+  }
+  const app = pageHost(gen);
+  if (!app) return;
+  const version = h.versions.find((v) => v.benchmark_version_id === h.benchmark) || h.versions[0];
+  if (!h.taskOptions?.length && version?.tasks?.length) h.taskOptions = version.tasks;
+  const tasks = h.taskOptions || version?.tasks || [];
+  const selectedTasks = new Set(h.tasks);
+  const selectedModels = new Set(h.models);
+  const running = h.busy;
+  const result = h.result;
+  const run = h.run || result?.run || null;
+  const progress = handoffProgress(run);
+
+  if (running) {
+    // Do not re-render the form while polling: it would discard edits. Show a
+    // read-only progress view until the handoff finishes.
+    app.innerHTML = `
+      <div class="page-head"><div><div class="eyebrow">v2 handoff</div><h1>Handoff running</h1><div class="sub">The run continues in the worker if you leave this page. Progress is polled from the run API.</div></div></div>
+      <div class="panel panel-body" style="max-width:760px;margin:0 auto">
+        <div class="flex between center wrap gap-8"><div><div class="kicker">${esc(h.stage || "working")}</div><div class="card-title">${esc(result?.harness?.name || h.repoUrl || "repository")}</div></div>${run ? badge(run.status) : '<span class="spinner"></span>'}</div>
+        ${run ? `<div class="stat-value mono mt-16">${progress.done}<span class="faint">/${progress.total || "?"}</span></div><div class="stat-label">${progress.pct}% terminal · ${esc(run.status)}</div><div class="confidence mt-8"><div class="bar"><i style="width:${progress.pct}%"></i></div></div>` : `<div class="loading-line mt-16"><span class="spinner"></span> cloning the exact commit and running the nine onboarding gates</div>`}
+        <div class="flex gap-8 mt-16 wrap">${run ? `<a class="btn btn-small btn-primary" href="#/runs/${encodeURIComponent(run.run_id)}">Open run</a>` : ""}<a class="btn btn-small" href="#/">Overview</a></div>
+        ${h.error ? `<div class="notice danger mt-12"><div>${esc(h.error)}</div></div>` : ""}
+      </div>`;
+    if (run?.run_id && !handoffDone(run) && !h.poll) pollHandoff(run.run_id, gen);
+    return;
+  }
+
+  app.innerHTML = `
+    <div class="page-head">
+      <div><div class="eyebrow">v2 handoff</div><h1>Repository in, measured run out</h1><div class="sub">One call clones the exact commit, runs deterministic onboarding gates, freezes a manifest, plans and starts a run, then optionally repairs and verifies. The handoff agent proposes; gates dispose.</div></div>
+      <a class="btn" href="#/onboard">Manual onboarding</a>
+    </div>
+
+    <div class="split">
+      <div>
+        <div class="card">
+          <div class="kicker">Repository</div>
+          <div class="field mt-8"><label for="handoff-repo">Repository URL</label><input id="handoff-repo" type="text" placeholder="https://github.com/org/harness" value="${esc(h.repoUrl || "")}" /><div class="hint">Fixture: <button class="link" style="background:none;border:0;padding:0" id="handoff-fixture">use the demo harness</button> · no network required.</div></div>
+          <div class="form-row"><div class="field"><label for="handoff-commit">Commit / branch</label><input id="handoff-commit" type="text" placeholder="empty for HEAD" value="${esc(h.commit || "")}" /></div><div class="field"><label for="handoff-subdir">Subdirectory</label><input id="handoff-subdir" type="text" value="${esc(h.subdir || ".")}" /></div></div>
+          <div class="field"><label for="handoff-family">Benchmark family hint</label><select id="handoff-family">${[["terminal-bench", "Terminal-Bench"], ["swe-bench", "SWE-bench"], ["custom", "Custom suite"]].map(([value, label]) => `<option value="${value}" ${h.family === value ? "selected" : ""}>${label}</option>`).join("")}</select><div class="hint">A hint for onboarding; the gates decide what the manifest can run.</div></div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="kicker">Benchmark and tasks</div>
+          <div class="field mt-8"><label for="handoff-benchmark">Benchmark version</label><select id="handoff-benchmark">${h.versions.map((v) => `<option value="${esc(v.benchmark_version_id)}" ${v.benchmark_version_id === (version?.benchmark_version_id || "") ? "selected" : ""}>${esc(v.benchmark.name)} @${esc(v.version)} · ${v.verifier_mode} · ${v.task_count} tasks</option>`).join("")}</select></div>
+          <div class="flex between center mt-12"><div class="kicker">Task subset</div><button class="btn btn-small" id="handoff-select-all">Select all</button></div>
+          <div id="handoff-task-list" class="mt-8" style="max-height:220px;overflow:auto">${tasks.map((t) => `<label class="check mb-6"><input type="checkbox" name="handoff-task" value="${esc(t.task_id)}" ${selectedTasks.has(t.task_id) ? "checked" : ""} /><span><span class="name">${esc(t.task_id)}</span><span class="meta">${esc(t.verifier_mode)} · ${esc(t.metadata?.difficulty || "")}</span></span></label>`).join("") || '<div class="muted small">Select a benchmark version to load its tasks.</div>'}</div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="kicker">Model arms</div>
+          ${state.models.map((m) => `<label class="check mb-6"><input type="checkbox" name="handoff-model" value="${esc(m.ref)}" ${selectedModels.has(m.ref) ? "checked" : ""} /><span class="grow"><span class="name">${esc(m.model_label || m.model_id)}</span><span class="meta">${esc(m.model_id)} · ${m.price_known ? "priced" : "price unknown"}</span></span></label>`).join("")}
+        </div>
+
+        <div class="card mt-16">
+          <div class="kicker">Controls</div>
+          <div class="form-row-3 mt-8">
+            <div class="field"><label>Trials per task</label><input id="handoff-trials" type="number" min="1" value="${Number(h.trials || 1)}" /></div>
+            <div class="field"><label>Verifier repeats</label><input id="handoff-repeats" type="number" min="1" value="${Number(h.repeats || 2)}" /></div>
+            <div class="field"><label>Timeout (s)</label><input id="handoff-timeout" type="number" min="30" value="${Number(h.timeout || 600)}" /></div>
+          </div>
+          <label class="check mt-8"><input type="checkbox" id="handoff-auto-repair" ${h.autoRepair ? "checked" : ""} /><span><span class="name">Run guardian repair when the run finishes</span><span class="meta">Executes proposed/approved bounded repair actions. Recipe patches remain review-only.</span></span></label>
+          <label class="check mt-6"><input type="checkbox" id="handoff-auto-verify" ${h.autoVerify ? "checked" : ""} /><span><span class="name">Verify the evidence bundle</span><span class="meta">Recomputes the manifest digest and every artifact hash through the API.</span></span></label>
+          <button class="btn btn-primary btn-wide mt-16" id="handoff-submit" ${running ? "disabled" : ""}>${running ? '<span class="spinner"></span> handoff running' : "Evaluate repository"}</button>
+          ${h.error ? `<div class="notice danger mt-12"><div>${esc(h.error)}</div></div>` : ""}
+        </div>
+      </div>
+
+      <div>
+        ${result ? `<div class="card">
+          <div class="flex between center"><div><div class="kicker">Handoff result</div><div class="card-title">${esc(result.harness?.name || "harness")}</div><div class="card-sub mono tiny">${esc(result.harness?.manifest_id || "")} · ${esc(result.harness?.status || "")}</div></div>${badge(run?.status || "unknown")}</div>
+          <div class="small mt-12">
+            <div class="flex between gap-8"><span class="muted">run</span><a class="link mono tiny" href="#/runs/${encodeURIComponent(run?.run_id || "")}">${esc(run?.run_id || "—")}</a></div>
+            <div class="flex between mt-4"><span class="muted">score</span><span class="mono">${run?.totals?.passed ?? 0}/${run?.totals?.scored ?? 0} scored · ${run?.totals?.excluded ?? 0} excluded</span></div>
+            <div class="flex between mt-4"><span class="muted">cost</span><span class="mono">${fmtMoney(run?.totals?.cost_usd)}</span></div>
+            <div class="flex between mt-4"><span class="muted">plan</span><span class="mono">${result.plan?.trials ?? "—"} trials</span></div>
+          </div>
+          ${result.plan?.warnings?.length ? `<div class="notice warn mt-12"><div>${result.plan.warnings.map(esc).join("<br/>")}</div></div>` : ""}
+          <div class="kicker mt-16">Repair</div>
+          ${h.repair ? `<div class="small mt-8"><div class="flex between"><span class="muted">executed</span><span class="mono">${h.repair.executed?.length || 0}</span></div><div class="flex between mt-4"><span class="muted">escalated</span><span class="mono">${h.repair.escalated?.length || 0}</span></div></div>` : `<div class="muted small mt-8">${h.autoRepair ? "Repair has not run yet." : "Automatic repair is off. Use the Repair action on the run page."}</div>`}
+          <div class="kicker mt-16">Evidence</div>
+          ${h.verification ? `<div class="notice ${h.verification.ok ? "ok" : "danger"} mt-8"><div>${h.verification.ok ? `Verified ${h.verification.artifacts_checked} artifacts.` : `Verification failed: ${esc((h.verification.errors || []).join("; "))}`}</div></div>` : `<div class="muted small mt-8">${h.autoVerify ? "Verification has not run yet." : "Automatic verification is off."}</div>`}
+          <div class="flex gap-8 mt-16 wrap"><a class="btn btn-small btn-primary" href="#/runs/${encodeURIComponent(run?.run_id || "")}">Open run</a><a class="btn btn-small" href="#/runs/${encodeURIComponent(run?.run_id || "")}/checkpoints">Checkpoints</a><a class="btn btn-small" href="#/runs/${encodeURIComponent(run?.run_id || "")}/report">Report</a><button class="btn btn-small" id="handoff-reset">Run another</button></div>
+        </div>` : `<div class="card"><div class="kicker">What the handoff does</div><ol class="muted small" style="padding-left:18px;line-height:1.9"><li>Resolve and clone the exact commit.</li><li>Scan, propose, and run nine deterministic gates.</li><li>Freeze the manifest when gates pass.</li><li>Create → plan → start an immutable run.</li><li>Poll progress, then optionally repair and verify.</li></ol><div class="notice info mt-12"><div>This is the same pipeline as <code class="code">benchy handoff evaluate</code>. Nothing is fabricated: the run id and evidence links come from the API.</div></div></div>`}
+
+        <div class="card mt-16"><div class="kicker">Other v2 surfaces</div><div class="muted small mt-8"><a class="link" href="#/runs">Runs</a> · checkpoints and repair are in each run's Checkpoints tab and Repair action.<br/><a class="link" href="#/agents">Agents</a> · onboarding agent traces and proposal approve/reject.</div></div>
+      </div>
+    </div>`;
+
+  $("#handoff-fixture")?.addEventListener("click", () => { const el = $("#handoff-repo"); if (el) el.value = "fixture://demo-harness"; });
+  $("#handoff-select-all")?.addEventListener("click", () => $$("input[name=handoff-task]").forEach((c) => (c.checked = true)));
+  $("#handoff-benchmark")?.addEventListener("change", async () => {
+    const selected = h.versions.find((v) => v.benchmark_version_id === $("#handoff-benchmark").value);
+    h.benchmark = selected?.benchmark_version_id || "";
+    h.taskOptions = [];
+    h.tasks = [];
+    if (selected) {
+      try { h.taskOptions = await handoffTasksFor(selected); } catch (err) { toast(err.message, "error", 7000); }
+    }
+    if (!isCurrent(gen)) return;
+    h.tasks = (h.taskOptions || []).map((t) => t.task_id);
+    renderHandoff();
+  });
+  $("#handoff-submit")?.addEventListener("click", () => submitHandoff(gen));
+  $("#handoff-reset")?.addEventListener("click", () => {
+    stopHandoffPoll();
+    state.handoff = { ...state.handoff, busy: false, stage: "", result: null, run: null, repair: null, verification: null, error: "", poll: null };
+    renderHandoff();
+  });
+  if (running && run?.run_id && !handoffDone(run) && !h.poll) pollHandoff(run.run_id, gen);
+}
+
+function stopHandoffPoll() {
+  clearTimeout(state.handoff.poll);
+  state.handoff.poll = null;
+}
+
+async function submitHandoff(gen = state.generation) {
+  const h = state.handoff;
+  const repo = $("#handoff-repo")?.value.trim() || "";
+  if (!repo) { toast("Repository URL is required", "error"); return; }
+  h.repoUrl = repo;
+  h.commit = $("#handoff-commit")?.value.trim() || "";
+  h.subdir = $("#handoff-subdir")?.value.trim() || ".";
+  h.family = $("#handoff-family")?.value || "terminal-bench";
+  h.benchmark = $("#handoff-benchmark")?.value || h.benchmark;
+  h.tasks = $$("input[name=handoff-task]:checked").map((c) => c.value);
+  h.models = $$("input[name=handoff-model]:checked").map((c) => c.value);
+  h.trials = Number($("#handoff-trials")?.value || 1);
+  h.repeats = Number($("#handoff-repeats")?.value || 2);
+  h.timeout = Number($("#handoff-timeout")?.value || 600);
+  h.autoRepair = !!$("#handoff-auto-repair")?.checked;
+  h.autoVerify = !!$("#handoff-auto-verify")?.checked;
+  if (!h.tasks.length) { toast("Select at least one task", "error"); return; }
+  if (!h.models.length) { toast("Select at least one model", "error"); return; }
+  stopHandoffPoll();
+  h.busy = true; h.stage = "cloning, scanning, and running gates"; h.error = "";
+  h.result = null; h.run = null; h.repair = null; h.verification = null;
+  renderHandoff();
+  try {
+    const result = await api("/handoff/evaluate", {
+      method: "POST",
+      idempotencyKey: uid(),
+      body: {
+        repo_url: h.repoUrl, commit: h.commit, subdir: h.subdir,
+        benchmark_version_id: h.benchmark, task_ids: h.tasks, model_refs: h.models,
+        benchmark_family: h.family, freeze: true, trials_per_task: h.trials,
+        verification_repeats: h.repeats, wait: false, timeout_s: h.timeout,
+      },
+    });
+    h.result = result;
+    h.run = result.run;
+    h.stage = "run started; polling progress";
+    if (isCurrent(gen)) {
+      renderHandoff();
+      if (!state.handoff.poll) pollHandoff(result.run.run_id, gen);
+    } else if (state.route === "handoff") {
+      renderHandoff();
+      if (!state.handoff.poll) pollHandoff(result.run.run_id, state.generation);
+    }
+  } catch (err) {
+    h.busy = false;
+    h.error = err.message || String(err);
+    if (isCurrent(gen)) renderHandoff();
+  }
+}
+
+function pollHandoff(runId, gen) {
+  stopHandoffPoll();
+  const tick = async () => {
+    if (!isCurrent(gen) || state.route !== "handoff") { stopHandoffPoll(); return; }
+    try {
+      const run = await api(`/runs/${encodeURIComponent(runId)}`);
+      if (!isCurrent(gen)) return;
+      state.handoff.run = run;
+      if (handoffDone(run)) {
+        stopHandoffPoll();
+        state.handoff.stage = "run finished";
+        renderHandoff();
+        if (state.handoff.autoRepair) {
+          state.handoff.stage = "executing guardian repair";
+          renderHandoff();
+          try {
+            state.handoff.repair = await api(`/handoff/runs/${encodeURIComponent(runId)}:repair`, { method: "POST", body: {}, idempotencyKey: uid() });
+          } catch (err) { state.handoff.error = `repair: ${err.message}`; }
+          if (!isCurrent(gen)) return;
+        }
+        if (state.handoff.autoVerify) {
+          state.handoff.stage = "verifying evidence";
+          renderHandoff();
+          try {
+            state.handoff.verification = await api(`/runs/${encodeURIComponent(runId)}:verify`, { method: "POST", body: {}, idempotencyKey: uid() });
+          } catch (err) {
+            state.handoff.error = `${state.handoff.error ? state.handoff.error + "; " : ""}verify: ${err.message}`;
+            state.handoff.verification = { ok: false, errors: [err.message || String(err)] };
+          }
+          if (!isCurrent(gen)) return;
+        }
+        state.handoff.busy = false;
+        state.handoff.stage = "complete";
+        renderHandoff();
+        return;
+      }
+      state.handoff.stage = `run ${run.status.toLowerCase()}`;
+      renderHandoff();
+      state.handoff.poll = setTimeout(tick, 1500);
+    } catch (err) {
+      if (!isCurrent(gen)) return;
+      state.handoff.poll = setTimeout(tick, 2500);
+    }
+  };
+  state.handoff.poll = setTimeout(tick, 800);
 }
 
 /* ------------------------------------------------------------------ */
 /* new run                                                            */
 /* ------------------------------------------------------------------ */
 async function renderNewRun(query) {
+  const gen = state.generation;
   plannedRun = null;
   const [harnesses, benchmarks, models] = await Promise.all([api("/harnesses"), api("/benchmarks"), api("/models")]);
+  const app = pageHost(gen);
+  if (!app) return;
   const frozen = harnesses.items.filter((h) => h.status === "frozen");
   const bmvs = benchmarks.items.flatMap((b) => b.versions.map((v) => ({ ...v, benchmark: b.benchmark, tasks: b.latest?.version?.benchmark_version_id === v.benchmark_version_id ? b.latest.tasks : [] })));
   state.harnesses = frozen; state.benchmarks = benchmarks.items; state.models = models.items;
@@ -1064,7 +1501,7 @@ async function renderNewRun(query) {
   const selectedBmv = query.benchmark || bmvs[0]?.benchmark_version_id || "";
   const chosen = bmvs.find((b) => b.benchmark_version_id === selectedBmv) || bmvs[0];
   const tasks = chosen?.tasks || [];
-  $("#app").innerHTML = `
+  app.innerHTML = `
     <div class="page-head"><div><div class="eyebrow">New measurement</div><h1>Plan a run</h1><div class="sub">A run is immutable: harness manifest, benchmark digest, task subset, model arms, budget, retries, and verifier repeats. Change any of them and it is a new run.</div></div><a class="btn" href="#/onboard">Onboard a harness</a></div>
     ${!frozen.length ? `<div class="empty"><div class="icon">◌</div><h3>No frozen harness</h3><p>A run requires a frozen manifest. Onboard a repo and freeze it first, or run the demo which does both.</p><div class="flex gap-8" style="justify-content:center"><a class="btn btn-primary" href="#/onboard">Onboard</a><button class="btn" id="demo-btn">Run demo</button></div></div>` : `
     <div class="split">
@@ -1130,6 +1567,7 @@ function selectedRunValues() {
 let plannedRun = null;
 
 async function buildPlan() {
+  const gen = state.generation;
   const v = selectedRunValues();
   if (!v.harness) { toast("Select a frozen harness", "error"); return; }
   if (!v.tasks.length) { toast("Select at least one task", "error"); return; }
@@ -1145,9 +1583,11 @@ async function buildPlan() {
       retries: { max_infra: 2, max_verifier: 1 }, verification: { repeats: v.repeats }, metadata,
     }, idempotencyKey: uid() });
     const planned = await api(`/runs/${encodeURIComponent(run.run_id)}:plan`, { method: "POST", body: {} });
+    if (!isCurrent(gen)) return;
     plannedRun = planned;
     const plan = planned.plan;
     const card = $("#plan-card");
+    if (!card) return;
     card.innerHTML = `<div class="kicker">Plan</div><div class="card-title mt-8">${plan.trials} trials · ${plan.arms} arm(s)</div>
       <div class="small mt-12"><div class="flex between"><span class="muted">tasks</span><span class="mono">${plan.resolved_tasks.length}</span></div><div class="flex between mt-4"><span class="muted">estimated cost</span><span class="mono">${plan.estimated_cost_usd == null ? "unknown" : fmtMoney(plan.estimated_cost_usd)}</span></div><div class="flex between mt-4"><span class="muted">estimated wall clock</span><span class="mono">${fmtDuration(plan.estimated_wall_clock_s)}</span></div><div class="flex between mt-4"><span class="muted">node floor</span><span class="mono">${plan.node_requirements.cpus} cpu / ${plan.node_requirements.memory_mb} MB</span></div><div class="flex between mt-4"><span class="muted">runtime</span><span class="mono">${esc(plan.node_requirements.runtime)}${plan.node_requirements.isolated ? " · isolated" : " · local process"}</span></div></div>
       ${plan.warnings?.length ? `<div class="notice warn mt-12"><div>${plan.warnings.map(esc).join("<br/>")}</div></div>` : ""}
@@ -1172,8 +1612,11 @@ async function startPlannedRun() {
 /* benchmarks / models / harnesses / agents                          */
 /* ------------------------------------------------------------------ */
 async function renderBenchmarks() {
+  const gen = state.generation;
   const data = await api("/benchmarks");
-  $("#app").innerHTML = `
+  const app = pageHost(gen);
+  if (!app) return;
+  app.innerHTML = `
     <div class="page-head"><div><div class="eyebrow">Catalog</div><h1>Benchmarks</h1><div class="sub">A benchmark is an immutable version, not a name. Runs cite the digest. Task ids are sorted for deterministic subsets.</div></div><a class="btn" href="#/new-run">Use in run</a></div>
     ${data.items.length ? `<div class="grid cols-2">${data.items.map((item) => {
       const b = item.benchmark, latest = item.latest, v = item.versions[0];
@@ -1187,11 +1630,14 @@ async function renderBenchmarks() {
 }
 
 async function renderModels() {
+  const gen = state.generation;
   const data = await api("/models");
   const endpoints = await api("/endpoints");
+  const app = pageHost(gen);
+  if (!app) return;
   const byEndpoint = {};
   data.items.forEach((m) => { (byEndpoint[m.endpoint_id] ||= { endpoint: endpoints.items.find((e) => e.endpoint_id === m.endpoint_id), models: [] }).models.push(m); });
-  $("#app").innerHTML = `
+  app.innerHTML = `
     <div class="page-head"><div><div class="eyebrow">Inference</div><h1>Models</h1><div class="sub">Model endpoints are separate from compute. Keys are references, never values; the sandbox only ever sees a placeholder.</div></div><button class="btn btn-primary" id="add-endpoint">Add endpoint</button></div>
     <div class="grid cols-2">
       ${Object.entries(byEndpoint).map(([id, group]) => {
@@ -1231,9 +1677,12 @@ async function addEndpointModal() {
 }
 
 async function renderHarnesses() {
+  const gen = state.generation;
   const data = await api("/harnesses");
+  const app = pageHost(gen);
+  if (!app) return;
   state.harnesses = data.items;
-  $("#app").innerHTML = `
+  app.innerHTML = `
     <div class="page-head"><div><div class="eyebrow">Frozen execution contracts</div><h1>Harnesses</h1><div class="sub">A manifest describes install, entrypoint, headless behavior, model contract, artifacts, and resources. Only a frozen manifest can be used in a run.</div></div><a class="btn btn-primary" href="#/onboard">Onboard a repo</a></div>
     ${data.items.length ? `<div class="grid cols-2">${data.items.map((h) => `<div class="card card-hover">
       <div class="flex between center"><div><div class="kicker">${esc(h.source?.repo_url || "")}</div><div class="card-title">${esc(h.name)} <span class="faint">${esc(h.version)}</span></div><div class="card-sub mono tiny">${esc(h.manifest_id)} · ${short(h.content_hash, 16)}</div></div>${badge(h.status)}</div>
@@ -1252,18 +1701,63 @@ async function showHarness(id) {
   } catch (err) { toast(err.message, "error"); }
 }
 
+function proposalCard(p) {
+  const pending = p.status === "PROPOSED";
+  return `<div class="card">
+    <div class="flex between center wrap gap-8"><div><div class="kicker">${esc(p.kind)}</div><div class="card-sub mono tiny">${esc(p.proposal_id)} · agent ${esc(p.agent_run_id)}</div></div><div class="flex gap-6 wrap">${badge(p.status)}<span class="badge plain">${Math.round((p.confidence || 0) * 100)}% confidence</span></div></div>
+    ${(p.unresolved || []).length ? `<div class="notice warn mt-12"><div>${p.unresolved.map(esc).join("<br/>")}</div></div>` : ""}
+    <details class="mt-12"><summary class="muted small">Proposal payload</summary><pre class="codeblock mt-8" style="max-height:300px">${esc(JSON.stringify(p.payload || {}, null, 2))}</pre></details>
+    ${(p.evidence || []).length ? `<div class="muted tiny mt-8">Evidence refs: ${p.evidence.map(esc).join(", ")}</div>` : ""}
+    ${pending ? `<div class="flex gap-8 mt-12"><button class="btn btn-small btn-primary" data-proposal-approve="${esc(p.proposal_id)}">Approve</button><button class="btn btn-small" data-proposal-reject="${esc(p.proposal_id)}">Reject</button></div>` : ""}
+  </div>`;
+}
+
+async function reviewProposal(proposalId, decision) {
+  const gen = state.generation;
+  const verb = decision === "approve" ? "Approve" : "Reject";
+  const detail = decision === "approve"
+    ? "Approval records the decision in the audit trail. It does not apply a recipe patch; the API has no apply endpoint in v2."
+    : "Rejection is recorded with a reason and the proposal is not applied.";
+  const result = await modal({ title: `${verb} proposal`, body: detail, confirm: verb, danger: decision === "reject", requireReason: decision === "reject", reasonLabel: "Rejection reason" });
+  if (!result) return;
+  try {
+    await api(`/agents/proposals/${encodeURIComponent(proposalId)}:${decision}`, {
+      method: "POST",
+      body: { reason: result.reason || `${decision} from web UI` },
+      idempotencyKey: uid(),
+    });
+    toast(decision === "approve" ? "Proposal approved" : "Proposal rejected", "ok");
+    if (isCurrent(gen)) await renderAgents();
+  } catch (err) { toast(err.message, "error", 7000); }
+}
+
 async function renderAgents() {
+  const gen = state.generation;
   const data = await api("/agents/runs");
-  $("#app").innerHTML = `
-    <div class="page-head"><div><div class="eyebrow">Bounded automation</div><h1>Agents</h1><div class="sub">Onboarding, repair, and reporting agents run under an AgentSpec: typed tools, budgets, sandbox, structured output. They propose; deterministic gates and humans apply.</div></div></div>
+  const withProposal = data.items.filter((a) => a.proposal_id);
+  const details = await Promise.all(withProposal.map((a) => api(`/agents/runs/${encodeURIComponent(a.agent_run_id)}`).catch(() => null)));
+  if (!isCurrent(gen)) return;
+  const app = pageHost(gen);
+  if (!app) return;
+  state.agents = data.items;
+  const proposals = details.filter((d) => d && d.proposal).map((d) => d.proposal);
+  app.innerHTML = `
+    <div class="page-head"><div><div class="eyebrow">Bounded automation</div><h1>Agents</h1><div class="sub">Benchy ships one bounded deterministic onboarding agent (kind <code class="code">onboarding</code>). It proposes a harness manifest; nine deterministic gates decide whether it can freeze. Repair in v2 is the deterministic guardian exposed on the run page, and reports are generated from persisted evidence — neither is an LLM agent run.</div></div><a class="btn" href="#/onboard">Onboard a repo</a></div>
+
+    <div class="section-head"><div><h2>Proposals</h2><div class="sub">Human review of agent proposals. Approval records the decision; applying a recipe patch is not implemented in v2.</div></div></div>
+    ${proposals.length ? `<div class="grid cols-2">${proposals.map(proposalCard).join("")}</div>` : `<div class="empty"><h3>No proposals yet</h3><p>Onboarding a repo records a HARNESS_MANIFEST proposal. Agent traces and proposals appear here.</p><a class="btn" href="#/onboard">Onboard a repo</a></div>`}
+
+    <div class="section-head"><div><h2>Agent runs</h2><div class="sub">Typed tools, budgets, sandbox, structured output. Click a row for the trace.</div></div></div>
     ${data.items.length ? `<div class="panel flush"><div class="table-wrap"><table><thead><tr><th>Agent run</th><th>Kind</th><th>Status</th><th>Steps</th><th>Tokens</th><th>Cost</th><th>Created</th></tr></thead><tbody>${data.items.map((a) => `<tr data-agent="${esc(a.agent_run_id)}" style="cursor:pointer"><td class="mono tiny">${esc(a.agent_run_id)}</td><td>${esc(a.kind)}</td><td>${badge(a.status)}</td><td class="mono">${a.steps.length}</td><td class="mono">${fmtNum(a.prompt_tokens + a.completion_tokens)}</td><td class="mono">${fmtMoney(a.cost_usd)}</td><td class="mono tiny">${relTime(a.created_at)}</td></tr>`).join("")}</tbody></table></div></div>` : `<div class="empty"><div class="icon">◌</div><h3>No agent runs</h3><p>Agent traces appear when you onboard a harness.</p><a class="btn btn-primary" href="#/onboard">Onboard a repo</a></div>`}`;
   $$("[data-agent]").forEach((row) => row.addEventListener("click", () => showAgent(row.dataset.agent)));
+  $$("[data-proposal-approve]").forEach((b) => b.addEventListener("click", () => reviewProposal(b.dataset.proposalApprove, "approve")));
+  $$("[data-proposal-reject]").forEach((b) => b.addEventListener("click", () => reviewProposal(b.dataset.proposalReject, "reject")));
 }
 
 async function showAgent(id) {
   try {
     const a = await api(`/agents/runs/${encodeURIComponent(id)}`);
-    await modal({ title: `Agent ${a.agent_run_id}`, body: `<div class="flex gap-6">${badge(a.status)}<span class="badge plain">${esc(a.model)}</span></div>${a.error ? `<div class="notice danger mt-12"><div>${esc(a.error)}</div></div>` : ""}<div class="timeline mt-12">${a.steps.map((s) => `<div class="tl-row"><div class="t">${s.index}</div><div class="m"><span class="k">${esc(s.kind)}</span> · ${esc(s.name)} ${s.status !== "ok" ? `<span class="e">(${esc(s.status)})</span>` : ""} · ${fmtDuration(s.duration_s)}</div></div>`).join("")}</div>${a.proposal ? `<div class="kicker mt-16">Proposal</div><pre class="codeblock mt-8" style="max-height:300px">${esc(JSON.stringify(a.proposal.payload, null, 2))}</pre>` : ""}`, confirm: "Close", cancel: "Close" });
+    await modal({ title: `Agent ${a.agent_run_id}`, body: `<div class="flex gap-6 wrap">${badge(a.status)}<span class="badge plain">${esc(a.model)}</span>${a.proposal ? badge(a.proposal.status) : ""}</div>${a.error ? `<div class="notice danger mt-12"><div>${esc(a.error)}</div></div>` : ""}<div class="timeline mt-12">${a.steps.map((s) => `<div class="tl-row"><div class="t">${s.index}</div><div class="m"><span class="k">${esc(s.kind)}</span> · ${esc(s.name)} ${s.status !== "ok" ? `<span class="e">(${esc(s.status)})</span>` : ""} · ${fmtDuration(s.duration_s)}</div></div>`).join("")}</div>${a.proposal ? `<div class="kicker mt-16">Proposal · ${esc(a.proposal.status)}</div><pre class="codeblock mt-8" style="max-height:300px">${esc(JSON.stringify(a.proposal.payload, null, 2))}</pre><div class="muted tiny mt-8">Review proposals on the Agents page.</div>` : ""}`, confirm: "Close", cancel: "Close" });
   } catch (err) { toast(err.message, "error"); }
 }
 
@@ -1271,8 +1765,11 @@ async function showAgent(id) {
 /* settings                                                           */
 /* ------------------------------------------------------------------ */
 async function renderSettings() {
+  const gen = state.generation;
   const s = await api("/settings");
-  $("#app").innerHTML = `
+  const app = pageHost(gen);
+  if (!app) return;
+  app.innerHTML = `
     <div class="page-head"><div><div class="eyebrow">Local control</div><h1>Settings</h1><div class="sub">Benchy is local-first. State, artifacts, and evidence live on this machine; the API binds loopback by default.</div></div></div>
     <div class="split-even">
       <div class="card">
@@ -1309,11 +1806,14 @@ async function renderSettings() {
 /* compare                                                            */
 /* ------------------------------------------------------------------ */
 async function renderCompare() {
+  const gen = state.generation;
   const data = await api("/runs?limit=100");
+  const app = pageHost(gen);
+  if (!app) return;
   const complete = data.items.filter((r) => r.status === "COMPLETED");
   const leftId = state.compare.left || complete[0]?.run_id || "";
   const rightId = state.compare.right || complete[1]?.run_id || "";
-  $("#app").innerHTML = `
+  app.innerHTML = `
     <div class="page-head"><div><div class="eyebrow">Paired comparison</div><h1>Compare runs</h1><div class="sub">Matched task by task. Unpaired tasks are called out, never counted as wins or losses. One trial is a description, not a significance claim.</div></div></div>
     ${complete.length < 2 ? `<div class="empty"><div class="icon">⇄</div><h3>Need two completed runs</h3><p>Run the demo twice, or run a model sweep on the same benchmark version.</p><a class="btn btn-primary" href="#/new-run">New run</a></div>` : `
     <div class="compare-grid">
@@ -1322,14 +1822,20 @@ async function renderCompare() {
     </div>
     <div id="cmp-result" class="mt-20"></div>`}`;
   const update = async () => {
-    const l = $("#cmp-left").value, r = $("#cmp-right").value;
+    const genNow = state.generation;
+    const leftEl = $("#cmp-left"), rightEl = $("#cmp-right"), resultEl = $("#cmp-result");
+    if (!leftEl || !rightEl || !resultEl) return;
+    const l = leftEl.value, r = rightEl.value;
     state.compare = { left: l, right: r };
-    if (l === r) { $("#cmp-result").innerHTML = `<div class="notice warn">Pick two different runs.</div>`; return; }
-    $("#cmp-result").innerHTML = `<div class="loading-line"><span class="spinner"></span> pairing tasks</div>`;
+    if (l === r) { resultEl.innerHTML = `<div class="notice warn">Pick two different runs.</div>`; return; }
+    resultEl.innerHTML = `<div class="loading-line"><span class="spinner"></span> pairing tasks</div>`;
     try {
       const [ra, rb] = await Promise.all([api(`/runs/${encodeURIComponent(l)}/report?format=json`), api(`/runs/${encodeURIComponent(r)}/report?format=json`)]);
-      $("#cmp-left-body").innerHTML = compareSummary(ra);
-      $("#cmp-right-body").innerHTML = compareSummary(rb);
+      if (!isCurrent(genNow)) return;
+      const leftBody = $("#cmp-left-body"), rightBody = $("#cmp-right-body"), currentResult = $("#cmp-result");
+      if (!leftBody || !rightBody || !currentResult) return;
+      leftBody.innerHTML = compareSummary(ra);
+      rightBody.innerHTML = compareSummary(rb);
       const mapB = Object.fromEntries(rb.per_task.map((t) => [t.task_id, t]));
       const mapA = Object.fromEntries(ra.per_task.map((t) => [t.task_id, t]));
       const ids = Array.from(new Set([...Object.keys(mapA), ...Object.keys(mapB)])).sort();
@@ -1340,7 +1846,7 @@ async function renderCompare() {
         return `<tr><td><strong>${esc(id)}</strong></td><td>${taskCell(a)}</td><td>${taskCell(b)}</td><td class="${delta > 0 ? "delta-up" : delta < 0 ? "delta-down" : "delta-flat"} mono">${delta > 0 ? "+" : ""}${delta}</td></tr>`;
       });
       const dc = (ra.cost.evaluated_usd ?? 0) - (rb.cost.evaluated_usd ?? 0);
-      $("#cmp-result").innerHTML = `<div class="grid cols-4 mb-16">
+      currentResult.innerHTML = `<div class="grid cols-4 mb-16">
         <div class="card"><div class="kicker">Delta pass rate</div><div class="stat-value mono">${(ra.denominator.score ?? 0) - (rb.denominator.score ?? 0) >= 0 ? "+" : ""}${(((ra.denominator.score ?? 0) - (rb.denominator.score ?? 0)) * 100).toFixed(1)}pp</div><div class="stat-label">A minus B</div></div>
         <div class="card"><div class="kicker">Delta cost</div><div class="stat-value mono">${dc >= 0 ? "+" : ""}${fmtMoney(dc)}</div><div class="stat-label">${fmtMoney(ra.cost.evaluated_usd, ra.cost.price_known)} vs ${fmtMoney(rb.cost.evaluated_usd, rb.cost.price_known)}</div></div>
         <div class="card"><div class="kicker">Unpaired</div><div class="stat-value mono">${ids.filter((id) => !mapA[id] || !mapB[id]).length}</div><div class="stat-label">excluded from win/loss</div></div>
@@ -1348,7 +1854,10 @@ async function renderCompare() {
       </div>
       <div class="panel flush"><table><thead><tr><th>Task</th><th>Run A</th><th>Run B</th><th>Delta</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>
       <div class="notice info mt-12"><div>With one trial per task this is a description, not a significance claim. Paired exclusions stay outside the arithmetic.</div></div>`;
-    } catch (err) { $("#cmp-result").innerHTML = `<div class="notice danger">${esc(err.message)}</div>`; }
+    } catch (err) {
+      const currentResult = $("#cmp-result");
+      if (isCurrent(genNow) && currentResult) currentResult.innerHTML = `<div class="notice danger">${esc(err.message)}</div>`;
+    }
   };
   $("#cmp-left")?.addEventListener("change", update);
   $("#cmp-right")?.addEventListener("change", update);

@@ -19,6 +19,25 @@ from benchy.hashing import sha256_json
 from benchy.store import Store
 
 
+def format_usd(value: float | None) -> str:
+    """Format a USD amount without collapsing sub-cent budgets to ``$0.00``.
+
+    ``$0.00`` is reserved for an actual zero. Sub-cent values keep enough
+    decimals to show the exact cap (up to 8 decimals, trailing zeros trimmed).
+    """
+    if value is None:
+        return "unknown"
+    numeric = float(value)
+    if numeric == 0:
+        return "$0.00"
+    if abs(numeric) >= 0.01:
+        return f"${numeric:.2f}"
+    text = f"{numeric:.8f}".rstrip("0").rstrip(".")
+    if text in {"", "-0", "0"}:
+        text = "0.00"
+    return f"${text}"
+
+
 def local_capacity() -> dict[str, Any]:
     cpus = float(os.cpu_count() or 2)
     memory_mb = 4096
@@ -237,7 +256,8 @@ class Planner:
             if estimated_cost > spec.budget.max_usd:
                 budget_ok = False
                 warnings.append(
-                    f"estimated cost ${estimated_cost:.2f} exceeds the ${spec.budget.max_usd:.2f} cap"
+                    f"estimated cost {format_usd(estimated_cost)} exceeds the "
+                    f"{format_usd(spec.budget.max_usd)} cap"
                 )
         if spec.budget.max_wall_clock_s and wall_clock > spec.budget.max_wall_clock_s:
             budget_ok = False

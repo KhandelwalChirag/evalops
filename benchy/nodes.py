@@ -93,6 +93,16 @@ class NodeCapacity:
             max_containers=self.max_containers + other.max_containers,
         )
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> "NodeCapacity":
+        data = dict(data or {})
+        return cls(
+            cpus=float(data.get("cpus") or 0.0),
+            memory_mb=int(data.get("memory_mb") or 0),
+            disk_mb=int(data.get("disk_mb") or 0),
+            max_containers=int(data.get("max_containers") or 0),
+        )
+
 
 @dataclass
 class Node:
@@ -136,6 +146,26 @@ class Node:
             "agent_version": self.agent_version,
             "cost_per_hour_usd": self.cost_per_hour_usd,
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Node":
+        """Rebuild a node from the durable registry (see ``Store.save_node``)."""
+        return cls(
+            node_id=str(data.get("node_id", "")),
+            kind=str(data.get("kind") or "local"),
+            endpoint=str(data.get("endpoint") or ""),
+            labels=dict(data.get("labels") or {}),
+            capacity=NodeCapacity.from_dict(data.get("capacity")),
+            allocatable=(
+                NodeCapacity.from_dict(data.get("allocatable"))
+                if data.get("allocatable")
+                else None
+            ),
+            status=NodeStatus(str(data.get("status") or "ready")),
+            last_heartbeat=float(data.get("last_heartbeat") or time.time()),
+            agent_version=str(data.get("agent_version") or "1"),
+            cost_per_hour_usd=float(data.get("cost_per_hour_usd") or 0.0),
+        )
 
 
 def local_node_capacity() -> NodeCapacity:
@@ -214,6 +244,23 @@ class Placement:
             "released_at": self.released_at,
             "status": self.status,
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Placement":
+        return cls(
+            placement_id=str(data.get("placement_id", "")),
+            node_id=str(data.get("node_id", "")),
+            run_id=str(data.get("run_id", "")),
+            trial_id=str(data.get("trial_id", "")),
+            resources=NodeCapacity.from_dict(data.get("resources")),
+            reserved_at=float(data.get("reserved_at") or time.time()),
+            released_at=(
+                float(data["released_at"])
+                if data.get("released_at") is not None
+                else None
+            ),
+            status=str(data.get("status") or "RESERVED"),
+        )
 
 
 @dataclass
@@ -393,16 +440,53 @@ class LocalNodeManager:
 
     def __init__(self, *, groups: "GroupManager | None" = None,
                  store: "Store | None" = None,
-                 auto_register_local: bool = True):
+                 auto_register_local: bool = True,
+                 checkpoint_fn: Callable[[str], bool] | None = None):
         self.groups_manager = groups
         self.store = store
+        self.checkpoint_fn = checkpoint_fn
         self._lock = threading.RLock()
         self._nodes: dict[str, Node] = {}
         self._placements: dict[str, Placement] = {}
         self._groups: list[Any] = []
         self.events: list[dict[str, Any]] = []
-        if auto_register_local:
+        self._load_persisted()
+        if auto_register_local and "node_local_1" not in self._nodes:
+            # First run on this home: seed the durable registry. A previously
+            # drained local node is loaded above and its status is preserved.
             self.register(local_node())
+
+    # -- durable registry ----------------------------------------------------
+
+    def _load_persisted(self) -> None:
+        """Hydrate nodes/placements from the store so CLI calls share state."""
+        if self.store is None:
+            return
+        try:
+            for row in self.store.list_nodes():
+                node = Node.from_dict(row)
+                self._nodes[node.node_id] = node
+            for row in self.store.list_placements():
+                placement = Placement.from_dict(row)
+                self._placements[placement.placement_id] = placement
+        except Exception:  # noqa: BLE001 - old DBs/adapters must not block use
+            return
+
+    def _persist_node(self, node: Node) -> None:
+        if self.store is None:
+            return
+        try:
+            self.store.save_node(node.to_dict())
+        except Exception:  # noqa: BLE001 - placement stays correct in memory
+            pass
+
+    def _persist_placement(self, placement: Placement) -> None:
+        if self.store is None:
+            return
+        try:
+            self.store.save_placement(placement.to_dict())
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- events --------------------------------------------------------------
 
@@ -424,6 +508,7 @@ class LocalNodeManager:
     def register(self, node: Node) -> None:
         with self._lock:
             self._nodes[node.node_id] = node
+            self._persist_node(node)
             self._emit("run_worker", "node.registered",
                        {"node_id": node.node_id, "kind": node.kind,
                         "capacity": node.capacity.to_dict(), "reason": "node registered"},
@@ -439,6 +524,12 @@ class LocalNodeManager:
             for placement in actives:
                 placement.status = "RELEASED"
                 placement.released_at = time.time()
+                self._persist_placement(placement)
+            if self.store is not None:
+                try:
+                    self.store.delete_node(node_id)
+                except Exception:  # noqa: BLE001
+                    pass
             self._emit("run_worker", "node.deregistered",
                        {"node_id": node_id, "released_placements": len(actives),
                         "reason": "node deregistered; active placements released"},
@@ -457,6 +548,7 @@ class LocalNodeManager:
             if node is None:
                 return None
             node.heartbeat(now)
+            self._persist_node(node)
             return node
 
     def sweep_stale(self, *, now: float | None = None, stale_after_s: float = 120.0) -> list[str]:
@@ -469,6 +561,7 @@ class LocalNodeManager:
                 if ts - node.last_heartbeat > stale_after_s:
                     node.status = NodeStatus.DOWN
                     reaped.append(node.node_id)
+                    self._persist_node(node)
                     self._emit("run_worker", "node.down",
                                {"node_id": node.node_id,
                                 "reason": f"no heartbeat for {ts - node.last_heartbeat:.0f}s "
@@ -591,6 +684,7 @@ class LocalNodeManager:
                 ),
             )
             self._placements[placement.placement_id] = placement
+            self._persist_placement(placement)
             self._emit(req.run_id, "node.reserved",
                        {"placement_id": placement.placement_id, "node_id": best.node_id,
                         "trial_id": req.trial_id, "reason": "capacity reserved atomically"},
@@ -610,6 +704,7 @@ class LocalNodeManager:
             if current.status == "RESERVED":
                 current.status = "RELEASED"
                 current.released_at = time.time()
+                self._persist_placement(current)
             self._emit(current.run_id, "node.released",
                        {"placement_id": current.placement_id, "node_id": current.node_id,
                         "reason": "capacity released"},
@@ -694,6 +789,7 @@ class LocalNodeManager:
             if node is None:
                 return
             node.status = NodeStatus.DRAINING
+            self._persist_node(node)
             self._emit("run_worker", "node.drained",
                        {"node_id": node_id, "reason": "node draining: no new placements; "
                                                         "running trials finish or checkpoint"},
@@ -715,25 +811,35 @@ class LocalNodeManager:
         rather than silently dropped.
         """
         store = store or self.store
+        checkpoint_fn = checkpoint_fn or self.checkpoint_fn
         report = PreemptReport(node_id=node_id, reason=reason)
         affected: list[str] = []
         with self._lock:
             for placement in self._placements.values():
                 if placement.node_id == node_id and placement.status == "RESERVED":
                     affected.append(placement.trial_id)
-            # Store-backed leases on this node (the durable truth).
+            # Store-backed leases on this node are the durable truth: a CLI
+            # invocation has no in-memory placements from the worker process.
             if store is not None:
-                for run in store.list_runs(limit=200):
-                    for trial in store.list_trials(run.run_id):
-                        if trial.trial_id in affected:
-                            continue
-                        try:
-                            lease = store.active_lease(trial.trial_id)
-                        except Exception:  # noqa: BLE001
-                            continue
-                        if lease is not None and lease.node_id == node_id:
-                            affected.append(trial.trial_id)
-            # 1) Checkpoint before preemption.
+                leases: list[Any] = []
+                try:
+                    leases = store.list_active_leases(node_id)
+                except Exception:  # noqa: BLE001 - older adapter/store
+                    leases = []
+                if not leases:
+                    for run in store.list_runs(limit=200):
+                        for trial in store.list_trials(run.run_id):
+                            try:
+                                lease = store.active_lease(trial.trial_id)
+                            except Exception:  # noqa: BLE001
+                                continue
+                            if lease is not None and lease.node_id == node_id:
+                                leases.append(lease)
+                for lease in leases:
+                    if lease.trial_id not in affected:
+                        affected.append(lease.trial_id)
+            # 1) Checkpoint before preemption (where a live checkpoint hook is
+            # available; a CLI preempt still requeues cleanly without one).
             for trial_id in affected:
                 if checkpoint_fn is None:
                     continue
@@ -757,6 +863,7 @@ class LocalNodeManager:
                 if placement.node_id == node_id and placement.status == "RESERVED":
                     placement.status = "RELEASED"
                     placement.released_at = time.time()
+                    self._persist_placement(placement)
                     report.released_placements += 1
             # 3) Requeue durable trials with NODE_LOST.
             if store is not None:
@@ -817,6 +924,7 @@ class LocalNodeManager:
             node = self._nodes.get(node_id)
             if node is not None and node.status is NodeStatus.DRAINING:
                 node.status = NodeStatus.DOWN
+                self._persist_node(node)
         return report
 
 

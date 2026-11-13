@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -108,18 +109,85 @@ def detect_license(root: Path) -> str:
     return "unknown"
 
 
+def _version_attr(root: Path, dotted: str) -> str:
+    """Read ``__version__`` from a setuptools ``attr =`` target."""
+    module = dotted.split(".", 1)[0]
+    candidates = [
+        root / "src" / module / "__init__.py",
+        root / module / "__init__.py",
+    ]
+    for candidate in candidates:
+        text = _read(candidate, 8000)
+        match = re.search(r'(?m)^\s*__version__\s*=\s*["\']([^"\']+)["\']', text)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def _package_json_version(path: Path) -> str:
+    try:
+        data = json.loads(_read(path))
+    except (json.JSONDecodeError, OSError):
+        return ""
+    if isinstance(data, dict) and data.get("version"):
+        return str(data["version"]).strip()
+    return ""
+
+
 def detect_version(root: Path) -> str:
+    """Resolve the harness version from checked-in metadata, never PyPI/npm.
+
+    Aider uses setuptools-scm (dynamic version), mini-swe-agent uses an
+    ``attr`` version, and OpenCode keeps its publishable version in a nested
+    workspace package (``packages/opencode``).  Returning ``0.0.0`` is an
+    explicit "unresolved" signal that callers must fail closed on.
+    """
     pyproject = _read(root / "pyproject.toml")
     match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
     if match:
-        return match.group(1)
-    package = _read(root / "package.json")
-    try:
-        data = json.loads(package)
-        if isinstance(data, dict) and data.get("version"):
-            return str(data["version"])
-    except json.JSONDecodeError:
-        pass
+        return match.group(1).strip()
+    dynamic = re.search(
+        r'(?ms)^\[tool\.setuptools\.dynamic\].*?^version\s*=\s*\{\s*attr\s*=\s*"([^"]+)"',
+        pyproject,
+    )
+    if dynamic:
+        version = _version_attr(root, dynamic.group(1))
+        if version:
+            return version
+    # Package ``__init__`` versions (Aider keeps a safe fallback there even
+    # when setuptools-scm writes aider/_version.py at build time).
+    init_candidates = sorted(root.glob("*/__init__.py")) + sorted(root.glob("src/*/__init__.py"))
+    for candidate in init_candidates:
+        if "test" in candidate.parts or "tests" in candidate.parts:
+            continue
+        text = _read(candidate, 8000)
+        match = re.search(r'(?m)^\s*__version__\s*=\s*["\']([^"\']+)["\']', text)
+        if match:
+            return match.group(1).strip()
+    version = _package_json_version(root / "package.json")
+    if version:
+        return version
+    # OpenCode publishes from a workspace package while the repository root
+    # package is private/versionless.  Prefer the package that owns the
+    # ``opencode`` binary.
+    package_candidates = [root / "packages" / "opencode" / "package.json"]
+    package_candidates += sorted(root.glob("packages/*/package.json"))
+    for candidate in package_candidates:
+        if not candidate.exists():
+            continue
+        try:
+            data = json.loads(_read(candidate))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict) or not data.get("version"):
+            continue
+        bins = data.get("bin")
+        owns_bin = (
+            data.get("name") in {"opencode", "opencode-ai", "@opencode/cli"}
+            or (isinstance(bins, dict) and "opencode" in bins)
+        )
+        if owns_bin:
+            return str(data["version"]).strip()
     return "0.0.0"
 
 
@@ -247,6 +315,26 @@ def source_dict(
     return {"repo_url": repo_url, "commit": commit, "subdir": subdir, "license": license}
 
 
+def _usable_version(version: str) -> bool:
+    """An exact, installer-safe version, not the ``0.0.0`` sentinel."""
+    text = (version or "").strip()
+    if not text or text == "0.0.0":
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+!-]*", text))
+
+
+def _probe_image(family: str, ecosystems: list[str]) -> str:
+    if family == "opencode":
+        return "node:22-bookworm-slim"
+    if family in {"aider", "mini-swe-agent"}:
+        # Full python images ship git + pip; Aider invokes git and builds a
+        # source install like a real user would.
+        return "python:3.11"
+    if "node" in ecosystems and "python" not in ecosystems:
+        return "node:22-bookworm-slim"
+    return "python:3.12-slim"
+
+
 def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, Any]:
     family = inventory.harness_family
     name = {
@@ -256,9 +344,26 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
         "cline": "cline",
         "demo-harness": "demo-harness",
     }.get(family, Path(inventory.root).name or "harness")
-    version = inventory.version or "0.0.0"
+    version = (inventory.version or "0.0.0").strip()
+    if family in {"aider", "opencode", "mini-swe-agent"} and not _usable_version(version):
+        return {
+            "unsupported": True,
+            "reason": (
+                f"{family}: no exact version could be resolved from the checked-out source "
+                f"(found {version or 'nothing'}); refusing to generate a mutable "
+                f"'latest package' install. Pin a release tag/commit that declares its version."
+            ),
+            "confidence": 0.0,
+            "inventory": inventory.to_dict(),
+        }
     unresolved: list[str] = []
     confidence = 0.6
+    base_image = _probe_image(family, inventory.ecosystems)
+    install_pin: dict[str, Any] = {
+        "kind": "source-commit",
+        "version": version,
+        "source_commit": source.get("commit", ""),
+    }
     install = {
         "kind": "none",
         "command": "",
@@ -296,11 +401,20 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
         health["smoke_command"] = "python harness.py --help-agent"
         confidence = 0.98
         flags = ["--version", "--help-agent"]
+        install_pin = {"kind": "source-commit", "version": version, "source_commit": source.get("commit", "")}
     elif family == "aider":
+        pinned = shlex.quote(version)
         install.update(
             {
                 "kind": "pip",
-                "command": "python -m pip install --quiet --break-system-packages aider-chat",
+                # Install the checked-out commit, not mutable PyPI latest.
+                # setuptools-scm normally needs .git, which is deliberately not
+                # copied into the probe; pretend the version we recorded.
+                "command": (
+                    f"SETUPTOOLS_SCM_PRETEND_VERSION={pinned} "
+                    "python -m pip install --quiet --no-cache-dir "
+                    "--break-system-packages ."
+                ),
                 "workdir": "/opt/benchy-harness",
             }
         )
@@ -308,26 +422,33 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
             {
                 "command_template": (
                     "aider --message {instruction} --yes --no-auto-commits "
-                    "--model {model} --openai-api-base {base_url} --openai-api-key {api_key}"
+                    "--no-check-update --no-stream --edit-format whole "
+                    "--model openai/{model} --openai-api-base {base_url} "
+                    "--openai-api-key {api_key}"
                 ),
                 "workdir": "/workspace",
                 "env": {
                     "OPENAI_API_BASE": "{base_url}",
                     "OPENAI_API_KEY": "{api_key}",
-                    "AIDER_MODEL": "{model}",
+                    "AIDER_MODEL": "openai/{model}",
                 },
             }
         )
         health["version_command"] = "aider --version"
         health["smoke_command"] = "aider --help"
-        flags = ["--yes", "--no-auto-commits"]
+        flags = ["--yes", "--no-auto-commits", "--no-check-update", "--edit-format", "whole"]
         confidence = 0.86
-        unresolved = ["verify the exact Aider headless flags against the pinned version"]
+        install_pin = {"kind": "source-commit", "version": version, "source_commit": source.get("commit", "")}
     elif family == "mini-swe-agent":
+        pinned = shlex.quote(version)
         install.update(
             {
                 "kind": "pip",
-                "command": "python -m pip install --quiet --break-system-packages 'mini-swe-agent>=2.4,<3' mcp",
+                "command": (
+                    f"SETUPTOOLS_SCM_PRETEND_VERSION={pinned} "
+                    "python -m pip install --quiet --no-cache-dir "
+                    "--break-system-packages ."
+                ),
                 "workdir": "/opt/benchy-harness",
             }
         )
@@ -342,34 +463,72 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
                     "OPENAI_API_BASE": "{base_url}",
                     "OPENAI_API_KEY": "{api_key}",
                     "MSWEA_CONFIGURED": "true",
+                    "MSWEA_COST_TRACKING": "ignore_errors",
                 },
             }
         )
-        health["version_command"] = "mini --version"
+        health["version_command"] = "mini --help"
         flags = ["-y", "--exit-immediately"]
         confidence = 0.82
+        install_pin = {
+            "kind": "source-commit",
+            "version": version,
+            "source_commit": source.get("commit", ""),
+        }
     elif family == "opencode":
         install.update(
             {
                 "kind": "npm",
-                "command": "npm install -g opencode-ai",
+                "command": (
+                    "npm install -g --no-fund --no-audit "
+                    f"opencode-ai@{version}"
+                ),
                 "workdir": "/opt/benchy-harness",
             }
         )
+        opencode_config = {
+            "$schema": "https://opencode.ai/config.json",
+            "autoupdate": False,
+            "provider": {
+                "benchy": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Benchy gateway",
+                    "options": {
+                        "baseURL": "{base_url}",
+                        "apiKey": "{api_key}",
+                    },
+                    "models": {
+                        "{model}": {
+                            "name": "{model}",
+                            "tool_call": True,
+                        }
+                    },
+                }
+            },
+        }
         entrypoint.update(
             {
-                "command_template": "opencode run --model {model} {instruction}",
+                "command_template": "opencode run --model benchy/{model} --auto {instruction}",
                 "workdir": "/workspace",
                 "env": {
                     "OPENAI_API_BASE": "{base_url}",
                     "OPENAI_API_KEY": "{api_key}",
+                    "OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config, separators=(",", ":")),
+                    "OPENCODE_DISABLE_AUTOUPDATE": "true",
+                    "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+                    "OPENCODE_DISABLE_LSP_DOWNLOAD": "true",
                 },
             }
         )
         health["version_command"] = "opencode --version"
-        flags = ["run"]
+        flags = ["run", "--auto"]
         confidence = 0.62
         unresolved = ["OpenCode config discovery and non-interactive exit must pass gates"]
+        install_pin = {
+            "kind": "exact-package",
+            "package": "opencode-ai",
+            "version": version,
+        }
     elif family == "cline":
         return {
             "unsupported": True,
@@ -405,14 +564,33 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
             }
         install_kind = "pip" if "python" in inventory.ecosystems else "npm" if "node" in inventory.ecosystems else "none"
         install["kind"] = install_kind
-        install["command"] = (
-            "python -m pip install --quiet --break-system-packages -e ."
-            if install_kind == "pip"
-            else "npm install"
-            if install_kind == "npm"
-            else ""
-        )
+        if install_kind == "pip":
+            pretence = (
+                f"SETUPTOOLS_SCM_PRETEND_VERSION={shlex.quote(version)} "
+                if _usable_version(version)
+                else ""
+            )
+            install["command"] = (
+                f"{pretence}python -m pip install --quiet --no-cache-dir "
+                "--break-system-packages ."
+            )
+        elif install_kind == "npm":
+            install["command"] = "npm install --no-fund --no-audit"
+        else:
+            install["command"] = ""
         install["workdir"] = "/opt/benchy-harness"
+        install_pin = {
+            "kind": "source-commit",
+            "version": version,
+            "source_commit": source.get("commit", ""),
+        }
+
+    smoke_protocol = {
+        "demo-harness": "fixture-json-plan",
+        "aider": "aider-whole-file",
+        "opencode": "opencode-write-tool",
+        "mini-swe-agent": "mini-swe-agent",
+    }.get(family, "generic")
 
     manifest = {
         "schema_version": 1,
@@ -453,6 +631,21 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
             "ci_workflows": inventory.ci_workflows,
             "inventory_hash": inventory.to_dict()["inventory_hash"],
             "provenance": "deterministic scanner + onboarding agent",
+            # The gates use a family-appropriate sandbox image and verify a
+            # deterministic smoke artifact, not a fixture-only response.txt.
+            "probe": {
+                "base_image": base_image,
+                "family": family,
+                "requires_gateway": True,
+            },
+            "smoke": {
+                "protocol": smoke_protocol,
+                "artifact": "response.txt",
+                "content": "ok",
+                "instruction": "Create response.txt containing exactly: ok",
+                "max_steps": 4,
+            },
+            "install_pin": install_pin,
         },
     }
     # Canonicalise through the kernel manifest contract so ids and hashes are

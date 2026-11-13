@@ -5,7 +5,10 @@ module upgrades that to a complete, usable checkpoint:
 
 - every checkpoint captures the workspace as an ``fsdiff/1`` artifact
   (content-addressed), the gateway transcript offset, and the trial phase;
-- validation is fail-closed against ``env_digest`` + ``manifest_hash``;
+- the executor captures at the trial boundary and before an infra retry, and
+  the worker validates every checkpoint on startup;
+- validation is fail-closed against ``env_digest`` + ``manifest_hash`` (and
+  the workspace artifact's presence);
 - restore replays the fsdiff onto a snapshot and verifies the tree hash;
 - the worker validates all checkpoints on startup and emits
   ``checkpoint.rejected`` / ``checkpoint.accepted`` events.
@@ -168,6 +171,33 @@ class CheckpointManager:
         reason = checkpoint.compatibility_error(env_digest, manifest_hash)
         if reason:
             return ValidationResult(False, reason, checkpoint.checkpoint_id)
+        workspace = dict(checkpoint.workspace or {})
+        kind = str(workspace.get("kind") or "")
+        if kind == "none" or not kind:
+            return ValidationResult(
+                False,
+                "checkpoint has no workspace payload",
+                checkpoint.checkpoint_id,
+            )
+        if kind != "fsdiff":
+            return ValidationResult(
+                False,
+                f"unknown checkpoint workspace kind: {kind}",
+                checkpoint.checkpoint_id,
+            )
+        sha = str(workspace.get("artifact_sha") or workspace.get("fsdiff_sha") or "")
+        if not sha:
+            return ValidationResult(
+                False,
+                "checkpoint workspace artifact reference is missing",
+                checkpoint.checkpoint_id,
+            )
+        if not self.artifacts.has(sha):
+            return ValidationResult(
+                False,
+                f"checkpoint workspace artifact missing: {sha}",
+                checkpoint.checkpoint_id,
+            )
         return ValidationResult(True, "", checkpoint.checkpoint_id)
 
     def validate_trial(

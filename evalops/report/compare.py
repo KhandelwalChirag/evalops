@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from evalops.report.audit import format_spend
+
 PASS = "PASS"
 FAIL = "FAIL"
 EXCLUDED = "EXCLUDED"
@@ -117,6 +119,8 @@ class RunSide:
     model: str = "unknown"
     bundle_ok: Optional[bool] = None
     cost_usd: float = 0.0
+    unknown_price_calls: int = 0
+    price_known: bool = True
     tasks: dict[str, TaskOutcome] = field(default_factory=dict)
     tests: dict[str, TaskTests] = field(default_factory=dict)
 
@@ -154,12 +158,27 @@ def load_run_side(run_dir: str | Path) -> RunSide:
     config = _config_of(data)
     if not config:
         config = _config_from_events(directory)
+    summary = data.get("summary") or {}
+    results = data.get("results") or []
+    unknown = int(summary.get("unknown_price_calls") or 0)
+    if not unknown:
+        # Older bundles predate summary price truth but still carry the
+        # per-trial gateway receipt counters.
+        for result in results:
+            evidence = result.get("evidence") or {}
+            try:
+                unknown += max(0, int(evidence.get("unknown_price_calls") or 0))
+            except (TypeError, ValueError):
+                continue
+    price_known = bool(summary.get("price_known", True)) and unknown == 0
     side = RunSide(
         run_id=data.get("run_id") or directory.name,
         harness=config.get("harness", "unknown"),
         model=config.get("model", "unknown"),
         bundle_ok=data.get("bundle_ok"),
-        cost_usd=float((data.get("summary") or {}).get("cost_usd") or 0.0),
+        cost_usd=float(summary.get("cost_usd") or 0.0),
+        unknown_price_calls=unknown,
+        price_known=price_known,
     )
     side.tasks = _task_statuses(data.get("results") or [])
     side.tests = load_test_results(directory)
@@ -236,9 +255,11 @@ def render_markdown(comparison: Comparison) -> str:
         "# Run comparison",
         "",
         f"- **A** `{a.run_id}` · {a.harness} · {a.model} · bundle "
-        f"{'OK' if a.bundle_ok else 'FAILED' if a.bundle_ok is False else 'unknown'} · ${a.cost_usd:.4f}",
+        f"{'OK' if a.bundle_ok else 'FAILED' if a.bundle_ok is False else 'unknown'} · "
+        f"{format_spend(a.cost_usd, a.unknown_price_calls, price_known=a.price_known)}",
         f"- **B** `{b.run_id}` · {b.harness} · {b.model} · bundle "
-        f"{'OK' if b.bundle_ok else 'FAILED' if b.bundle_ok is False else 'unknown'} · ${b.cost_usd:.4f}",
+        f"{'OK' if b.bundle_ok else 'FAILED' if b.bundle_ok is False else 'unknown'} · "
+        f"{format_spend(b.cost_usd, b.unknown_price_calls, price_known=b.price_known)}",
         "",
         "## Summary",
         "",
@@ -308,6 +329,8 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "model": comparison.a.model,
             "bundle_ok": comparison.a.bundle_ok,
             "cost_usd": comparison.a.cost_usd,
+            "unknown_price_calls": comparison.a.unknown_price_calls,
+            "price_known": comparison.a.price_known,
             "tests": {
                 task_id: {"passed": t.passed, "failed": t.failed, "total": t.total}
                 for task_id, t in comparison.a.tests.items()
@@ -319,6 +342,8 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "model": comparison.b.model,
             "bundle_ok": comparison.b.bundle_ok,
             "cost_usd": comparison.b.cost_usd,
+            "unknown_price_calls": comparison.b.unknown_price_calls,
+            "price_known": comparison.b.price_known,
             "tests": {
                 task_id: {"passed": t.passed, "failed": t.failed, "total": t.total}
                 for task_id, t in comparison.b.tests.items()

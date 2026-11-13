@@ -55,16 +55,27 @@ class ApiClient:
     def __init__(self, base_url: str):
         self.base_url = base_url.rstrip("/")
 
-    def request(self, method: str, path: str, body: Any = None, *, idempotency_key: str = "") -> Any:
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        idempotency_key: str = "",
+        accept: str = "application/json",
+        text: bool = False,
+    ) -> Any:
         url = self.base_url + "/api/v1" + path
         data = canonical_json(body).encode("utf-8") if body is not None else None
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept": accept}
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
                 raw = response.read().decode("utf-8")
+                if text:
+                    return raw
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", errors="replace")
@@ -78,6 +89,15 @@ class ApiClient:
 
     def get(self, path: str) -> Any:
         return self.request("GET", path)
+
+    def get_text(self, path: str) -> str:
+        """Fetch a plain-text response (Markdown, HTML) without JSON parsing."""
+        return self.request(
+            "GET",
+            path,
+            accept="text/markdown, text/html, text/plain, application/json",
+            text=True,
+        )
 
     def post(self, path: str, body: Any = None, *, key: str = "") -> Any:
         return self.request("POST", path, body if body is not None else {}, idempotency_key=key)
@@ -286,7 +306,8 @@ def cmd_run_start(args: argparse.Namespace) -> int:
     if args.json and not args.wait:
         _print(started, True)
         return EXIT_OK
-    print(f"run {started['run_id']} {started['status']}")
+    if not args.json:
+        print(f"run {started['run_id']} {started['status']}")
     if not args.wait:
         print(f"watch: benchy run watch {started['run_id']}")
         return EXIT_OK
@@ -302,7 +323,8 @@ def _wait_and_report(client: ApiClient, run_id: str, args: argparse.Namespace) -
             last = event["seq"]
             if event["kind"] in {"trial.state", "trial.result", "action.succeeded", "run.finished",
                                  "budget.killed", "verifier.unstable"}:
-                print(_event_line(event))
+                # With --json, stdout must stay a single parseable document.
+                print(_event_line(event), file=sys.stderr if args.json else sys.stdout)
         run = client.get(f"/runs/{run_id}")
         if run["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
             break
@@ -313,19 +335,24 @@ def _wait_and_report(client: ApiClient, run_id: str, args: argparse.Namespace) -
         report = client.get(f"/runs/{run_id}/report?format=json")
     except ApiError:
         report = None
+    verification = None
+    if args.verify:
+        verification = client.post(f"/runs/{run_id}:verify", {})
     if args.json:
-        _print({"run": run, "report": report}, True)
+        payload: dict[str, Any] = {"run": run, "report": report}
+        if verification is not None:
+            payload["verify"] = verification
+        _print(payload, True)
     else:
         totals = run.get("totals", {})
         print(f"\n{run['status']}  passed={totals.get('passed')} failed={totals.get('failed')} "
               f"excluded={totals.get('excluded')} cost=${totals.get('cost_usd')}")
         if report:
-            print(client.get(f"/runs/{run_id}/report?format=md"))
-    if args.verify:
-        result = client.post(f"/runs/{run_id}:verify", {})
-        print(f"evidence: {'OK' if result['ok'] else 'FAILED'} {result['path']}")
-        if not result["ok"]:
-            return EXIT_FAILED_MEASUREMENT
+            print(client.get_text(f"/runs/{run_id}/report?format=md"))
+        if verification is not None:
+            print(f"evidence: {'OK' if verification['ok'] else 'FAILED'} {verification['path']}")
+    if verification is not None and not verification["ok"]:
+        return EXIT_FAILED_MEASUREMENT
     return _run_exit(run, report)
 
 
@@ -386,21 +413,22 @@ def cmd_run_show(args: argparse.Namespace) -> int:
 
 def cmd_run_report(args: argparse.Namespace) -> int:
     client = _client(args)
-    if args.out:
-        content = client.get(f"/runs/{args.run_id}/report?format={args.format}")
-        path = Path(args.out)
-        path.write_text(content if isinstance(content, str) else json.dumps(content, indent=2))
-        print(str(path))
-    else:
-        try:
-            data = client.get(f"/runs/{args.run_id}/report?format={args.format}")
-        except ApiError as exc:
-            print(exc.payload.get("detail", str(exc)), file=sys.stderr)
-            return EXIT_FAILED_MEASUREMENT
-        if isinstance(data, (dict, list)):
-            _print(data, True)
-        else:
-            print(data)
+    path = Path(args.out) if args.out else None
+    try:
+        if path:
+            # Write exactly what the API returned for every format, including
+            # Markdown and HTML, so `--out` is byte-for-byte reproducible.
+            content = client.get_text(f"/runs/{args.run_id}/report?format={args.format}")
+            path.write_text(content, encoding="utf-8", newline="")
+            print(str(path))
+            return EXIT_OK
+        if args.format == "json":
+            _print(client.get(f"/runs/{args.run_id}/report?format=json"), True)
+            return EXIT_OK
+        sys.stdout.write(client.get_text(f"/runs/{args.run_id}/report?format={args.format}"))
+    except ApiError as exc:
+        print(exc.payload.get("detail", str(exc)), file=sys.stderr)
+        return EXIT_FAILED_MEASUREMENT
     return EXIT_OK
 
 
@@ -679,6 +707,7 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
             benchmark_version_id=args.benchmark,
             task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
             model_refs=models,
+            benchmark_family=args.family,
             freeze=not args.no_freeze,
             trials_per_task=args.trials,
             verification_repeats=args.repeats,
@@ -939,6 +968,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--benchmark", default="")
     p.add_argument("--tasks", default="")
     p.add_argument("--model", default="fixture-model")
+    p.add_argument("--family", default="terminal-bench", help="harness-family hint for the scan")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--repeats", type=int, default=2)
     p.add_argument("--timeout", type=float, default=600.0)

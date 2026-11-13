@@ -17,6 +17,7 @@ from typing import Any, Optional
 from benchy.config import Settings
 from benchy.domain import GateCheck, ModelRef, SourceRepo, TaskDef
 from benchy.artifacts import ArtifactStore
+from benchy.errors import Conflict
 from benchy.execution.base import LocalGroup, SandboxError, build_fsdiff, snapshot_tree
 from benchy.execution.factory import GroupManager
 from benchy.fake_model import FakeModel
@@ -79,12 +80,25 @@ class HarnessGateRunner:
         groups: GroupManager,
         artifacts: ArtifactStore,
         fake_model: Optional[FakeModel],
-        runtime: str = "process",
+        runtime: str = "auto",
     ):
         self.settings = settings
-        self.groups = GroupManager(settings, groups.store, runtime=runtime)
+        self.runtime = (runtime or "auto").lower()
+        resolved_runtime = "process" if self.runtime == "simulated" else self.runtime
+        self.groups = GroupManager(settings, groups.store, runtime=resolved_runtime)
+        self.driver = self.groups.driver
         self.artifacts = artifacts
         self.fake_model = fake_model
+        if self.driver == "process" and resolved_runtime == "auto":
+            # `auto` must never silently execute a cloned harness on the host.
+            # Docker is the isolation boundary; process mode is an explicit
+            # operator decision.
+            raise Conflict(
+                "onboarding gates require Docker when BENCHY_RUNTIME=auto, but the "
+                "Docker daemon is not reachable. Start Docker, or explicitly set "
+                "BENCHY_RUNTIME=process to opt into host execution (not a security "
+                "boundary) for trusted code."
+            )
 
     def run(self, source: SourceRepo, manifest: dict[str, Any]) -> GateOutcome:
         checks: list[GateCheck] = []
@@ -143,6 +157,7 @@ class HarnessGateRunner:
         # install / reproducible / boot / smoke -------------------------
         agent_group = None
         second_group = None
+        probe_image = self._probe_image(manifest)
         try:
             recipe_id = f"gate_{sha256_json(manifest)[:16]}"
             agent_group = self.groups.create(
@@ -150,7 +165,7 @@ class HarnessGateRunner:
                 trial_id="trial_onboarding",
                 purpose="probe",
                 recipe_id=recipe_id,
-                environment={"base_image": "python:3.12-slim", "workdir": "/workspace"},
+                environment={"base_image": probe_image, "workdir": "/workspace"},
                 resources={"cpus": 2.0, "memory_mb": 4096, "timeout_s": 300},
                 seed_files={},
             )
@@ -179,7 +194,7 @@ class HarnessGateRunner:
                     trial_id="trial_onboarding",
                     purpose="probe-repro",
                     recipe_id=recipe_id,
-                    environment={"base_image": "python:3.12-slim", "workdir": "/workspace"},
+                    environment={"base_image": probe_image, "workdir": "/workspace"},
                     resources={"cpus": 2.0, "memory_mb": 4096, "timeout_s": 300},
                     seed_files={},
                 )
@@ -319,14 +334,84 @@ class HarnessGateRunner:
 
     # -- helpers ----------------------------------------------------------
 
+    @staticmethod
+    def _probe_image(manifest: dict[str, Any]) -> str:
+        metadata = manifest.get("metadata") or {}
+        probe = metadata.get("probe") or {}
+        image = str(probe.get("base_image") or "").strip()
+        if image:
+            return image
+        family = str(metadata.get("harness_family") or "")
+        install_kind = str((manifest.get("install") or {}).get("kind") or "")
+        ecosystems = metadata.get("ecosystems") or []
+        if family == "opencode" or install_kind == "npm":
+            return "node:22-bookworm-slim"
+        if family in {"aider", "mini-swe-agent"}:
+            return "python:3.11"
+        if "node" in ecosystems and "python" not in ecosystems:
+            return "node:22-bookworm-slim"
+        return "python:3.12-slim"
+
     def _install(self, group: Any, manifest: dict[str, Any]) -> str:
         install = manifest.get("install") or {}
         kind = str(install.get("kind") or "none")
         command = str(install.get("command") or "")
         if kind == "none" or not command:
             return "no install command (kind=none)"
+        if self.driver == "process" and kind in {"pip", "npm"}:
+            check = "python -m pip --version" if kind == "pip" else "command -v npm"
+            probe = group.exec(check, timeout=30, env={}, stdin_closed=True)
+            if not probe.ok:
+                hint = (
+                    "install pip for the interpreter on PATH"
+                    if kind == "pip"
+                    else "install Node.js/npm on PATH"
+                )
+                raise RuntimeError(
+                    f"process probe has no usable {kind} toolchain ({check} failed); "
+                    f"{hint}, or use BENCHY_RUNTIME=docker for an isolated probe"
+                )
         workdir = install.get("workdir") or "/opt/benchy-harness"
         cwd = group.map_path(workdir) if isinstance(group, LocalGroup) else workdir
+        metadata = manifest.get("metadata") or {}
+        pin = metadata.get("install_pin") or {}
+        if kind == "pip" and pin.get("kind") == "source-commit":
+            # setuptools-scm (Aider) derives its file list from git.  The probe
+            # deliberately does not copy .git, so create a local commit with
+            # the checked-out tree: setuptools then includes package data
+            # (aider/resources/*.yml) while SETUPTOOLS_SCM_PRETEND_VERSION pins
+            # the version we recorded.
+            has_git = group.exec("command -v git", cwd=cwd, timeout=30, env={}).ok
+            if not has_git and metadata.get("harness_family") == "aider":
+                # Some images omit git; an explicit MANIFEST.in keeps Aider's
+                # package data in the source-pinned install.
+                manifest_file = group.exec(
+                    "printf 'recursive-include aider/resources *\\n' > MANIFEST.in",
+                    cwd=cwd,
+                    timeout=30,
+                    env={},
+                )
+                if not manifest_file.ok:
+                    raise RuntimeError(
+                        "Aider source install could not write MANIFEST.in: "
+                        f"{manifest_file.combined()[:500]}"
+                    )
+            if has_git:
+                prepared = group.exec(
+                    f"git config --global --add safe.directory {shlex.quote(str(cwd))} "
+                    ">/dev/null 2>&1 || true; "
+                    "git init -q . && git add -A && "
+                    "git -c user.email=benchy@local -c user.name=benchy "
+                    "commit -q -m benchy-source-pin",
+                    cwd=cwd,
+                    timeout=120,
+                    env={},
+                )
+                if not prepared.ok:
+                    raise RuntimeError(
+                        "could not prepare a source-commit install: "
+                        f"{prepared.combined()[:1000]}"
+                    )
         result = group.exec(command, cwd=cwd, timeout=int(install.get("timeout_s") or 900), env={})
         if not result.ok:
             raise RuntimeError(f"exit {result.exit_code}: {result.combined()[:3000]}")
@@ -351,6 +436,18 @@ class HarnessGateRunner:
         if self.fake_model is None:
             raise RuntimeError("fixture model is not running; one_task needs a model endpoint")
         task_id = "smoke-check"
+        metadata = manifest.get("metadata") or {}
+        smoke_meta = metadata.get("smoke") or {}
+        artifact = str(smoke_meta.get("artifact") or "response.txt")
+        expected = str(smoke_meta.get("content") or "ok")
+        max_steps = str(smoke_meta.get("max_steps") or 4)
+        instruction = str(
+            smoke_meta.get("instruction")
+            or f"Create {artifact} containing exactly: {expected}"
+        )
+        # The fake upstream selects its deterministic protocol/solution by
+        # task id; keep the id visible to Aider/OpenCode prompts too.
+        instruction = f"{instruction}\nBENCHY_TASK_ID={task_id}"
         model = ModelRef(
             endpoint_id="mep_benchy_fake",
             model_id="fixture-model",
@@ -389,12 +486,42 @@ class HarnessGateRunner:
         )
         gateway.start()
         try:
+            if advertise == "host.docker.internal" and not isinstance(group, LocalGroup):
+                route = group.exec(
+                    "getent ahostsv4 host.docker.internal || getent hosts host.docker.internal",
+                    timeout=30,
+                    env={},
+                    stdin_closed=True,
+                )
+                if not route.ok:
+                    raise RuntimeError(
+                        "probe sandbox cannot resolve host.docker.internal; the Docker "
+                        "host-gateway route is missing (probe policies must declare the "
+                        f"gateway host). route check: {route.combined()[:500]}"
+                    )
+                # Docker Desktop can briefly reject the host-gateway route while
+                # the bridge is being wired.  Wait for a TCP connection before
+                # handing the task to the harness.
+                reachable = group.exec(
+                    "for i in 1 2 3 4 5 6 7 8 9 10; do "
+                    f"(exec 3<>/dev/tcp/host.docker.internal/{gateway.port}) 2>/dev/null "
+                    "&& exit 0; sleep 1; done; exit 1",
+                    timeout=30,
+                    env={},
+                    stdin_closed=True,
+                )
+                if not reachable.ok:
+                    raise RuntimeError(
+                        "probe sandbox cannot connect to the smoke gateway at "
+                        f"host.docker.internal:{gateway.port}; the Docker host-gateway "
+                        f"route is not reachable: {reachable.combined()[:500]}"
+                    )
             values = {
-                "instruction": "Create response.txt containing exactly: ok",
+                "instruction": instruction,
                 "model": "fixture-model",
                 "base_url": gateway.base_url,
                 "api_key": "benchy-gateway",
-                "max_steps": "4",
+                "max_steps": max_steps,
                 "workdir": workdir,
                 "task_dir": workdir,
                 "harness_dir": harness_dir,
@@ -406,7 +533,7 @@ class HarnessGateRunner:
             env = {
                 "BENCHY_TASK_ID": task_id,
                 "BENCHY_MODEL": "fixture-model",
-                "BENCHY_MAX_STEPS": "4",
+                "BENCHY_MAX_STEPS": max_steps,
                 "OPENAI_API_BASE": gateway.base_url,
                 "OPENAI_API_KEY": "benchy-gateway",
             }
@@ -426,12 +553,44 @@ class HarnessGateRunner:
             )
             calls = gateway.stats.calls
             output = result.combined()
-            ok = result.ok and calls > 0 and group.exists("response.txt")
-            log = (
-                f"command: {command}\nexit: {result.exit_code}\nmodel calls: {calls}\n"
-                f"gateway statuses: calls={gateway.stats.calls} errors={gateway.stats.errors}\n"
-                f"output:\n{output[-6000:]}"
-            )
+            exists = False
+            actual = ""
+            try:
+                exists = bool(group.exists(artifact))
+                if exists:
+                    actual = group.get_text(artifact)
+            except Exception as exc:  # noqa: BLE001 - report, do not crash the gate
+                actual = f"<read failed: {exc}>"
+            artifact_ok = exists and actual.strip() == expected.strip()
+            ok = bool(result.ok and calls > 0 and artifact_ok)
+            detail_lines = [
+                f"harness family: {metadata.get('harness_family') or 'generic'}",
+                f"protocol: {smoke_meta.get('protocol') or 'generic'}",
+                f"command: {command}",
+                f"exit: {result.exit_code}",
+                f"model calls: {calls}",
+                f"gateway: calls={gateway.stats.calls} errors={gateway.stats.errors} "
+                f"base_url={gateway.base_url}",
+                f"artifact: {artifact} exists={exists} content_matches={artifact_ok}",
+            ]
+            if not ok:
+                if calls == 0:
+                    detail_lines.append(
+                        "no model calls observed: the harness never reached the gateway "
+                        f"at {gateway.base_url}"
+                    )
+                if not exists:
+                    detail_lines.append(
+                        f"task success was not claimed because {artifact!r} was not created"
+                    )
+                elif not artifact_ok:
+                    detail_lines.append(
+                        f"task success was not claimed because {artifact!r} content was "
+                        f"{actual[:200]!r}, expected {expected!r}"
+                    )
+                if not result.ok:
+                    detail_lines.append(f"harness exited non-zero: {result.exit_code}")
+            log = "\n".join(detail_lines) + f"\noutput:\n{output[-6000:]}"
             return {"ok": ok, "log": log, "output": output, "calls": calls}
         finally:
             gateway.stop()

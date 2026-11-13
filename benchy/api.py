@@ -197,6 +197,8 @@ def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
             for t in trials
         ),
     }
+    guardian_proposal = (run.recovery or {}).get("guardian_proposal")
+    data["proposals"] = [guardian_proposal] if isinstance(guardian_proposal, dict) else []
     try:
         harness = context.store.get_harness(run.spec.harness_manifest_id)
         data["harness"] = {
@@ -456,11 +458,14 @@ def create_app(
 
     @app.get(f"{API}/health")
     def health():
+        backend = dict(ctx.storage_backend or {})
         return {
             "status": "ok",
             "product": "benchy",
             "version": __version__,
-            "storage": "sqlite",
+            "storage": backend.get("database", "sqlite"),
+            "artifacts": backend.get("artifacts", "fs"),
+            "storage_backend": backend,
             "runtime": ctx.groups.driver,
             "isolated": ctx.groups.isolated,
             "worker": {
@@ -1163,6 +1168,13 @@ def create_app(
     def list_run_actions(run_id: str):
         ctx.store.get_run(run_id)
         return {"items": [action.to_dict() for action in ctx.store.list_actions(run_id)], "next_cursor": None}
+
+    @app.get(f"{API}/runs/{{run_id}}/proposals")
+    def list_run_proposals(run_id: str):
+        run = ctx.store.get_run(run_id)
+        proposal = (run.recovery or {}).get("guardian_proposal")
+        items = [proposal] if isinstance(proposal, dict) else []
+        return {"items": items, "next_cursor": None, "tier_c_mode": "deterministic"}
 
     # -- agents ----------------------------------------------------------
 

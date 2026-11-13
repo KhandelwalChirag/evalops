@@ -34,10 +34,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Any, Optional
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional
 
 from benchy.autoscaling import AutoscaleConfig, AutoscaleObservation, Autoscaler, plan_sweep
+from benchy.config import Settings
 from benchy.nodes import LocalNodeManager, Node, NodeCapacity, PlacementRequest, local_node
+from benchy.store import Store
 
 
 def _print(value: Any, as_json: bool = False) -> None:
@@ -105,13 +108,33 @@ def cmd_providers_list(args: argparse.Namespace) -> int:
     return 0
 
 
-def _local_manager() -> LocalNodeManager:
-    return LocalNodeManager(auto_register_local=True)
+def _local_manager(settings: Settings | None = None,
+                   *, store: Store | None = None) -> LocalNodeManager:
+    """Build a manager on the durable registry (SQLite under ``BENCHY_HOME``).
+
+    Node status and placements are persisted by :class:`LocalNodeManager`, so
+    drain/preempt/autoscale survive across CLI invocations. Callers that create
+    their own ``store`` own its lifetime; ``_manager`` below closes the one it
+    opens.
+    """
+    settings = settings or Settings.load()
+    store = store or Store(settings)
+    return LocalNodeManager(store=store, auto_register_local=True)
+
+
+@contextmanager
+def _manager() -> Iterator[LocalNodeManager]:
+    settings = Settings.load()
+    store = Store(settings)
+    try:
+        yield LocalNodeManager(store=store, auto_register_local=True)
+    finally:
+        store.close()
 
 
 def cmd_nodes_list(args: argparse.Namespace) -> int:
-    manager = _local_manager()
-    rows = [n.to_dict() for n in manager.nodes()]
+    with _manager() as manager:
+        rows = [n.to_dict() for n in manager.nodes()]
     if args.json:
         _print({"nodes": rows}, True)
     else:
@@ -123,15 +146,20 @@ def cmd_nodes_list(args: argparse.Namespace) -> int:
 
 
 def cmd_nodes_drain(args: argparse.Namespace) -> int:
-    manager = _local_manager()
-    manager.drain(args.node)
+    with _manager() as manager:
+        if not any(node.node_id == args.node for node in manager.nodes()):
+            print(f"error: node not found: {args.node}", file=sys.stderr)
+            return 2
+        manager.drain(args.node)
     print(f"drained {args.node}: no new placements; running trials finish")
     return 0
 
 
 def cmd_nodes_preempt(args: argparse.Namespace) -> int:
-    manager = _local_manager()
-    report = manager.preempt(args.node, reason=args.reason or "preemption requested")
+    with _manager() as manager:
+        # Proceed even if the registry row is missing: active leases on the
+        # node are the durable truth and must still be requeued as NODE_LOST.
+        report = manager.preempt(args.node, reason=args.reason or "preemption requested")
     if args.json:
         _print(report.to_dict(), True)
     else:
@@ -143,8 +171,8 @@ def cmd_nodes_preempt(args: argparse.Namespace) -> int:
 
 
 def cmd_autoscale_status(args: argparse.Namespace) -> int:
-    manager = _local_manager()
-    nodes = manager.nodes()
+    with _manager() as manager:
+        nodes = manager.nodes()
     active = len([n for n in nodes if n.status.value in {"ready", "starting"}])
     payload = {
         "active_nodes": active,
@@ -160,14 +188,14 @@ def cmd_autoscale_status(args: argparse.Namespace) -> int:
 
 
 def cmd_autoscale_tick(args: argparse.Namespace) -> int:
-    manager = _local_manager()
-    autoscaler = Autoscaler(node_manager=manager)
-    obs = AutoscaleObservation(
-        queued=args.queued, idle_slots=args.idle_slots, active_nodes=len(manager.nodes()),
-        idle_nodes=0, spent_usd=args.spent_usd,
-        oldest_queued_age_s=args.queued_age_s, idle_since_s=args.idle_since_s,
-    )
-    decision = autoscaler.tick(obs, apply=bool(args.apply))
+    with _manager() as manager:
+        autoscaler = Autoscaler(node_manager=manager)
+        obs = AutoscaleObservation(
+            queued=args.queued, idle_slots=args.idle_slots,
+            active_nodes=len(manager.nodes()), idle_nodes=0, spent_usd=args.spent_usd,
+            oldest_queued_age_s=args.queued_age_s, idle_since_s=args.idle_since_s,
+        )
+        decision = autoscaler.tick(obs, apply=bool(args.apply))
     if args.json:
         _print(decision.to_dict(), True)
     else:

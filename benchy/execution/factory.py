@@ -153,7 +153,24 @@ class DockerGroup:
         return self.sandbox.tree_hash(path)
 
     def snapshot(self) -> dict[str, str]:
-        return {}
+        """Capture the workspace as text for full checkpoint fsdiff payloads.
+
+        Docker groups have no host path; copy the declared workdir out and
+        snapshot that tree. This is what makes real Docker checkpoints
+        restorable instead of an empty ``kind=fsdiff`` payload.
+        """
+        from benchy.execution.base import snapshot_tree
+
+        with tempfile.TemporaryDirectory(prefix="benchy-snapshot-") as tmp:
+            copied = self.copy_out(self.workspace, tmp)
+            if not copied:
+                return {}
+            relative = str(self.workspace).strip("/")
+            root = Path(tmp) / relative if relative else Path(tmp)
+            if not root.exists():
+                # Defensive: some providers may preserve a different root.
+                root = Path(tmp)
+            return snapshot_tree(root)
 
     def diff(self) -> str:
         return self.sandbox.diff()
@@ -222,9 +239,56 @@ class GroupManager:
         return self.driver == "docker"
 
     def gateway_bind(self) -> tuple[str, str]:
-        if self.driver == "docker":
+        if self.driver != "docker":
+            return "127.0.0.1", "127.0.0.1"
+        # Resolve the host route deterministically instead of depending on an
+        # intermittent name lookup. Docker Desktop exposes the host as the
+        # special ``host.docker.internal`` DNS name (its bridge gateway is not
+        # the host); native Linux containers reach the host on the egress
+        # bridge's IPAM gateway. Both are resolved here, never guessed.
+        advertise = ""
+        try:
+            info = subprocess.run(
+                ["docker", "info", "--format", "{{.OperatingSystem}} {{.Name}}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            desktop = info.returncode == 0 and "docker desktop" in (
+                (info.stdout or "").lower()
+            )
+        except (OSError, subprocess.SubprocessError):
+            desktop = False
+        if desktop:
             return "0.0.0.0", "host.docker.internal"
-        return "127.0.0.1", "127.0.0.1"
+        try:
+            from evalops.exec.local_docker import (
+                DOCKER_NETWORK_NAME,
+                ensure_egress_network,
+            )
+
+            ensure_egress_network()
+            proc = subprocess.run(
+                [
+                    "docker",
+                    "network",
+                    "inspect",
+                    DOCKER_NETWORK_NAME,
+                    "--format",
+                    "{{(index .IPAM.Config 0).Gateway}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            candidate = (proc.stdout or "").strip()
+            if proc.returncode == 0:
+                parts = candidate.split(".")
+                if len(parts) == 4 and all(part.isdigit() for part in parts):
+                    advertise = candidate
+        except (OSError, subprocess.SubprocessError):
+            advertise = ""
+        return "0.0.0.0", advertise or "host.docker.internal"
 
     def _docker(self):
         if self._docker_provider is None:
@@ -262,8 +326,10 @@ class GroupManager:
         elif purpose in {"agent", "probe", "probe-repro", "health"}:
             _bind, advertise = self.gateway_bind()
             # Process driver advertises 127.0.0.1; docker advertises
-            # host.docker.internal.  Only the agent needs the model gateway.
-            gateway_host = advertise if purpose == "agent" else None
+            # host.docker.internal.  Probe groups run the harness smoke task,
+            # so they need the same model route as an agent (and the
+            # --add-host flag that makes host.docker.internal resolvable).
+            gateway_host = advertise
         else:
             gateway_host = None
         policy = build_policy(
@@ -388,6 +454,9 @@ class GroupManager:
                 node_id=node_id,
                 purpose=purpose,
             )
+            # The task's declared workdir is authoritative for real benchmarks
+            # (Terminal-Bench uses /app, not the demo harness /workspace).
+            group.workspace = workdir
         else:
             root = self.settings.run_dir(run_id) / "sandboxes" / group_id
             group = LocalGroup(

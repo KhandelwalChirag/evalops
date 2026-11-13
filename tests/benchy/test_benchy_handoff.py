@@ -87,16 +87,27 @@ def test_handoff_checkpoint_inventory_and_restore_preview(context, builtins):
     assert trials
     preview = context.handoff().restore_preview(run_id, trials[0].trial_id)
     assert preview["validation"]["ok"] is True
-    # Legacy trial-boundary checkpoints are workspace-less: validation passes
-    # but workspace restore fails closed (a full workspace checkpoint is
-    # created via CheckpointManager.capture — see capture/restore test above).
-    assert preview["restorable"] in {True, False}
-    if not preview["restorable"]:
-        assert "workspace" in preview.get("restore_error", "")
+    assert preview["restorable"] is True, preview
+    assert preview["restored_count"] >= 1
+    # The checkpoint is a real fsdiff workspace payload, not v1 kind=none.
+    assert preview["checkpoint"]["workspace"]["kind"] == "fsdiff"
+    checkpoint = context.store.latest_checkpoint(trials[0].trial_id)
+    assert checkpoint is not None
+    assert checkpoint.workspace.get("artifact_sha")
+    # Stale env/manifest checkpoints are rejected, not restored.
+    assert not context.checkpoints.validate(
+        checkpoint, "0" * 64, trials[0].manifest_hash
+    ).ok
+    assert not context.checkpoints.validate(
+        checkpoint, trials[0].env_digest, "0" * 64
+    ).ok
     # Inventory endpoint shape.
     inventory = context.handoff().checkpoints_for_run(run_id)
     assert inventory["run_id"] == run_id
     assert len(inventory["checkpoints"]) == len(trials)
+    assert all(
+        item["workspace"]["kind"] == "fsdiff" for item in inventory["checkpoints"]
+    )
 
 
 def test_handoff_repair_executes_bounded_actions(context, builtins):

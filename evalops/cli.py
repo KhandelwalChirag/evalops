@@ -43,7 +43,12 @@ from evalops.orchestrator.artifact_verify import agent_recipe_for
 from evalops.provider_contract import render_contract, run_contract
 from evalops.init import cmd_init
 from evalops.orchestrator.run import RunOrchestrator
-from evalops.report.audit import render_automation_audit
+from evalops.report.audit import (
+    format_spend,
+    render_automation_audit,
+    trial_price_known,
+    trial_unknown_price_calls,
+)
 from evalops.report.compare import compare_runs, render_markdown as render_comparison_markdown
 from evalops.report.compare import to_dict as comparison_to_dict
 from evalops.suite import TERMINAL_BENCH, SuiteError, load_suite, init_suite_interactively
@@ -238,7 +243,8 @@ def _trial_progress(task_id: str, trial_index: int, result) -> None:
     trial = f"t{trial_index}" if result.trial_index is not None else f"t{trial_index}"
     print(
         f"  {task_id:40s} {trial:>4s}  {status:10s}  "
-        f"{result.duration_s:5.1f}s  {'${:,.4f}'.format(result.cost_usd)}"
+        f"{result.duration_s:5.1f}s  "
+        f"{format_spend(result.cost_usd, trial_unknown_price_calls(result), price_known=trial_price_known(result))}"
     )
 
 
@@ -290,7 +296,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         run_id=run_id,
         tasks=list(tasks),
         harness=adapter.name,
-        harness_commit=args.harness_commit,
+        harness_commit=(
+            args.harness_commit
+            if args.harness_commit not in {"", "unknown"}
+            else getattr(adapter, "package", "unknown")
+        ),
         model=args.model,
         model_base_url=args.base_url,
         trials_per_task=args.trials,
@@ -318,7 +328,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"run complete: {result.run_id}")
     print(
         f"  {result.summary['passed']} passed / {result.summary['scored']} scored · "
-        f"excluded={result.summary['excluded']} · cost=${result.summary['cost_usd']:.4f}"
+        f"excluded={result.summary['excluded']} · "
+        f"cost={format_spend(result.summary['cost_usd'], int(result.summary.get('unknown_price_calls') or 0), price_known=bool(result.summary.get('price_known', True)))}"
     )
     print(f"  bundle verification: {'OK' if result.bundle_ok else 'FAILED'}")
     print(f"  report: {result.report_md}")
@@ -486,7 +497,11 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
         run_id=run_id,
         tasks=list(tasks),
         harness=adapter.name,
-        harness_commit=args.harness_commit,
+        harness_commit=(
+            args.harness_commit
+            if args.harness_commit not in {"", "unknown"}
+            else getattr(adapter, "package", "unknown")
+        ),
         model=args.model,
         model_base_url=args.base_url,
         trials_per_task=1,
@@ -514,7 +529,8 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
     print(f"run complete: {result.run_id}")
     print(
         f"  {result.summary['passed']} passed / {result.summary['scored']} scored · "
-        f"excluded={result.summary['excluded']} · cost=${result.summary['cost_usd']:.4f}"
+        f"excluded={result.summary['excluded']} · "
+        f"cost={format_spend(result.summary['cost_usd'], int(result.summary.get('unknown_price_calls') or 0), price_known=bool(result.summary.get('price_known', True)))}"
     )
     print(f"  bundle verification: {'OK' if result.bundle_ok else 'FAILED'}")
     print(f"  report: {result.report_md}")
@@ -818,7 +834,11 @@ def _run_suite_once(
         run_id=run_id,
         tasks=list(tasks),
         harness=adapter.name,
-        harness_commit=args.harness_commit,
+        harness_commit=(
+            args.harness_commit
+            if args.harness_commit not in {"", "unknown"}
+            else getattr(adapter, "package", "unknown")
+        ),
         model=model,
         model_base_url=suite.base_url,
         trials_per_task=suite.trials_per_task,
@@ -860,7 +880,8 @@ def _run_suite_once(
     print(f"run complete: {result.run_id}")
     print(
         f"  {result.summary['passed']} passed / {result.summary['scored']} scored · "
-        f"excluded={result.summary['excluded']} · cost=${result.summary['cost_usd']:.4f}"
+        f"excluded={result.summary['excluded']} · "
+        f"cost={format_spend(result.summary['cost_usd'], int(result.summary.get('unknown_price_calls') or 0), price_known=bool(result.summary.get('price_known', True)))}"
     )
     print(f"  bundle verification: {'OK' if result.bundle_ok else 'FAILED'}")
     print(f"  report: {result.report_md}")
