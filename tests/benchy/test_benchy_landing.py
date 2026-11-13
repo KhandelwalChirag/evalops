@@ -56,7 +56,7 @@ def test_web_exposes_proposal_review_and_honest_agents_copy():
     assert "data-proposal-reject" in APP
     # The old copy promised repair/reporting agents that do not exist as agent runs.
     assert "Onboarding, repair, and reporting agents" not in APP
-    assert "one bounded LLM agent" in APP
+    assert "bounded deterministic onboarding agent" in APP
     assert "deterministic guardian" in APP
 
 
