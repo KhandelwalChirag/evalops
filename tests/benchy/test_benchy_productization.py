@@ -312,8 +312,10 @@ def test_observability_disabled_by_default():
     assert tracer.is_recording() is False
     with tracer.span("trial.execute") as span:
         span.set_attribute("benchy.run_id", "run_x")  # must not raise
-    # No fake span: the stand-in never produces a span context.
+    # No fake span: the stand-in never produces a span context and nothing is
+    # recorded by the local exporter.
     assert tracer.start_span("trial.execute").get_span_context() is None
+    assert tracer.snapshot_spans() == []
 
 
 def test_observability_span_attributes_and_vocabulary():
@@ -362,6 +364,80 @@ def test_observability_install_disabled_is_noop(monkeypatch):
 
     monkeypatch.delenv("BENCHY_OTEL_ENABLED", raising=False)
     assert install_otel()["status"] == "disabled"
+
+
+def test_observability_in_memory_exporter_records_enabled_spans():
+    from benchy.observability import (
+        ATTRIBUTE_KEYS,
+        ObservabilityConfig,
+        Tracer,
+        benchy_attributes,
+    )
+
+    cfg = ObservabilityConfig(enabled=True, exporter="none")
+    tracer = Tracer(cfg)
+    assert tracer.enabled is True
+    with tracer.span(
+        "trial.execute",
+        benchy_attributes(run_id="run_1", trial_id="trial_1", task_id="task_1",
+                          model_id="m", node_id="n", attempt=1),
+    ) as span:
+        span.set_attribute("benchy.failure_class", "NONE")
+        span.add_event("checkpoint.created", {"benchy.checkpoint_id": "ckpt_1"})
+    spans = tracer.snapshot_spans()
+    assert len(spans) == 1
+    record = spans[0]
+    assert record["name"] == "trial.execute"
+    assert len(record["trace_id"]) == 32
+    assert set(ATTRIBUTE_KEYS) <= set(record["attributes"])
+    assert record["attributes"]["benchy.run_id"] == "run_1"
+    assert record["events"][0]["name"] == "checkpoint.created"
+    assert record["ended_at"] >= record["started_at"]
+    # A disabled tracer is a hard no-op: nothing recorded.
+    assert Tracer(ObservabilityConfig(enabled=False)).snapshot_spans() == []
+
+
+def test_observability_instrumented_run_emits_spans_and_metrics(context, run_factory):
+    from benchy.observability import (
+        ATTRIBUTE_KEYS,
+        REQUIRED_SPAN_NAMES,
+        ObservabilityConfig,
+        get_metrics,
+        get_tracer,
+    )
+
+    old_runtime = context.settings.runtime
+    # Use the real fixture harness subprocess so sandbox.exec is genuinely
+    # exercised (simulated mode writes files without executing a command).
+    context.settings.runtime = "process"
+    tracer = get_tracer(ObservabilityConfig(enabled=True, exporter="none"))
+    metrics = get_metrics(ObservabilityConfig(enabled=True, exporter="none"))
+    tracer.clear_spans()
+    metrics.reset()
+    try:
+        run = run_factory(tasks=["write-greeting"])
+        context.worker.drain(timeout_s=60)
+        spans = tracer.snapshot_spans()
+        snapshot = metrics.snapshot().to_dict()
+    finally:
+        context.settings.runtime = old_runtime
+        get_tracer(ObservabilityConfig(enabled=False))
+        get_metrics(ObservabilityConfig(enabled=False))
+    assert context.store.get_run(run.run_id).status.value == "COMPLETED"
+    names = {span["name"] for span in spans}
+    assert REQUIRED_SPAN_NAMES <= names, REQUIRED_SPAN_NAMES - names
+    trial_spans = [span for span in spans if span["name"] == "trial.execute"]
+    assert trial_spans
+    assert set(ATTRIBUTE_KEYS) <= set(trial_spans[0]["attributes"])
+    assert trial_spans[0]["attributes"]["benchy.run_id"] == run.run_id
+    assert trial_spans[0]["attributes"]["benchy.task_id"] == "write-greeting"
+    assert trial_spans[0]["trace_id"]
+    trial = context.store.list_trials(run.run_id)[0]
+    assert trial.verification["trace_id"] == trial_spans[0]["trace_id"]
+    assert any(key.startswith("benchy.queue_depth") for key in snapshot["gauges"])
+    assert any(key.startswith("benchy.trial_latency_s") for key in snapshot["histogram_count"])
+    assert any(key.startswith("benchy.cost_per_trial_usd") for key in snapshot["histogram_count"])
+    assert any(key.startswith("benchy.cost_usd") for key in snapshot["counters"])
 
 
 # ---------------------------------------------------------------------------

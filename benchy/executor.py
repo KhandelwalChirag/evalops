@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
+import shutil
 import time
 import urllib.error
 import urllib.request
@@ -20,6 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from benchy.artifacts import ArtifactStore
+from benchy.checkpointing import CheckpointManager
 from benchy.config import Settings
 from benchy.domain import (
     Action,
@@ -50,6 +53,17 @@ from benchy.execution.factory import GroupManager
 from benchy.fake_model import FakeModel
 from benchy.gateway import Gateway, GatewayConfig
 from benchy.hashing import canonical_json, sha256_json, sha256_text
+from benchy.observability import (
+    SPAN_GATEWAY,
+    SPAN_SANDBOX_CREATE,
+    SPAN_SANDBOX_DESTROY,
+    SPAN_SANDBOX_EXEC,
+    SPAN_TRIAL,
+    SPAN_VERIFIER,
+    benchy_attributes,
+    get_metrics,
+    get_tracer,
+)
 from benchy.states import (
     ActionStatus,
     ActionType,
@@ -89,6 +103,25 @@ def _substitute(template: str, values: dict[str, str]) -> str:
     return result
 
 
+_GATEWAY_ROUTE_ERROR = re.compile(
+    r"(connection refused|connection reset|network is unreachable|no route to host|"
+    r"host is unreachable|temporary failure in name resolution|name or service not known|"
+    r"could not resolve|errno 101|errno 111|connection timed out|timed out connecting)",
+    re.IGNORECASE,
+)
+
+
+def gateway_route_error(text: str) -> bool:
+    """True when a harness failure is the per-trial gateway route, not the code.
+
+    Docker host-route failures surface as ``[Errno 101] Network is
+    unreachable`` or ``Connection refused`` before any model call is made, so
+    they must be retried as infrastructure rather than excluded as a harness
+    crash.
+    """
+    return bool(_GATEWAY_ROUTE_ERROR.search(text or ""))
+
+
 class TrialExecutor:
     def __init__(
         self,
@@ -106,7 +139,11 @@ class TrialExecutor:
         self.groups = groups
         self.verifier = verifier
         self.fake_model = fake_model
+        self.checkpoints = CheckpointManager(store, artifacts)
         self._fences: dict[str, int] = {}
+        self._trace_ids: dict[str, str] = {}
+        self._active_groups: dict[str, Any] = {}
+        self._active_claims: dict[str, Claim] = {}
 
     # -- public -----------------------------------------------------------
 
@@ -121,15 +158,79 @@ class TrialExecutor:
             self._finish_cancelled(claim, "run was cancelled")
             return self.store.get_trial(trial.trial_id)
         self._fences[trial.trial_id] = lease.fence
-        try:
-            return self._execute(claim, run)
-        except StaleWorker:
-            self._safe_destroy(claim)
-            return None
-        except Exception as exc:  # noqa: BLE001 - a trial must not kill the worker
-            return self._handle_unexpected(claim, run, exc)
+        started = time.time()
+        attrs = benchy_attributes(
+            run_id=trial.run_id,
+            trial_id=trial.trial_id,
+            task_id=trial.task_id,
+            model_id=trial.model_id,
+            node_id=lease.node_id,
+            attempt=lease.attempt,
+        )
+        result: Optional[Trial] = None
+        with get_tracer().span(SPAN_TRIAL, attrs) as span:
+            try:
+                span_context = span.get_span_context()
+                trace_id = getattr(span_context, "trace_id", 0)
+                if trace_id:
+                    self._trace_ids[trial.trial_id] = f"{trace_id:032x}"
+            except Exception:
+                pass
+            try:
+                result = self._execute(claim, run)
+                return result
+            except StaleWorker:
+                try:
+                    span.set_attribute("benchy.failure_class", FailureClass.LEASE_LOST.value)
+                except Exception:
+                    pass
+                self._safe_destroy(claim)
+                return None
+            except Exception as exc:  # noqa: BLE001 - a trial must not kill the worker
+                result = self._handle_unexpected(claim, run, exc)
+                try:
+                    span.set_attribute("benchy.failure_class", FailureClass.INFRA_SANDBOX.value)
+                except Exception:
+                    pass
+                return result
+            finally:
+                elapsed = max(0.0, time.time() - started)
+                try:
+                    current = self.store.get_trial(trial.trial_id)
+                    span.set_attribute("benchy.failure_class", current.failure_class.value)
+                    span.set_attribute("benchy.duration_s", round(elapsed, 4))
+                except Exception:
+                    pass
+                try:
+                    get_metrics().trial_latency(
+                        elapsed, trial_id=trial.trial_id, model_id=trial.model_id
+                    )
+                except Exception:
+                    pass
+                self._trace_ids.pop(trial.trial_id, None)
 
     # -- run context ------------------------------------------------------
+
+    def checkpoint_trial(self, trial_id: str) -> bool:
+        """Capture an in-flight trial's workspace before preemption.
+
+        Callers (node preempt) must checkpoint before requeueing. Returns
+        ``False`` when the trial has no live sandbox in this process, in which
+        case the caller must still requeue it clean and disclose the failure.
+        """
+        group = self._active_groups.get(trial_id)
+        claim = self._active_claims.get(trial_id)
+        if group is None or claim is None:
+            return False
+        trial = self.store.get_trial(trial_id)
+        checkpoint = self._capture_checkpoint(
+            claim,
+            trial,
+            group,
+            phase="MID_TRIAL",
+            resume_mode="checkpoint_only",
+        )
+        return checkpoint is not None
 
     def _manifest(self, run: Run) -> HarnessRecord:
         return self.store.get_harness(run.spec.harness_manifest_id)
@@ -191,13 +292,14 @@ class TrialExecutor:
         # Checkpoint validity: fail closed, disclose, and restart clean.
         checkpoint = self.store.latest_checkpoint(trial.trial_id)
         if checkpoint is not None:
-            manifest_hash = manifest.content_hash
-            reason = checkpoint.compatibility_error(trial.env_digest, manifest_hash)
-            if reason:
+            validation = self.checkpoints.validate(
+                checkpoint, trial.env_digest, manifest.content_hash
+            )
+            if not validation.ok:
                 self._event(
                     trial,
                     "checkpoint.rejected",
-                    {"checkpoint_id": checkpoint.checkpoint_id, "reason": reason},
+                    {"checkpoint_id": checkpoint.checkpoint_id, "reason": validation.reason},
                 )
             else:
                 self._event(
@@ -221,17 +323,29 @@ class TrialExecutor:
                     "runtime": self.groups.driver,
                 }
             )[:16]
-            agent_group = self.groups.create(
-                run_id=trial.run_id,
-                trial_id=trial.trial_id,
-                purpose="agent",
-                recipe_id=f"rec_{recipe_id}",
-                environment=task.environment,
-                resources=resources,
-                seed_files={str(k): str(v) for k, v in (task.environment.get("files") or {}).items()},
-                task_metadata=dict(getattr(task, "metadata", {}) or {}),
-                harness_manifest=dict(manifest.manifest or {}),
-            )
+            create_attrs = self._span_attributes(trial, model_id=model.model_id)
+            with get_tracer().span(SPAN_SANDBOX_CREATE, create_attrs) as create_span:
+                try:
+                    create_span.set_attribute("benchy.sandbox.purpose", "agent")
+                    create_span.set_attribute("benchy.sandbox.driver", self.groups.driver)
+                    agent_group = self.groups.create(
+                        run_id=trial.run_id,
+                        trial_id=trial.trial_id,
+                        purpose="agent",
+                        recipe_id=f"rec_{recipe_id}",
+                        environment=task.environment,
+                        resources=resources,
+                        seed_files={str(k): str(v) for k, v in (task.environment.get("files") or {}).items()},
+                        task_metadata=dict(getattr(task, "metadata", {}) or {}),
+                        harness_manifest=dict(manifest.manifest or {}),
+                    )
+                    create_span.set_attribute("benchy.sandbox.group_id", agent_group.group_id)
+                except Exception as exc:
+                    create_span.set_attribute("benchy.failure_class", FailureClass.INFRA_SANDBOX.value)
+                    create_span.set_attribute("benchy.error", f"{type(exc).__name__}: {exc}"[:500])
+                    raise
+            self._active_groups[trial.trial_id] = agent_group
+            self._active_claims[trial.trial_id] = claim
             self._event(trial, "sandbox.created", {
                 "group_id": agent_group.group_id,
                 "purpose": "agent",
@@ -252,7 +366,7 @@ class TrialExecutor:
                 agent_group.copy_harness(source.local_path, manifest.manifest.get("source", {}).get("subdir", "."))
             if hasattr(agent_group, "take_baseline"):
                 agent_group.take_baseline()
-            self._install(agent_group, manifest, task)
+            self._install(agent_group, manifest, task, trial, model.model_id)
             env_digest = agent_group.tree_hash()
             trial.env_digest = env_digest
             trial.manifest_hash = manifest.content_hash
@@ -325,18 +439,33 @@ class TrialExecutor:
                 "mode": task.verifier_mode,
             })
             flaky = self._flaky_sequence(run, task, secrets)
-            outcome = self.verifier.run(
-                run_id=trial.run_id,
-                trial_id=trial.trial_id,
-                task=task,
-                secrets=secrets,
-                patch=patch,
-                artifacts=artifacts_map,
-                repeats=run.spec.verification.repeats,
-                manifest_hash=manifest.content_hash,
-                flaky_sequence=flaky,
-                timeout_s=int(task.verification.get("timeout_s") or 300),
-            )
+            with get_tracer().span(
+                SPAN_VERIFIER, self._span_attributes(trial, model_id=model.model_id)
+            ) as verifier_span:
+                verifier_span.set_attribute("benchy.verifier.mode", task.verifier_mode)
+                verifier_span.set_attribute(
+                    "benchy.verifier.repeats", run.spec.verification.repeats
+                )
+                outcome = self.verifier.run(
+                    run_id=trial.run_id,
+                    trial_id=trial.trial_id,
+                    task=task,
+                    secrets=secrets,
+                    patch=patch,
+                    artifacts=artifacts_map,
+                    repeats=run.spec.verification.repeats,
+                    manifest_hash=manifest.content_hash,
+                    flaky_sequence=flaky,
+                    timeout_s=int(task.verification.get("timeout_s") or 300),
+                )
+                verifier_span.set_attribute(
+                    "benchy.verifier.verdict",
+                    outcome.verdict.value if outcome.verdict else "",
+                )
+                if outcome.failure_class is not FailureClass.NONE:
+                    verifier_span.set_attribute(
+                        "benchy.failure_class", outcome.failure_class.value
+                    )
             for repeat in outcome.repeats:
                 self._event(trial, "verifier.repeat", {
                     "repeat": repeat.repeat,
@@ -350,23 +479,41 @@ class TrialExecutor:
                     "verdicts": [r.verdict.value for r in outcome.repeats],
                     "reason": outcome.detail,
                 })
-            return self._finish_verdict(claim, run, task, outcome, patch, stats, started)
+                try:
+                    get_metrics().verifier_disagreement(trial_id=trial.trial_id)
+                except Exception:
+                    pass
+            return self._finish_verdict(
+                claim, run, task, outcome, patch, stats, started, agent_group
+            )
 
         except BudgetStop as exc:
             return self._handle_budget(claim, run, str(exc))
         except SandboxOOM as exc:
-            return self._handle_infra(claim, run, FailureClass.INFRA_SANDBOX, str(exc), retryable=True)
+            return self._handle_infra(
+                claim, run, FailureClass.INFRA_SANDBOX, str(exc),
+                retryable=True, group=agent_group,
+            )
         except SandboxTimeout as exc:
-            return self._handle_infra(claim, run, FailureClass.INFRA_SANDBOX, str(exc), retryable=True)
+            return self._handle_infra(
+                claim, run, FailureClass.INFRA_SANDBOX, str(exc),
+                retryable=True, group=agent_group,
+            )
         except InfraFailure as exc:
             return self._handle_infra(
-                claim, run, exc.failure_class, exc.reason, retryable=exc.retryable
+                claim, run, exc.failure_class, exc.reason,
+                retryable=exc.retryable, group=agent_group, evidence=exc.evidence,
             )
         except SandboxError as exc:
-            return self._handle_infra(claim, run, FailureClass.INFRA_SANDBOX, str(exc), retryable=True)
+            return self._handle_infra(
+                claim, run, FailureClass.INFRA_SANDBOX, str(exc),
+                retryable=True, group=agent_group,
+            )
         finally:
             if gateway is not None:
                 gateway.stop()
+            self._active_groups.pop(trial.trial_id, None)
+            self._active_claims.pop(trial.trial_id, None)
             if agent_group is not None:
                 self._safe_destroy(claim, agent_group)
 
@@ -381,7 +528,14 @@ class TrialExecutor:
         # simulation is opt-in for deterministic fault-injection tests.
         return False
 
-    def _install(self, group: Any, manifest: HarnessRecord, task: TaskDef) -> None:
+    def _install(
+        self,
+        group: Any,
+        manifest: HarnessRecord,
+        task: TaskDef,
+        trial: Trial | None = None,
+        model_id: str = "",
+    ) -> None:
         install = manifest.manifest.get("install") or {}
         kind = str(install.get("kind") or "none")
         command = str(install.get("command") or "")
@@ -393,7 +547,15 @@ class TrialExecutor:
             cwd = group.map_path(workdir)
         else:
             cwd = workdir
-        result = group.exec(command, cwd=cwd, timeout=timeout, env={})
+        attrs = (
+            self._span_attributes(trial, model_id=model_id)
+            if trial is not None
+            else benchy_attributes()
+        )
+        with get_tracer().span(SPAN_SANDBOX_EXEC, attrs) as span:
+            span.set_attribute("benchy.sandbox.operation", "install")
+            result = group.exec(command, cwd=cwd, timeout=timeout, env={})
+            span.set_attribute("benchy.sandbox.exit_code", result.exit_code)
         if not result.ok:
             raise InfraFailure(
                 FailureClass.INFRA_ENV,
@@ -459,14 +621,19 @@ class TrialExecutor:
             self._log(trial, line)
 
         try:
-            result = group.exec(
-                command,
-                cwd=cwd,
-                env=env,
-                timeout=timeout,
-                on_line=on_line,
-                oom_after_s=oom_after,
-            )
+            exec_attrs = self._span_attributes(trial, model_id=model.model_id)
+            with get_tracer().span(SPAN_SANDBOX_EXEC, exec_attrs) as span:
+                span.set_attribute("benchy.sandbox.operation", "agent")
+                span.set_attribute("benchy.sandbox.gateway_host", gateway.base_url)
+                result = group.exec(
+                    command,
+                    cwd=cwd,
+                    env=env,
+                    timeout=timeout,
+                    on_line=on_line,
+                    oom_after_s=oom_after,
+                )
+                span.set_attribute("benchy.sandbox.exit_code", result.exit_code)
         except SandboxOOM:
             raise
         except SandboxTimeout as exc:
@@ -481,6 +648,14 @@ class TrialExecutor:
                     FailureClass.INFRA_MODEL,
                     f"model endpoint returned {stats['statuses']}: {text[:500]}",
                     retryable=True,
+                )
+            if gateway_route_error(text):
+                raise InfraFailure(
+                    FailureClass.INFRA_MODEL,
+                    "gateway route unreachable at "
+                    f"{gateway.base_url}: {text[:600]}",
+                    retryable=True,
+                    evidence={"route": gateway.base_url},
                 )
             if "rate limit" in lowered or "429" in lowered or "502" in lowered or "503" in lowered:
                 raise InfraFailure(FailureClass.INFRA_MODEL, f"model endpoint failure: {text[:500]}", retryable=True)
@@ -527,6 +702,20 @@ class TrialExecutor:
                 if exc.code >= 500:
                     raise InfraFailure(FailureClass.INFRA_MODEL, f"model endpoint error: {exc.code}", retryable=True) from exc
                 raise InfraFailure(FailureClass.INFRA_MODEL, f"model call failed: {exc.code}", retryable=True) from exc
+            except urllib.error.URLError as exc:
+                raise InfraFailure(
+                    FailureClass.INFRA_MODEL,
+                    f"gateway route unreachable at {gateway.base_url}: {exc.reason}",
+                    retryable=True,
+                    evidence={"route": gateway.base_url},
+                ) from exc
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                raise InfraFailure(
+                    FailureClass.INFRA_MODEL,
+                    f"gateway route unreachable at {gateway.base_url}: {exc}",
+                    retryable=True,
+                    evidence={"route": gateway.base_url},
+                ) from exc
             content = ""
             try:
                 content = payload["choices"][0]["message"]["content"]
@@ -618,24 +807,53 @@ class TrialExecutor:
             "max_prompt_tokens": remaining["max_prompt_tokens"],
             "max_completion_tokens": remaining["max_completion_tokens"],
             "max_usd": remaining["max_usd"],
+            "base_url": gateway.base_url,
+            "bind_host": bind,
+            "advertise_host": advertise,
+            "route": f"{advertise}:{gateway.port}",
         })
         return gateway
 
     def _on_gateway_call(self, run: Run, trial: Trial, call: dict[str, Any]) -> None:
-        self._event(
-            trial,
-            "gateway.call",
-            {
-                "model": call.get("model"),
-                "prompt_tokens": call.get("prompt_tokens", 0),
-                "completion_tokens": call.get("completion_tokens", 0),
-                "cost_usd": call.get("cost_usd", 0.0),
-                "price_known": call.get("price_known", True),
-                "status": call.get("status", 200),
-                "duration_s": call.get("duration_s", 0.0),
-                "request_sha": call.get("request_sha", ""),
-            },
+        status = int(call.get("status") or 200)
+        attrs = self._span_attributes(
+            trial, model_id=str(call.get("model") or trial.model_id)
         )
+        attrs["benchy.gateway.status"] = status
+        attrs["benchy.gateway.duration_s"] = float(call.get("duration_s") or 0.0)
+        attrs["benchy.gateway.cost_usd"] = float(call.get("cost_usd") or 0.0)
+        attrs["benchy.gateway.prompt_tokens"] = int(call.get("prompt_tokens") or 0)
+        attrs["benchy.gateway.completion_tokens"] = int(call.get("completion_tokens") or 0)
+        if status >= 400:
+            attrs["benchy.failure_class"] = FailureClass.INFRA_MODEL.value
+        with get_tracer().span(SPAN_GATEWAY, attrs):
+            self._event(
+                trial,
+                "gateway.call",
+                {
+                    "model": call.get("model"),
+                    "prompt_tokens": call.get("prompt_tokens", 0),
+                    "completion_tokens": call.get("completion_tokens", 0),
+                    "cost_usd": call.get("cost_usd", 0.0),
+                    "price_known": call.get("price_known", True),
+                    "status": status,
+                    "duration_s": call.get("duration_s", 0.0),
+                    "request_sha": call.get("request_sha", ""),
+                },
+            )
+            self._account_gateway_call(trial, call)
+            self._event(
+                trial,
+                "budget.update",
+                {
+                    "spent_usd": call.get("cost_usd", 0.0),
+                    "prompt_tokens": call.get("prompt_tokens", 0),
+                    "completion_tokens": call.get("completion_tokens", 0),
+                    "price_known": call.get("price_known", True),
+                },
+            )
+
+    def _account_gateway_call(self, trial: Trial, call: dict[str, Any]) -> None:
         try:
             current = self.store.get_trial(trial.trial_id)
             prompt = current.prompt_tokens + int(call.get("prompt_tokens") or 0)
@@ -666,16 +884,6 @@ class TrialExecutor:
             )
         except Exception:
             pass
-        self._event(
-            trial,
-            "budget.update",
-            {
-                "spent_usd": call.get("cost_usd", 0.0),
-                "prompt_tokens": call.get("prompt_tokens", 0),
-                "completion_tokens": call.get("completion_tokens", 0),
-                "price_known": call.get("price_known", True),
-            },
-        )
 
     def _gateway_stats(self, trial: Trial) -> dict[str, Any]:
         log_path = self.settings.run_dir(trial.run_id) / "trials" / trial.trial_id / "gateway.jsonl"
@@ -716,6 +924,115 @@ class TrialExecutor:
             "budget_exceeded": budget_exceeded,
             "price_known": unknown == 0,
         }
+
+    # -- checkpoints ------------------------------------------------------
+
+    def _span_attributes(self, trial: Trial, *, model_id: str = "") -> dict[str, Any]:
+        return benchy_attributes(
+            run_id=trial.run_id,
+            trial_id=trial.trial_id,
+            task_id=trial.task_id,
+            model_id=model_id or trial.model_id,
+            node_id="local",
+            attempt=trial.attempts or 0,
+            failure_class=trial.failure_class.value if trial.failure_class else "",
+        )
+
+    def _snapshot_workspace(self, trial: Trial, group: Any) -> dict[str, str]:
+        """Capture the full workspace tree, using the driver's native snapshot.
+
+        ``LocalGroup`` exposes a snapshot; Docker groups only expose path
+        copies, so the workspace is copied into run staging and walked there.
+        An empty dict means the workspace itself is empty (or unreadable); the
+        capture still records a valid fsdiff and reports the file count.
+        """
+        if group is None:
+            return {}
+        driver = getattr(group, "driver", self.groups.driver)
+        snapshotter = getattr(group, "snapshot", None)
+        if callable(snapshotter):
+            try:
+                snapshot = snapshotter()
+                if snapshot or driver != "docker":
+                    return dict(snapshot or {})
+            except Exception:
+                pass
+        staging = (
+            self.settings.run_dir(trial.run_id)
+            / "staging"
+            / trial.trial_id
+            / f"checkpoint-{int(time.time() * 1000)}"
+        )
+        try:
+            staging.mkdir(parents=True, exist_ok=True)
+            group.copy_out("/workspace", str(staging))
+            root = staging / "workspace"
+            if not root.exists():
+                root = staging
+            return snapshot_tree(root)
+        except Exception:
+            return {}
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+    def _capture_checkpoint(
+        self,
+        claim: Claim,
+        trial: Trial,
+        group: Any,
+        *,
+        phase: str,
+        resume_mode: str,
+    ) -> Optional[Checkpoint]:
+        if not trial.env_digest or not trial.manifest_hash:
+            self._event(
+                trial,
+                "checkpoint.skipped",
+                {
+                    "phase": phase,
+                    "reason": "trial has no env_digest/manifest_hash yet; not capturing an unverifiable checkpoint",
+                },
+            )
+            return None
+        current = self._snapshot_workspace(trial, group)
+        try:
+            transcript_offset = int(self._gateway_stats(trial)["calls"])
+        except Exception:
+            transcript_offset = 0
+        try:
+            checkpoint = self.checkpoints.capture(
+                trial_id=trial.trial_id,
+                run_id=trial.run_id,
+                attempt=claim.attempt.attempt,
+                env_digest=trial.env_digest,
+                manifest_hash=trial.manifest_hash,
+                baseline={},
+                current=current,
+                phase=phase,
+                transcript_offset=transcript_offset,
+                trial_state=trial.state.value,
+                resume_mode=resume_mode,
+            )
+            self._event(
+                trial,
+                "checkpoint.created",
+                {
+                    "checkpoint_id": checkpoint.checkpoint_id,
+                    "kind": checkpoint.kind,
+                    "phase": phase,
+                    "workspace_kind": (checkpoint.workspace or {}).get("kind", ""),
+                    "file_count": (checkpoint.workspace or {}).get("file_count", 0),
+                    "restorable": bool((checkpoint.workspace or {}).get("artifact_sha")),
+                },
+            )
+            return checkpoint
+        except Exception as exc:  # noqa: BLE001 - capture is disclosed, never fatal
+            self._event(
+                trial,
+                "checkpoint.capture_failed",
+                {"phase": phase, "reason": f"{type(exc).__name__}: {exc}"[:800]},
+            )
+            return None
 
     # -- collect / verify -------------------------------------------------
 
@@ -813,6 +1130,7 @@ class TrialExecutor:
         patch: str,
         gateway_stats: dict[str, Any],
         started: float,
+        group: Any = None,
     ) -> Trial:
         trial = claim.trial
         for repeat in outcome.repeats:
@@ -827,6 +1145,9 @@ class TrialExecutor:
         verification_payload = outcome.to_dict()
         verification_payload["gateway"] = gateway_stats
         verification_payload["repeats_requested"] = run.spec.verification.repeats
+        trace_id = self._trace_ids.get(trial.trial_id, "")
+        if trace_id:
+            verification_payload["trace_id"] = trace_id
         artifact = self.artifacts.put_run_json(
             self.store,
             trial.run_id,
@@ -869,22 +1190,28 @@ class TrialExecutor:
                 "verdict": outcome.verdict.value if outcome.verdict else None,
                 "confidence": outcome.confidence,
             })
-        checkpoint = Checkpoint.create(
-            trial_id=trial.trial_id,
-            run_id=trial.run_id,
-            attempt=claim.attempt.attempt,
-            env_digest=trial.env_digest,
-            manifest_hash=trial.manifest_hash,
-            kind="TRIAL_BOUNDARY",
-            state={"phase": trial.state.value, "verdict": trial.verdict.value if trial.verdict else None},
-            workspace={"kind": "none", "artifact_sha": trial.evidence.get("patch", "")},
-            resume_mode="none",
+        checkpoint = self._capture_checkpoint(
+            claim,
+            trial,
+            group,
+            phase="TRIAL_BOUNDARY",
+            resume_mode="checkpoint_only",
         )
-        self.store.save_checkpoint(checkpoint)
-        self._event(trial, "checkpoint.created", {
-            "checkpoint_id": checkpoint.checkpoint_id,
-            "kind": checkpoint.kind,
-        })
+        if checkpoint is not None:
+            self._event(trial, "checkpoint.created", {
+                "checkpoint_id": checkpoint.checkpoint_id,
+                "kind": checkpoint.kind,
+                "workspace_kind": (checkpoint.workspace or {}).get("kind", ""),
+                "restorable": bool((checkpoint.workspace or {}).get("artifact_sha")),
+            })
+        try:
+            get_metrics().cost_per_trial(
+                float(trial.cost_usd or 0.0),
+                trial_id=trial.trial_id,
+                model_id=trial.model_id,
+            )
+        except Exception:
+            pass
         self.store.finish_attempt(
             trial.trial_id,
             claim.attempt.attempt,
@@ -921,20 +1248,29 @@ class TrialExecutor:
         reason: str,
         *,
         retryable: bool,
+        group: Any = None,
+        evidence: dict[str, str] | None = None,
     ) -> Trial:
         trial = claim.trial
         trial.failure_class = failure_class
+        event_data = {
+            "failure_class": failure_class.value,
+            "reason": reason[:1500],
+            "attempt": trial.attempts,
+            "retryable": retryable,
+        }
+        if evidence:
+            event_data["evidence"] = dict(evidence)
         self._set(
             trial,
             TrialState.INFRA_FAILED,
             "trial.interrupted",
-            {
-                "failure_class": failure_class.value,
-                "reason": reason[:1500],
-                "attempt": trial.attempts,
-                "retryable": retryable,
-            },
+            event_data,
         )
+        try:
+            get_metrics().infra_failure(failure_class.value)
+        except Exception:
+            pass
         self.store.finish_attempt(
             trial.trial_id,
             claim.attempt.attempt,
@@ -944,6 +1280,13 @@ class TrialExecutor:
         )
         max_attempts = 1 + max(0, run.spec.retries.max_infra)
         can_retry = retryable and trial.attempts < max_attempts and run.status is not RunStatus.CANCELLED
+        self._capture_checkpoint(
+            claim,
+            trial,
+            group,
+            phase="MID_TRIAL" if can_retry else "TRIAL_BOUNDARY",
+            resume_mode="checkpoint_only",
+        )
         if can_retry:
             action = self._action(
                 trial,
@@ -1214,7 +1557,13 @@ class TrialExecutor:
         try:
             if group is not None:
                 driver = getattr(group, "driver", self.groups.driver)
-                self.groups.destroy(group)
+                with get_tracer().span(
+                    SPAN_SANDBOX_DESTROY,
+                    self._span_attributes(claim.trial),
+                ) as span:
+                    span.set_attribute("benchy.sandbox.group_id", group.group_id)
+                    span.set_attribute("benchy.sandbox.driver", str(driver))
+                    self.groups.destroy(group)
                 self.store.append_event(
                     claim.trial.run_id,
                     "sandbox.destroyed",

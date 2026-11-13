@@ -26,10 +26,16 @@ from benchy.domain import (
     Trial,
     VerificationPolicy,
 )
-from benchy.errors import Conflict, NotFound, ValidationError
+from benchy.errors import Conflict, HealthBlocked, NotFound, ValidationError
 from benchy.execution.factory import GroupManager
 from benchy.hashing import now, sha256_json
 from benchy.ids import deterministic_id, new_id
+from benchy.observability import (
+    SPAN_RUN_PLAN,
+    benchy_attributes,
+    get_metrics,
+    get_tracer,
+)
 from benchy.planner import Planner, local_capacity
 from benchy.report import (
     EvidenceService,
@@ -189,6 +195,64 @@ class RunService:
 
     # -- planning / start -------------------------------------------------
 
+    def _health_blocked(
+        self,
+        run: Run,
+        bmvs: dict[str, BenchmarkVersion],
+        health_by_bmv: dict[str, dict[str, str]],
+    ) -> HealthBlocked | None:
+        """Return a HEALTH_BLOCKED error when every selected task is broken.
+
+        Capacity exclusions are owned by the planner; this check only fires
+        when no task could run because its health gate failed. Unknown task
+        ids are left to the planner so its validation message is preserved.
+        """
+        rows: list[tuple[BenchmarkVersion, Any, str, dict[str, Any]]] = []
+        found_ids: set[str] = set()
+        for bmv_id in sorted(bmvs):
+            bmv = bmvs[bmv_id]
+            by_id = {task.task_id: task for task in bmv.tasks}
+            for task_id in run.spec.task_ids:
+                if task_id not in by_id:
+                    continue
+                found_ids.add(task_id)
+                health_row = self.store.task_health(bmv_id).get(task_id, {})
+                status = health_by_bmv.get(bmv_id, {}).get(task_id, bmv.health)
+                rows.append((bmv, by_id[task_id], status, health_row))
+        if set(run.spec.task_ids) - found_ids:
+            # Unknown task ids keep the planner's validation message.
+            return None
+        if not rows or any(status != "broken" for _, _, status, _ in rows):
+            return None
+        details: list[str] = []
+        fields: dict[str, str] = {}
+        health_commands: list[str] = []
+        for bmv, task, _status, health_row in rows:
+            detail = str(health_row.get("detail") or "health gate failed for this task")
+            checks = (health_row.get("report") or {}).get("checks") or {}
+            failed = [
+                str(name)
+                for name, check in checks.items()
+                if isinstance(check, dict) and check.get("status") != "pass"
+            ]
+            suffix = f"; failed checks: {', '.join(failed)}" if failed else ""
+            details.append(f"{task.task_id} ({bmv.benchmark_version_id}): {detail}{suffix}")
+            fields[task.task_id] = f"broken: {detail}{suffix}"
+            command = (
+                f"benchy benchmarks health --benchmark-id {bmv.benchmark_id} "
+                f"--version {bmv.version}"
+            )
+            if command not in health_commands:
+                health_commands.append(command)
+        fields["health"] = "; ".join(health_commands)
+        return HealthBlocked(
+            "no healthy tasks; every selected task was excluded by its health gate: "
+            + "; ".join(details)
+            + ". Re-run the health gates with: "
+            + " ; ".join(health_commands),
+            fields=fields,
+        )
+
     def plan(self, run_id: str) -> RunPlan:
         run = self.store.get_run(run_id)
         if run.status not in {RunStatus.DRAFT, RunStatus.PLANNED}:
@@ -207,13 +271,27 @@ class RunService:
             }
             for bmv_id in bmv_ids
         }
-        planned = Planner(self.settings, self.store).plan(
-            run.spec,
-            benchmark_versions=bmvs,
-            manifest_hash=manifest.content_hash,
-            runtime=self.groups.driver,
-            health_by_bmv=health_by_bmv,
+        health_blocked = self._health_blocked(run, bmvs, health_by_bmv)
+        if health_blocked is not None:
+            raise health_blocked
+        tracer = get_tracer()
+        span_attrs = benchy_attributes(
+            run_id=run_id,
+            task_id=",".join(sorted(run.spec.task_ids)),
+            node_id="local",
         )
+        with tracer.span(SPAN_RUN_PLAN, span_attrs) as span:
+            planned = Planner(self.settings, self.store).plan(
+                run.spec,
+                benchmark_versions=bmvs,
+                manifest_hash=manifest.content_hash,
+                runtime=self.groups.driver,
+                health_by_bmv=health_by_bmv,
+            )
+            span.set_attribute("benchy.plan.trials", planned.plan.trials)
+            span.set_attribute("benchy.plan.arms", planned.plan.arms)
+            span.set_attribute("benchy.plan.excluded_tasks", len(planned.excluded))
+            span.set_attribute("benchy.plan.estimated_cost_usd", planned.plan.estimated_cost_usd)
         self.store.set_run_plan(run_id, planned.plan)
         recovery = dict(run.recovery or {})
         recovery["preflight_exclusions"] = planned.excluded
@@ -294,6 +372,10 @@ class RunService:
         if not trials:
             raise ValidationError("no runnable trials after preflight exclusions")
         self.store.add_trials(run_id, trials)
+        try:
+            get_metrics().queue_depth(len(trials), run_id=run_id)
+        except Exception:
+            pass
         for trial in trials:
             self.store.append_event(
                 run_id,
@@ -545,10 +627,36 @@ class RunService:
             html_report = render_html(summary, markdown)
             from benchy.guardian import Guardian
 
-            signals = Guardian(self.settings, self.store).observe(run)
+            guardian = Guardian(self.settings, self.store)
+            signals = guardian.observe(run)
+            proposal = None
+            tier_c_error = ""
+            try:
+                proposal = guardian.diagnose(run, signals)
+            except Exception as exc:  # noqa: BLE001 - Tier C is proposal-only
+                tier_c_error = f"{type(exc).__name__}: {exc}"[:500]
+                self.store.append_event(
+                    run_id,
+                    "guardian.tier_c_failed",
+                    {"error": tier_c_error},
+                )
+            recovery = dict(self.store.get_run(run_id).recovery or {})
+            recovery["guardian_tier_c"] = {
+                "mode": "deterministic",
+                "proposal": proposal.to_dict() if proposal is not None else None,
+                "error": tier_c_error,
+            }
+            if proposal is not None:
+                recovery["guardian_proposal"] = proposal.to_dict()
+            self.store.set_run_recovery(run_id, recovery)
             summary["recovery"] = {
                 **summary.get("recovery", {}),
                 "guardian_signals": [signal.to_dict() for signal in signals],
+                "guardian_tier_c": {
+                    "mode": "deterministic",
+                    "proposal": proposal.to_dict() if proposal is not None else None,
+                    "error": tier_c_error,
+                },
             }
             self.store.set_run_reports(run_id, json_report=summary, md=markdown, html=html_report)
             recovery = dict(self.store.get_run(run_id).recovery or {})

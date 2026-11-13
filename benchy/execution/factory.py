@@ -222,9 +222,56 @@ class GroupManager:
         return self.driver == "docker"
 
     def gateway_bind(self) -> tuple[str, str]:
-        if self.driver == "docker":
+        if self.driver != "docker":
+            return "127.0.0.1", "127.0.0.1"
+        # Resolve the host route deterministically instead of depending on an
+        # intermittent name lookup. Docker Desktop exposes the host as the
+        # special ``host.docker.internal`` DNS name (its bridge gateway is not
+        # the host); native Linux containers reach the host on the egress
+        # bridge's IPAM gateway. Both are resolved here, never guessed.
+        advertise = ""
+        try:
+            info = subprocess.run(
+                ["docker", "info", "--format", "{{.OperatingSystem}} {{.Name}}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            desktop = info.returncode == 0 and "docker desktop" in (
+                (info.stdout or "").lower()
+            )
+        except (OSError, subprocess.SubprocessError):
+            desktop = False
+        if desktop:
             return "0.0.0.0", "host.docker.internal"
-        return "127.0.0.1", "127.0.0.1"
+        try:
+            from evalops.exec.local_docker import (
+                DOCKER_NETWORK_NAME,
+                ensure_egress_network,
+            )
+
+            ensure_egress_network()
+            proc = subprocess.run(
+                [
+                    "docker",
+                    "network",
+                    "inspect",
+                    DOCKER_NETWORK_NAME,
+                    "--format",
+                    "{{(index .IPAM.Config 0).Gateway}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            candidate = (proc.stdout or "").strip()
+            if proc.returncode == 0:
+                parts = candidate.split(".")
+                if len(parts) == 4 and all(part.isdigit() for part in parts):
+                    advertise = candidate
+        except (OSError, subprocess.SubprocessError):
+            advertise = ""
+        return "0.0.0.0", advertise or "host.docker.internal"
 
     def _docker(self):
         if self._docker_provider is None:

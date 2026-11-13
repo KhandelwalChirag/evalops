@@ -1,10 +1,14 @@
 """Observability seam: OpenTelemetry traces, metrics, structured JSON logs.
 
-Disabled by default (``BENCHY_OTEL_ENABLED`` unset/false). When disabled
-— or when the OpenTelemetry packages are absent — every span is a no-op
-context manager and metrics are kept only in an in-process buffer; nothing
-is fake-emitted (no invented trace ids, no exported spans). Callers use
-the same code path in both modes.
+Disabled by default (``BENCHY_OTEL_ENABLED`` unset/false). When disabled,
+every span is a no-op context manager and nothing is recorded or exported.
+
+When enabled, real production call sites (run planning, trial execution,
+sandbox create/exec/destroy, gateway calls, verifier runs) emit spans through
+the same code path. If the OpenTelemetry SDK is installed and configured the
+spans go to that provider; otherwise they are held in a local in-memory
+exporter (``Tracer.snapshot_spans``) so local runs and tests can inspect what
+was actually emitted. No span is invented for work that did not happen.
 
 Span vocabulary (docs/benchy/10 §3/§10): ``run.plan``, ``trial.execute``,
 ``sandbox.create`` / ``sandbox.exec`` / ``sandbox.destroy``,
@@ -30,6 +34,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 from contextlib import contextmanager
@@ -142,25 +147,39 @@ def benchy_attributes(
 
 
 class Tracer:
-    """Thin span wrapper: real OTel spans when enabled, else no-op."""
+    """Thin span wrapper: real OTel spans when available, else an in-memory exporter.
+
+    ``enabled`` reflects the feature flag, not SDK availability. When the SDK
+    is absent the spans are still real records of real operations, held in the
+    local buffer and never exported anywhere.
+    """
 
     def __init__(self, config: ObservabilityConfig | None = None):
         self.config = config or ObservabilityConfig.from_env()
         self._tracer: Any = None
         self._otel_ready = False
+        self._spans: list[dict[str, Any]] = []
+        self._span_lock = threading.Lock()
         if self.config.enabled and _otel_available():
             try:
                 from opentelemetry import trace as _trace
 
-                self._tracer = _trace.get_tracer("benchy", "1.0.0")
-                self._otel_ready = True
+                provider = _trace.get_tracer_provider()
+                provider_name = type(provider).__name__
+                if provider_name not in {"ProxyTracerProvider", "NoOpTracerProvider"}:
+                    self._tracer = _trace.get_tracer("benchy", "1.0.0")
+                    self._otel_ready = True
             except Exception:
                 self._tracer = None
                 self._otel_ready = False
 
     @property
     def enabled(self) -> bool:
-        return self.config.enabled and self._otel_ready
+        return bool(self.config.enabled)
+
+    @property
+    def otel_ready(self) -> bool:
+        return bool(self.enabled and self._otel_ready)
 
     @contextmanager
     def span(self, name: str, attributes: Mapping[str, Any] | None = None) -> Iterator[Any]:
@@ -169,14 +188,40 @@ class Tracer:
             yield _NoOpSpan(name)
             return
         attrs = dict(attributes or {})
-        with self._tracer.start_as_current_span(name, attributes=attrs) as span:  # type: ignore[union-attr]
+        if self._otel_ready:
+            with self._tracer.start_as_current_span(name, attributes=attrs) as span:  # type: ignore[union-attr]
+                yield span
+            return
+        span = _RecordedSpan(name, attrs)
+        try:
             yield span
+        finally:
+            span.end()
+            self._record(span.to_dict())
 
     def start_span(self, name: str, attributes: Mapping[str, Any] | None = None) -> Any:
         """Non-context-manager alias for callers that manage lifetimes."""
         if not self.enabled:
             return _NoOpSpan(name)
-        return self._tracer.start_span(name, attributes=dict(attributes or {}))  # type: ignore[union-attr]
+        if self._otel_ready:
+            return self._tracer.start_span(name, attributes=dict(attributes or {}))  # type: ignore[union-attr]
+        return _RecordedSpan(name, dict(attributes or {}), on_end=self._record)
+
+    def _record(self, record: dict[str, Any]) -> None:
+        with self._span_lock:
+            self._spans.append(record)
+
+    def snapshot_spans(self, *, clear: bool = False) -> list[dict[str, Any]]:
+        """Return spans recorded by the local in-memory exporter."""
+        with self._span_lock:
+            spans = [dict(span) for span in self._spans]
+            if clear:
+                self._spans.clear()
+        return spans
+
+    def clear_spans(self) -> None:
+        with self._span_lock:
+            self._spans.clear()
 
     def is_recording(self) -> bool:
         return self.enabled
@@ -209,6 +254,79 @@ class _NoOpSpan:
 
     def get_span_context(self) -> None:
         return None
+
+
+class _RecordedSpan:
+    """Real in-process span record used when no OTel SDK/exporter is present."""
+
+    is_recording_type = True
+
+    def __init__(
+        self,
+        name: str,
+        attributes: Mapping[str, Any] | None = None,
+        *,
+        on_end: Any = None,
+    ):
+        self.name = name
+        self.attributes: dict[str, Any] = dict(attributes or {})
+        self.events: list[dict[str, Any]] = []
+        self.status: str = "UNSET"
+        self.status_description: str = ""
+        self.started_at = time.time()
+        self.ended_at: float | None = None
+        self.trace_id = secrets.token_hex(16)
+        self.span_id = secrets.token_hex(8)
+        self._on_end = on_end
+
+    def set_attribute(self, key: str, value: Any) -> None:
+        self.attributes[str(key)] = value
+
+    def set_status(self, status: Any, description: str = "") -> None:
+        self.status = getattr(status, "name", str(status))
+        self.status_description = str(description or "")
+
+    def add_event(self, name: str, attributes: Mapping[str, Any] | None = None) -> None:
+        self.events.append(
+            {
+                "name": name,
+                "attributes": dict(attributes or {}),
+                "at": time.time(),
+            }
+        )
+
+    def get_span_context(self) -> Any:
+        return type(
+            "SpanContext",
+            (),
+            {
+                "trace_id": int(self.trace_id, 16),
+                "span_id": int(self.span_id, 16),
+                "is_valid": True,
+            },
+        )()
+
+    def end(self, *args: Any, **kwargs: Any) -> None:
+        if self.ended_at is None:
+            self.ended_at = time.time()
+        if self._on_end is not None:
+            callback, self._on_end = self._on_end, None
+            callback(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        ended = self.ended_at if self.ended_at is not None else time.time()
+        return {
+            "name": self.name,
+            "trace_id": self.trace_id,
+            "span_id": self.span_id,
+            "started_at": self.started_at,
+            "ended_at": ended,
+            "duration_s": ended - self.started_at,
+            "attributes": dict(self.attributes),
+            "events": list(self.events),
+            "status": self.status,
+            "status_description": self.status_description,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -412,10 +530,19 @@ def _log_attr(key: str) -> str:
 _lock = threading.Lock()
 _tracer: Tracer | None = None
 _metrics: Metrics | None = None
+_otel_bootstrap: dict[str, str] | None = None
 
 
 def get_tracer(config: ObservabilityConfig | None = None) -> Tracer:
-    global _tracer
+    global _tracer, _otel_bootstrap
+    cfg = config or ObservabilityConfig.from_env()
+    if cfg.enabled and cfg.exporter != "none" and _otel_bootstrap is None:
+        # Best-effort provider bootstrap when an exporter was requested.
+        # Without the SDK this is a no-op and the in-memory exporter is used.
+        try:
+            _otel_bootstrap = install_otel()
+        except Exception:
+            _otel_bootstrap = {"status": "failed", "detail": "bootstrap raised"}
     with _lock:
         if _tracer is None or config is not None:
             _tracer = Tracer(config)
@@ -431,8 +558,9 @@ def get_metrics(config: ObservabilityConfig | None = None) -> Metrics:
 
 
 def is_enabled(config: ObservabilityConfig | None = None) -> bool:
+    """True when instrumentation is enabled (in-memory or OTel export)."""
     cfg = config or ObservabilityConfig.from_env()
-    return cfg.enabled and _otel_available()
+    return bool(cfg.enabled)
 
 
 def install_otel() -> dict[str, str]:
