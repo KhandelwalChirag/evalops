@@ -362,6 +362,34 @@ CREATE TABLE IF NOT EXISTS settings_kv (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS nodes (
+  node_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  endpoint TEXT NOT NULL DEFAULT '',
+  labels_json TEXT NOT NULL DEFAULT '{}',
+  capacity_json TEXT NOT NULL DEFAULT '{}',
+  allocatable_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL,
+  last_heartbeat REAL NOT NULL,
+  agent_version TEXT NOT NULL DEFAULT '1',
+  cost_per_hour_usd REAL NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_placements (
+  placement_id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  trial_id TEXT NOT NULL,
+  resources_json TEXT NOT NULL DEFAULT '{}',
+  reserved_at REAL NOT NULL,
+  released_at REAL,
+  status TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_node_placements_node ON node_placements(node_id, status);
+CREATE INDEX IF NOT EXISTS idx_node_placements_run ON node_placements(run_id);
 """
 
 
@@ -2027,6 +2055,153 @@ class Store:
                 "INSERT OR REPLACE INTO settings_kv(key,value_json) VALUES(?,?)",
                 (key, canonical_json(value)),
             )
+
+    # -- node registry / placements ---------------------------------------
+    # The scheduler owns placement; these tables make the NodeManager's
+    # facts durable so drain/preempt/autoscale survive across CLI invocations
+    # and processes. They intentionally store plain mappings (nodes.py owns
+    # the dataclasses) to keep store.py import-cycle free.
+
+    def save_node(self, node: dict[str, Any]) -> dict[str, Any]:
+        ts = now()
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO nodes(node_id,kind,endpoint,labels_json,capacity_json,"
+                "allocatable_json,status,last_heartbeat,agent_version,"
+                "cost_per_hour_usd,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(node_id) DO UPDATE SET kind=excluded.kind,"
+                "endpoint=excluded.endpoint,labels_json=excluded.labels_json,"
+                "capacity_json=excluded.capacity_json,"
+                "allocatable_json=excluded.allocatable_json,status=excluded.status,"
+                "last_heartbeat=excluded.last_heartbeat,"
+                "agent_version=excluded.agent_version,"
+                "cost_per_hour_usd=excluded.cost_per_hour_usd,"
+                "updated_at=excluded.updated_at",
+                (
+                    str(node.get("node_id", "")),
+                    str(node.get("kind", "local")),
+                    str(node.get("endpoint", "")),
+                    canonical_json(dict(node.get("labels") or {})),
+                    canonical_json(dict(node.get("capacity") or {})),
+                    canonical_json(dict(node.get("allocatable") or {})),
+                    str(node.get("status", "ready")),
+                    float(node.get("last_heartbeat") or ts),
+                    str(node.get("agent_version", "1")),
+                    float(node.get("cost_per_hour_usd") or 0.0),
+                    ts,
+                    ts,
+                ),
+            )
+        return self.get_node(str(node.get("node_id", "")))
+
+    def get_node(self, node_id: str) -> dict[str, Any]:
+        row = self._one("SELECT * FROM nodes WHERE node_id=?", (node_id,))
+        if row is None:
+            raise NotFound(f"node not found: {node_id}")
+        return self._node_row(row)
+
+    def list_nodes(self) -> list[dict[str, Any]]:
+        return [self._node_row(row) for row in self._all("SELECT * FROM nodes ORDER BY node_id")]
+
+    def delete_node(self, node_id: str) -> None:
+        with self._tx() as c:
+            c.execute("DELETE FROM nodes WHERE node_id=?", (node_id,))
+
+    @staticmethod
+    def _node_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "node_id": row["node_id"],
+            "kind": row["kind"],
+            "endpoint": row["endpoint"],
+            "labels": json.loads(row["labels_json"] or "{}"),
+            "capacity": json.loads(row["capacity_json"] or "{}"),
+            "allocatable": json.loads(row["allocatable_json"] or "{}"),
+            "status": row["status"],
+            "last_heartbeat": row["last_heartbeat"],
+            "agent_version": row["agent_version"],
+            "cost_per_hour_usd": row["cost_per_hour_usd"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def save_placement(self, placement: dict[str, Any]) -> dict[str, Any]:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO node_placements(placement_id,node_id,run_id,trial_id,"
+                "resources_json,reserved_at,released_at,status) "
+                "VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(placement_id) DO UPDATE SET node_id=excluded.node_id,"
+                "run_id=excluded.run_id,trial_id=excluded.trial_id,"
+                "resources_json=excluded.resources_json,"
+                "reserved_at=excluded.reserved_at,released_at=excluded.released_at,"
+                "status=excluded.status",
+                (
+                    str(placement.get("placement_id", "")),
+                    str(placement.get("node_id", "")),
+                    str(placement.get("run_id", "")),
+                    str(placement.get("trial_id", "")),
+                    canonical_json(dict(placement.get("resources") or {})),
+                    float(placement.get("reserved_at") or now()),
+                    placement.get("released_at"),
+                    str(placement.get("status", "RESERVED")),
+                ),
+            )
+        return self.get_placement(str(placement.get("placement_id", "")))
+
+    def get_placement(self, placement_id: str) -> dict[str, Any]:
+        row = self._one(
+            "SELECT * FROM node_placements WHERE placement_id=?", (placement_id,)
+        )
+        if row is None:
+            raise NotFound(f"placement not found: {placement_id}")
+        return self._placement_row(row)
+
+    def list_placements(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM node_placements"
+        params: tuple[Any, ...] = ()
+        if active_only:
+            sql += " WHERE status='RESERVED'"
+        sql += " ORDER BY reserved_at, placement_id"
+        return [self._placement_row(row) for row in self._all(sql, params)]
+
+    @staticmethod
+    def _placement_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "placement_id": row["placement_id"],
+            "node_id": row["node_id"],
+            "run_id": row["run_id"],
+            "trial_id": row["trial_id"],
+            "resources": json.loads(row["resources_json"] or "{}"),
+            "reserved_at": row["reserved_at"],
+            "released_at": row["released_at"],
+            "status": row["status"],
+        }
+
+    def list_active_leases(self, node_id: str | None = None) -> list[Lease]:
+        sql = "SELECT * FROM leases WHERE status='ACTIVE'"
+        params: list[Any] = []
+        if node_id:
+            sql += " AND node_id=?"
+            params.append(node_id)
+        sql += " ORDER BY acquired_at, lease_id"
+        return [
+            Lease(
+                lease_id=row["lease_id"],
+                trial_id=row["trial_id"],
+                run_id=row["run_id"],
+                node_id=row["node_id"],
+                group_id=row["group_id"],
+                holder_id=row["holder_id"],
+                fence=row["fence"],
+                attempt=row["attempt"],
+                acquired_at=row["acquired_at"],
+                heartbeat_at=row["heartbeat_at"],
+                expires_at=row["expires_at"],
+                status=LeaseStatus(row["status"]),
+            )
+            for row in self._all(sql, tuple(params))
+        ]
 
     # -- projections ------------------------------------------------------
 

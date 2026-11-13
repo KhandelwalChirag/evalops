@@ -120,6 +120,13 @@ def _ceil_div(a: int, b: int) -> int:
     return -(-a // b) if b else 0
 
 
+def _usd(value: float | None) -> str:
+    """Same adaptive precision as the planner (no ``$0.0000`` tiny budgets)."""
+    from benchy.planner import format_usd
+
+    return format_usd(value)
+
+
 class Autoscaler:
     """Stateful policy: remembers when the queue first outgrew idle capacity."""
 
@@ -143,8 +150,8 @@ class Autoscaler:
             spent = (obs.run_spent or {}).get(run_id, 0.0)
             if ceiling is not None and spent >= ceiling:
                 reason = (
-                    f"per-run cost ceiling reached for {run_id}: spent ${spent:.4f} "
-                    f">= ceiling ${ceiling:.4f}; scaling is blocked until the run "
+                    f"per-run cost ceiling reached for {run_id}: spent {_usd(spent)} "
+                    f">= ceiling {_usd(ceiling)}; scaling is blocked until the run "
                     "completes or the ceiling is raised"
                 )
                 return ScaleDecision(
@@ -157,8 +164,8 @@ class Autoscaler:
                 )
         if cfg.max_usd is not None and obs.spent_usd >= cfg.max_usd:
             reason = (
-                f"cost ceiling reached: spent ${obs.spent_usd:.4f} >= max ${cfg.max_usd:.4f}; "
-                "no scale-up will be approved"
+                f"cost ceiling reached: spent {_usd(obs.spent_usd)} >= "
+                f"max {_usd(cfg.max_usd)}; no scale-up will be approved"
             )
             return ScaleDecision(
                 action="alert", reason=reason,
@@ -207,7 +214,7 @@ class Autoscaler:
                         and projected > cfg.max_usd:
                     reason = (
                         f"scaling to {obs.active_nodes + extra_nodes} nodes would exceed "
-                        f"${cfg.max_usd:.4f} (${cfg.cost_per_node_hour_usd:.4f}/node/hour); "
+                        f"{_usd(cfg.max_usd)} ({_usd(cfg.cost_per_node_hour_usd)}/node/hour); "
                         "scale-up blocked by the cost ceiling"
                     )
                     return ScaleDecision(
@@ -298,8 +305,8 @@ class Autoscaler:
                                  event_kind="node.budget_ok",
                                  event_data={"run_id": run_id, "spent_usd": spent_usd})
         if spent_usd >= ceiling_usd:
-            reason = (f"per-run cost ceiling reached for {run_id}: spent ${spent_usd:.4f} "
-                      f">= ceiling ${ceiling_usd:.4f}; alert emitted, scaling blocked")
+            reason = (f"per-run cost ceiling reached for {run_id}: spent {_usd(spent_usd)} "
+                      f">= ceiling {_usd(ceiling_usd)}; alert emitted, scaling blocked")
             return ScaleDecision(
                 action="alert", reason=reason, event_kind="node.budget_exceeded",
                 event_data={"run_id": run_id, "spent_usd": spent_usd,
@@ -307,8 +314,8 @@ class Autoscaler:
                 budget_ok=False,
             )
         return ScaleDecision(action="none", target_nodes=0,
-                             reason=f"run {run_id} under ceiling: ${spent_usd:.4f} / "
-                                    f"${ceiling_usd:.4f}",
+                             reason=f"run {run_id} under ceiling: {_usd(spent_usd)} / "
+                                    f"{_usd(ceiling_usd)}",
                              event_kind="node.budget_ok",
                              event_data={"run_id": run_id, "spent_usd": spent_usd,
                                          "ceiling_usd": ceiling_usd})
@@ -415,8 +422,8 @@ def plan_sweep(
             alerts.append({
                 "model_id": model,
                 "kind": "node.budget_exceeded",
-                "reason": f"sweep run for {model} estimates ${est:.4f} over the "
-                          f"${ceiling_usd:.4f} ceiling; scale-up blocked for this model",
+                "reason": f"sweep run for {model} estimates {_usd(est)} over the "
+                          f"{_usd(ceiling_usd)} ceiling; scale-up blocked for this model",
                 "estimated_cost_usd": est, "ceiling_usd": ceiling_usd,
             })
         runs.append({

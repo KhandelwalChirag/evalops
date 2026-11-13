@@ -123,6 +123,25 @@ When the harness or benchmark needs network:
 The model gateway is reached through an internal route, not the public internet
 where possible.
 
+### What is actually enforced today
+
+The controls above are enforced in layers, and the layers are not equivalent:
+
+| Sandbox | Enforcement | Status |
+|---|---|---|
+| Verifier containers | `--network none` — no interface, no route, no gateway | **Kernel-enforced** |
+| Docker agent containers | Dedicated `benchy-egress` bridge, controlled `--dns`, cloud-metadata hosts pinned to loopback, private CIDRs denied, no host mounts/socket, `--cap-drop ALL`, `no-new-privileges` | Isolation and metadata pinning are real; **destination filtering for routed traffic is modeled**, not installed as host iptables/NAT |
+| Local process runtime | Shares the host network; `ulimit` only | **No egress or isolation boundary** |
+| Onboarding/probe sandboxes | Policy-checked with the same allowlist model | Modeled destination filtering; no production secrets |
+
+The policy checker evaluates every destination, audits denials as
+`policy.denied`, and validates declared hosts. It cannot stop an agent that
+already has a route from reaching an arbitrary routable address on the Docker
+bridge: host-level `iptables`/NAT enforcement is the tracked `HostNatAdapter`
+seam (Phase 2 follow-up), not a current guarantee. Run reports carry this
+disclosure in their `security` block; any UI label must quote the same policy
+surface rather than claiming kernel enforcement.
+
 ---
 
 ## 6. Resource limits
@@ -148,8 +167,11 @@ When a limit is hit:
 - Pin base images by digest.
 - Build from lockfiles.
 - Record image digests in the recipe.
-- Generate an SBOM per image (later).
-- Verify signatures for public images (later).
+- Generate an SBOM per exported evidence bundle when signing is configured
+  (CycloneDX-lite over bundle artifacts); per-image SBOMs are later.
+- Sign evidence bundles with the dev-only HMAC placeholder when
+  `BENCHY_SIGNING_HMAC_KEY` is set; Ed25519/Sigstore are seams. Verify
+  signatures for public images (later).
 - Cache images by content key.
 - Never pull `latest` for a scored run.
 
@@ -192,7 +214,9 @@ exportable.
 - [ ] No production secret in any sandbox.
 - [ ] No Docker socket or host mount in any scored sandbox.
 - [ ] Metadata endpoints blocked.
-- [ ] Egress denied by default.
+- [ ] Egress denied by default **by the policy checker**; verifier is
+      kernel-isolated (`--network none`), Docker agent destination filtering is
+      modeled until the `HostNatAdapter` seam installs host rules.
 - [ ] Containers run with pids/memory/CPU limits.
 - [ ] Verifier is a separate fresh sandbox.
 - [ ] Gold data never crosses into the agent sandbox.

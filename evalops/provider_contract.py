@@ -27,11 +27,60 @@ from evalops.core.recipe import Recipe
 from evalops.exec.base import ExecutionProvider, Sandbox, SandboxError
 
 
+CONTAINER_PROVIDERS = frozenset({"docker", "modal"})
+# Only the explicit local test/legacy providers may omit the profile() API.
+LEGACY_PROVIDERS = frozenset({"fake", "ssh"})
+REQUIRED_SECURITY_PROFILE_KEYS = (
+    "provider",
+    "isolation",
+    "hard_boundary",
+    "host_mounts",
+    "docker_socket",
+    "non_root",
+    "network",
+)
+
+
 @dataclass
 class CheckResult:
     name: str
     ok: bool
     detail: str = ""
+
+
+def security_profile_check(provider: ExecutionProvider) -> str:
+    """Validate the declared isolation profile; never accept an omission.
+
+    Container providers (``docker``, ``modal``) must implement
+    ``security_profile()`` and return a non-empty mapping with every required
+    key. Only the explicit fake/legacy providers keep the lenient path.
+    """
+    name = str(getattr(provider, "name", "") or "").lower()
+    profile_fn = getattr(provider, "security_profile", None)
+    if profile_fn is None:
+        if name in LEGACY_PROVIDERS:
+            return (
+                f"{name} provider: isolation documented in the module "
+                "(legacy, no profile() API)"
+            )
+        raise AssertionError(
+            f"provider {name or type(provider).__name__!r} must declare "
+            "security_profile(); container providers cannot pass by omitting it"
+        )
+    if not callable(profile_fn):
+        raise AssertionError("security_profile must be a method returning a mapping")
+    profile = profile_fn()
+    if not isinstance(profile, dict) or not profile:
+        raise AssertionError("security_profile() must return a non-empty mapping")
+    missing = [key for key in REQUIRED_SECURITY_PROFILE_KEYS if key not in profile]
+    if missing:
+        raise AssertionError(
+            "security_profile is missing required key(s): " + ", ".join(missing)
+        )
+    for key in ("provider", "isolation", "network"):
+        if not profile.get(key):
+            raise AssertionError(f"security_profile has an empty required key: {key}")
+    return f"isolation declared: {profile.get('isolation')}"
 
 
 def contract_recipe(**overrides) -> Recipe:
@@ -155,23 +204,8 @@ def run_contract(provider: ExecutionProvider) -> list[CheckResult]:
 
     @check("security_profile_is_declared")
     def _security() -> str:
-        """A new provider must declare its isolation profile.
-
-        Local providers (fake/docker/ssh) predate this check and declare it
-        through their module docstrings; they pass with a note. A provider
-        that implements ``security_profile()`` but returns an empty or
-        internally contradictory profile fails — that is the point.
-        """
-        profile_fn = getattr(provider, "security_profile", None)
-        if profile_fn is None:
-            return "local provider: isolation documented in the module (legacy, no profile() API)"
-        profile = profile_fn()
-        if not isinstance(profile, dict) or not profile:
-            raise AssertionError("security_profile() must return a non-empty mapping")
-        for key in ("provider", "isolation"):
-            if not profile.get(key):
-                raise AssertionError(f"security_profile is missing required key: {key}")
-        return f"isolation declared: {profile.get('isolation')}"
+        """A new provider must declare its isolation profile (see helper)."""
+        return security_profile_check(provider)
 
     @check("orphan_reconcile_is_scoped_and_safe")
     def _reconcile() -> str:

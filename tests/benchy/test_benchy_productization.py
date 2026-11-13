@@ -296,6 +296,65 @@ def test_storage_queue_semantics_documented():
     assert "BEGIN IMMEDIATE" in QUEUE_SEMANTICS
 
 
+def test_storage_factories_select_configured_adapters(settings, monkeypatch):
+    import benchy.storage as storage
+
+    class FakePostgres:
+        def __init__(self, dsn: str):
+            self.dsn = dsn
+
+    class FakeS3:
+        def __init__(self, uri: str):
+            self.uri = uri
+
+    monkeypatch.setattr(storage, "PostgresStore", FakePostgres)
+    monkeypatch.setattr(storage, "S3ArtifactStore", FakeS3)
+    pg = storage.get_store(env={"BENCHY_DATABASE_URL": "postgres://localhost/db"})
+    assert isinstance(pg, FakePostgres) and pg.dsn == "postgres://localhost/db"
+    s3 = storage.get_artifact_store(env={"BENCHY_ARTIFACT_S3": "s3://bucket/prefix"})
+    assert isinstance(s3, FakeS3) and s3.uri == "s3://bucket/prefix"
+    # Explicit backend overrides can force the local default even when a URL
+    # is present in the environment.
+    local = storage.get_store(settings, env={
+        "BENCHY_DATABASE_URL": "postgres://localhost/db",
+        "BENCHY_DATABASE_BACKEND": "sqlite",
+    })
+    assert not isinstance(local, FakePostgres)
+    local.close()
+
+
+def test_context_uses_storage_factories_and_reports_backend(settings, monkeypatch):
+    import benchy.context as context_module
+    from benchy.context import AppContext
+    from benchy.storage import LocalArtifactAdapter, SQLiteStoreAdapter
+
+    calls: list[str] = []
+    real_store = SQLiteStoreAdapter(settings)
+    real_artifacts = LocalArtifactAdapter(settings)
+
+    def _store(_settings=None, **_kwargs):
+        calls.append("store")
+        return real_store
+
+    def _artifacts(_settings=None, **_kwargs):
+        calls.append("artifacts")
+        return real_artifacts
+
+    monkeypatch.setattr(context_module.storage, "get_store", _store)
+    monkeypatch.setattr(context_module.storage, "get_artifact_store", _artifacts)
+    monkeypatch.delenv("BENCHY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("BENCHY_ARTIFACT_S3", raising=False)
+    ctx = AppContext.create(settings, runtime="simulated", start_worker=False)
+    try:
+        assert calls == ["store", "artifacts"]
+        assert ctx.store is real_store
+        assert ctx.artifacts is real_artifacts
+        assert ctx.storage_backend["database"] == "sqlite"
+        assert ctx.storage_backend["artifacts"] == "fs"
+    finally:
+        ctx.close()
+
+
 # ---------------------------------------------------------------------------
 # Observability: disabled by default, no-op spans, redaction
 # ---------------------------------------------------------------------------
@@ -451,6 +510,85 @@ def test_signing_hmac_refuses_missing_key(monkeypatch):
         HmacSigner.from_env()
 
 
+def test_bundle_export_unsigned_by_default(context, run_factory, monkeypatch):
+    from benchy.report import build_summary, render_markdown
+
+    monkeypatch.delenv("BENCHY_SIGNING_HMAC_KEY", raising=False)
+    monkeypatch.delenv("BENCHY_SIGNING_ENABLED", raising=False)
+    run = run_factory(tasks=["write-greeting"])
+    context.worker.drain(timeout_s=40)
+    final = context.store.get_run(run.run_id)
+    bundle = Path(final.recovery["bundle"]["path"])
+    assert not (bundle / "signature.json").exists()
+    assert not (bundle / "sbom.json").exists()
+    result = context.evidence.verify_bundle(bundle)
+    assert result.ok, result.errors
+    assert result.signature["status"] == "unsigned"
+
+    summary = build_summary(context.store, context.settings, final)
+    security = summary["security"]
+    assert security["agent_egress_kernel_enforced"] is False
+    assert security["agent_egress_enforcement"] == "modeled"
+    # This suite runs the process driver, which has no kernel boundary (the
+    # Docker verifier's --network none path is covered by the policy test).
+    assert security["driver"] == "process"
+    assert security["verifier_kernel_enforced"] is False
+    assert "not an egress or isolation boundary" in security["agent_egress_disclosure"]
+    markdown = render_markdown(summary, final)
+    assert "## Security posture" in markdown
+    assert "Agent egress: **modeled**" in markdown
+    assert "not an egress or isolation boundary" in markdown
+
+
+def test_bundle_export_signs_and_writes_sbom_when_configured(
+    context, run_factory, monkeypatch
+):
+    from benchy.signing import load_signature_sidecar
+
+    monkeypatch.setenv("BENCHY_SIGNING_HMAC_KEY", "export-signing-key")
+    run = run_factory(tasks=["write-greeting"])
+    context.worker.drain(timeout_s=40)
+    bundle = Path(context.store.get_run(run.run_id).recovery["bundle"]["path"])
+    assert (bundle / "signature.json").exists()
+    assert (bundle / "sbom.json").exists()
+    sidecar = load_signature_sidecar(bundle)
+    assert sidecar["algorithm"] == "hmac-sha256"
+    assert sidecar["sbom"]
+    sbom = json.loads((bundle / "sbom.json").read_text())
+    assert sbom["bom-format"] == "CycloneDX"
+    assert sbom["components"]
+
+    result = context.evidence.verify_bundle(bundle)
+    assert result.ok, result.errors
+    assert result.signature["status"] == "valid"
+    assert result.sbom and result.sbom["components"] == len(sbom["components"])
+
+    # Tampering with the SBOM invalidates the signed bundle.
+    sbom["components"] = []
+    (bundle / "sbom.json").write_text(json.dumps(sbom))
+    assert not context.evidence.verify_bundle(bundle).ok
+
+
+def test_verify_signed_bundle_without_key_reports_unverified(context, tmp_path, monkeypatch):
+    from benchy.signing import HmacSigner, sign_bundle
+
+    bundle = _synthetic_bundle(tmp_path)
+    sign_bundle(bundle, HmacSigner(b"sidecar-key"))
+    monkeypatch.delenv("BENCHY_SIGNING_HMAC_KEY", raising=False)
+    result = context.evidence.verify_bundle(bundle)
+    assert result.ok, result.errors
+    assert result.signature["status"] == "unverified"
+    assert any("BENCHY_SIGNING_HMAC_KEY" in warning for warning in result.warnings)
+
+
+def test_malformed_signature_sidecar_fails_verification(context, tmp_path):
+    bundle = _synthetic_bundle(tmp_path)
+    (bundle / "signature.json").write_text("{not-json", encoding="utf-8")
+    result = context.evidence.verify_bundle(bundle)
+    assert result.ok is False
+    assert any("signature" in error for error in result.errors)
+
+
 def test_signing_ed25519_honest_without_cryptography():
     from benchy.signing import Ed25519Signer
 
@@ -463,6 +601,116 @@ def test_signing_ed25519_honest_without_cryptography():
         sig = signer.sign_bytes(b"payload")
         assert signer.verify_bytes(b"payload", sig.signature) is True
         assert signer.verify_bytes(b"tampered", sig.signature) is False
+
+
+# ---------------------------------------------------------------------------
+# Conformance edges: tiny budget display, provider profiles, egress disclosure
+# ---------------------------------------------------------------------------
+
+
+def test_tiny_budget_warning_keeps_sub_cent_precision(context, frozen_harness, builtins):
+    from benchy.planner import format_usd
+
+    assert format_usd(0) == "$0.00"
+    assert format_usd(0.000001) == "$0.000001"
+    assert format_usd(0.005) == "$0.005"
+    assert format_usd(1.234) == "$1.23"
+
+    bmv = builtins["terminal_bench"]
+    run = context.runs.create(
+        project_id=context.project.project_id,
+        harness_manifest_id=frozen_harness.manifest_id,
+        arms=[{
+            "benchmark_version_id": bmv.benchmark_version_id,
+            "model_ids": ["fixture-model"],
+        }],
+        benchmark_version_id=bmv.benchmark_version_id,
+        task_ids=["write-greeting"],
+        budget={"max_usd": 0.000001},
+    )
+    plan = context.runs.plan(run.run_id)
+    assert plan.budget_ok is False
+    warning = next(w for w in plan.warnings if "estimated cost" in w)
+    assert "$0.00 exceeds" not in warning
+    assert "$0.000001" in warning
+
+
+def test_container_providers_must_declare_security_profile():
+    from evalops.provider_contract import (
+        REQUIRED_SECURITY_PROFILE_KEYS,
+        security_profile_check,
+    )
+
+    class _NoProfile:
+        name = "docker"
+
+    with pytest.raises(AssertionError, match="security_profile"):
+        security_profile_check(_NoProfile())
+
+    class _LegacyFake:
+        name = "fake"
+
+    assert "legacy" in security_profile_check(_LegacyFake())
+
+    class _PartialProfile:
+        name = "modal"
+
+        def security_profile(self):
+            return {"provider": "modal", "isolation": "sandbox", "network": "none"}
+
+    with pytest.raises(AssertionError, match="missing required"):
+        security_profile_check(_PartialProfile())
+
+    class _Container:
+        name = "docker"
+
+        def security_profile(self):
+            return {
+                "provider": "docker",
+                "isolation": "fresh container per trial",
+                "hard_boundary": True,
+                "host_mounts": False,
+                "docker_socket": False,
+                "non_root": False,
+                "network": "benchy-egress",
+            }
+
+    result = security_profile_check(_Container())
+    assert "isolation declared" in result
+    assert len(REQUIRED_SECURITY_PROFILE_KEYS) == 7
+
+
+def test_docker_provider_declares_truthful_security_profile():
+    from evalops.exec.local_docker import DockerProvider
+    from evalops.provider_contract import (
+        REQUIRED_SECURITY_PROFILE_KEYS,
+        security_profile_check,
+    )
+
+    provider = DockerProvider()
+    profile = provider.security_profile()
+    assert set(REQUIRED_SECURITY_PROFILE_KEYS) <= set(profile)
+    assert profile["provider"] == "docker"
+    assert profile["hard_boundary"] is True
+    assert profile["host_mounts"] is False
+    assert profile["docker_socket"] is False
+    assert "--network none" in profile["network"]
+    assert "modeled" in profile["network"]
+    assert "iptables" in profile["network"]
+    assert security_profile_check(provider).startswith("isolation declared")
+
+
+def test_network_policy_disclosure_says_modeled_vs_network_none():
+    from benchy.network_policy import build_policy
+
+    agent = build_policy("agent", gateway_host="host.docker.internal")
+    disclosure = agent.disclosure("docker")
+    assert "modeled" in disclosure
+    assert "iptables" in disclosure
+
+    verifier = build_policy("verifier-1", gateway_host="host.docker.internal")
+    assert verifier.network_mode() == "none"
+    assert "network-none" in verifier.disclosure("docker")
 
 
 # ---------------------------------------------------------------------------

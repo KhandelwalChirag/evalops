@@ -8,6 +8,9 @@ SQLite in tmp dirs.
 
 from __future__ import annotations
 
+import argparse
+import json
+
 import pytest
 
 from benchy.autoscaling import (
@@ -16,6 +19,7 @@ from benchy.autoscaling import (
     Autoscaler,
     plan_sweep,
 )
+from benchy.config import Settings
 from benchy.nodes import (
     LocalNodeManager,
     Node,
@@ -24,6 +28,13 @@ from benchy.nodes import (
     PlacementRequest,
     local_node_capacity,
 )
+from benchy.providers_cli import (
+    cmd_autoscale_tick,
+    cmd_nodes_drain,
+    cmd_nodes_list,
+    cmd_nodes_preempt,
+)
+from benchy.store import Store
 
 
 def _small_node(node_id: str = "node_small", cpus: float = 2.0,
@@ -151,6 +162,49 @@ def test_gc_is_safe_without_a_group_manager():
 
 
 # ---------------------------------------------------------------------------
+# Durable node registry: drain/placements survive a new manager/process
+# ---------------------------------------------------------------------------
+
+
+def test_drain_persists_across_manager_instances(context):
+    store = context.store
+    first = LocalNodeManager(store=store, auto_register_local=False)
+    first.register(_small_node(node_id="node_persist"))
+    placement = first.reserve(PlacementRequest(run_id="run_persist", trial_id="trial_persist"))
+    assert placement.status == "RESERVED"
+    first.drain("node_persist")
+
+    second = LocalNodeManager(store=store, auto_register_local=False)
+    node = next(n for n in second.nodes() if n.node_id == "node_persist")
+    assert node.status is NodeStatus.DRAINING
+    decision = second.reserve(PlacementRequest(run_id="run_persist", trial_id="trial_2"))
+    assert decision.is_temporary
+    assert any(p.placement_id == placement.placement_id for p in second._placements.values())
+    second.release(placement)
+    assert store.get_placement(placement.placement_id)["status"] == "RELEASED"
+
+
+def test_cli_drain_persists_across_invocations(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BENCHY_HOME", str(tmp_path / "home"))
+    args = argparse.Namespace(node="node_local_1", json=True)
+    assert cmd_nodes_drain(args) == 0
+    capsys.readouterr()
+
+    assert cmd_nodes_list(argparse.Namespace(json=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    local = next(row for row in payload["nodes"] if row["node_id"] == "node_local_1")
+    assert local["status"] == "draining"
+
+    # The durable state is in the store, not just the last manager instance.
+    store = Store(Settings.load(str(tmp_path / "home")))
+    try:
+        assert store.get_node("node_local_1")["status"] == "draining"
+        assert len(store.list_nodes()) == 1
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
 # Drain/preempt requeues with NODE_LOST (store-backed)
 # ---------------------------------------------------------------------------
 
@@ -197,6 +251,48 @@ def test_preempt_without_store_releases_placements():
     report = manager.preempt("node_small", reason="test")
     assert report.released_placements == 1
     assert manager.free_capacity("node_small").cpus == 2.0
+
+
+def test_preempt_uses_manager_checkpoint_hook(context, run_factory):
+    store = context.store
+    run = run_factory(tasks=["write-greeting"])
+    trial = store.list_trials(run.run_id)[0]
+    called: list[str] = []
+    manager = LocalNodeManager(
+        store=store, auto_register_local=False,
+        checkpoint_fn=lambda trial_id: called.append(trial_id) or True,
+    )
+    manager.register(_small_node(node_id="node_local_1"))
+    claim = store.claim_next_trial(holder_id="worker_1", node_id="node_local_1", ttl_s=60)
+    assert claim is not None
+    report = manager.preempt("node_local_1", reason="packed")
+    assert report.checkpointed == [trial.trial_id]
+    assert called == [trial.trial_id]
+    assert report.requeued == [trial.trial_id]
+
+
+def test_cli_preempt_requeues_active_lease_with_node_lost(
+    context, run_factory, monkeypatch, capsys
+):
+    monkeypatch.setenv("BENCHY_HOME", str(context.settings.home))
+    run = run_factory(tasks=["write-greeting"])
+    trial = context.store.list_trials(run.run_id)[0]
+    claim = context.store.claim_next_trial(
+        holder_id="worker_1", node_id="node_local_1", ttl_s=60
+    )
+    assert claim is not None and claim.trial.trial_id == trial.trial_id
+
+    args = argparse.Namespace(node="node_local_1", reason="spot termination", json=True)
+    assert cmd_nodes_preempt(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["requeued"] == [trial.trial_id]
+
+    after = context.store.get_trial(trial.trial_id)
+    assert after.state.value == "PENDING"
+    assert after.failure_class.value == "NODE_LOST"
+    assert context.store.active_lease(trial.trial_id) is None
+    events = context.store.list_events(run.run_id, limit=200)
+    assert any(e.kind == "action.preempt" for e in events)
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +379,43 @@ def test_sweep_plans_one_run_per_model_under_ceiling():
 
     unknown = plan_sweep(["model-x"], price_known=False)
     assert unknown["total_estimated_usd"] is None  # unknown, never $0.00
+
+
+def test_autoscale_apply_registers_persistent_nodes(context):
+    store = context.store
+    manager = LocalNodeManager(store=store, auto_register_local=True)
+    assert len(manager.nodes()) == 1
+    autoscaler = Autoscaler(
+        AutoscaleConfig(max_nodes=4, scale_up_after_s=30.0), node_manager=manager
+    )
+    obs = AutoscaleObservation(
+        queued=10, idle_slots=0, active_nodes=len(manager.nodes()),
+        oldest_queued_age_s=60.0, spent_usd=0.1, now=1000.0,
+    )
+    decision = autoscaler.tick(obs, apply=True)
+    assert decision.action == "scale_up"
+    assert decision.target_nodes == 4
+    assert len(manager.nodes()) == 4
+
+    # A new manager (the next CLI invocation/process) sees the applied nodes.
+    reloaded = LocalNodeManager(store=store, auto_register_local=False)
+    assert len(reloaded.nodes()) == 4
+    assert len([n for n in reloaded.nodes() if n.kind == "auto"]) == 3
+
+
+def test_cli_autoscale_apply_changes_persisted_node_set(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BENCHY_HOME", str(tmp_path / "home"))
+    args = argparse.Namespace(
+        queued=10, idle_slots=0, spent_usd=0.1, queued_age_s=60.0,
+        idle_since_s=0.0, apply=True, json=True,
+    )
+    assert cmd_autoscale_tick(args) == 0
+    capsys.readouterr()
+
+    assert cmd_nodes_list(argparse.Namespace(json=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["nodes"]) == 4
+    assert len([row for row in payload["nodes"] if row["kind"] == "auto"]) == 3
 
 
 def test_every_decision_carries_a_reason():
