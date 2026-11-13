@@ -217,6 +217,84 @@ def _signed_payload(bundle: Path) -> bytes:
     return canonical_json({"manifest_digest": digest, "files": files, "run_id": manifest.get("run_id", "")}).encode("utf-8")
 
 
+def signer_from_env(
+    env: Mapping[str, str] | None = None,
+) -> HmacSigner | None:
+    """Build the configured bundle signer, or ``None`` when signing is off.
+
+    Signing is opt-in: with no ``BENCHY_SIGNING_HMAC_KEY`` (the default) no
+    sidecar is written and unsigned bundles keep verifying. Set
+    ``BENCHY_SIGNING_ENABLED=0`` to disable an otherwise configured key.
+    Only the local HMAC placeholder is constructible from environment
+    variables; Ed25519/Sigstore remain explicit programmatic seams.
+    """
+    env = dict(os.environ if env is None else env)
+    enabled = (env.get("BENCHY_SIGNING_ENABLED") or "1").strip().lower()
+    if enabled in {"0", "false", "no", "off", "disabled"}:
+        return None
+    if not (env.get("BENCHY_SIGNING_HMAC_KEY") or "").strip():
+        return None
+    algorithm = (env.get("BENCHY_SIGNING_ALGORITHM") or ALGORITHM_HMAC).strip().lower()
+    if algorithm not in {"", "hmac", "hmac-sha256", ALGORITHM_HMAC}:
+        raise ValueError(
+            f"BENCHY_SIGNING_ALGORITHM={algorithm!r} is not constructible from the "
+            "environment; use 'hmac-sha256' or sign programmatically"
+        )
+    return HmacSigner.from_env(env)
+
+
+def sbom_enabled_from_env(env: Mapping[str, str] | None = None) -> bool:
+    """SBOM sidecars default on when signing; ``BENCHY_SIGNING_SBOM=0`` skips."""
+    env = dict(os.environ if env is None else env)
+    value = (env.get("BENCHY_SIGNING_SBOM") or "1").strip().lower()
+    return value not in {"0", "false", "no", "off", "disabled"}
+
+
+def verify_sidecar_from_env(
+    bundle_dir: str | Path,
+    env: Mapping[str, str] | None = None,
+) -> SignatureVerification:
+    """Check an existing sidecar using the configured verification key.
+
+    An unsigned bundle is ``unsigned`` (never invalid). A signed bundle with
+    no configured key is reported ``unverified`` rather than pretending the
+    signature is invalid; configuring the key makes the result authoritative.
+    """
+    sidecar = load_signature_sidecar(bundle_dir)
+    if sidecar is None:
+        return SignatureVerification(
+            status="unsigned", ok=False,
+            warnings=["bundle is unsigned; v1 bundles may be unsigned"],
+        )
+    env = dict(os.environ if env is None else env)
+    if not (env.get("BENCHY_SIGNING_HMAC_KEY") or "").strip():
+        return SignatureVerification(
+            status="unverified", ok=False,
+            warnings=[
+                "bundle carries a signature sidecar but no BENCHY_SIGNING_HMAC_KEY "
+                "is configured; set the key to verify it"
+            ],
+            algorithm=str(sidecar.get("algorithm", "")),
+            key_id=str(sidecar.get("key_id", "")),
+        )
+    try:
+        signer = signer_from_env(env)
+    except ValueError as exc:
+        return SignatureVerification(
+            status="invalid", ok=False, errors=[str(exc)],
+            algorithm=str(sidecar.get("algorithm", "")),
+            key_id=str(sidecar.get("key_id", "")),
+        )
+    if signer is None:
+        return SignatureVerification(
+            status="unverified", ok=False,
+            warnings=["bundle signing is disabled; signature not checked"],
+            algorithm=str(sidecar.get("algorithm", "")),
+            key_id=str(sidecar.get("key_id", "")),
+        )
+    return verify_signature(bundle_dir, signer)
+
+
 def sign_bundle(
     bundle_dir: str | Path,
     signer: HmacSigner | Ed25519Signer,
@@ -480,10 +558,13 @@ __all__ = [
     "check_bundle_signature",
     "generate_sbom_from_manifest",
     "load_signature_sidecar",
+    "sbom_enabled_from_env",
     "sbom_sha256",
     "sign_bundle",
     "sign_bundle_with_sbom",
+    "signer_from_env",
     "verify_bundle_with_signature",
+    "verify_sidecar_from_env",
     "verify_signature",
     "write_sbom",
 ]

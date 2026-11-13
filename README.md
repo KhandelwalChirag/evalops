@@ -190,9 +190,26 @@ the original benchmark harness adapters.
 | Mode | `BENCHY_RUNTIME` | Behavior |
 |---|---|---|
 | Auto (default) | `auto` | Docker if reachable, otherwise local process. Labeled in the report. |
-| Docker | `docker` | Isolation profile: no host mounts/socket, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU limits, metadata hosts pinned. Verifier containers are network-less; the agent container needs a route to the per-trial gateway. Host-level egress allowlisting is a Phase 2 item. |
+| Docker | `docker` | Isolation profile: no host mounts/socket, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU limits, metadata hosts pinned. Verifier containers are `--network none`; the agent container needs a route to the per-trial gateway. Agent destination filtering is **modeled** (policy-checked/audited), not host iptables/NAT. |
 | Process | `process` | Local subprocess with sanitized env and `ulimit`; **not a security boundary**. |
 | Simulated | `simulated` | Deterministic fault-injection path for tests; still uses the real verifier commands and gateway. |
+
+### Egress enforcement (what is real, what is modeled)
+
+This distinction is deliberate and disclosed in every run report's `security`
+block:
+
+- **Verifier containers:** `--network none`. No interface, no route, no
+  gateway — kernel-isolated.
+- **Docker agent containers:** dedicated `benchy-egress` bridge, controlled
+  DNS, cloud-metadata hosts pinned to loopback, private CIDRs denied, no host
+  mounts/socket, dropped capabilities. **Destination filtering for routed
+  traffic is modeled by the policy checker and audited as `policy.denied`; host
+  iptables/NAT enforcement is not installed** (the `HostNatAdapter` seam is the
+  Phase 2 follow-up). An agent with a route can still reach an arbitrary
+  routable destination.
+- **Local process runtime:** shares the host network; it is not an egress or
+  isolation boundary.
 
 ### Credentials
 
@@ -201,6 +218,20 @@ Endpoints store a **reference**, never a key:
 directory or in `BENCHY_HOME` may name the variable. The gateway owns the real
 value; the harness receives `benchy-gateway`. Keys never enter a sandbox, event,
 report, or evidence bundle, and the bundle verifier scans for configured values.
+
+### Storage and evidence signing (opt-in, local by default)
+
+- Default: SQLite WAL + filesystem artifacts under `BENCHY_HOME`, unsigned
+  bundles. Unsigned v1 bundles keep verifying.
+- `BENCHY_DATABASE_URL=postgres://…` and `BENCHY_ARTIFACT_S3=s3://bucket/prefix`
+  select the configured adapters; without the `psycopg`/`boto3` driver they
+  raise honestly instead of pretending to connect. Explicit
+  `BENCHY_DATABASE_BACKEND` / `BENCHY_ARTIFACT_BACKEND` overrides are honoured.
+- Setting `BENCHY_SIGNING_HMAC_KEY` signs exported bundles (`signature.json`)
+  and writes a CycloneDX-lite `sbom.json`; `BENCHY_SIGNING_SBOM=0` skips the
+  SBOM, and `BENCHY_SIGNING_ENABLED=0` disables signing. `benchy verify`
+  checks an existing signature sidecar when the same key is configured and
+  reports `unverified` — never a fake pass — when it is not.
 
 ---
 
@@ -218,6 +249,7 @@ report, or evidence bundle, and the bundle verifier scans for configured values.
 | No secrets in sandbox/bundle | sanitized process env, gateway placeholder, bundle secret scan | `test_benchy_security.py`, `test_benchy_evidence.py` |
 | Agent cannot mutate measurement | typed tool allowlist; no write/test/verifier/gold verbs | `test_benchy_onboarding.py` |
 | Checkpoints fail closed | digest/hash compatibility; reject and restart clean | `test_benchy_worker.py::test_corrupt_checkpoint…` |
+| Egress posture is disclosed | verifier `--network none`; Docker agent metadata pinning is real, destination filtering is modeled and audited | `test_benchy_egress.py`, report `security` block |
 | Task health before scoring | reproducible env, gold 3×, untouched fails | `test_benchy_health.py` |
 
 ---

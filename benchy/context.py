@@ -6,6 +6,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
+from benchy import storage
 from benchy.artifacts import ArtifactStore
 from benchy.benchmarks import ensure_builtins
 from benchy.checkpointing import CheckpointManager
@@ -37,6 +38,9 @@ class AppContext:
     onboarding: OnboardingService
     project: Project
     checkpoints: CheckpointManager
+    # Selected storage/artifact backends (safe to surface in /health once the
+    # API route reads it; api.py is not owned by this branch).
+    storage_backend: dict[str, str] = field(default_factory=dict)
     _closed: bool = False
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
@@ -49,10 +53,14 @@ class AppContext:
         start_worker: bool = False,
     ) -> "AppContext":
         settings = settings or Settings.load()
-        store = Store(settings)
+        # Env-selected adapters: SQLite/FS by default. BENCHY_DATABASE_URL /
+        # BENCHY_ARTIFACT_S3 (or the explicit *_BACKEND overrides) select the
+        # cloud adapters, which raise honestly when their driver is absent.
+        store = storage.get_store(settings)
+        backend = storage.backend_description()
         project = store.default_project()
         fake_model = FakeModel().start()
-        artifacts = ArtifactStore(settings)
+        artifacts = storage.get_artifact_store(settings)
         groups = GroupManager(settings, store, runtime=runtime or settings.runtime)
         verifier = VerificationService(settings, store, groups)
         evidence = EvidenceService(settings, store, artifacts)
@@ -96,6 +104,7 @@ class AppContext:
             onboarding=onboarding,
             project=project,
             checkpoints=checkpoints,
+            storage_backend=backend,
         )
         if start_worker:
             context.worker.start()

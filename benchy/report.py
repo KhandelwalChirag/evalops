@@ -30,6 +30,88 @@ def _pct(numerator: int, denominator: int) -> str:
     return f"{100.0 * numerator / denominator:.1f}%"
 
 
+def _security_posture(store: Store, run: Run) -> dict[str, Any]:
+    """Disclose what the sandbox/network controls actually enforce.
+
+    Verifier containers are ``--network none`` (kernel-isolated); Docker
+    agent destination filtering is modeled by the policy checker and audited,
+    not installed as host iptables/NAT. The process runtime has no network
+    boundary. This block is derived from the persisted group evidence where
+    available and never upgrades a modeled claim to kernel enforcement.
+    """
+    groups: list[Any] = []
+    try:
+        groups = store.list_groups(run.run_id)
+    except Exception:  # noqa: BLE001 - reports must render without group rows
+        groups = []
+
+    def _info(group: Any) -> dict[str, Any]:
+        if group is None:
+            return {}
+        stats = dict(getattr(group, "stats", {}) or {})
+        policy = dict(stats.get("network_policy") or {})
+        return {
+            "driver": stats.get("driver") or getattr(group, "driver", ""),
+            "isolated": bool(stats.get("isolated", False)),
+            "network": stats.get("network") or policy.get("network", ""),
+            "enforcement": stats.get("enforcement") or policy.get("enforcement", ""),
+            "disclosure": stats.get("disclosure", ""),
+            "policy": policy,
+        }
+
+    agent = next(
+        (g for g in groups if getattr(g, "purpose", "") == "agent"),
+        next((g for g in groups if "verifier" not in getattr(g, "purpose", "")), None),
+    )
+    verifier = next(
+        (g for g in groups if "verifier" in getattr(g, "purpose", "")), None
+    )
+    agent_info = _info(agent)
+    verifier_info = _info(verifier)
+    runtime = ""
+    isolated = False
+    if run.plan is not None:
+        runtime = str(run.plan.node_requirements.get("runtime") or "")
+        isolated = bool(run.plan.node_requirements.get("isolated"))
+    driver = agent_info.get("driver") or ("docker" if runtime == "docker" else "process")
+    isolated = bool(agent_info.get("isolated", isolated or driver == "docker"))
+    agent_enforcement = agent_info.get("enforcement") or (
+        "modeled" if driver == "process" else "docker-bridge"
+    )
+    agent_disclosure = agent_info.get("disclosure") or (
+        "agent egress destination filtering is modeled by the policy checker "
+        "(audited as policy.denied); host iptables/NAT is not installed. "
+        "Verifier containers use --network none."
+        if driver == "docker"
+        else "local process runtime shares the host network; no egress boundary."
+    )
+    verifier_network = verifier_info.get("network") or (
+        "none" if driver == "docker" else "host" if driver == "process" else ""
+    )
+    return {
+        "runtime": runtime or driver,
+        "driver": driver,
+        "isolated": isolated,
+        "docker_isolation": driver == "docker",
+        "metadata_pinning": driver == "docker",
+        "agent_network": agent_info.get("network") or (
+            "docker-bridge" if driver == "docker" else "host"
+        ),
+        "agent_egress_enforcement": agent_enforcement,
+        "agent_egress_kernel_enforced": False,
+        "agent_egress_disclosure": agent_disclosure,
+        "verifier_network": verifier_network,
+        "verifier_kernel_enforced": verifier_network == "none",
+        "verifier_disclosure": verifier_info.get("disclosure") or (
+            "verifier network=none (no interface/route; kernel-isolated)"
+            if verifier_network == "none"
+            else "verifier shares the local process runtime network; no kernel boundary"
+            if driver == "process"
+            else ""
+        ),
+    }
+
+
 def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
     trials = store.list_trials(run.run_id)
     actions = store.list_actions(run.run_id)
@@ -338,6 +420,7 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         "cost": cost_block,
         "cost_dashboard": cost_dashboard,
         "recovery": recovery,
+        "security": _security_posture(store, run),
         "integrity": integrity,
         "exclusions": exclusions,
         "per_task": sorted(per_task.values(), key=lambda row: row["task_id"]),
@@ -379,6 +462,19 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
                  f" ({'isolated' if summary['run']['isolated'] else 'local process'})  ")
     lines.append(f"**Spec hash:** `{summary['run']['spec_hash']}`")
     lines.append("")
+    security = summary.get("security") or {}
+    if security:
+        lines.append("## Security posture")
+        lines.append("")
+        lines.append(f"- Runtime: **{security.get('runtime', 'unknown')}** "
+                     f"({'isolated Docker boundary' if security.get('isolated') else 'not a security boundary'})")
+        lines.append(f"- Agent egress: **{security.get('agent_egress_enforcement', 'unknown')}** — "
+                     f"{security.get('agent_egress_disclosure', '')}")
+        lines.append(f"- Verifier network: **{security.get('verifier_network', 'unknown')}** — "
+                     f"{'kernel-isolated (no interface/route)' if security.get('verifier_kernel_enforced') else security.get('verifier_disclosure', '')}")
+        lines.append(f"- Docker isolation: {bool(security.get('docker_isolation'))}; "
+                     f"metadata hosts pinned: {bool(security.get('metadata_pinning'))}")
+        lines.append("")
     lines.append("## Score with denominator integrity")
     lines.append("")
     lines.append("| attempted | scored | passed | failed | excluded | score |")
@@ -536,6 +632,8 @@ class BundleVerification:
     warnings: list[str] = field(default_factory=list)
     manifest: Optional[dict[str, Any]] = None
     artifacts_checked: int = 0
+    signature: Optional[dict[str, Any]] = None
+    sbom: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -544,6 +642,8 @@ class BundleVerification:
             "warnings": list(self.warnings),
             "artifacts_checked": self.artifacts_checked,
             "manifest_digest": (self.manifest or {}).get("digest", ""),
+            "signature": dict(self.signature or {"status": "unsigned", "ok": False}),
+            "sbom": dict(self.sbom) if self.sbom else None,
     }
 
 
@@ -632,6 +732,7 @@ class EvidenceService:
                 "integrity": summary["integrity"],
                 "exclusions": summary["exclusions"],
                 "verification": summary["verification"],
+                "security": summary.get("security", {}),
             },
             "artifacts": [
                 {
@@ -681,11 +782,57 @@ class EvidenceService:
             f"--tasks {','.join(run.spec.task_ids)}\n",
             encoding="utf-8",
         )
+        # Optional attestation: only when BENCHY_SIGNING_HMAC_KEY is configured.
+        # The default path stays unsigned (v1 behaviour preserved).
+        signing: dict[str, Any] = {"status": "unsigned"}
+        try:
+            from benchy.signing import (
+                sbom_enabled_from_env,
+                sbom_sha256,
+                sign_bundle,
+                sign_bundle_with_sbom,
+                signer_from_env,
+            )
+
+            signer = signer_from_env()
+            if signer is not None:
+                if sbom_enabled_from_env():
+                    paths = sign_bundle_with_sbom(bundle, signer)
+                    signing = {
+                        "status": "signed",
+                        "algorithm": signer.algorithm,
+                        "key_id": signer.key_id,
+                        "signature": paths["signature"].name,
+                        "sbom": paths["sbom"].name,
+                        "sbom_sha256": sbom_sha256(bundle),
+                    }
+                else:
+                    path = sign_bundle(bundle, signer)
+                    signing = {
+                        "status": "signed",
+                        "algorithm": signer.algorithm,
+                        "key_id": signer.key_id,
+                        "signature": path.name,
+                    }
+                self.store.append_event(
+                    run_id,
+                    "evidence.signed",
+                    {**signing, "sidecar": "signature.json"},
+                )
+        except ValueError as exc:
+            # Configured but unusable: disclose; do not silently claim signed.
+            signing = {"status": "error", "error": str(exc)}
+            self.store.append_event(
+                run_id, "evidence.signing_failed", {"reason": str(exc)},
+            )
         result = self.verify_bundle(bundle, check_secrets=True)
         (bundle / "verification.json").write_text(
             json.dumps(
                 {**verification, "ok": result.ok, "errors": result.errors,
-                 "warnings": result.warnings},
+                 "warnings": result.warnings,
+                 "signature": result.signature or signing,
+                 "signing": signing,
+                 "sbom": result.sbom},
                 indent=2,
                 sort_keys=True,
             ),
@@ -769,12 +916,64 @@ class EvidenceService:
         if check_secrets:
             secret_errors = self._secret_scan(bundle)
             errors.extend(secret_errors)
+        signature_info: dict[str, Any] | None = None
+        sbom_info: dict[str, Any] | None = None
+        try:
+            from benchy.signing import (
+                SBOM_FILENAME,
+                load_signature_sidecar,
+                sbom_sha256,
+                verify_sidecar_from_env,
+            )
+
+            try:
+                sidecar = load_signature_sidecar(bundle)
+            except ValueError as exc:
+                errors.append(f"signature: {exc}")
+                signature_info = {
+                    "status": "invalid", "ok": False, "errors": [str(exc)],
+                }
+                sidecar = None
+            if sidecar is None:
+                if signature_info is None:
+                    signature_info = {
+                        "status": "unsigned", "ok": False,
+                        "warnings": ["bundle is unsigned; v1 bundles may be unsigned"],
+                    }
+            else:
+                checked = verify_sidecar_from_env(bundle)
+                signature_info = checked.to_dict()
+                if checked.status == "invalid":
+                    errors.extend(f"signature: {error}" for error in checked.errors)
+                elif checked.status in {"unverified", "unsigned"}:
+                    warnings.extend(checked.warnings)
+                sbom_path = bundle / SBOM_FILENAME
+                if sidecar.get("sbom"):
+                    if not sbom_path.exists():
+                        errors.append("signature cites sbom.json but the sidecar is missing")
+                    else:
+                        actual = sbom_sha256(bundle)
+                        if actual != str(sidecar.get("sbom")):
+                            errors.append("sbom.json hash does not match the signed reference")
+            sbom_path = bundle / SBOM_FILENAME
+            if sbom_path.exists():
+                sbom_payload = json.loads(sbom_path.read_text(encoding="utf-8"))
+                sbom_info = {
+                    "sha256": sha256_file(sbom_path),
+                    "size": sbom_path.stat().st_size,
+                    "components": len(sbom_payload.get("components") or []),
+                    "format": sbom_payload.get("bom-format", ""),
+                }
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            warnings.append(f"signature/SBOM check skipped: {type(exc).__name__}: {exc}")
         return BundleVerification(
             ok=not errors,
             errors=errors,
             warnings=warnings,
             manifest=manifest,
             artifacts_checked=len(artifacts),
+            signature=signature_info,
+            sbom=sbom_info,
         )
 
     def _secret_scan(self, bundle: Path) -> list[str]:
