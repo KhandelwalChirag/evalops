@@ -294,7 +294,7 @@ class OnboardingService:
             groups=self.groups,
             artifacts=self.artifacts,
             fake_model=self.fake_model,
-            runtime=runtime if runtime != "auto" else "process",
+            runtime=runtime or "auto",
         )
         return runner.run(source, manifest)
 

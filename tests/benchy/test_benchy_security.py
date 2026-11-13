@@ -127,3 +127,21 @@ def test_gc_removes_orphan_group_workdirs(context):
     assert not root.exists()
     destroyed = [g for g in context.store.list_groups("run_gc") if g.group_id == "grp_orphan"][0]
     assert destroyed.state == "DESTROYED"
+
+
+def test_probe_policies_get_the_docker_host_gateway_route(context):
+    """The smoke gateway advertises host.docker.internal; probes must route too."""
+    from benchy.execution.factory import GroupManager
+    from benchy.network_policy import docker_flags_for_policy
+
+    groups = GroupManager(context.settings, context.store, runtime="docker")
+    for purpose in ("probe", "probe-repro"):
+        policy, _ = groups._policy_for(
+            purpose=purpose,
+            environment={"base_image": "python:3.12-slim", "workdir": "/workspace"},
+        )
+        assert policy.gateway_host == "host.docker.internal"
+        assert policy.network_mode() == "benchy-egress"
+        flags = docker_flags_for_policy(policy)
+        assert "--add-host" in flags
+        assert "host.docker.internal:host-gateway" in flags

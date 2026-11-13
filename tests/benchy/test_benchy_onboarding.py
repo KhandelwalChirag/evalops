@@ -113,3 +113,261 @@ def test_unsupported_manifest_cannot_freeze(context, tmp_path):
     agent, record = context.onboarding.start_scan(source_id=source.source_id)
     with pytest.raises(Conflict):
         context.onboarding.freeze(record.manifest_id)
+
+
+# -- issue regressions: runtime selection, pinned installs, harness smoke ----
+
+def _repo_files(root: Path, files: dict[str, str]) -> Path:
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    return root
+
+
+def test_auto_gate_runtime_fails_closed_without_docker(context, frozen_harness, monkeypatch):
+    source = context.store.get_source(frozen_harness.source_id)
+    monkeypatch.setattr("benchy.execution.factory.docker_available", lambda: False)
+    context.onboarding.runtime = "auto"
+    with pytest.raises(Conflict, match="BENCHY_RUNTIME=process"):
+        context.onboarding._run_gates(source, frozen_harness.manifest)
+
+
+def test_auto_gate_runtime_prefers_docker_and_process_is_explicit(context, monkeypatch):
+    from benchy.onboarding.gates import HarnessGateRunner
+
+    monkeypatch.setattr("benchy.execution.factory.docker_available", lambda: True)
+    auto = HarnessGateRunner(
+        settings=context.settings,
+        groups=context.groups,
+        artifacts=context.artifacts,
+        fake_model=context.fake_model,
+        runtime="auto",
+    )
+    explicit = HarnessGateRunner(
+        settings=context.settings,
+        groups=context.groups,
+        artifacts=context.artifacts,
+        fake_model=context.fake_model,
+        runtime="process",
+    )
+    assert auto.driver == "docker"
+    assert explicit.driver == "process"
+
+
+def test_demo_failed_gate_reports_detail_instead_of_attribute_error(context, monkeypatch):
+    from types import SimpleNamespace
+
+    from benchy.demo import ensure_demo_harness
+
+    record = SimpleNamespace(
+        status=ManifestStatus.REJECTED,
+        gate_report={
+            "checks": [
+                {"id": "one_task", "status": "fail", "detail": "no model calls observed"},
+                {"id": "gateway_transcript", "status": "fail", "detail": "0 calls"},
+            ]
+        },
+    )
+    monkeypatch.setattr(context.onboarding, "start_scan", lambda **kwargs: (None, record))
+    with pytest.raises(Conflict) as excinfo:
+        ensure_demo_harness(context)
+    assert "no model calls observed" in str(excinfo.value)
+    assert "dict" not in str(excinfo.value)
+
+
+def test_scanner_pins_aider_source_commit_version(tmp_path):
+    from benchy.onboarding.scanner import propose_manifest, source_dict
+
+    root = _repo_files(
+        tmp_path / "aider",
+        {
+            "README.md": "# aider\n\nAI pair programming in your terminal.\n",
+            "pyproject.toml": (
+                "[project]\nname = \"aider-chat\"\n"
+                "[tool.setuptools_scm]\nwrite_to = \"aider/_version.py\"\n"
+            ),
+            "aider/__init__.py": '__version__ = "0.86.2"\n',
+        },
+    )
+    inv = scan(root, repo_url="https://github.com/Aider-AI/aider")
+    payload = propose_manifest(inv, source_dict(repo_url="https://github.com/Aider-AI/aider", commit="a" * 40))
+    manifest = payload["manifest"]
+    assert inv.version == "0.86.2"
+    assert manifest["version"] == "0.86.2"
+    assert "SETUPTOOLS_SCM_PRETEND_VERSION=0.86.2" in manifest["install"]["command"]
+    assert "aider-chat" not in manifest["install"]["command"].split("pip install", 1)[-1]
+    assert manifest["metadata"]["install_pin"] == {
+        "kind": "source-commit",
+        "version": "0.86.2",
+        "source_commit": "a" * 40,
+    }
+    assert manifest["metadata"]["probe"]["base_image"].startswith("python:")
+    other_source = propose_manifest(
+        inv, source_dict(repo_url="https://github.com/Aider-AI/aider", commit="e" * 40)
+    )["manifest"]
+    assert other_source["manifest_id"] != manifest["manifest_id"]
+
+
+def test_scanner_pins_opencode_nested_package_version_and_node_image(tmp_path):
+    from benchy.onboarding.scanner import propose_manifest, source_dict
+
+    root = _repo_files(
+        tmp_path / "opencode",
+        {
+            "README.md": "# opencode\n\nThe AI coding agent, built for the terminal.\n",
+            "package.json": '{"name":"opencode","private":true}',
+            "packages/opencode/package.json": (
+                '{"name":"opencode","version":"1.19.5","bin":{"opencode":"./bin/opencode"}}'
+            ),
+        },
+    )
+    inv = scan(root, repo_url="https://github.com/sst/opencode")
+    payload = propose_manifest(inv, source_dict(repo_url="https://github.com/sst/opencode", commit="b" * 40))
+    manifest = payload["manifest"]
+    assert inv.version == "1.19.5"
+    assert manifest["install"]["command"].endswith("opencode-ai@1.19.5")
+    assert "benchy/{model}" in manifest["entrypoint"]["command_template"]
+    assert "--auto" in manifest["entrypoint"]["command_template"]
+    assert "OPENCODE_CONFIG_CONTENT" in manifest["entrypoint"]["env"]
+    assert manifest["metadata"]["probe"]["base_image"].startswith("node:")
+    assert manifest["metadata"]["install_pin"] == {
+        "kind": "exact-package",
+        "package": "opencode-ai",
+        "version": "1.19.5",
+    }
+
+
+def test_scanner_pins_mini_swe_agent_exact_version(tmp_path):
+    from benchy.onboarding.scanner import propose_manifest, source_dict
+
+    root = _repo_files(
+        tmp_path / "mini-swe-agent",
+        {
+            "README.md": "# mini-swe-agent\n\nA minimal SWE agent.\n",
+            "pyproject.toml": (
+                "[project]\nname = \"mini-swe-agent\"\n"
+                "[tool.setuptools.dynamic]\nversion = {attr = \"minisweagent.__version__\"}\n"
+            ),
+            "src/minisweagent/__init__.py": '__version__ = "2.4.6"\n',
+        },
+    )
+    inv = scan(root, repo_url="https://github.com/SWE-agent/mini-swe-agent")
+    payload = propose_manifest(
+        inv, source_dict(repo_url="https://github.com/SWE-agent/mini-swe-agent", commit="c" * 40)
+    )
+    manifest = payload["manifest"]
+    assert inv.version == "2.4.6"
+    assert "SETUPTOOLS_SCM_PRETEND_VERSION=2.4.6" in manifest["install"]["command"]
+    assert "mini-swe-agent==" not in manifest["install"]["command"]
+    assert ">=" not in manifest["install"]["command"]
+    assert manifest["metadata"]["install_pin"]["kind"] == "source-commit"
+
+
+def test_scanner_fails_closed_when_real_harness_version_is_unresolved(tmp_path):
+    from benchy.onboarding.scanner import propose_manifest, source_dict
+
+    root = _repo_files(
+        tmp_path / "aider-unpinned",
+        {
+            "README.md": "# aider\n\nAI pair programming in your terminal.\n",
+            "pyproject.toml": "[project]\nname = \"aider-chat\"\n",
+        },
+    )
+    inv = scan(root, repo_url="https://github.com/Aider-AI/aider")
+    payload = propose_manifest(inv, source_dict(repo_url="https://github.com/Aider-AI/aider", commit="d" * 40))
+    assert payload["unsupported"] is True
+    assert "exact version" in payload["reason"]
+
+
+def test_fake_upstream_drives_aider_and_opencode_smoke_protocols():
+    from benchy.fake_model import FakeModel
+
+    model = FakeModel()
+    aider = model.complete(
+        {
+            "model": "fixture-model",
+            "messages": [
+                {"role": "system", "content": "Act as an expert software developer. Use a file listing."},
+                {"role": "user", "content": "Create response.txt\nBENCHY_TASK_ID=smoke-check"},
+            ],
+        }
+    )[0]
+    aider_message = aider["choices"][0]["message"]
+    assert "response.txt" in aider_message["content"]
+    assert "```" in aider_message["content"]
+    assert model.calls[-1]["kind"] == "aider-whole-file"
+
+    opencode = model.complete(
+        {
+            "model": "fixture-model",
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": "You are opencode."},
+                {"role": "user", "content": "Create response.txt\nBENCHY_TASK_ID=smoke-check"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "write"}}],
+        }
+    )[0]
+    opencode_message = opencode["choices"][0]["message"]
+    call = opencode_message["tool_calls"][0]["function"]
+    assert call["name"] == "write"
+    arguments = __import__("json").loads(call["arguments"])
+    assert arguments["filePath"].endswith("/response.txt")
+    assert arguments["content"] == "ok\n"
+    assert model.calls[-1]["kind"] == "write-tool"
+
+    finished = model.complete(
+        {
+            "model": "fixture-model",
+            "messages": [
+                {"role": "system", "content": "You are opencode."},
+                {"role": "user", "content": "Create response.txt"},
+                {"role": "tool", "content": "Wrote file successfully."},
+            ],
+            "tools": [{"type": "function", "function": {"name": "write"}}],
+        }
+    )[0]
+    assert "tool_calls" not in finished["choices"][0]["message"]
+
+    fixture = model.complete(
+        {
+            "model": "fixture-model",
+            "messages": [
+                {"role": "system", "content": "Return ONLY JSON of the form {\"files\": {...}}."},
+                {"role": "user", "content": "BENCHY_TASK_ID=smoke-check create response.txt"},
+            ],
+        }
+    )[0]
+    assert __import__("json").loads(fixture["choices"][0]["message"]["content"])["files"] == {
+        "response.txt": "ok\n"
+    }
+
+    simulated = model.complete(
+        {
+            "model": "fixture-model",
+            "messages": [
+                {"role": "user", "content": "BENCHY_TASK_ID=add-two-numbers\nReturn the fixture file plan."},
+            ],
+        }
+    )[0]
+    assert __import__("json").loads(simulated["choices"][0]["message"]["content"])["files"] == {
+        "answer.txt": "42\n"
+    }
+
+    mini = model.complete(
+        {
+            "model": "fixture-model",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Your response must contain exactly ONE bash code block. ```mswea_bash_command```",
+                },
+                {"role": "user", "content": "Create response.txt\nBENCHY_TASK_ID=smoke-check"},
+            ],
+        }
+    )[0]
+    mini_content = mini["choices"][0]["message"]["content"]
+    assert "```mswea_bash_command" in mini_content
+    assert "response.txt" in mini_content
+    assert model.calls[-1]["kind"] == "mini-swe-agent"

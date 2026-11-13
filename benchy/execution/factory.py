@@ -309,8 +309,10 @@ class GroupManager:
         elif purpose in {"agent", "probe", "probe-repro", "health"}:
             _bind, advertise = self.gateway_bind()
             # Process driver advertises 127.0.0.1; docker advertises
-            # host.docker.internal.  Only the agent needs the model gateway.
-            gateway_host = advertise if purpose == "agent" else None
+            # host.docker.internal.  Probe groups run the harness smoke task,
+            # so they need the same model route as an agent (and the
+            # --add-host flag that makes host.docker.internal resolvable).
+            gateway_host = advertise
         else:
             gateway_host = None
         policy = build_policy(
