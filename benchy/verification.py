@@ -9,6 +9,7 @@ exclusion (`VERIFIER_UNSTABLE`), never a model failure.
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,10 +17,237 @@ from typing import Any, Optional
 
 from benchy.config import Settings
 from benchy.domain import TaskDef
+from benchy.execution.base import LocalGroup, safe_relative
 from benchy.execution.factory import GroupManager
-from benchy.hashing import now
+from benchy.hashing import hash_tree, now, sha256_text
 from benchy.states import FailureClass, Verdict
 from benchy.store import Store
+
+# SHA-256 of the empty input. An "environment" that hashes to this is not
+# evidence of a reproducible environment; health must reject it explicitly.
+EMPTY_TREE_HASH = sha256_text("")
+
+
+# ---------------------------------------------------------------------------
+# Terminal-Bench / Harbor image builds
+# ---------------------------------------------------------------------------
+
+
+def _docker(*args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["docker", *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def docker_image_exists(tag: str) -> bool:
+    if not tag:
+        return False
+    try:
+        return _docker("image", "inspect", tag, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def image_identity(tag: str) -> str:
+    """Content identity of a built image (not just its mutable tag)."""
+    from benchy.execution.factory import docker_available
+
+    if not docker_available():
+        raise RuntimeError("docker is required to inspect a task image")
+    proc = _docker("image", "inspect", "--format", "{{.Id}}", tag, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(f"image not found: {tag}: {proc.stderr.strip()[:500]}")
+    return proc.stdout.strip()
+
+
+def build_image(
+    *,
+    build_context: str | Path,
+    dockerfile: str | Path,
+    image_tag: str = "",
+    timeout: int = 3600,
+) -> str:
+    """Build (or reuse) a content-addressed task image.
+
+    Terminal-Bench separates the agent image (`environment/Dockerfile`) from
+    the verifier image (`tests/Dockerfile`). Both are real build contexts; a
+    loader that only stores the base `FROM` line cannot run the task.
+    """
+    context = Path(build_context)
+    dockerfile_path = Path(dockerfile)
+    if not context.is_dir():
+        raise FileNotFoundError(f"missing image build context: {context}")
+    if not dockerfile_path.is_file():
+        raise FileNotFoundError(f"missing Dockerfile: {dockerfile_path}")
+    text = dockerfile_path.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        raise ValueError(f"empty Dockerfile: {dockerfile_path}")
+
+    from benchy.execution.factory import docker_available
+
+    if not docker_available():
+        raise RuntimeError(
+            f"docker is required to build the task image for {context} "
+            f"({dockerfile_path}); start Docker or use a task with a prebuilt image"
+        )
+    tag = image_tag or (
+        "benchy-task-" + sha256_text(f"{context}:{text}:{hash_tree(context)}")[:16]
+    )
+    if docker_image_exists(tag):
+        return tag
+    proc = _docker(
+        "build",
+        "-t",
+        tag,
+        "-f",
+        str(dockerfile_path),
+        str(context),
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-3000:]
+        raise RuntimeError(f"image build failed for {dockerfile_path} ({tag}): {detail}")
+    return tag
+
+
+def build_spec(task: TaskDef, role: str) -> dict[str, Any]:
+    """The declared build spec for the agent or verifier environment."""
+    spec = dict((task.verification.get(role) or {}))
+    if role == "agent" and not spec.get("dockerfile"):
+        # Older/imported task definitions may carry the same build fields on
+        # the environment block. Accept them, but keep one canonical shape.
+        spec = {
+            "build_context": task.environment.get("build_context"),
+            "dockerfile": task.environment.get("dockerfile"),
+            "image_tag": task.environment.get("image_tag"),
+            "resources": spec.get("resources") or {},
+        }
+    return spec
+
+
+def ensure_agent_image(task: TaskDef) -> str:
+    spec = build_spec(task, "agent")
+    if spec.get("dockerfile") and spec.get("build_context"):
+        return build_image(
+            build_context=str(spec["build_context"]),
+            dockerfile=str(spec["dockerfile"]),
+            image_tag=str(spec.get("image_tag") or ""),
+        )
+    return str(task.environment.get("base_image") or "python:3.12-slim")
+
+
+def ensure_verifier_image(task: TaskDef) -> str:
+    spec = build_spec(task, "verifier")
+    if spec.get("dockerfile") and spec.get("build_context"):
+        return build_image(
+            build_context=str(spec["build_context"]),
+            dockerfile=str(spec["dockerfile"]),
+            image_tag=str(spec.get("image_tag") or ""),
+        )
+    return str(task.environment.get("base_image") or "python:3.12-slim")
+
+
+def environment_spec_digest(task: TaskDef, *, include_images: bool = False) -> str:
+    """Deterministic identity for a task environment and its build context.
+
+    A missing or empty Dockerfile/build context is an error, never silently
+    hashed as an empty string.
+    """
+    from benchy.hashing import sha256_json
+
+    agent = build_spec(task, "agent")
+    verifier = build_spec(task, "verifier")
+    payload: dict[str, Any] = {
+        "base_image": task.environment.get("base_image"),
+        "workdir": task.environment.get("workdir"),
+        "files": {
+            str(key): sha256_text(str(value))
+            for key, value in sorted((task.environment.get("files") or {}).items())
+        },
+        "setup": list(task.environment.get("setup") or []),
+        "network": task.environment.get("network"),
+        "resources": dict(task.resources),
+    }
+    for role, spec in (("agent", agent), ("verifier", verifier)):
+        if not (spec.get("dockerfile") or spec.get("build_context")):
+            continue
+        dockerfile = Path(str(spec.get("dockerfile") or ""))
+        context = Path(str(spec.get("build_context") or ""))
+        if not dockerfile.is_file():
+            raise FileNotFoundError(f"missing {role} Dockerfile: {dockerfile}")
+        if not context.is_dir():
+            raise FileNotFoundError(f"missing {role} build context: {context}")
+        text = dockerfile.read_text(encoding="utf-8", errors="replace")
+        if not text.strip():
+            raise ValueError(f"empty {role} Dockerfile: {dockerfile}")
+        record = {
+            "dockerfile_sha256": sha256_text(text),
+            "build_context_tree": hash_tree(context),
+            "image_tag": spec.get("image_tag"),
+        }
+        if include_images:
+            image = ensure_agent_image(task) if role == "agent" else ensure_verifier_image(task)
+            record["image_id"] = image_identity(image)
+        payload[role] = record
+    return sha256_json(payload)
+
+
+def write_group_file(group: Any, path: str, content: str) -> None:
+    """Write a file at its declared (often absolute) path in a group."""
+    if isinstance(group, LocalGroup):
+        target = group.map_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+    else:
+        group.put_text(str(path), str(content))
+
+
+def collect_task_artifacts(
+    group: Any, task: TaskDef, staging: Path
+) -> tuple[dict[str, str], list[str]]:
+    """Copy declared artifact paths out of an agent group into a text map.
+
+    Keys retain the declared absolute path (e.g. ``/app/app/events.py``) so the
+    verifier sees exactly the path the task scores.
+    """
+    artifacts: dict[str, str] = {}
+    missing: list[str] = []
+    for declared in task.verification.get("copy_paths") or []:
+        raw = str(declared)
+        try:
+            copied = group.copy_out(raw, str(staging))
+        except Exception as exc:  # noqa: BLE001 - report, never crash the gate
+            copied = []
+            missing.append(f"{raw} ({exc})")
+        if not copied:
+            missing.append(raw)
+        for relative in copied:
+            path = staging / relative
+            if not path.is_file():
+                continue
+            normalized = relative
+            if normalized.startswith("workspace/"):
+                normalized = normalized[len("workspace/") :]
+            declared_rel = safe_relative(raw)
+            if raw.startswith("/") and not raw.startswith("/workspace"):
+                suffix = (
+                    normalized[len(declared_rel) :].lstrip("/")
+                    if normalized.startswith(declared_rel)
+                    else normalized
+                )
+                key = raw.rstrip("/") + (f"/{suffix}" if suffix else "")
+            else:
+                key = normalized
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                text = f"<binary:{path.stat().st_size}>"
+            artifacts[key] = text
+    return artifacts, missing
 
 
 @dataclass
@@ -117,68 +345,109 @@ class VerificationService:
         baseline_files = {
             str(k): str(v) for k, v in (task.environment.get("files") or {}).items()
         }
+        verifier_spec = dict(verification.get("verifier") or {})
+        verifier_build = bool(verifier_spec.get("dockerfile") and verifier_spec.get("build_context"))
+        verifier_image = ""
+        verifier_workdir = str(
+            verifier_spec.get("workdir")
+            or task.environment.get("workdir")
+            or "/workspace"
+        )
+        setup_error = ""
+        if verifier_build:
+            try:
+                verifier_image = ensure_verifier_image(task)
+            except Exception as exc:  # noqa: BLE001 - a broken verifier image is a gate failure
+                setup_error = f"verifier image unavailable: {type(exc).__name__}: {exc}"
+        verifier_resources = dict(verifier_spec.get("resources") or {})
         environment_digest = ""
         results: list[RepeatResult] = []
         tampered: list[str] = []
 
         for index in range(1, max(1, repeats) + 1):
-            group = self.groups.create(
-                run_id=run_id,
-                trial_id=trial_id,
-                purpose=f"verifier-{index}",
-                recipe_id=f"verify-{task.task_id}-{index}",
-                environment={
-                    "base_image": task.environment.get("base_image") or "python:3.12-slim",
-                    "workdir": task.environment.get("workdir") or "/workspace",
-                },
-                resources={
-                    "cpus": task.resources.get("cpus", 1.0),
-                    "memory_mb": task.resources.get("memory_mb", 512),
-                    "timeout_s": timeout,
-                },
-                seed_files=baseline_files,
-            )
             started = time.time()
+            if setup_error:
+                results.append(
+                    RepeatResult(
+                        repeat=index,
+                        verdict=Verdict.ERROR,
+                        exit_code=1,
+                        output=setup_error,
+                        duration_s=time.time() - started,
+                        command=command,
+                        detail=f"mode={mode} verifier_image=none",
+                    )
+                )
+                continue
+            base_image = (
+                verifier_image
+                if verifier_build
+                else str(task.environment.get("base_image") or "python:3.12-slim")
+            )
+            workdir = verifier_workdir if verifier_build else str(
+                task.environment.get("workdir") or "/workspace"
+            )
+            try:
+                group = self.groups.create(
+                    run_id=run_id,
+                    trial_id=trial_id,
+                    purpose=f"verifier-{index}",
+                    recipe_id=f"verify-{task.task_id}-{index}",
+                    environment={"base_image": base_image, "workdir": workdir},
+                    resources={
+                        "cpus": verifier_resources.get(
+                            "cpus", task.resources.get("cpus", 1.0)
+                        ),
+                        "memory_mb": verifier_resources.get(
+                            "memory_mb", task.resources.get("memory_mb", 512)
+                        ),
+                        "timeout_s": timeout,
+                    },
+                    seed_files={} if verifier_build else baseline_files,
+                )
+            except Exception as exc:  # noqa: BLE001 - create failure is an infra verdict
+                results.append(
+                    RepeatResult(
+                        repeat=index,
+                        verdict=Verdict.ERROR,
+                        exit_code=1,
+                        output=f"verifier sandbox creation failed: {exc}",
+                        duration_s=time.time() - started,
+                        command=command,
+                        detail=f"mode={mode}",
+                    )
+                )
+                continue
             try:
                 if mode == "patch" and patch:
-                    if self.groups.driver == "docker":
-                        try:
-                            group.apply_patch(patch)
-                        except Exception as exc:
-                            results.append(
-                                RepeatResult(
-                                    repeat=index,
-                                    verdict=Verdict.ERROR,
-                                    exit_code=1,
-                                    output=f"patch apply failed: {exc}",
-                                    duration_s=time.time() - started,
-                                    command="<apply patch>",
-                                )
+                    try:
+                        group.apply_patch(patch)
+                    except Exception as exc:
+                        results.append(
+                            RepeatResult(
+                                repeat=index,
+                                verdict=Verdict.ERROR,
+                                exit_code=1,
+                                output=f"patch apply failed: {exc}",
+                                duration_s=time.time() - started,
+                                command="<apply patch>",
                             )
-                            continue
-                    else:
-                        try:
-                            group.apply_patch(patch)
-                        except Exception as exc:
-                            results.append(
-                                RepeatResult(
-                                    repeat=index,
-                                    verdict=Verdict.ERROR,
-                                    exit_code=1,
-                                    output=f"patch apply failed: {exc}",
-                                    duration_s=time.time() - started,
-                                    command="<apply patch>",
-                                )
-                            )
-                            continue
+                        )
+                        continue
                 elif mode == "artifact":
+                    # Artifacts keep their declared absolute path: a
+                    # Terminal-Bench verifier scores /app/app, not whatever
+                    # happens to be inside a fresh workspace.
                     for relative, content in artifacts.items():
                         if content is not None:
-                            group.put_text(relative, content)
+                            write_group_file(group, relative, content)
                 # Gold/verifier material is written AFTER the agent patch so a
-                # tampered workspace cannot influence grading.
-                for relative, content in verifier_files.items():
-                    group.put_text(relative, content)
+                # tampered workspace cannot influence grading. A separate
+                # tests/Dockerfile image already owns /tests; never overwrite
+                # it with agent- or secret-supplied material.
+                if not verifier_build:
+                    for relative, content in verifier_files.items():
+                        group.put_text(relative, content)
                 # Tamper forensics: compare agent-visible baseline to what the
                 # verifier was given is the executor's job; here we record files
                 # that overlap protected material and were changed.
@@ -186,10 +455,15 @@ class VerificationService:
                     if path in baseline_files and path in artifacts:
                         tampered.append(path)
 
+                if verifier_build:
+                    try:
+                        group.exec("mkdir -p /logs/verifier", timeout=60, env={})
+                    except Exception:
+                        pass
                 try:
                     result = group.exec(
                         command,
-                        cwd=group.workspace,
+                        cwd=workdir if verifier_build else group.workspace,
                         timeout=timeout,
                         env={},
                         stdin_closed=True,
@@ -221,7 +495,11 @@ class VerificationService:
                         output=output,
                         duration_s=time.time() - started,
                         command=command,
-                        detail=f"mode={mode}",
+                        detail=(
+                            f"mode={mode} verifier_image={verifier_image}"
+                            if verifier_build
+                            else f"mode={mode}"
+                        ),
                     )
                 )
                 if index == 1 and hasattr(group, "tree_hash"):

@@ -13,6 +13,39 @@ from evalops.core.events import EventLog
 from evalops.core.models import TrialResult, TrialState
 
 
+def trial_unknown_price_calls(result: TrialResult) -> int:
+    """Unknown-price calls recorded with the trial's gateway receipt."""
+    raw = (result.evidence or {}).get("unknown_price_calls", "0")
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def trial_price_known(result: TrialResult) -> bool:
+    if trial_unknown_price_calls(result) > 0:
+        return False
+    raw = (result.evidence or {}).get("price_known")
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "no"}
+
+
+def format_spend(
+    cost_usd: float, unknown_price_calls: int = 0, *, price_known: bool = True
+) -> str:
+    """One cost renderer for CLI, audit, and comparison output.
+
+    A zero from an unpriced model is *unknown*, never a known zero.
+    """
+    if unknown_price_calls:
+        calls = "call" if unknown_price_calls == 1 else "calls"
+        return f"unknown ({unknown_price_calls} unknown-price {calls})"
+    if not price_known:
+        return "unknown (price unavailable)"
+    return f"${float(cost_usd):,.4f}"
+
+
 def build_automation_audit(events: EventLog, results: list[TrialResult]) -> dict:
     attempts = events.of_kind("trial.attempt")
     retried_attempts = [e for e in attempts if int(e.data.get("attempt", 1)) > 1]
@@ -27,6 +60,9 @@ def build_automation_audit(events: EventLog, results: list[TrialResult]) -> dict
     recovered = [
         r for r in results if r.attempts > 1 and r.state == TrialState.VERDICT
     ]
+    unknown_price_calls = sum(trial_unknown_price_calls(r) for r in results)
+    price_known = unknown_price_calls == 0 and all(trial_price_known(r) for r in results)
+    agent_spend_usd = round(sum(r.cost_usd for r in results), 6)
 
     audit = {
         "trials": len(results),
@@ -45,7 +81,9 @@ def build_automation_audit(events: EventLog, results: list[TrialResult]) -> dict
         "semantic_mutations": 0,
         "excluded_trials": len(excluded),
         "excluded_by_class": dict(Counter(r.failure_class.value for r in excluded)),
-        "agent_spend_usd": round(sum(r.cost_usd for r in results), 6),
+        "agent_spend_usd": agent_spend_usd,
+        "unknown_price_calls": unknown_price_calls,
+        "price_known": price_known,
         "human_interventions": sum(1 for e in episodes if e.data.get("status") == "human"),
     }
     return audit
@@ -55,6 +93,12 @@ def render_automation_audit(audit: dict) -> str:
     excluded = ", ".join(f"{k}×{v}" for k, v in sorted(audit.get("excluded_by_class", {}).items())) or "none"
     quarantined = ", ".join(audit.get("quarantined_tasks") or []) or "none"
     tamper_paths = ", ".join(audit.get("tamper_paths") or []) or "none"
+    unknown_price_calls = int(audit.get("unknown_price_calls") or 0)
+    agent_spend = format_spend(
+        float(audit.get("agent_spend_usd") or 0.0),
+        unknown_price_calls,
+        price_known=bool(audit.get("price_known", True)),
+    )
     return "\n".join(
         [
             "```text",
@@ -70,7 +114,7 @@ def render_automation_audit(audit: dict) -> str:
             f"  tamper events / paths:         {audit['tamper_events']} / {tamper_paths}",
             f"  semantic mutations detected:   {audit['semantic_mutations']}  (must be 0)",
             f"  excluded trials:               {audit['excluded_trials']} ({excluded})",
-            f"  agent spend:                   ${audit['agent_spend_usd']:.4f}",
+            f"  agent spend:                   {agent_spend}",
             f"  human interventions:           {audit['human_interventions']}",
             "```",
         ]

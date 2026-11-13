@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
+from benchy.benchmarks import register_local_suite, register_terminal_bench
+from benchy.cli import build_parser, cmd_handoff_evaluate
 from benchy.domain import Arm, BenchmarkVersion, Budget, ModelRef, RunSpec, TaskDef
 from benchy.hashing import canonical_json, sha256_json
 from benchy.ids import deterministic_id, new_id, valid_id
@@ -107,3 +110,200 @@ def test_legal_and_illegal_transitions():
     ensure_trial(TrialState.PENDING, TrialState.PROVISIONING)
     with pytest.raises(IllegalTransition):
         ensure_trial(TrialState.VERDICT, TrialState.RUNNING)
+
+
+# ---------------------------------------------------------------------------
+# Terminal-Bench registration through the v1 loader (#4)
+# ---------------------------------------------------------------------------
+
+
+def _tb_task_dir(root: Path, task_id: str = "synthetic-tb-task") -> Path:
+    d = root / task_id
+    (d / "environment" / "app").mkdir(parents=True)
+    (d / "tests" / "nested").mkdir(parents=True)
+    (d / "solution" / "files").mkdir(parents=True)
+    (d / "environment" / "Dockerfile").write_text(
+        "FROM python:3.12-slim\nWORKDIR /srv/app\nCOPY app/ /srv/app/\n",
+        encoding="utf-8",
+    )
+    (d / "environment" / "app" / "main.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (d / "tests" / "Dockerfile").write_text(
+        "FROM python:3.12-slim\nCOPY . /tests/\nRUN mkdir -p /srv/app\n",
+        encoding="utf-8",
+    )
+    (d / "tests" / "test.sh").write_text(
+        "#!/bin/bash\nmkdir -p /logs/verifier\necho 1 > /logs/verifier/reward.txt\n",
+        encoding="utf-8",
+    )
+    # A verifier file beyond test.sh must survive via the build context.
+    (d / "tests" / "nested" / "helper.py").write_text("HELP = 1\n", encoding="utf-8")
+    (d / "instruction.md").write_text("Repair the thing.\n", encoding="utf-8")
+    (d / "task.toml").write_text(
+        'schema_version = "2.0"\n'
+        'artifacts = ["/srv/app/out.txt"]\n'
+        '[task]\nname = "synthetic/task"\nversion = "2.0.7"\n'
+        '[verifier]\ntimeout_sec = 45.0\nenvironment_mode = "separate"\n'
+        '[agent]\ntimeout_sec = 120.0\n'
+        '[environment]\ncpus = 2\nmemory_mb = 2048\nstorage_mb = 4096\n',
+        encoding="utf-8",
+    )
+    (d / "solution" / "solve.sh").write_text(
+        "#!/usr/bin/env bash\necho solved > /srv/app/out.txt\n", encoding="utf-8"
+    )
+    (d / "solution" / "files" / "gold.py").write_text("VALUE = 1\n", encoding="utf-8")
+    return d
+
+
+def test_terminal_bench_registration_preserves_the_v1_task_contract(context, tmp_path):
+    task_dir = _tb_task_dir(tmp_path)
+
+    bmv = register_terminal_bench(
+        context.store,
+        context.project.project_id,
+        [task_dir],
+        name="tb-contract",
+        version="2.3.0",
+        build_images=False,
+    )
+    assert bmv.verifier_mode == "artifact"
+    task = bmv.tasks[0]
+    assert task.task_id == "synthetic-tb-task"
+    assert task.environment["workdir"] == "/srv/app"
+    assert task.verification["mode"] == "artifact"
+    assert task.verification["copy_paths"] == ["/srv/app/out.txt"]
+    assert task.verification["command"] == "bash /tests/test.sh"
+    assert task.verification["verify_command"] == "bash /tests/test.sh"
+    assert task.verification["verdict_file"] == "/logs/verifier/reward.txt"
+    assert task.verification["timeout_s"] == 45
+    assert task.verification["agent"]["build_context"].endswith("environment")
+    assert task.verification["agent"]["dockerfile"].endswith("environment/Dockerfile")
+    assert task.verification["verifier"]["build_context"].endswith("tests")
+    assert task.verification["verifier"]["dockerfile"].endswith("tests/Dockerfile")
+    assert task.verification["agent"]["image_tag"].startswith("evalops-tb-")
+    assert task.verification["verifier"]["image_tag"].startswith("evalops-tb-verify-")
+    assert task.resources["cpus"] == 2
+    assert task.resources["memory_mb"] == 2048
+    assert task.resources["timeout_s"] == 120
+    assert task.metadata["build"]["agent_build_context"].endswith("environment")
+    assert task.metadata["build"]["verifier_build_context"].endswith("tests")
+
+    secrets = context.store.task_secrets(bmv.benchmark_version_id, task.task_id)
+    assert secrets["gold_command"] == "bash /solution/solve.sh"
+    assert secrets["gold_files"]
+    for path in secrets["gold_files"]:
+        assert path.startswith("/solution/"), path
+        assert not path.startswith("/srv/app/"), "gold must live outside the artifact tree"
+    assert secrets["tests_dir"].endswith("tests")
+
+
+def test_terminal_bench_registration_rejects_shared_verifier_tasks(context, tmp_path):
+    task_dir = _tb_task_dir(tmp_path, "shared-verifier")
+    (task_dir / "tests" / "Dockerfile").unlink()
+
+    with pytest.raises(NotImplementedError, match="shared-verifier"):
+        register_terminal_bench(
+            context.store,
+            context.project.project_id,
+            [task_dir],
+            name="tb-shared",
+            build_images=False,
+        )
+
+
+def test_terminal_bench_registration_rejects_missing_environment_dockerfile(
+    context, tmp_path
+):
+    task_dir = _tb_task_dir(tmp_path, "missing-env")
+    (task_dir / "environment" / "Dockerfile").unlink()
+
+    with pytest.raises(FileNotFoundError, match="environment/Dockerfile"):
+        register_terminal_bench(
+            context.store,
+            context.project.project_id,
+            [task_dir],
+            name="tb-missing-env",
+            build_images=False,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Verifier mode derivation and handoff --family (#20)
+# ---------------------------------------------------------------------------
+
+
+def _local_task(path: Path, task_id: str, mode: str) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                "task_id": task_id,
+                "instruction": "do it",
+                "environment": {"base_image": "python:3.12-slim", "files": {"a.txt": "x"}},
+                "verification": {"mode": mode, "command": "true"},
+            }
+        )
+    )
+    return path
+
+
+def test_local_suite_derives_verifier_mode_from_tasks(context, tmp_path):
+    root = tmp_path / "artifact-suite"
+    root.mkdir()
+    _local_task(root / "a.json", "a", "artifact")
+    _local_task(root / "b.json", "b", "artifact")
+
+    bmv = register_local_suite(
+        context.store, context.project.project_id, root, name="artifact-suite"
+    )
+
+    assert bmv.verifier_mode == "artifact"
+
+
+def test_local_suite_rejects_mixed_verifier_modes(context, tmp_path):
+    root = tmp_path / "mixed-suite"
+    root.mkdir()
+    _local_task(root / "a.json", "a", "artifact")
+    _local_task(root / "b.json", "b", "patch")
+
+    with pytest.raises(ValueError, match="mixed verifier modes"):
+        register_local_suite(
+            context.store, context.project.project_id, root, name="mixed-suite"
+        )
+
+
+def test_handoff_evaluate_accepts_and_forwards_family(monkeypatch, capsys):
+    captured: dict = {}
+
+    class FakeHandoff:
+        def evaluate(self, **kwargs):
+            captured.update(kwargs)
+            return {
+                "run": {"run_id": "run_x", "status": "COMPLETED", "totals": {}},
+                "harness": {"manifest_id": "harn_x", "status": "frozen"},
+            }
+
+    class FakeContext:
+        def handoff(self):
+            return FakeHandoff()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("benchy.cli._local_context", lambda args: FakeContext())
+    args = build_parser().parse_args(
+        [
+            "handoff",
+            "evaluate",
+            "--repo",
+            "fixture://demo-harness",
+            "--model",
+            "fixture-model",
+            "--family",
+            "swe-bench",
+            "--json",
+        ]
+    )
+    code = cmd_handoff_evaluate(args)
+
+    assert code == 0
+    assert args.family == "swe-bench"
+    assert captured["benchmark_family"] == "swe-bench"
