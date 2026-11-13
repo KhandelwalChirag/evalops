@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Verified demo run — Benchy</title>
+  <meta name="description" content="Inspect a real Benchy acceptance run: 2/2 scored, 0 exclusions, verifier repeats, a recovered infrastructure failure, cost truth, and an 18-artifact bundle verified offline." />
+  <meta name="theme-color" content="#07090c" />
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="assets/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="index.html" aria-label="Benchy home">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+        <span class="brand-name">benchy</span>
+        <span class="brand-tag">local-first</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Main navigation">
+        <a href="how-it-works.html">How it works</a>
+        <a href="demo.html" aria-current="page">Demo run</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
+        <a href="changelog.html">Changelog</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn btn-primary btn-sm" href="docs/index.html#quickstart">Install locally</a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="demo-hero">
+      <div class="wrap">
+        <span class="kicker">Verified demo run</span>
+        <h1>2/2. Zero exclusions. Every artifact accounted for.</h1>
+        <p>
+          This is the output of <code>benchy demo</code> on 13 Nov 2026, rendered
+          from the actual report JSON. It is a fixture benchmark with a
+          deterministic model, not a leaderboard entry. The isolation, recovery,
+          verifier repeats, and evidence path are the real product.
+        </p>
+        <div class="demo-meta">
+          <span class="badge ok"><span class="dot"></span>Bundle verified · 18 artifacts</span>
+          <span class="badge info">docker · isolated</span>
+          <span class="badge plain">fixture benchmark · terminal-bench-lite 2.0.0</span>
+          <span class="badge plain">generated 2026-11-13 11:37 UTC</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap">
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="label">Score</div>
+          <div class="value"><span data-count="100.0">100.0</span><small>%</small></div>
+          <div class="sub">2 passed / 2 scored</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Denominator</div>
+          <div class="value"><span data-count="0">0</span><small> excluded</small></div>
+          <div class="sub">attempted 2 · scored 2 · failed 0</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Verifier</div>
+          <div class="value"><span data-count="2">2</span>/<span data-count="2">2</span><small> repeats</small></div>
+          <div class="sub">0 unstable · 4 verifier runs</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Agent cost</div>
+          <div class="value">$<span data-count="0.0002">0.0002</span></div>
+          <div class="sub">price known · 0 unknown-price calls</div>
+        </div>
+      </div>
+    </div>
+
+    <section class="report-section">
+      <div class="wrap">
+        <h2>Denominator integrity</h2>
+        <p class="section-note">A score is only meaningful with its exclusions visible. This run had none.</p>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th class="num">Attempted</th><th class="num">Scored</th><th class="num">Passed</th><th class="num">Failed</th><th class="num">Excluded</th><th class="num">Pending</th><th class="num">Score</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="num">2</td>
+                <td class="num">2</td>
+                <td class="num">2</td>
+                <td class="num">0</td>
+                <td class="num">0</td>
+                <td class="num">0</td>
+                <td class="num"><strong>100.0%</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note">Exclusion rate 0.0% · all terminal trials have evidence · 0 silent exclusions.</div>
+      </div>
+    </section>
+
+    <section class="report-section">
+      <div class="wrap">
+        <h2>Per-task results</h2>
+        <p class="section-note">Task ids are sorted before selection; the exact resolved set is recorded in the frozen plan.</p>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Task</th><th>Verdict</th><th class="num">Trials</th><th class="num">Attempts</th><th>Verifier repeats</th><th class="num">Cost</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>add-two-numbers</code></td>
+                <td><span class="badge ok">PASS</span></td>
+                <td class="num">1</td>
+                <td class="num">1</td>
+                <td>2/2 PASS</td>
+                <td class="num">$0.000106</td>
+              </tr>
+              <tr>
+                <td><code>write-greeting</code></td>
+                <td><span class="badge ok">PASS</span></td>
+                <td class="num">1</td>
+                <td class="num">2</td>
+                <td>2/2 PASS</td>
+                <td class="num">$0.000115</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note"><code>write-greeting</code> was restarted after a planted OOM. The retry is counted, the final verdict is scored normally, and the original attempt remains in the event log.</div>
+      </div>
+    </section>
+
+    <section class="report-section">
+      <div class="wrap">
+        <h2>Trials and evidence</h2>
+        <p class="section-note">Hashes are SHA-256 content addresses. The full values are in the report and bundle manifest.</p>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Trial</th><th>Task</th><th>Verdict</th><th>Attempts</th><th>Duration</th><th>Tokens</th><th>Evidence (short)</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>trial_139552d9886f70b6</code></td>
+                <td><code>add-two-numbers</code></td>
+                <td><span class="badge ok">PASS</span></td>
+                <td class="num">1</td>
+                <td class="num">5.534s</td>
+                <td class="num">64 / 21</td>
+                <td class="mono tiny"><span title="084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0">084c799c…</span> · <span title="0ff3a86a4ab74de740febd971abb38155fcb6be70c0d9a5d63ee0578f6d74d41">0ff3a86a…</span></td>
+              </tr>
+              <tr>
+                <td><code>trial_aabe43ad77dda66f</code></td>
+                <td><code>write-greeting</code></td>
+                <td><span class="badge ok">PASS</span></td>
+                <td class="num">2</td>
+                <td class="num">5.522s</td>
+                <td class="num">67 / 24</td>
+                <td class="mono tiny"><span title="fa2fce952ba1c5a1f9765ab940cfc0684c9d0cded459c96a19fbb2d257b3d1c4">fa2fce95…</span> · <span title="1bc4412bbb107786c5a5d02b0380fff376d3937c3528562daa6fbcc491e3d2e5">1bc4412b…</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note">Tokens shown as prompt / completion. Each trial's evidence map includes the agent log, artifact, transcript, two verifier runs, repeat verdicts, and verification record.</div>
+      </div>
+    </section>
+
+    <section class="report-section">
+      <div class="wrap">
+        <div class="report-grid">
+          <div class="panel">
+            <h3>Recovery audit</h3>
+            <dl class="kv">
+              <dt>Retries</dt><dd>1</dd>
+              <dt>Restarts</dt><dd>1</dd>
+              <dt>Requeues</dt><dd>0</dd>
+              <dt>Escalations</dt><dd>0</dd>
+              <dt>Quarantined tasks</dt><dd>none</dd>
+              <dt>Checkpoint rejections</dt><dd>0</dd>
+            </dl>
+            <div class="callout info" style="margin-top:14px">
+              <strong>RESTART_TRIAL</strong> by Guardian on <code>write-greeting</code>:
+              <code>INFRA_SANDBOX</code> — planted OOM killed the agent sandbox;
+              attempt 1 failed, restarted in a fresh sandbox. Attempt 2 passed.
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>Integrity signals</h3>
+            <div class="checklist">
+              <div class="check"><span class="tick">✓</span><span>Silent exclusions: <strong>0</strong></span></div>
+              <div class="check"><span class="tick">✓</span><span>Unknown price rendered as known zero: <strong>0</strong></span></div>
+              <div class="check"><span class="tick">✓</span><span>Tampered paths: <strong>none</strong></span></div>
+              <div class="check"><span class="tick">✓</span><span>All terminal trials have evidence: <strong>true</strong></span></div>
+              <div class="check"><span class="tick">✓</span><span>Verifier-unstable trials: <strong>0</strong></span></div>
+              <div class="check"><span class="tick">✓</span><span>Budget exceeded: <strong>no</strong></span></div>
+            </div>
+            <h3 style="margin-top:20px">Security posture</h3>
+            <dl class="kv">
+              <dt>Runtime</dt><dd>docker</dd>
+              <dt>Docker isolation</dt><dd>true</dd>
+              <dt>Verifier network</dt><dd>none</dd>
+              <dt>Metadata pinning</dt><dd>true</dd>
+              <dt>Agent egress</dt><dd>docker-bridge</dd>
+              <dt>Host NAT enforced</dt><dd>false (disclosed)</dd>
+            </dl>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="report-section">
+      <div class="wrap">
+        <div class="report-grid">
+          <div class="panel">
+            <h3>Cost truth</h3>
+            <dl class="kv">
+              <dt>Evaluated agent spend</dt><dd>$0.000221</dd>
+              <dt>Benchy internal agents</dt><dd>$0.000000</dd>
+              <dt>Total</dt><dd>$0.000221</dd>
+              <dt>Model calls</dt><dd>2</dd>
+              <dt>Prompt / completion tokens</dt><dd>131 / 45</dd>
+              <dt>Unknown-price calls</dt><dd>0</dd>
+              <dt>Budget</dt><dd>$5.00 cap</dd>
+            </dl>
+            <div class="note">Display rounds to $0.0002. The raw report keeps the full precision. Unknown price would be displayed as <strong>unknown</strong>, never $0.00 known.</div>
+          </div>
+
+          <div class="panel">
+            <h3>Frozen inputs</h3>
+            <dl class="kv">
+              <dt>Run</dt><dd class="hash">run_23fe005c6ed29ce3</dd>
+              <dt>Benchmark</dt><dd>terminal-bench-lite 2.0.0</dd>
+              <dt>Benchmark digest</dt><dd class="hash">3043d0c8…0fdb4</dd>
+              <dt>Harness manifest</dt><dd>harn_a676d0b8f506</dd>
+              <dt>Run spec hash</dt><dd class="hash">f94344da…c5198</dd>
+              <dt>Bundle digest</dt><dd class="hash">ce56a532…54e31</dd>
+              <dt>Verification</dt><dd><span class="badge ok">ok · true</span></dd>
+              <dt>Signature</dt><dd><span class="badge plain">unsigned (labeled)</span></dd>
+            </dl>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="report-section">
+      <div class="wrap">
+        <h2>Verify it yourself</h2>
+        <p class="section-note">
+          The downloaded bundle is the same 18-artifact bundle. Verification
+          recomputes the manifest digest and every artifact hash offline. It does
+          not need the API, the SQLite database, or this website.
+        </p>
+        <div class="code">
+          <button class="copy" type="button">Copy</button>
+          <pre><code>unzip benchy-demo-bundle.zip
+benchy verify benchy-demo-bundle
+
+# expected
+# ok: true
+# artifacts_checked: 18
+# warnings: []</code></pre>
+        </div>
+        <div class="download-row">
+          <a class="btn btn-primary" href="demo/benchy-demo-bundle.zip">Download bundle (zip)</a>
+          <a class="btn" href="demo/bundle/report.md">report.md</a>
+          <a class="btn" href="demo/bundle/report.json">report.json</a>
+          <a class="btn" href="demo/bundle/verification.json">verification.json</a>
+          <a class="btn" href="demo/bundle/manifest.json">manifest.json</a>
+          <a class="btn" href="demo/bundle/reproduce.txt">reproduce.txt</a>
+        </div>
+        <div class="note">The bundle is unsigned. That is disclosed, not hidden: unsigned is an integrity status, not a verification failure.</div>
+      </div>
+    </section>
+
+    <section class="report-section">
+      <div class="wrap">
+        <div class="callout warn">
+          <strong>What this demo does not prove.</strong> It does not prove a real
+          coding agent can pass a real benchmark. The benchmark is the built-in
+          fixture suite, the model is deterministic, and the OOM is planted on
+          purpose. Real Aider and mini-swe-agent runs currently score FAIL 0/1;
+          see <a href="benchmarks.html#harnesses">real harness status</a>. The next
+          product proof is a real agent PASS on a healthy, easier task.
+        </div>
+        <div class="section-cta">
+          <a class="btn" href="benchmarks.html">How benchmarks are registered <span class="arrow">→</span></a>
+          <a class="btn btn-ghost" href="docs/evidence.html">Evidence and verification guide</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html" aria-label="Benchy home">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+            <span class="brand-name">benchy</span>
+          </a>
+          <p>Hands-off benchmarking and evaluation for coding agents. Private by default, defensible by construction.</p>
+          <span class="badge" style="margin-top:14px"><span class="dot"></span>Source private until OSS launch</span>
+        </div>
+        <div class="footer-col">
+          <h4>Product</h4>
+          <a href="how-it-works.html">How it works</a>
+          <a href="demo.html">Demo run</a>
+          <a href="benchmarks.html">Benchmarks</a>
+          <a href="changelog.html">Changelog</a>
+        </div>
+        <div class="footer-col">
+          <h4>Docs</h4>
+          <a href="docs/index.html#quickstart">Quickstart</a>
+          <a href="docs/index.html#onboarding">Harness onboarding</a>
+          <a href="docs/index.html#runs">Run a benchmark</a>
+          <a href="docs/evidence.html">Evidence &amp; verify</a>
+          <a href="docs/reference.html">CLI &amp; API</a>
+        </div>
+        <div class="footer-col">
+          <h4>Project</h4>
+          <a href="how-it-works.html#isolation">Security posture</a>
+          <a href="benchmarks.html#status">Known status</a>
+          <a href="docs/reference.html#self-hosting">Self-hosting</a>
+          <a href="changelog.html#roadmap">Roadmap</a>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© <span data-year>2026</span> Benchy contributors · MIT licensed</span>
+        <span>Local-first · no tracking · no cookies</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

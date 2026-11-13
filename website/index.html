@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Benchy — Repo in. Defensible verdict out.</title>
+  <meta name="description" content="Benchy onboards your coding agent's repo, runs benchmark tasks in isolated sandboxes, and returns a reproducible verdict with every exclusion, retry, and artifact accounted for." />
+  <meta name="theme-color" content="#07090c" />
+  <meta property="og:title" content="Benchy — Repo in. Defensible verdict out." />
+  <meta property="og:description" content="Local-first benchmark infrastructure for coding agents. Isolated verifier. Honest denominator. Portable evidence." />
+  <meta property="og:type" content="website" />
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="assets/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="index.html" aria-label="Benchy home">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+        <span class="brand-name">benchy</span>
+        <span class="brand-tag">local-first</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Main navigation">
+        <a href="how-it-works.html">How it works</a>
+        <a href="demo.html">Demo run</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
+        <a href="changelog.html">Changelog</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn btn-primary btn-sm" href="docs/index.html#quickstart">Install locally</a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <span class="kicker">Benchmark infrastructure for coding agents</span>
+          <h1 aria-label="Repo in. Defensible verdict out.">
+            <span class="h1-line"><span>Repo in.</span></span>
+            <span class="h1-line"><span><em>Defensible</em></span></span>
+            <span class="h1-line"><span><em>verdict</em> out.</span></span>
+          </h1>
+          <p class="hero-lede">
+            Benchy onboards your agent's repository, runs real benchmark tasks in
+            isolated sandboxes, and returns a reproducible result with every
+            exclusion, retry, and artifact accounted for.
+          </p>
+          <div class="hero-ctas">
+            <a class="btn btn-primary btn-lg" href="docs/index.html#quickstart">Install locally <span class="arrow">→</span></a>
+            <a class="btn btn-lg" href="demo.html">See a verified run</a>
+          </div>
+          <div class="hero-meta">
+            <span>Python 3.11+</span>
+            <span>Docker recommended</span>
+            <span>MIT licensed</span>
+            <span>No API key for the demo</span>
+          </div>
+        </div>
+
+        <div class="hero-visual">
+        <div class="terminal" data-tilt role="img" aria-label="Terminal output from the Benchy acceptance demo: two of two tasks scored, zero excluded, evidence bundle verified.">
+          <div class="terminal-bar">
+            <i></i><i></i><i></i>
+            <span class="terminal-title">benchy — acceptance demo</span>
+          </div>
+          <div class="terminal-body">
+            <div class="tline"><span class="tprompt">$</span><span>uv run benchy demo</span></div>
+            <div class="tline"><span class="tdim">→</span><span>fixture repo resolved at an exact commit</span></div>
+            <div class="tline"><span class="tdim">→</span><span>onboarding gates <span class="tok">9/9</span> · manifest frozen</span></div>
+            <div class="tline"><span class="tdim">→</span><span>plan: 2 tasks · 1 model · 2 verifier repeats</span></div>
+            <div class="tline"><span class="tdim">→</span><span>docker runtime · fresh sandbox per trial</span></div>
+            <div class="tline"><span class="twarn">!</span><span>write-greeting: INFRA_SANDBOX (planted OOM)</span></div>
+            <div class="tline"><span class="tinfo">→</span><span>Guardian: RESTART_TRIAL · attempt 2</span></div>
+            <div class="tline"><span class="tok">✓</span><span>2/2 scored · <span class="tok">0 excluded</span> · 100.0%</span></div>
+            <div class="tline"><span class="tok">✓</span><span>evidence bundle verified · 18 artifacts<span class="caret" aria-hidden="true"></span></span></div>
+
+            <div class="terminal-result">
+              <div class="terminal-result-top">
+                <div>
+                  <div class="terminal-score"><span data-count="100.0">100.0</span>%</div>
+                  <small>2 passed / 2 scored · 0 excluded</small>
+                </div>
+                <span class="badge ok"><span class="dot"></span>Bundle verified</span>
+              </div>
+              <div class="okline" style="margin-top:10px">Verifier 2/2 PASS on both trials · cost $0.0002 known</div>
+            </div>
+          </div>
+        </div>
+        <div class="verify-seal" aria-hidden="true">
+          <svg class="seal-ring" viewBox="0 0 120 120">
+            <defs>
+              <path id="sealCircle" d="M60,60 m-41,0 a41,41 0 1,1 82,0 a41,41 0 1,1 -82,0" />
+            </defs>
+            <text><textPath href="#sealCircle" startOffset="0">VERIFIED BUNDLE · 18 ARTIFACTS · </textPath></text>
+          </svg>
+          <span class="seal-check">✓</span>
+          <span class="seal-sub">offline verify</span>
+        </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="ticker" aria-hidden="true">
+      <div class="ticker-track">
+        <div class="ticker-group">
+          <span>Isolated verifier <i>✦</i></span>
+          <span>Honest denominator <i>✦</i></span>
+          <span>Cost truth <i>✦</i></span>
+          <span>Portable evidence <i>✦</i></span>
+          <span>9 deterministic gates <i>✦</i></span>
+          <span>18 artifacts verified <i>✦</i></span>
+        </div>
+        <div class="ticker-group">
+          <span>Isolated verifier <i>✦</i></span>
+          <span>Honest denominator <i>✦</i></span>
+          <span>Cost truth <i>✦</i></span>
+          <span>Portable evidence <i>✦</i></span>
+          <span>9 deterministic gates <i>✦</i></span>
+          <span>18 artifacts verified <i>✦</i></span>
+        </div>
+      </div>
+    </div>
+
+    <section class="quickstart">
+      <div class="wrap">
+        <div class="quickstart-inner">
+          <span class="quickstart-label">Quickstart</span>
+          <code><span>$</span> uv run benchy demo</code>
+          <button class="copy quickstart-copy" type="button">Copy</button>
+          <span class="quickstart-note">Full acceptance path · exits 0 only if the bundle verifies</span>
+          <a class="btn btn-sm" href="docs/index.html#quickstart">Setup docs</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="flow">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">One path</span>
+            <h2>From repo to verdict, without a pile of scripts.</h2>
+          </div>
+          <p>
+            Four starting points become one guided pipeline. Every stage records
+            evidence and can fail closed — including the benchmark itself.
+          </p>
+        </div>
+
+        <div class="steps">
+          <div class="step">
+            <div class="step-num">01 / CONNECT</div>
+            <h3>Resolve the repo</h3>
+            <p>HTTPS URL, local path, or fixture. Benchy pins an exact commit and isolates the clone. No floating branches.</p>
+          </div>
+          <div class="step">
+            <div class="step-num">02 / GATE</div>
+            <h3>Prove the harness</h3>
+            <p>Nine deterministic gates: clone, install, reproducible build, headless boot, one task, gateway transcript, clean exit, no task mutation, resources.</p>
+          </div>
+          <div class="step">
+            <div class="step-num">03 / RUN</div>
+            <h3>Measure the agent</h3>
+            <p>Fresh sandbox per trial, a per-trial model gateway, budget caps, checkpoints, and bounded recovery for infrastructure failures.</p>
+          </div>
+          <div class="step">
+            <div class="step-num">04 / VERIFY</div>
+            <h3>Defend the number</h3>
+            <p>A separate verifier, repeated on identical artifacts. Gold material is restored after the patch. Then export a bundle you can verify offline.</p>
+          </div>
+        </div>
+
+        <div class="section-cta">
+          <a class="btn" href="how-it-works.html">Read the full pipeline <span class="arrow">→</span></a>
+          <a class="btn btn-ghost" href="docs/evidence.html">How evidence works</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="trust">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Why the number holds</span>
+            <h2>The score is the least interesting part.</h2>
+          </div>
+          <p>
+            A benchmark result is only useful if someone else can challenge it.
+            Benchy is built around four guarantees that survive that challenge.
+          </p>
+        </div>
+
+        <div class="trust-grid">
+          <article class="card">
+            <div class="icon">ISO</div>
+            <h3>The verifier is isolated</h3>
+            <p>
+              Verification runs in a fresh sandbox on declared artifacts or a
+              patch. Gold tests and verifier material are restored after the
+              agent's changes, so an agent cannot edit its way to a pass.
+            </p>
+            <div class="micro micro-flow" aria-hidden="true">
+              <span class="micro-node">agent</span><span class="micro-line"></span>
+              <span class="micro-node">gateway</span><span class="micro-line"></span>
+              <span class="micro-node ok">verifier</span>
+            </div>
+            <ul class="trust-list">
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Verifier network is <code>none</code></strong> — kernel-isolated, no interface or route.</p></li>
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Agent egress is deny-by-default</strong> and routed through a per-trial gateway.</p></li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <div class="icon">DEN</div>
+            <h3>The denominator is honest</h3>
+            <p>
+              Every exclusion has a class, a reason, and evidence. Infrastructure
+              failures are never counted as model losses, and a silent exclusion
+              is treated as a defect.
+            </p>
+            <div class="micro micro-meter" aria-hidden="true">
+              <div class="micro-label"><span>2 scored</span><span>0 excluded</span></div>
+              <div class="micro-track"><span></span></div>
+            </div>
+            <ul class="trust-list">
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Verifier repeats</strong> on identical artifacts; disagreement becomes <code>VERIFIER_UNSTABLE</code> and is excluded, not scored.</p></li>
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Planted failures</strong> exercise the taxonomy instead of trusting it.</p></li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <div class="icon">USD</div>
+            <h3>Cost is a measurement</h3>
+            <p>
+              Unknown price is shown as <strong>unknown</strong>, never as a known
+              <code>$0.00</code>. Evaluated agent spend is separated from Benchy's
+              own internal agents, and token caps enforce a budget even without a
+              price.
+            </p>
+            <div class="micro micro-bars" aria-hidden="true">
+              <span style="--h:34%"></span><span style="--h:52%"></span><span style="--h:44%"></span>
+              <span style="--h:78%"></span><span class="hot" style="--h:61%"></span><span style="--h:92%"></span>
+            </div>
+            <ul class="trust-list">
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Per-call accounting</strong> through the gateway, with unknown-price calls counted explicitly.</p></li>
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Budget kills</strong> are audited, not hidden.</p></li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <div class="icon">EVD</div>
+            <h3>Evidence is portable</h3>
+            <p>
+              Reports, events, verifier output, and artifacts become a
+              content-addressed bundle. <code>benchy verify</code> recomputes every
+              hash without the API, the database, or trust in the original host.
+            </p>
+            <div class="micro micro-hashes" aria-hidden="true">
+              <span>ce56a532</span><span>3043d0c8</span><span>f94344da</span><span>18 artifacts</span>
+            </div>
+            <ul class="trust-list">
+              <li class="trust-item"><span class="tick">✓</span><p><strong>18 artifacts</strong> in the sample acceptance bundle, all checked offline.</p></li>
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Honest signing</strong> — unsigned bundles are labeled unsigned; a missing signature never fails silently.</p></li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="sample">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">A real acceptance run</span>
+            <h2>Look at the run, not a marketing screenshot.</h2>
+          </div>
+          <p>
+            Generated by <code>benchy demo</code> on this machine on 13 Nov 2026.
+            Fixture tasks and a deterministic model — the controls, recovery, and
+            evidence path are the real product.
+          </p>
+        </div>
+
+        <div class="report-preview">
+          <div class="report-score">
+            <span class="badge ok"><span class="dot"></span>Bundle verified</span>
+            <div class="big"><span data-count="100.0">100.0</span><span class="pct">%</span></div>
+            <div class="score-bar" aria-hidden="true"><span></span></div>
+            <p>2 passed / 2 scored · attempted 2 · <strong>0 excluded</strong></p>
+            <div class="trust-list">
+              <div class="trust-item"><span class="tick">✓</span><p>2/2 verifier repeats agreed on both trials</p></div>
+              <div class="trust-item"><span class="tick">✓</span><p>1 planted OOM recovered as <code>INFRA_SANDBOX</code></p></div>
+              <div class="trust-item"><span class="tick">✓</span><p>$0.0002 agent spend · price known · 2 calls</p></div>
+            </div>
+            <div class="download-row">
+              <a class="btn btn-sm btn-primary" href="demo.html">Inspect the run <span class="arrow">→</span></a>
+              <a class="btn btn-sm" href="demo/benchy-demo-bundle.zip">Download bundle</a>
+            </div>
+          </div>
+
+          <div class="report-table-card">
+            <div class="report-table-head">
+              <h3>Per-task results</h3>
+              <span class="badge plain">docker · isolated</span>
+            </div>
+            <div class="table-wrap" style="border:0;border-radius:0">
+              <table class="report-table">
+                <thead>
+                  <tr><th>Task</th><th>Verdict</th><th>Attempts</th><th>Repeats</th><th>Cost</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="task">add-two-numbers</td>
+                    <td><span class="badge ok">PASS</span></td>
+                    <td>1</td>
+                    <td>2/2 PASS</td>
+                    <td>$0.0001</td>
+                  </tr>
+                  <tr>
+                    <td class="task">write-greeting</td>
+                    <td><span class="badge ok">PASS</span></td>
+                    <td>2</td>
+                    <td>2/2 PASS</td>
+                    <td>$0.0001</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div style="padding:13px 17px;border-top:1px solid var(--line-soft);font-size:11.5px;color:var(--muted)">
+              <code style="font-family:var(--mono);color:var(--cyan)">write-greeting</code> was restarted after a planted OOM; the retry is counted and the final verdict is scored normally.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="harnesses">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Bring your own agent</span>
+            <h2>If it runs headless, Benchy can gate it.</h2>
+          </div>
+          <p>
+            The onboarding agent proposes an install and run manifest. You review
+            it; nine deterministic gates decide. No GUI automation, no
+            pseudo-terminal tricks, no pretending an unsupported harness works.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>Harness families with first-class templates</h3>
+          <p>
+            Aider, OpenCode, and mini-swe-agent. Cline, Claude Code, and Codex CLI
+            are roadmap candidates — only if a documented headless mode exists.
+          </p>
+          <div class="chips">
+            <span class="chip"><span class="dot"></span>mini-swe-agent</span>
+            <span class="chip"><span class="dot"></span>Aider</span>
+            <span class="chip"><span class="dot info"></span>OpenCode</span>
+            <span class="chip"><span class="dot warn"></span>Cline · roadmap</span>
+            <span class="chip"><span class="dot warn"></span>Claude Code · roadmap</span>
+            <span class="chip"><span class="dot warn"></span>Codex CLI · roadmap</span>
+          </div>
+          <div class="section-cta">
+            <a class="btn" href="benchmarks.html#harnesses">See real harness status <span class="arrow">→</span></a>
+            <a class="btn btn-ghost" href="docs/index.html#onboarding">Onboarding guide</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="local">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Where it runs</span>
+            <h2>Local-first now. Hosted only when it earns it.</h2>
+          </div>
+          <p>
+            Benchy is private regression infrastructure, not a public leaderboard.
+            Your repository, artifacts, and results stay on your machine by
+            default.
+          </p>
+        </div>
+
+        <div class="split">
+          <div class="card card-accent">
+            <span class="badge ok"><span class="dot"></span>Available today</span>
+            <h3>Local-first, MIT licensed</h3>
+            <p>
+              One command starts the API, worker, and web console. State lives in
+              a local SQLite database; evidence lives in local content-addressed
+              blobs.
+            </p>
+            <ul>
+              <li>No account, no hosted database, no upload</li>
+              <li>Docker isolation when Docker is reachable</li>
+              <li>Offline bundle verification without the API</li>
+              <li>MIT licensed — source public at OSS launch</li>
+            </ul>
+          </div>
+          <div class="card">
+            <span class="badge plain">Not yet</span>
+            <h3>Hosted service</h3>
+            <p>
+              A hosted execution service needs auth hardening, tenancy, storage,
+              billing, and abuse controls. Those seams exist, but no hosted run is
+              offered or claimed.
+            </p>
+            <ul>
+              <li class="no">No public leaderboard</li>
+              <li class="no">No signup or cloud upload</li>
+              <li class="no">No “results as a service”</li>
+              <li class="no">No fake benchmark data on this site</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="cta-section">
+      <div class="wrap">
+        <div class="cta-band">
+          <div>
+            <h2>Run the acceptance demo.</h2>
+            <p>
+              Repo, gates, tasks, a planted failure, verifier repeats, a report,
+              and a bundle you can verify yourself. About five minutes from a
+              clean checkout.
+            </p>
+          </div>
+          <div class="cta-actions">
+            <a class="btn btn-ink btn-lg" href="docs/index.html#quickstart">Install locally <span class="arrow" style="color:var(--accent)">→</span></a>
+            <a class="btn btn-ghost btn-lg" href="demo.html">Inspect the sample run</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html" aria-label="Benchy home">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+            <span class="brand-name">benchy</span>
+          </a>
+          <p>Hands-off benchmarking and evaluation for coding agents. Private by default, defensible by construction.</p>
+          <span class="badge" style="margin-top:14px"><span class="dot"></span>Source private until OSS launch</span>
+        </div>
+        <div class="footer-col">
+          <h4>Product</h4>
+          <a href="how-it-works.html">How it works</a>
+          <a href="demo.html">Demo run</a>
+          <a href="benchmarks.html">Benchmarks</a>
+          <a href="changelog.html">Changelog</a>
+        </div>
+        <div class="footer-col">
+          <h4>Docs</h4>
+          <a href="docs/index.html#quickstart">Quickstart</a>
+          <a href="docs/index.html#onboarding">Harness onboarding</a>
+          <a href="docs/index.html#runs">Run a benchmark</a>
+          <a href="docs/evidence.html">Evidence &amp; verify</a>
+          <a href="docs/reference.html">CLI &amp; API</a>
+        </div>
+        <div class="footer-col">
+          <h4>Project</h4>
+          <a href="how-it-works.html#isolation">Security posture</a>
+          <a href="benchmarks.html#status">Known status</a>
+          <a href="docs/reference.html#self-hosting">Self-hosting</a>
+          <a href="changelog.html#roadmap">Roadmap</a>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© <span data-year>2026</span> Benchy contributors · MIT licensed</span>
+        <span>Local-first · no tracking · no cookies</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

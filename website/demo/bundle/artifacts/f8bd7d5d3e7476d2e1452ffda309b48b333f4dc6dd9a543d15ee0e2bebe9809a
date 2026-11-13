@@ -1,0 +1,5 @@
+[demo-harness] task=write-greeting workdir=/workspace
+[demo-harness] model call model=fixture-model base=http://host.docker.internal:43169/v1
+[demo-harness] usage prompt=67 completion=24
+[demo-harness] wrote greeting.txt (14 bytes)
+[demo-harness] done; 1 file(s) written

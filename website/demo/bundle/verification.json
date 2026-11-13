@@ -1,0 +1,60 @@
+{
+  "artifacts_checked": 18,
+  "bundle_digest": "ce56a532227824e9587fc2849073d36aacee2553da0163bd04d5b67109454e31",
+  "denominator": {
+    "attempted": 2,
+    "excluded": 0,
+    "exclusion_rate": 0.0,
+    "failed": 0,
+    "passed": 2,
+    "pending": 0,
+    "score": 1.0,
+    "score_display": "100.0%",
+    "scored": 2,
+    "terminal": 2
+  },
+  "errors": [],
+  "events_sha256": "85d63b9517fab62cc5f91982825ec3012b9c3503ed5f09f2734125195d21a934",
+  "note": "Run `benchy verify <bundle>` to recompute every hash independently.",
+  "ok": true,
+  "sbom": null,
+  "schema_version": 1,
+  "signature": {
+    "ok": false,
+    "status": "unsigned",
+    "warnings": [
+      "bundle is unsigned; v1 bundles may be unsigned"
+    ]
+  },
+  "signing": {
+    "status": "unsigned"
+  },
+  "verified_at": 1794569845.844681,
+  "verifier_repeats": {
+    "detail": [
+      {
+        "confidence": "2/2 PASS",
+        "excluded": false,
+        "failure_class": "NONE",
+        "trial_id": "trial_139552d9886f70b6",
+        "verdicts": [
+          "PASS",
+          "PASS"
+        ]
+      },
+      {
+        "confidence": "2/2 PASS",
+        "excluded": false,
+        "failure_class": "NONE",
+        "trial_id": "trial_aabe43ad77dda66f",
+        "verdicts": [
+          "PASS",
+          "PASS"
+        ]
+      }
+    ],
+    "repeats_per_trial": 2,
+    "unstable_trials": 0
+  },
+  "warnings": []
+}

@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Benchmarks and harness status — Benchy</title>
+  <meta name="description" content="Benchmarks are immutable versions with provenance, task fingerprints, verifier modes, and health gates. See the built-in suites, real harness status, and known limits." />
+  <meta name="theme-color" content="#07090c" />
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="assets/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="index.html" aria-label="Benchy home">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+        <span class="brand-name">benchy</span>
+        <span class="brand-tag">local-first</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Main navigation">
+        <a href="how-it-works.html">How it works</a>
+        <a href="demo.html">Demo run</a>
+        <a href="benchmarks.html" aria-current="page">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
+        <a href="changelog.html">Changelog</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn btn-primary btn-sm" href="docs/index.html#quickstart">Install locally</a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <span class="kicker">Benchmarks</span>
+        <h1>A benchmark is a version, not a name.</h1>
+        <p>
+          Benchy records source, commit, license, task fingerprints, verifier
+          mode, and a content digest. Two suites with the same display name but
+          different tasks are different measurements. No leaderboard, no
+          cross-project ranking by default.
+        </p>
+        <div class="status-line">
+          <span class="badge ok"><span class="dot"></span>Terminal-Bench health: gold 3/3</span>
+          <span class="badge info">2 built-in fixture suites</span>
+          <span class="badge plain">Updated 13 Nov 2026</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Supported families</span>
+            <h2>Three modes. One measurement contract.</h2>
+          </div>
+          <p>
+            The family determines what crosses the isolation boundary. The
+            verifier mode is a property of the tasks, never a silent default.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Family</th><th>Verifier mode</th><th>What crosses the boundary</th><th>Verdict source</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Terminal-Bench / Harbor</strong></td>
+                <td><code>artifact</code></td>
+                <td>Declared artifact paths from the agent workspace.</td>
+                <td><code>reward.txt</code>, with a documented exit-code fallback.</td>
+              </tr>
+              <tr>
+                <td><strong>SWE-bench style</strong></td>
+                <td><code>patch</code></td>
+                <td>The agent's patch string, applied in a fresh verifier workspace.</td>
+                <td>Test command exit code, with gold material restored after the patch.</td>
+              </tr>
+              <tr>
+                <td><strong>Custom local suite</strong></td>
+                <td><code>patch</code> or <code>artifact</code></td>
+                <td>Declared verifier inputs only.</td>
+                <td>Declared verifier. Mixed modes in one suite are rejected.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="builtins">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Built-in fixtures</span>
+            <h2>Small suites for proving the machinery.</h2>
+          </div>
+          <p>
+            These ship with Benchy and require no Docker, API key, or external
+            service for the acceptance demo. They are controls, not a model
+            leaderboard.
+          </p>
+        </div>
+
+        <div class="card-grid grid-2">
+          <article class="card card-accent">
+            <span class="badge ok"><span class="dot"></span>Used by the demo</span>
+            <h3 style="margin-top:13px">terminal-bench-lite <span class="mono" style="font-size:12px;color:var(--muted)">2.0.0</span></h3>
+            <p>
+              Two artifact-mode tasks with separate verifier material. A
+              deterministic Terminal-Bench-style subset for the acceptance path.
+            </p>
+            <dl class="kv" style="margin-top:14px">
+              <dt>Tasks</dt><dd>write-greeting · add-two-numbers</dd>
+              <dt>Verifier</dt><dd>artifact</dd>
+              <dt>Resources</dt><dd>1 CPU · 512 MB · no network</dd>
+              <dt>License</dt><dd>MIT (fixture)</dd>
+            </dl>
+          </article>
+
+          <article class="card">
+            <span class="badge info">Patch mode</span>
+            <h3 style="margin-top:13px">swe-lite <span class="mono" style="font-size:12px;color:var(--muted)">1.0.0</span></h3>
+            <p>
+              Two patch-mode tasks. The agent's diff is applied in a fresh
+              verifier workspace with gold test material restored afterwards.
+            </p>
+            <dl class="kv" style="margin-top:14px">
+              <dt>Tasks</dt><dd>repair-config · delete-secret</dd>
+              <dt>Verifier</dt><dd>patch</dd>
+              <dt>Resources</dt><dd>1 CPU · 512 MB · no network</dd>
+              <dt>License</dt><dd>MIT (fixture)</dd>
+            </dl>
+          </article>
+        </div>
+
+        <div class="callout info" style="margin-top:18px">
+          <strong>Fixture semantics.</strong> The demo model is deterministic and
+          the failures are planted. A green fixture run proves onboarding,
+          scheduling, recovery, verification, and evidence — not that a coding
+          agent is good.
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="health">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Task health</span>
+            <h2>Broken tasks never enter the denominator.</h2>
+          </div>
+          <p>
+            Before a scored run, each task must prove the environment is
+            reproducible, the baseline is deterministic, gold passes repeatedly,
+            and an untouched environment fails. If health fails, the task is
+            excluded with a reason.
+          </p>
+        </div>
+
+        <div class="card-grid grid-2">
+          <article class="card">
+            <h3>Health gates</h3>
+            <ul class="trust-list">
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Environment reproducible</strong> — two builds produce the same digest.</p></li>
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Baseline deterministic</strong> — the same inputs produce the same exit codes.</p></li>
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Gold passes N times</strong> — default 3 repeats.</p></li>
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Untouched environment fails</strong> — a task that passes without work is not a task.</p></li>
+              <li class="trust-item"><span class="tick">✓</span><p><strong>Shared verifier rejected</strong> — verifier material must be isolated per task.</p></li>
+            </ul>
+          </article>
+          <article class="card">
+            <h3>Run health before you trust a score</h3>
+            <div class="code">
+              <button class="copy" type="button">Copy</button>
+              <pre><code>benchy benchmarks health \
+  --benchmark-id &lt;benchmark-id&gt; \
+  --version &lt;version&gt; \
+  --repeats 3</code></pre>
+            </div>
+            <p style="margin-top:12px">
+              A broken task is excluded from the scored run, not quietly
+              converted into a model failure. The exclusion carries its health
+              evidence.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="harnesses">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Real harness status</span>
+            <h2>What has actually run, including the failures.</h2>
+          </div>
+          <p>
+            Onboarding gates are necessary but not sufficient. These are the real
+            harness runs completed through Benchy. Every run produced a verified
+            bundle; every real run currently scores FAIL.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Harness</th><th>Status</th><th>Latest real evidence</th><th>Notes</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>mini-swe-agent</strong></td>
+                <td><span class="badge fail">FAIL 0/1</span></td>
+                <td>Run <code>final-real-mini-swe</code>: 0 exclusions, 913.6s, bundle verified, cost unknown (30 unknown-price calls). Harness commit <code>mini-swe-agent==2.4.6</code>.</td>
+                <td>Reference adapter. The run proves the pipeline; the agent did not pass the task.</td>
+              </tr>
+              <tr>
+                <td><strong>Aider</strong></td>
+                <td><span class="badge fail">FAIL 0/1</span></td>
+                <td>Real Benchy run on <code>session-window-debug</code>: 1 real model call, 0 exclusions, bundle verified.</td>
+                <td>Onboarding, gateway, patch collection, and verification all executed.</td>
+              </tr>
+              <tr>
+                <td><strong>OpenCode</strong></td>
+                <td><span class="badge ok">Scan green</span></td>
+                <td>v1.19.5 passes the onboarding scan.</td>
+                <td>HEAD declares <code>2.3.0</code>, which is not published on npm. HEAD fails closed instead of pretending to install.</td>
+              </tr>
+              <tr>
+                <td><strong>Cline</strong></td>
+                <td><span class="badge warn">Not supported</span></td>
+                <td>No documented headless CLI/SDK with stable flags.</td>
+                <td>GUI automation is out of scope. The onboarding result is <code>UNSUPPORTED_HEADLESS</code>, not a pseudo-TTY hack.</td>
+              </tr>
+              <tr>
+                <td><strong>Claude Code / Codex CLI</strong></td>
+                <td><span class="badge plain">Roadmap</span></td>
+                <td>No run claimed.</td>
+                <td>Commercial comparisons are later; templates exist only when a real headless path is verified.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout warn" style="margin-top:18px">
+          <strong>Why are the real runs FAIL?</strong> The first real task,
+          <code>session-window-debug</code>, is hard, and the model used was not
+          strong enough. A FAIL with zero exclusions and a verified bundle is the
+          product working correctly. The next proof is a real PASS on a healthier,
+          easier task with a stronger model — not a retuned denominator.
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="status">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Known status</span>
+            <h2>What is verified, and what is still deferred.</h2>
+          </div>
+          <p>
+            This page is intentionally boring about claims. If a capability has
+            only a seam or a fake-transport test, it is listed as deferred.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Area</th><th>Status</th><th>Detail</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Docker isolated runtime</td><td><span class="badge ok">Verified</span></td><td>7/7 integration tests; acceptance demo in Docker; 18-artifact bundle.</td></tr>
+              <tr><td>Terminal-Bench through Benchy</td><td><span class="badge ok">Healthy</span></td><td>Gold 3/3 PASS; oracle run PASS 12.7s.</td></tr>
+              <tr><td>Real harness execution</td><td><span class="badge warn">No PASS yet</span></td><td>Aider and mini-swe-agent run end to end and score FAIL, with evidence.</td></tr>
+              <tr><td>Full test suite</td><td><span class="badge ok">486 passed, 1 skipped</span></td><td>QA gate recorded 13 Nov 2026.</td></tr>
+              <tr><td>Live Modal provider</td><td><span class="badge plain">Deferred</span></td><td>Fake-transport conformance 9/9; live needs token + SDK.</td></tr>
+              <tr><td>Host egress NAT</td><td><span class="badge warn">Modeled</span></td><td>Policy checked and audited; host iptables/NAT not installed. Disclosed in reports.</td></tr>
+              <tr><td>Postgres / S3</td><td><span class="badge plain">Deferred</span></td><td>Adapters raise honestly without DSN/bucket and drivers. No live claim.</td></tr>
+              <tr><td>OTel export</td><td><span class="badge plain">Deferred</span></td><td>No SDK/exporter/collector locally; spans no-op by design.</td></tr>
+              <tr><td>Ed25519 / Sigstore</td><td><span class="badge plain">Deferred</span></td><td>HMAC is dev-integrity only; unsigned bundles are labeled.</td></tr>
+              <tr><td>CLI preempt checkpoint</td><td><span class="badge warn">Known gap #24</span></td><td>A separate process can requeue but cannot checkpoint a live trial.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="section-cta">
+          <a class="btn btn-primary" href="docs/index.html#benchmarks">Register a real benchmark <span class="arrow">→</span></a>
+          <a class="btn" href="demo.html">Inspect the verified demo</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="cta-section">
+      <div class="wrap">
+        <div class="cta-band">
+          <div>
+            <h2>Bring a benchmark you already trust.</h2>
+            <p>Register a local suite or Terminal-Bench tasks, run health gates, then measure the agent against a version with provenance.</p>
+          </div>
+          <div class="cta-actions">
+            <a class="btn btn-ink btn-lg" href="docs/index.html#benchmarks">Benchmark guide <span class="arrow" style="color:var(--accent)">→</span></a>
+            <a class="btn btn-ghost btn-lg" href="docs/reference.html#cli">CLI reference</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html" aria-label="Benchy home">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+            <span class="brand-name">benchy</span>
+          </a>
+          <p>Hands-off benchmarking and evaluation for coding agents. Private by default, defensible by construction.</p>
+          <span class="badge" style="margin-top:14px"><span class="dot"></span>Source private until OSS launch</span>
+        </div>
+        <div class="footer-col">
+          <h4>Product</h4>
+          <a href="how-it-works.html">How it works</a>
+          <a href="demo.html">Demo run</a>
+          <a href="benchmarks.html">Benchmarks</a>
+          <a href="changelog.html">Changelog</a>
+        </div>
+        <div class="footer-col">
+          <h4>Docs</h4>
+          <a href="docs/index.html#quickstart">Quickstart</a>
+          <a href="docs/index.html#onboarding">Harness onboarding</a>
+          <a href="docs/index.html#runs">Run a benchmark</a>
+          <a href="docs/evidence.html">Evidence &amp; verify</a>
+          <a href="docs/reference.html">CLI &amp; API</a>
+        </div>
+        <div class="footer-col">
+          <h4>Project</h4>
+          <a href="how-it-works.html#isolation">Security posture</a>
+          <a href="benchmarks.html#status">Known status</a>
+          <a href="docs/reference.html#self-hosting">Self-hosting</a>
+          <a href="changelog.html#roadmap">Roadmap</a>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© <span data-year>2026</span> Benchy contributors · MIT licensed</span>
+        <span>Local-first · no tracking · no cookies</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

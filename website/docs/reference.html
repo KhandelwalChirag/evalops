@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CLI, API, self-hosting — Benchy docs</title>
+  <meta name="description" content="Benchy CLI reference, HTTP API surface, environment variables, auth, data layout, and self-hosting guidance." />
+  <meta name="theme-color" content="#07090c" />
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="../index.html" aria-label="Benchy home">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+        <span class="brand-name">benchy</span>
+        <span class="brand-tag">local-first</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Main navigation">
+        <a href="../how-it-works.html">How it works</a>
+        <a href="../demo.html">Demo run</a>
+        <a href="../benchmarks.html">Benchmarks</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="../changelog.html">Changelog</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn btn-primary btn-sm" href="index.html#quickstart">Install locally</a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="docs-hero">
+      <div class="wrap">
+        <span class="kicker">Documentation · Reference</span>
+        <h1>CLI, API, and operation.</h1>
+        <p>
+          The stable surfaces: every data command supports <code>--json</code>,
+          the API lives under <code>/api/v1</code>, and the local state is a
+          directory you can inspect and back up.
+        </p>
+      </div>
+    </section>
+
+    <div class="wrap">
+      <div class="docs-shell">
+        <aside class="docs-nav" aria-label="Docs navigation">
+          <h4>Getting started</h4>
+          <a href="index.html#overview">Overview</a>
+          <a href="index.html#install">Install</a>
+          <a href="index.html#quickstart">Quickstart</a>
+          <a href="index.html#first-run">First-run checklist</a>
+          <h4>Onboarding</h4>
+          <a href="index.html#onboarding">Harness onboarding</a>
+          <a href="index.html#gates">Nine gates</a>
+          <h4>Benchmarks</h4>
+          <a href="index.html#benchmarks">Register a suite</a>
+          <a href="index.html#health">Task health</a>
+          <h4>Runs</h4>
+          <a href="index.html#runs">Run a benchmark</a>
+          <a href="index.html#monitor">Monitor a run</a>
+          <a href="index.html#handoff">One-call handoff</a>
+          <h4>Evidence</h4>
+          <a href="evidence.html">Evidence &amp; bundles</a>
+          <a href="evidence.html#checkpoints">Checkpoints &amp; repair</a>
+          <a href="evidence.html#reports">Reports &amp; CI</a>
+          <h4>Operations</h4>
+          <a href="#self-hosting" class="active">Self-hosting</a>
+          <a href="#environment">Environment</a>
+          <h4>Reference</h4>
+          <a href="#cli">CLI</a>
+          <a href="#api">API</a>
+        </aside>
+
+        <article class="docs-content">
+          <h1>Reference</h1>
+          <p class="meta-line">v2.0.0 + real-harness QA · verified 13 Nov 2026 · local-first</p>
+          <p class="lead">
+            Benchy is designed as a single-user local service. Auth is opt-in,
+            state is a directory, and the API is a small REST surface with SSE for
+            live runs.
+          </p>
+
+          <h2 id="self-hosting">Self-hosting</h2>
+          <p>
+            The default bind is <code>127.0.0.1:8787</code>. That is the intended
+            deployment for a workstation. If you expose it to a trusted network,
+            put it behind TLS and a reverse proxy, and set an auth token.
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code># loopback, local-open (default)
+benchy up
+
+# shared host: require a token
+export BENCHY_AUTH_TOKEN="$(openssl rand -hex 32)"
+benchy up --host 127.0.0.1 --port 8787
+
+# bind beyond loopback only behind a reverse proxy / firewall
+benchy up --host 0.0.0.0 --port 8787</code></pre>
+          </div>
+          <div class="callout warn">
+            <strong>No TLS, no multi-tenancy.</strong> Benchy does not terminate TLS
+            and does not claim tenant isolation. The token is a shared secret.
+            Project scoping exists, but a public multi-user deployment is not a
+            supported configuration.
+          </div>
+
+          <h3>Auth</h3>
+          <ul>
+            <li><strong>Open</strong> — default when <code>BENCHY_AUTH_TOKEN</code> is unset. Intended for loopback single-user use.</li>
+            <li><strong>Token</strong> — set <code>BENCHY_AUTH_TOKEN</code>. Send <code>Authorization: Bearer &lt;token&gt;</code> or <code>X-Benchy-Token: &lt;token&gt;</code>. Missing or wrong tokens are rejected.</li>
+            <li><strong>GitHub OAuth helper</strong> — configure <code>BENCHY_GITHUB_CLIENT_ID</code> and <code>BENCHY_GITHUB_CLIENT_SECRET</code>. The live exchange has not been verified with real secrets; it fails honestly rather than fabricating a token.</li>
+            <li><strong>Exempt</strong> — <code>/api/v1/health</code> and the docs/OpenAPI routes.</li>
+          </ul>
+
+          <h3>Data layout</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Path</th><th>Contents</th></tr></thead>
+              <tbody>
+                <tr><td><code>$BENCHY_HOME</code></td><td>Default <code>~/.benchy</code>. Root for local state.</td></tr>
+                <tr><td><code>$BENCHY_HOME/benchy.db</code></td><td>SQLite database in WAL mode: projects, harnesses, benchmarks, runs, trials, events.</td></tr>
+                <tr><td><code>$BENCHY_HOME/runs/</code></td><td>Per-run evidence, bundles, reports, and worker logs.</td></tr>
+                <tr><td><code>$BENCHY_HOME/repos/</code></td><td>Isolated clones and cached repositories.</td></tr>
+                <tr><td><code>$BENCHY_HOME/artifacts/</code></td><td>Content-addressed blobs.</td></tr>
+                <tr><td><code>$BENCHY_HOME/audit/auth.jsonl</code></td><td>Auth audit events that survive without a run row.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>
+            To back up, stop the server (or use SQLite's backup mechanism) and copy
+            the whole home directory. Artifacts are content-addressed, so they can
+            be deduplicated and verified independently.
+          </p>
+
+          <h3>Cloud storage seams</h3>
+          <p>
+            <code>BENCHY_DATABASE_URL</code> and <code>BENCHY_ARTIFACT_S3</code>
+            select Postgres and S3 adapters. They require the corresponding drivers,
+            DSN, and bucket. Without them the adapters raise honestly; no live cloud
+            run is claimed.
+          </p>
+
+          <h2 id="environment">Environment variables</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Variable</th><th>Default</th><th>Purpose</th></tr></thead>
+              <tbody>
+                <tr><td><code>BENCHY_HOME</code></td><td><code>~/.benchy</code></td><td>Root for state, runs, repos, artifacts.</td></tr>
+                <tr><td><code>BENCHY_DB</code></td><td><code>$BENCHY_HOME/benchy.db</code></td><td>SQLite database path.</td></tr>
+                <tr><td><code>BENCHY_RUNS_DIR</code></td><td><code>$BENCHY_HOME/runs</code></td><td>Run evidence and bundle output.</td></tr>
+                <tr><td><code>BENCHY_REPOS_DIR</code></td><td><code>$BENCHY_HOME/repos</code></td><td>Isolated clone cache.</td></tr>
+                <tr><td><code>BENCHY_ARTIFACTS_DIR</code></td><td><code>$BENCHY_HOME/artifacts</code></td><td>Content-addressed artifact blobs.</td></tr>
+                <tr><td><code>BENCHY_HOST</code></td><td><code>127.0.0.1</code></td><td>API bind host.</td></tr>
+                <tr><td><code>BENCHY_PORT</code></td><td><code>8787</code></td><td>API and web port.</td></tr>
+                <tr><td><code>BENCHY_RUNTIME</code></td><td><code>auto</code></td><td><code>auto</code>, <code>docker</code>, or <code>process</code>. Onboarding auto requires Docker; process is not a security boundary.</td></tr>
+                <tr><td><code>BENCHY_AUTO_WORKER</code></td><td><code>true</code></td><td>Start an in-process worker with <code>benchy up</code>.</td></tr>
+                <tr><td><code>BENCHY_MAX_WORKERS</code></td><td><code>4</code></td><td>Worker concurrency.</td></tr>
+                <tr><td><code>BENCHY_AUTH_TOKEN</code></td><td>unset</td><td>Enables token auth. Unset means local-open.</td></tr>
+                <tr><td><code>BENCHY_EGRESS_ALLOW</code></td><td>unset</td><td>Comma-separated allowed agent egress destinations.</td></tr>
+                <tr><td><code>BENCHY_EGRESS_DNS</code></td><td>unset</td><td>Comma-separated DNS destinations for the agent bridge.</td></tr>
+                <tr><td><code>BENCHY_EGRESS_RATE_PER_MIN</code></td><td><code>120</code></td><td>Gateway egress rate limit.</td></tr>
+                <tr><td><code>BENCHY_DATABASE_URL</code></td><td>unset</td><td>Postgres adapter seam; no live claim without drivers.</td></tr>
+                <tr><td><code>BENCHY_ARTIFACT_S3</code></td><td>unset</td><td>S3 adapter seam; no live claim without bucket/drivers.</td></tr>
+                <tr><td><code>BENCHY_DEMO</code></td><td><code>false</code></td><td>Demo mode flag.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="cli">CLI reference</h2>
+          <p>
+            Run <code>benchy &lt;command&gt; --help</code> for exact flags. Every
+            data command supports <code>--json</code>; local commands accept
+            <code>--home</code>, and API-backed commands accept <code>--url</code>
+            (default <code>http://127.0.0.1:8787</code>).
+          </p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Command</th><th>Purpose</th></tr></thead>
+              <tbody>
+                <tr><td><code>benchy up</code></td><td>Start API, worker, and web console. Flags: <code>--host</code>, <code>--port</code>, <code>--home</code>, <code>--open</code>.</td></tr>
+                <tr><td><code>benchy worker</code></td><td>Run a durable worker process separately.</td></tr>
+                <tr><td><code>benchy init</code></td><td>Create local state and built-in fixtures.</td></tr>
+                <tr><td><code>benchy demo</code></td><td>Full acceptance demo; exits 0 only if the bundle verifies.</td></tr>
+                <tr><td><code>benchy verify &lt;bundle&gt;</code></td><td>Offline bundle verification. Flags: <code>--json</code>, <code>--no-secret-scan</code>.</td></tr>
+                <tr><td><code>benchy health</code></td><td>Check API health.</td></tr>
+                <tr><td><code>benchy run start</code></td><td>Create, plan, and start a run. Requires harness, benchmark, tasks, model.</td></tr>
+                <tr><td><code>benchy run watch|list|show</code></td><td>Follow or inspect runs.</td></tr>
+                <tr><td><code>benchy run report &lt;id&gt;</code></td><td>Print/save Markdown, JSON, or HTML.</td></tr>
+                <tr><td><code>benchy run verify &lt;id&gt;</code></td><td>Verify a run's evidence bundle.</td></tr>
+                <tr><td><code>benchy run pause|resume|cancel &lt;id&gt;</code></td><td>Lifecycle control.</td></tr>
+                <tr><td><code>benchy run retry &lt;id&gt; --trial-id &lt;id&gt;</code></td><td>Retry one terminal trial.</td></tr>
+                <tr><td><code>benchy ci &lt;id&gt;</code></td><td>Strict CI gate: fails on scored failures, exclusions, missing evidence, or a failed bundle.</td></tr>
+                <tr><td><code>benchy harness scan</code></td><td>Clone, scan, propose, and gate a repo. Flags: <code>--repo</code>, <code>--commit</code>, <code>--subdir</code>, <code>--family</code>, <code>--freeze</code>.</td></tr>
+                <tr><td><code>benchy harness list|show|freeze</code></td><td>Inspect and freeze manifests.</td></tr>
+                <tr><td><code>benchy benchmarks list|register|health</code></td><td>Catalog and task-health gates.</td></tr>
+                <tr><td><code>benchy models list|probe|endpoint</code></td><td>Models and OpenAI-compatible endpoints.</td></tr>
+                <tr><td><code>benchy agents list</code></td><td>Onboarding agent runs and proposals.</td></tr>
+                <tr><td><code>benchy settings</code></td><td>Show runtime settings.</td></tr>
+                <tr><td><code>benchy handoff evaluate|checkpoints|repair</code></td><td>Repo → verdict, checkpoint inventory, bounded repair.</td></tr>
+                <tr><td><code>benchy providers list|check</code></td><td>Provider registry and conformance.</td></tr>
+                <tr><td><code>benchy nodes list|drain|preempt</code></td><td>Execution node lifecycle.</td></tr>
+                <tr><td><code>benchy autoscale status|tick</code></td><td>Autoscaler state and one evaluation tick.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>Exit codes</h3>
+          <p><code>0</code> success · <code>1</code> failed measurement or verification · <code>2</code> usage/API error · <code>3</code> infrastructure error.</p>
+
+          <h2 id="api">API</h2>
+          <p>
+            Base path: <code>/api/v1</code>. Interactive OpenAPI docs are served at
+            <code>/docs</code>; the schema is at <code>/openapi.json</code>.
+            Mutations accept <code>Idempotency-Key</code>; event lists accept
+            <code>after_seq</code> and <code>limit</code>.
+          </p>
+          <h3>Core endpoints</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
+              <tbody>
+                <tr><td>GET</td><td><code>/health</code></td><td>Liveness; auth-exempt.</td></tr>
+                <tr><td>GET/POST</td><td><code>/projects</code></td><td>List/create projects.</td></tr>
+                <tr><td>POST</td><td><code>/harnesses:scan</code></td><td>Clone, scan, propose, gate.</td></tr>
+                <tr><td>GET</td><td><code>/harnesses</code></td><td>List manifests.</td></tr>
+                <tr><td>GET</td><td><code>/harnesses/{id}</code></td><td>Manifest and gate report.</td></tr>
+                <tr><td>POST</td><td><code>/harnesses/{id}:freeze</code></td><td>Freeze a fully gated manifest.</td></tr>
+                <tr><td>POST</td><td><code>/harnesses/{id}:retry-gates</code></td><td>Re-run gates.</td></tr>
+                <tr><td>GET</td><td><code>/benchmarks</code></td><td>List benchmark versions.</td></tr>
+                <tr><td>POST</td><td><code>/benchmarks:register</code></td><td>Register a local or Terminal-Bench suite.</td></tr>
+                <tr><td>GET</td><td><code>/benchmarks/{id}/versions/{version}/health</code></td><td>Read task health.</td></tr>
+                <tr><td>POST</td><td><code>/benchmarks/{id}/versions/{version}:health</code></td><td>Run task health gates.</td></tr>
+                <tr><td>GET/POST</td><td><code>/endpoints</code></td><td>Model endpoints.</td></tr>
+                <tr><td>GET</td><td><code>/models</code></td><td>Configured models.</td></tr>
+                <tr><td>POST</td><td><code>/models:probe</code></td><td>Probe an endpoint.</td></tr>
+                <tr><td>POST</td><td><code>/runs</code></td><td>Create a run spec.</td></tr>
+                <tr><td>POST</td><td><code>/runs/{id}:plan</code></td><td>Plan tasks, cost, capacity.</td></tr>
+                <tr><td>POST</td><td><code>/runs/{id}:start</code></td><td>Start a planned run.</td></tr>
+                <tr><td>GET</td><td><code>/runs/{id}</code></td><td>Run detail and summary.</td></tr>
+                <tr><td>GET</td><td><code>/runs/{id}/trials</code></td><td>Trial list.</td></tr>
+                <tr><td>GET</td><td><code>/runs/{id}/events</code></td><td>Paginated event log.</td></tr>
+                <tr><td>GET</td><td><code>/runs/{id}/stream</code></td><td>SSE live updates.</td></tr>
+                <tr><td>GET</td><td><code>/runs/{id}/report</code></td><td>Report in requested format.</td></tr>
+                <tr><td>GET</td><td><code>/runs/{id}/evidence</code></td><td>Evidence index.</td></tr>
+                <tr><td>GET</td><td><code>/runs/{id}/plan</code></td><td>Frozen plan.</td></tr>
+                <tr><td>POST</td><td><code>/runs/{id}:pause</code></td><td>Pause a run.</td></tr>
+                <tr><td>POST</td><td><code>/runs/{id}:resume</code></td><td>Resume a run.</td></tr>
+                <tr><td>POST</td><td><code>/runs/{id}:cancel</code></td><td>Cancel a run.</td></tr>
+                <tr><td>POST</td><td><code>/runs/{id}:verify</code></td><td>Verify the run's evidence bundle.</td></tr>
+                <tr><td>POST</td><td><code>/runs/{id}:retry-trial</code></td><td>Retry one terminal trial.</td></tr>
+                <tr><td>POST</td><td><code>/handoff/evaluate</code></td><td>One-call repo → verified run.</td></tr>
+                <tr><td>GET</td><td><code>/handoff/runs/{id}/checkpoints</code></td><td>Checkpoint inventory.</td></tr>
+                <tr><td>GET</td><td><code>/handoff/runs/{id}/checkpoints/{trial}/restore</code></td><td>Preview restore metadata.</td></tr>
+                <tr><td>POST</td><td><code>/handoff/runs/{id}:repair</code></td><td>Execute bounded repair.</td></tr>
+                <tr><td>GET/POST</td><td><code>/settings</code></td><td>Read/update settings.</td></tr>
+                <tr><td>GET</td><td><code>/stats</code></td><td>Aggregate counters.</td></tr>
+                <tr><td>POST</td><td><code>/demo/onboard</code>, <code>/demo/run</code></td><td>Fixture demo paths.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Create a run</h3>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>curl -s http://127.0.0.1:8787/api/v1/runs \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: my-run-001' \
+  -d '{
+    "harness_manifest_id": "harn_…",
+    "benchmark_version_id": "bmkv_…",
+    "task_ids": ["task-a", "task-b"],
+    "arms": [{
+      "benchmark_version_id": "bmkv_…",
+      "model_ids": ["fixture-model"]
+    }],
+    "trials_per_task": 1,
+    "budget": {"max_usd": 5},
+    "verification": {"repeats": 2}
+  }'</code></pre>
+          </div>
+          <p>
+            Then <code>POST /runs/{id}:plan</code> and
+            <code>POST /runs/{id}:start</code>. The CLI does all three steps. The
+            plan reports budget and capacity warnings, and the CLI refuses to start
+            when the plan is over budget.
+          </p>
+
+          <h3>Authentication example</h3>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>curl -s http://127.0.0.1:8787/api/v1/health
+curl -s http://127.0.0.1:8787/api/v1/runs \
+  -H "Authorization: Bearer $BENCHY_AUTH_TOKEN"</code></pre>
+          </div>
+
+          <div class="docs-next">
+            <a href="evidence.html">Back: evidence &amp; verification <span class="arrow">→</span></a>
+            <a href="index.html#troubleshooting">Troubleshooting</a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="../index.html" aria-label="Benchy home">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+            <span class="brand-name">benchy</span>
+          </a>
+          <p>Hands-off benchmarking and evaluation for coding agents. Private by default, defensible by construction.</p>
+          <span class="badge" style="margin-top:14px"><span class="dot"></span>Source private until OSS launch</span>
+        </div>
+        <div class="footer-col">
+          <h4>Product</h4>
+          <a href="../how-it-works.html">How it works</a>
+          <a href="../demo.html">Demo run</a>
+          <a href="../benchmarks.html">Benchmarks</a>
+          <a href="../changelog.html">Changelog</a>
+        </div>
+        <div class="footer-col">
+          <h4>Docs</h4>
+          <a href="index.html#quickstart">Quickstart</a>
+          <a href="index.html#onboarding">Harness onboarding</a>
+          <a href="index.html#runs">Run a benchmark</a>
+          <a href="evidence.html">Evidence &amp; verify</a>
+          <a href="reference.html">CLI &amp; API</a>
+        </div>
+        <div class="footer-col">
+          <h4>Project</h4>
+          <a href="../how-it-works.html#isolation">Security posture</a>
+          <a href="../benchmarks.html#status">Known status</a>
+          <a href="reference.html#self-hosting">Self-hosting</a>
+          <a href="../changelog.html#roadmap">Roadmap</a>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© <span data-year>2026</span> Benchy contributors · MIT licensed</span>
+        <span>Local-first · no tracking · no cookies</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Evidence, verification, checkpoints — Benchy docs</title>
+  <meta name="description" content="How Benchy bundles work, how to verify them offline, how checkpoints and bounded repair behave, and how to use reports and the strict CI gate." />
+  <meta name="theme-color" content="#07090c" />
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="../index.html" aria-label="Benchy home">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+        <span class="brand-name">benchy</span>
+        <span class="brand-tag">local-first</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Main navigation">
+        <a href="../how-it-works.html">How it works</a>
+        <a href="../demo.html">Demo run</a>
+        <a href="../benchmarks.html">Benchmarks</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="../changelog.html">Changelog</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn btn-primary btn-sm" href="index.html#quickstart">Install locally</a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="docs-hero">
+      <div class="wrap">
+        <span class="kicker">Documentation · Evidence</span>
+        <h1>Evidence you can verify offline.</h1>
+        <p>
+          A Benchy result is a content-addressed bundle, not a screenshot. The
+          verifier recomputes the manifest digest and every artifact hash without
+          the API or database.
+        </p>
+      </div>
+    </section>
+
+    <div class="wrap">
+      <div class="docs-shell">
+        <aside class="docs-nav" aria-label="Docs navigation">
+          <h4>Getting started</h4>
+          <a href="index.html#overview">Overview</a>
+          <a href="index.html#install">Install</a>
+          <a href="index.html#quickstart">Quickstart</a>
+          <a href="index.html#first-run">First-run checklist</a>
+          <h4>Onboarding</h4>
+          <a href="index.html#onboarding">Harness onboarding</a>
+          <a href="index.html#gates">Nine gates</a>
+          <h4>Benchmarks</h4>
+          <a href="index.html#benchmarks">Register a suite</a>
+          <a href="index.html#health">Task health</a>
+          <h4>Runs</h4>
+          <a href="index.html#runs">Run a benchmark</a>
+          <a href="index.html#monitor">Monitor a run</a>
+          <a href="index.html#handoff">One-call handoff</a>
+          <h4>Evidence</h4>
+          <a href="#bundle" class="active">Evidence &amp; bundles</a>
+          <a href="#verify">Offline verification</a>
+          <a href="#checkpoints">Checkpoints &amp; repair</a>
+          <a href="#reports">Reports &amp; CI</a>
+          <h4>Operations</h4>
+          <a href="reference.html#self-hosting">Self-hosting</a>
+          <a href="reference.html#environment">Environment</a>
+          <h4>Reference</h4>
+          <a href="reference.html#cli">CLI</a>
+          <a href="reference.html#api">API</a>
+        </aside>
+
+        <article class="docs-content">
+          <h1>Evidence &amp; verification</h1>
+          <p class="meta-line">Schema: benchy/1 · verified 13 Nov 2026 · sample bundle: 18 artifacts</p>
+          <p class="lead">
+            The bundle is the durable claim. It contains the frozen inputs, the
+            report, the event log, verifier output, and every artifact needed to
+            recompute the result — with hashes, not trust.
+          </p>
+
+          <h2 id="bundle">Bundle anatomy</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Path</th><th>Contents</th></tr></thead>
+              <tbody>
+                <tr><td><code>manifest.json</code></td><td>Bundle format, run/benchmark/harness digests, plan, artifact index, event-log hash, and the manifest digest itself.</td></tr>
+                <tr><td><code>report.md</code> / <code>report.json</code> / <code>report.html</code></td><td>Human and machine reports: denominator, per-task results, cost, recovery, integrity signals, security posture.</td></tr>
+                <tr><td><code>events.jsonl</code></td><td>Append-only event stream with sequence numbers. The hash of this file is recorded in the manifest.</td></tr>
+                <tr><td><code>verification.json</code></td><td>Result of the bundle verifier: <code>ok</code>, artifacts checked, manifest digest, warnings, signature status.</td></tr>
+                <tr><td><code>artifacts/</code></td><td>Content-addressed blobs named by SHA-256: agent logs, patches, artifacts, transcripts, verifier runs.</td></tr>
+                <tr><td><code>reproduce.txt</code></td><td>Exact commands to re-run the same frozen manifest, benchmark digest, model id, and verifier contract.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>
+            The <a href="../demo.html">verified demo run</a> ships the full bundle.
+            Download it to inspect the real file layout.
+          </p>
+
+          <h2 id="verify">Offline verification</h2>
+          <p>
+            <code>benchy verify</code> works without the API and without the
+            SQLite database. It recomputes the manifest digest, checks the event log
+            hash, and hashes every artifact.
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>benchy verify /path/to/bundle
+benchy verify /path/to/bundle --json
+benchy verify /path/to/bundle --no-secret-scan</code></pre>
+          </div>
+          <h3>Expected JSON</h3>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>{
+  "ok": true,
+  "artifacts_checked": 18,
+  "manifest_digest": "ce56a532…54e31",
+  "errors": [],
+  "warnings": [],
+  "signature": {
+    "ok": false,
+    "status": "unsigned",
+    "warnings": ["bundle is unsigned; v1 bundles may be unsigned"]
+  }
+}</code></pre>
+          </div>
+          <p>
+            A secret scan runs by default. Use <code>--no-secret-scan</code> only
+            when you have another scan and understand the tradeoff. Verification
+            exits nonzero on a hash mismatch, a malformed manifest, or a failed
+            check.
+          </p>
+
+          <h3>What verification proves</h3>
+          <ul>
+            <li>The manifest digest matches the frozen inputs recorded at run time.</li>
+            <li>Every indexed artifact hashes to its recorded SHA-256.</li>
+            <li>The event log matches the hash in the manifest.</li>
+            <li>The bundle was not altered after export.</li>
+          </ul>
+          <h3>What it does not prove</h3>
+          <ul>
+            <li>That the model is correct, or that the benchmark is authoritative.</li>
+            <li>That the run was executed on trustworthy hardware.</li>
+            <li>That an unsigned bundle came from a particular author. Unsigned status is disclosed; it is not silently treated as verified authorship.</li>
+          </ul>
+
+          <h2 id="checkpoints">Checkpoints &amp; repair</h2>
+          <p>
+            Checkpoints capture workspace state as an <code>fsdiff/1</code>
+            content-addressed artifact. Restore is fail-closed: the checkpoint must
+            validate against the recorded environment digest and manifest hash, and
+            the restored tree hash must match.
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code># inventory checkpoints for a run
+benchy handoff checkpoints &lt;run-id&gt;
+
+# preview one trial's checkpoint metadata
+benchy handoff checkpoints &lt;run-id&gt; --trial-id &lt;trial-id&gt;
+
+# execute bounded repair actions for a run
+benchy handoff repair &lt;run-id&gt;
+benchy handoff repair &lt;run-id&gt; --manual   # require approval for auto actions</code></pre>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Action</th><th>Behavior</th></tr></thead>
+              <tbody>
+                <tr><td><code>RESTART_TRIAL</code> / <code>REQUEUE</code></td><td>Fresh sandbox; attempt count preserved; the failed attempt remains in the event log.</td></tr>
+                <tr><td><code>REBUILD_ENV</code></td><td>Invalidates the checkpoint and rebuilds from the frozen manifest.</td></tr>
+                <tr><td><code>QUARANTINE_TASK</code></td><td>Removes a broken task from the scored denominator with a reason.</td></tr>
+                <tr><td><code>RAISE_TIMEOUT</code></td><td>Records a wall-clock extension; the original limit remains visible.</td></tr>
+                <tr><td><code>ESCALATE</code></td><td>Hands the decision to a human queue.</td></tr>
+                <tr><td><code>PROPOSE_RECIPE_PATCH</code></td><td>Proposal only. It never mutates a scored measurement.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout warn">
+            <strong>Known residual (#24).</strong> CLI preempt from a separate
+            process can requeue a run but cannot checkpoint a live trial. The trial
+            is not resumed mid-flight; it restarts from a trial boundary.
+          </div>
+
+          <h2 id="reports">Reports &amp; CI</h2>
+          <p>
+            Every completed run can produce Markdown, JSON, or HTML. The strict CI
+            gate is intentionally stricter than “the process exited 0.”
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>benchy run report &lt;run-id&gt; --format md
+benchy run report &lt;run-id&gt; --format html --out report.html
+
+benchy run verify &lt;run-id&gt;
+benchy ci &lt;run-id&gt;</code></pre>
+          </div>
+          <h3><code>benchy ci</code> fails when</h3>
+          <ul>
+            <li>any scored trial failed,</li>
+            <li>anything was excluded,</li>
+            <li>evidence is missing, or</li>
+            <li>the bundle does not verify.</li>
+          </ul>
+          <p>
+            That is deliberate: a CI gate that ignores exclusions or missing
+            evidence is not a measurement gate. Use <code>--json</code> for machine
+            output.
+          </p>
+
+          <h3>Signing status</h3>
+          <p>
+            HMAC signing is development integrity only. Ed25519 needs the
+            <code>cryptography</code> package; Sigstore needs <code>cosign</code>.
+            Unsigned bundles never fail verification — the signature status is
+            reported honestly.
+          </p>
+
+          <h3>Exit codes</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
+              <tbody>
+                <tr><td><code>0</code></td><td>Success; the bundle verifies.</td></tr>
+                <tr><td><code>1</code></td><td>Failed measurement or failed verification.</td></tr>
+                <tr><td><code>2</code></td><td>Usage or API error.</td></tr>
+                <tr><td><code>3</code></td><td>Infrastructure error.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="docs-next">
+            <a href="reference.html">Next: CLI &amp; API reference <span class="arrow">→</span></a>
+            <a href="../demo.html">Inspect the verified demo</a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="../index.html" aria-label="Benchy home">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+            <span class="brand-name">benchy</span>
+          </a>
+          <p>Hands-off benchmarking and evaluation for coding agents. Private by default, defensible by construction.</p>
+          <span class="badge" style="margin-top:14px"><span class="dot"></span>Source private until OSS launch</span>
+        </div>
+        <div class="footer-col">
+          <h4>Product</h4>
+          <a href="../how-it-works.html">How it works</a>
+          <a href="../demo.html">Demo run</a>
+          <a href="../benchmarks.html">Benchmarks</a>
+          <a href="../changelog.html">Changelog</a>
+        </div>
+        <div class="footer-col">
+          <h4>Docs</h4>
+          <a href="index.html#quickstart">Quickstart</a>
+          <a href="index.html#onboarding">Harness onboarding</a>
+          <a href="index.html#runs">Run a benchmark</a>
+          <a href="evidence.html">Evidence &amp; verify</a>
+          <a href="reference.html">CLI &amp; API</a>
+        </div>
+        <div class="footer-col">
+          <h4>Project</h4>
+          <a href="../how-it-works.html#isolation">Security posture</a>
+          <a href="../benchmarks.html#status">Known status</a>
+          <a href="reference.html#self-hosting">Self-hosting</a>
+          <a href="../changelog.html#roadmap">Roadmap</a>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© <span data-year>2026</span> Benchy contributors · MIT licensed</span>
+        <span>Local-first · no tracking · no cookies</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/app.js"></script>
+</body>
+</html>

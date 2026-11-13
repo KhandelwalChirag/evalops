@@ -1,6 +1,6 @@
 # evalops — Progress
 
-**Last updated:** 2026-11-07
+**Last updated:** 2026-11-13
 **Version:** 2.0.0 (Benchy local-first v2: handoff evaluation + repair + Phase 2–4)
 **Status:** **Benchy v2 is implemented and tested end to end** in this workspace.
 Handoff evaluation, full checkpoints, repair, egress, planted failures,
@@ -16,6 +16,37 @@ portable evidence, CLI).
 > Live gaps (not green, honest): live Modal conformance (needs token), host
 > egress NAT, live Postgres/S3, OTel export, Ed25519/Sigstore tools, GitHub
 > OAuth live, Aider/OpenCode live gates.
+
+---
+
+## Website Phase 1 — 2026-11-13
+
+The public website milestone started. Phase 1 is built in `website/` as plain
+static HTML/CSS/JS with no build step and no external dependencies.
+
+- Routes: landing, how-it-works, verified demo, benchmarks, docs
+  (`docs/index.html`, `docs/evidence.html`, `docs/reference.html`), changelog,
+  and a 404 page.
+- The demo is a real `benchy demo` run from this session, not invented data:
+  2/2 scored, 0 exclusions, 2/2 verifier repeats, one recovered planted OOM,
+  18-artifact bundle. The downloaded zip verifies offline with
+  `benchy verify benchy-demo-bundle`.
+- Honest status is part of the site: real Aider/mini-swe-agent FAIL runs,
+  deferred Modal/Postgres/S3/OTel/signing capabilities, and known gap #24.
+- Verified: all internal links and fragments resolve; no horizontal overflow at
+  320/390/768/1440 px; no page/console errors in headless Chromium; copy buttons
+  and mobile nav work.
+- Art direction: oversized gradient type, animated ticker, rotating verified
+  seal, terminal scanline/tilt, bento trust grid with micro-visuals, CTA
+  watermark, footer wordmark, custom cursor, scroll progress, card spotlights,
+  and count-up stats. Everything degrades to static under
+  `prefers-reduced-motion`; no animation library or external assets.
+- Next: Phase 2 product-console entry UX (Handoff-first CTA, reduced nav,
+  first-run checklist), then deploy once the repository is public. The GitHub
+  CTA is intentionally gated while the repo is private.
+
+See [`website/README.md`](website/README.md) and
+[`HANDOFF-WEBSITE.md`](HANDOFF-WEBSITE.md).
 
 ---
 

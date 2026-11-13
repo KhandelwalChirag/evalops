@@ -1,0 +1,5 @@
+[demo-harness] task=add-two-numbers workdir=/workspace
+[demo-harness] model call model=fixture-model base=http://host.docker.internal:44865/v1
+[demo-harness] usage prompt=64 completion=21
+[demo-harness] wrote answer.txt (3 bytes)
+[demo-harness] done; 1 file(s) written

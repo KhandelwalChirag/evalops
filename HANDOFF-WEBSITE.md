@@ -1,8 +1,21 @@
 # Benchy website handoff — 2026-11-13
 
-**Status:** post-QA, merged and pushed to `master`.
+**Status:** post-QA; website Phase 1 built (uncommitted).
 **Priority for the next session:** the public website and product-console entry experience.
 **Do not start infra work** (Modal, Postgres/S3, OTel collector, multi-tenancy, billing) until the website/OSS milestone is done.
+
+> **Implementation update — 2026-11-13.** Phase 1 shipped in `website/` as plain
+> static HTML/CSS/JS (no build step, no external assets): landing, how-it-works,
+> verified demo, benchmarks, docs (quickstart + evidence + CLI/API), changelog,
+> and 404. The demo is a real `benchy demo` run rendered from its report JSON,
+> with the 18-artifact bundle downloadable and offline-verifiable. Internal links
+> and fragments were checked; layout has no horizontal overflow at 320/390/768/
+> 1440 px; no page/console errors in headless Chromium. The site has a
+> dependency-free motion layer (custom cursor, ticker, tilt, count-up, spotlights)
+> that disables under `prefers-reduced-motion`. **Phase 2 console entry
+> UX, deployment, and the GitHub CTA remain open** (repo is still private). See
+> [`website/README.md`](website/README.md) for structure, preview, and demo-refresh
+> instructions.
 
 ---
 

@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Benchy docs — install, onboard, run, verify</title>
+  <meta name="description" content="Install Benchy, run the acceptance demo, onboard a harness, register a benchmark, start a run, monitor it, and verify the evidence bundle." />
+  <meta name="theme-color" content="#07090c" />
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="../index.html" aria-label="Benchy home">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+        <span class="brand-name">benchy</span>
+        <span class="brand-tag">local-first</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Main navigation">
+        <a href="../how-it-works.html">How it works</a>
+        <a href="../demo.html">Demo run</a>
+        <a href="../benchmarks.html">Benchmarks</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="../changelog.html">Changelog</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn btn-primary btn-sm" href="#quickstart">Install locally</a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="docs-hero">
+      <div class="wrap">
+        <span class="kicker">Documentation</span>
+        <h1>Everything from clone to verified bundle.</h1>
+        <p>
+          The practical path: install, prove the harness, register the benchmark,
+          start a run, watch it, then verify the evidence. Commands are the real
+          CLI, not pseudocode.
+        </p>
+      </div>
+    </section>
+
+    <div class="wrap">
+      <div class="docs-shell">
+        <aside class="docs-nav" aria-label="Docs navigation">
+          <h4>Getting started</h4>
+          <a href="#overview">Overview</a>
+          <a href="#install">Install</a>
+          <a href="#quickstart">Quickstart</a>
+          <a href="#first-run">First-run checklist</a>
+          <h4>Onboarding</h4>
+          <a href="#onboarding">Harness onboarding</a>
+          <a href="#gates">Nine gates</a>
+          <h4>Benchmarks</h4>
+          <a href="#benchmarks">Register a suite</a>
+          <a href="#health">Task health</a>
+          <h4>Runs</h4>
+          <a href="#runs">Run a benchmark</a>
+          <a href="#monitor">Monitor a run</a>
+          <a href="#handoff">One-call handoff</a>
+          <h4>Evidence</h4>
+          <a href="evidence.html">Evidence &amp; bundles</a>
+          <a href="evidence.html#checkpoints">Checkpoints &amp; repair</a>
+          <a href="evidence.html#reports">Reports &amp; CI</a>
+          <h4>Operations</h4>
+          <a href="reference.html#self-hosting">Self-hosting</a>
+          <a href="reference.html#environment">Environment</a>
+          <h4>Reference</h4>
+          <a href="reference.html#cli">CLI</a>
+          <a href="reference.html#api">API</a>
+          <a href="#troubleshooting">Troubleshooting</a>
+        </aside>
+
+        <article class="docs-content">
+          <h1>Benchy docs</h1>
+          <p class="meta-line">v2.0.0 + real-harness QA · verified 13 Nov 2026 · local-first</p>
+          <p class="lead">
+            Benchy connects a repository, proves its agent harness with nine
+            deterministic gates, runs benchmark tasks in isolated sandboxes, and
+            returns a report plus a portable evidence bundle. Docker is recommended
+            for scored runs; the acceptance demo needs no API key.
+          </p>
+          <div class="callout info">
+            <strong>Preview note.</strong> The source repository is private until
+            the OSS launch. The commands below are the launch quickstart and match
+            the current code. If you have access to the repository, they run as
+            written; otherwise use this site's verified demo bundle to inspect the
+            evidence format.
+          </div>
+
+          <h2 id="overview">Overview</h2>
+          <p>
+            There are four ways to start, in increasing order of control:
+          </p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Path</th><th>Best for</th><th>Command</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Acceptance demo</strong></td><td>Proving the install works.</td><td><code>benchy demo</code></td></tr>
+                <tr><td><strong>Handoff</strong></td><td>One-call repo → verdict. The flagship path.</td><td><code>benchy handoff evaluate</code></td></tr>
+                <tr><td><strong>Onboard + run</strong></td><td>Reviewing the manifest and gates before measuring.</td><td><code>benchy harness scan</code> then <code>benchy run start</code></td></tr>
+                <tr><td><strong>Web console</strong></td><td>Live monitoring, trial inspection, evidence.</td><td><code>benchy up</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>
+            All paths share the same measurement kernel: exact commit, immutable
+            manifest, fresh sandboxes, a per-trial gateway, isolated verifier
+            repeats, and a content-addressed bundle.
+          </p>
+
+          <h2 id="install">Install</h2>
+          <p><strong>Requirements:</strong> Python 3.11+, <code>git</code>, and <code>uv</code> (recommended). Docker is optional for the fixture demo and recommended for isolated scored runs. No external database, hosted service, or API key is required for the acceptance demo.</p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>git clone https://github.com/KhandelwalChirag/evalops.git
+cd evalops
+
+uv venv --python 3.12
+uv pip install -e ".[dev]"
+
+# verify the install
+uv run benchy --version</code></pre>
+          </div>
+          <p>
+            If you prefer plain pip, create and activate a virtual environment and
+            run <code>pip install -e ".[dev]"</code>. The package installs the
+            <code>benchy</code> console command. <code>uv run</code> is used
+            throughout these docs so the local environment is always explicit.
+          </p>
+          <div class="callout warn">
+            <strong>Docker check.</strong> Run <code>docker info</code>. If Docker
+            is reachable, <code>BENCHY_RUNTIME=auto</code> uses the isolated Docker
+            runtime. If it is not, onboarding fails closed; <code>BENCHY_RUNTIME=process</code>
+            is an explicit convenience mode, not a security boundary.
+          </div>
+
+          <h2 id="quickstart">Quickstart</h2>
+          <p>
+            The acceptance demo runs the same path as the product: fixture repo →
+            scan → nine gates → frozen manifest → two tasks → planted OOM recovery
+            → verifier repeats → report → portable evidence → verification. It
+            exits 0 only if the bundle verifies.
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code># 1. full acceptance demo (Docker used when available)
+uv run benchy demo
+
+# 2. start the API, worker, and web console
+uv run benchy up
+
+# open http://127.0.0.1:8787/ and press "Run the 2-task demo"</code></pre>
+          </div>
+          <p>
+            <code>benchy up</code> initializes local state and built-in fixtures if
+            needed; <code>benchy init</code> is available if you want to initialize
+            without starting the server. State lives under <code>~/.benchy</code>
+            by default. Override it with <code>--home</code> or
+            <code>BENCHY_HOME</code>.
+          </p>
+          <h3>Expected demo output</h3>
+          <div class="code term">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>Score: 100.0% — 2 passed / 2 scored · attempted 2 · excluded 0
+Runtime: docker (isolated)
+Verifier repeats: 2/2 PASS on both trials
+Recovery: RESTART_TRIAL (INFRA_SANDBOX) — retry passed
+Bundle: verified (18 artifacts)</code></pre>
+          </div>
+          <p>
+            The exact run id, hashes, and timings differ. The structure and the
+            guarantees do not. To inspect the same run without installing, open
+            the <a href="../demo.html">verified demo</a>.
+          </p>
+
+          <h2 id="first-run">First-run checklist</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Check</th><th>How</th><th>Expected</th></tr></thead>
+              <tbody>
+                <tr><td>Python and CLI</td><td><code>uv run benchy --version</code></td><td>Prints the installed version.</td></tr>
+                <tr><td>Docker reachable</td><td><code>docker info</code></td><td>Server version printed; otherwise set <code>BENCHY_RUNTIME=process</code> explicitly for a non-isolated run.</td></tr>
+                <tr><td>Local state</td><td><code>uv run benchy init</code></td><td>Creates <code>BENCHY_HOME</code>, SQLite state, and built-in fixtures.</td></tr>
+                <tr><td>Acceptance demo</td><td><code>uv run benchy demo</code></td><td>COMPLETED, 2/2, bundle verified, exit 0.</td></tr>
+                <tr><td>Web console</td><td><code>uv run benchy up</code></td><td><code>http://127.0.0.1:8787/</code> loads; runtime pill reports Docker or process.</td></tr>
+                <tr><td>Harness</td><td><code>uv run benchy harness list</code></td><td>At least one frozen manifest before starting a real run.</td></tr>
+                <tr><td>Benchmark</td><td><code>uv run benchy benchmarks list</code></td><td>Built-ins present; registered suite has a version digest.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="onboarding">Harness onboarding</h2>
+          <p>
+            Onboarding answers one question: can this agent run headlessly and
+            produce measurable work under the declared contract? A deterministic
+            scanner inventories the repo, a bounded agent proposes a manifest, and
+            nine gates decide. The agent never freezes its own proposal.
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code># commit is strongly recommended: a branch name is not a reproducible input
+uv run benchy harness scan \
+  --repo https://github.com/org/agent \
+  --commit &lt;40-hex-sha&gt; \
+  --family aider
+
+# review the proposal and gate report
+uv run benchy harness list
+uv run benchy harness show &lt;harness-id&gt;
+
+# freeze only after every required gate passes
+uv run benchy harness freeze &lt;harness-id&gt;</code></pre>
+          </div>
+          <p>
+            Add <code>--freeze</code> to <code>harness scan</code> to freeze
+            automatically when all gates pass. Use <code>--subdir</code> when the
+            harness lives below the repository root. The web console exposes the
+            same flow under <strong>Onboard</strong>: connect, inventory, proposal,
+            gate checklist, edit, freeze.
+          </p>
+          <div class="callout warn">
+            <strong>Auto onboarding requires Docker.</strong> If Docker is not
+            available, the scan fails closed. Set <code>BENCHY_RUNTIME=process</code>
+            only when you explicitly accept that the process runtime is not a
+            security boundary.
+          </div>
+
+          <h2 id="gates">Nine gates</h2>
+          <p>
+            Each gate records pass/fail, a detail string, and an artifact log. A
+            required failure blocks freeze. The full table with failure modes is on
+            <a href="../how-it-works.html#isolation">How it works</a>.
+          </p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>#</th><th>Gate</th><th>Question</th></tr></thead>
+              <tbody>
+                <tr><td>1</td><td><code>clone</code></td><td>Is the exact commit fetchable and self-contained?</td></tr>
+                <tr><td>2</td><td><code>install</code></td><td>Do dependencies install from a clean state?</td></tr>
+                <tr><td>3</td><td><code>build_reproducible</code></td><td>Do two builds produce the same tree hash?</td></tr>
+                <tr><td>4</td><td><code>headless_boot</code></td><td>Does the agent start and exit without a TTY or GUI?</td></tr>
+                <tr><td>5</td><td><code>one_task</code></td><td>Can one real task be mounted and attempted?</td></tr>
+                <tr><td>6</td><td><code>gateway_transcript</code></td><td>Do model calls go through the per-trial gateway and produce a transcript?</td></tr>
+                <tr><td>7</td><td><code>clean_exit</code></td><td>Does the harness exit cleanly and stop its processes?</td></tr>
+                <tr><td>8</td><td><code>no_task_mutation</code></td><td>Does it leave task and verifier material untouched?</td></tr>
+                <tr><td>9</td><td><code>resources_declared</code></td><td>Do CPU, memory, disk, and timeout fit the declared envelope?</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="benchmarks">Register a benchmark</h2>
+          <p>
+            A benchmark version is immutable. Registration records source, license,
+            task fingerprints, verifier mode, resources, and a content digest.
+            Mixed patch/artifact suites are rejected.
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code># local suite: a directory with suite.json, a suite.json file,
+# or a directory of per-task JSON files
+uv run benchy benchmarks register \
+  --name my-suite \
+  --source ./benchmarks/my-suite \
+  --license internal \
+  --version 1.0.0
+
+# Terminal-Bench task directory
+uv run benchy benchmarks register \
+  --name terminal-bench \
+  --source /path/to/terminal-bench/tasks \
+  --terminal-bench \
+  --license Apache-2.0
+
+uv run benchy benchmarks list</code></pre>
+          </div>
+          <p>
+            The verifier mode is derived from the tasks, so the
+            <code>--verifier-mode</code> flag cannot silently override what the
+            tasks declare. The output includes the benchmark version id used by
+            <code>run start</code>.
+          </p>
+
+          <h2 id="health">Task health</h2>
+          <p>
+            Health gates run before scoring: reproducible environment, deterministic
+            baseline, gold passing repeatedly, an untouched environment failing, and
+            no shared verifier. A task that fails health is excluded with its
+            evidence, not converted into a model failure.
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>uv run benchy benchmarks health \
+  --benchmark-id &lt;benchmark-id&gt; \
+  --version &lt;version&gt; \
+  --repeats 3</code></pre>
+          </div>
+
+          <h2 id="runs">Run a benchmark</h2>
+          <p>
+            Start from a frozen harness and a registered benchmark version. Task ids
+            are sorted before subsetting, and the resolved set is recorded in the
+            plan.
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>uv run benchy run start \
+  --harness &lt;harness-id&gt; \
+  --benchmark &lt;benchmark-version-id&gt; \
+  --tasks task-a,task-b \
+  --model &lt;model-id&gt; \
+  --trials 1 \
+  --repeats 2 \
+  --concurrency 2 \
+  --max-usd 5 \
+  --wait
+
+uv run benchy run watch &lt;run-id&gt;</code></pre>
+          </div>
+          <p>
+            <code>--model</code> accepts a raw model id, an endpoint id, or a
+            qualified <code>endpoint_id/model_id</code> reference. Use
+            <code>benchy models list</code> to see what is configured. Budget flags
+            include <code>--max-prompt-tokens</code>,
+            <code>--max-completion-tokens</code>, and <code>--max-seconds</code>.
+            <code>--wait</code> streams terminal events; add <code>--verify</code>
+            to verify the bundle when the run finishes.
+          </p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Lifecycle command</th><th>Purpose</th></tr></thead>
+              <tbody>
+                <tr><td><code>benchy run list</code></td><td>List runs with status and score.</td></tr>
+                <tr><td><code>benchy run show &lt;id&gt;</code></td><td>Full run detail, including plan and summary.</td></tr>
+                <tr><td><code>benchy run watch &lt;id&gt;</code></td><td>Follow events until the run is terminal.</td></tr>
+                <tr><td><code>benchy run pause/resume/cancel &lt;id&gt;</code></td><td>Control a running run.</td></tr>
+                <tr><td><code>benchy run retry &lt;id&gt; --trial-id &lt;trial&gt;</code></td><td>Retry one terminal trial.</td></tr>
+                <tr><td><code>benchy run report &lt;id&gt;</code></td><td>Print the report; <code>--format md|json|html</code>, <code>--out</code>.</td></tr>
+                <tr><td><code>benchy run verify &lt;id&gt;</code></td><td>Verify the run's evidence bundle.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="monitor">Monitor a run</h2>
+          <p>
+            Open <code>http://127.0.0.1:8787/#/runs/&lt;run-id&gt;</code>. The run
+            page updates over SSE and shows status, progress, scored/excluded
+            counts, retries, spend, tokens, and the terminal event stream.
+          </p>
+          <div class="card-grid grid-2" style="margin:18px 0">
+            <article class="card">
+              <h3>Run tabs</h3>
+              <p>Overview, Trials, Timeline, Live terminal, Evidence, Checkpoints, Report. Actions: verify evidence, repair, pause/resume/cancel, retry trial.</p>
+            </article>
+            <article class="card">
+              <h3>Trial drawer</h3>
+              <p>Overview, Terminal, Transcript, Verifier, Files, Events, Recovery, Checkpoints. Every view is backed by recorded evidence, not a re-run.</p>
+            </article>
+          </div>
+          <p>
+            <code>#/compare</code> compares paired runs and calls out unpaired
+            tasks. Reports can be downloaded as Markdown, JSON, or HTML; the bundle
+            can be verified offline from the run page or CLI.
+          </p>
+
+          <h2 id="handoff">One-call handoff</h2>
+          <p>
+            The flagship path. Handoff goes from repository URL to verified bundle:
+            clone → exact commit → scan → proposal → nine gates → freeze → task
+            health → plan → run → verifier repeats → bounded repair → offline
+            verification.
+          </p>
+          <div class="code">
+            <button class="copy" type="button">Copy</button>
+            <pre><code>uv run benchy handoff evaluate \
+  --repo https://github.com/org/agent \
+  --commit &lt;40-hex-sha&gt; \
+  --family aider \
+  --benchmark &lt;benchmark-version-id&gt; \
+  --tasks task-a,task-b \
+  --model &lt;model-id&gt; \
+  --trials 1 \
+  --repeats 2 \
+  --timeout 1800
+
+# same path over the API
+# POST /api/v1/handoff/evaluate</code></pre>
+          </div>
+          <p>
+            The response includes the run, plan, checkpoints, repair audit, and
+            verification. <code>--no-freeze</code> stops before freezing a
+            manifest; <code>--no-wait</code> returns once the run is started. In the
+            web console, use <strong>Handoff</strong> for the same flow with
+            editable fields.
+          </p>
+          <div class="callout info">
+            <strong>Fixture handoff.</strong> <code>benchy handoff evaluate --repo
+            fixture://demo-harness --json</code> exercises the full path without
+            cloning an external repo.
+          </div>
+
+          <h2 id="troubleshooting">Troubleshooting</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead>
+              <tbody>
+                <tr><td>Onboarding fails with a Docker error</td><td><code>auto</code> requires Docker and fails closed.</td><td>Start Docker, or set <code>BENCHY_RUNTIME=process</code> explicitly and accept the non-isolated runtime.</td></tr>
+                <tr><td>Model calls fail only inside Docker</td><td>Docker Desktop/WSL route flakiness.</td><td>Retry; the failure is classified <code>INFRA_MODEL</code> and retried boundedly. Check the gateway preflight in the events.</td></tr>
+                <tr><td>OpenCode scan fails</td><td>HEAD declares <code>2.3.0</code>, which is not published on npm.</td><td>Use <code>v1.19.5</code> for a green scan. HEAD is expected to fail closed.</td></tr>
+                <tr><td>Real task scores FAIL</td><td>The task is hard or the model is not strong enough.</td><td>This is a valid measurement. Try an easier healthy task and a stronger model; do not retune the denominator.</td></tr>
+                <tr><td>Cost shows <strong>unknown</strong></td><td>No price is configured for the endpoint/model.</td><td>Configure pricing or accept the honest unknown. Benchy never renders unknown as <code>$0.00</code> known.</td></tr>
+                <tr><td><code>benchy up</code> port conflict</td><td>Port 8787 is in use.</td><td><code>benchy up --port 8788</code> or stop the other process.</td></tr>
+                <tr><td>Bundle verifies but is unsigned</td><td>v1 bundles may be unsigned.</td><td>Expected. Unsigned is disclosed; it is not a hash failure. Ed25519/Sigstore tooling is deferred.</td></tr>
+                <tr><td>CLI preempt cannot checkpoint a live trial</td><td>Known gap #24: separate process lacks the live workspace handle.</td><td>The trial is requeued, not resumed mid-trial. Documented limitation.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="docs-next">
+            <a href="evidence.html">Next: evidence &amp; verification <span class="arrow">→</span></a>
+            <a href="reference.html">CLI &amp; API reference</a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="../index.html" aria-label="Benchy home">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+            <span class="brand-name">benchy</span>
+          </a>
+          <p>Hands-off benchmarking and evaluation for coding agents. Private by default, defensible by construction.</p>
+          <span class="badge" style="margin-top:14px"><span class="dot"></span>Source private until OSS launch</span>
+        </div>
+        <div class="footer-col">
+          <h4>Product</h4>
+          <a href="../how-it-works.html">How it works</a>
+          <a href="../demo.html">Demo run</a>
+          <a href="../benchmarks.html">Benchmarks</a>
+          <a href="../changelog.html">Changelog</a>
+        </div>
+        <div class="footer-col">
+          <h4>Docs</h4>
+          <a href="index.html#quickstart">Quickstart</a>
+          <a href="index.html#onboarding">Harness onboarding</a>
+          <a href="index.html#runs">Run a benchmark</a>
+          <a href="evidence.html">Evidence &amp; verify</a>
+          <a href="reference.html">CLI &amp; API</a>
+        </div>
+        <div class="footer-col">
+          <h4>Project</h4>
+          <a href="../how-it-works.html#isolation">Security posture</a>
+          <a href="../benchmarks.html#status">Known status</a>
+          <a href="reference.html#self-hosting">Self-hosting</a>
+          <a href="../changelog.html#roadmap">Roadmap</a>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© <span data-year>2026</span> Benchy contributors · MIT licensed</span>
+        <span>Local-first · no tracking · no cookies</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/app.js"></script>
+</body>
+</html>

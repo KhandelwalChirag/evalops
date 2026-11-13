@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>How Benchy works — gates, isolation, verification, evidence</title>
+  <meta name="description" content="The full Benchy pipeline: exact-commit onboarding, nine deterministic gates, isolated execution, verifier repeats, bounded repair, and portable evidence." />
+  <meta name="theme-color" content="#07090c" />
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="assets/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="index.html" aria-label="Benchy home">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+        <span class="brand-name">benchy</span>
+        <span class="brand-tag">local-first</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Main navigation">
+        <a href="how-it-works.html" aria-current="page">How it works</a>
+        <a href="demo.html">Demo run</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
+        <a href="changelog.html">Changelog</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn btn-primary btn-sm" href="docs/index.html#quickstart">Install locally</a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <span class="kicker">How it works</span>
+        <h1>Every number has a trail.</h1>
+        <p>
+          Benchy is not a wrapper around a test runner. It is a measurement
+          pipeline that pins inputs, proves the harness, isolates execution,
+          repeats verification, and packages the evidence. If a stage cannot
+          prove itself, it fails closed.
+        </p>
+        <div class="status-line">
+          <span class="badge ok"><span class="dot"></span>Docker acceptance demo verified</span>
+          <span class="badge info">9 deterministic gates</span>
+          <span class="badge plain">Updated 13 Nov 2026</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">The pipeline</span>
+            <h2>Eight stages, each with a refusal mode.</h2>
+          </div>
+          <p>
+            The flagship path is <code>benchy handoff evaluate</code>: one command
+            runs the chain below. The web console exposes the same stages
+            individually when you need to inspect or edit.
+          </p>
+        </div>
+
+        <div class="card-grid grid-2">
+          <article class="card">
+            <div class="card-num">01 — CONNECT</div>
+            <h3>Pin the repository</h3>
+            <p>
+              Benchy resolves an HTTPS URL, local path, or fixture to an exact
+              40-hex commit, then clones into an isolated workspace. A branch name
+              is never a run input.
+            </p>
+            <div class="code term" style="margin-top:14px">
+              <button class="copy" type="button">Copy</button>
+              <pre><code>benchy handoff evaluate \
+  --repo https://github.com/org/agent \
+  --commit &lt;40-hex-sha&gt; \
+  --family aider</code></pre>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-num">02 — PROPOSE</div>
+            <h3>Scan, then propose a manifest</h3>
+            <p>
+              A deterministic inventory detects language, package manager, entry
+              points, and likely install commands. A bounded agent proposes a
+              headless manifest. It cannot freeze anything by itself.
+            </p>
+            <p style="margin-top:10px">
+              The proposed manifest declares install, build, run command, task
+              mount, artifact paths, timeout, and resources. You can review and
+              edit it before gating.
+            </p>
+          </article>
+
+          <article class="card" style="grid-column:1/-1">
+            <div class="card-num">03 — GATE</div>
+            <h3>Nine deterministic gates decide</h3>
+            <p>
+              Every gate produces a pass/fail, a detail string, and a log
+              artifact. A single required failure blocks freeze. Low-confidence
+              proposals require human review.
+            </p>
+            <div class="table-wrap" style="margin-top:16px">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Gate</th><th>What it proves</th><th>Typical failure</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>clone</code></td><td>The exact commit is fetchable and the repo is self-contained.</td><td>Missing ref, submodule credentials, network policy denial.</td></tr>
+                  <tr><td><code>install</code></td><td>Dependencies install from a clean state with the declared commands.</td><td>Unpinned dependency, private registry, interactive prompt.</td></tr>
+                  <tr><td><code>build_reproducible</code></td><td>Two builds produce the same tree hash.</td><td>Timestamped output, nondeterministic codegen.</td></tr>
+                  <tr><td><code>headless_boot</code></td><td>The agent starts and exits without a TTY or GUI.</td><td>Requires a browser, TUI, or keypress.</td></tr>
+                  <tr><td><code>one_task</code></td><td>One real task can be mounted and attempted.</td><td>Wrong task path, missing fixture, broken runner.</td></tr>
+                  <tr><td><code>gateway_transcript</code></td><td>Model calls go through the per-trial gateway and produce a transcript.</td><td>Hard-coded endpoint, direct egress, no transcript.</td></tr>
+                  <tr><td><code>clean_exit</code></td><td>The harness exits cleanly and is not left running.</td><td>Orphaned server, non-zero exit after success.</td></tr>
+                  <tr><td><code>no_task_mutation</code></td><td>The harness does not modify task or verifier material.</td><td>Writes into the task mount or gold files.</td></tr>
+                  <tr><td><code>resources_declared</code></td><td>CPU, memory, disk, and timeout fit the declared envelope.</td><td>Unbounded parallelism, missing limits.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-num">04 — FREEZE</div>
+            <h3>Freeze an immutable manifest</h3>
+            <p>
+              Freezing records a content hash over the manifest and gate evidence.
+              Runs cite the frozen manifest, never “whatever was in the repo that
+              day.”
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-num">05 — PLAN</div>
+            <h3>Plan the measurement</h3>
+            <p>
+              Task ids are sorted before subsetting, so the same benchmark,
+              task list, and limit select the same tasks every time. The plan
+              reports estimated cost, wall clock, capacity, and budget warnings
+              before start.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-num">06 — EXECUTE</div>
+            <h3>Run each trial in a fresh sandbox</h3>
+            <p>
+              A durable queue issues leases with fencing. Each trial gets an
+              isolated group, a per-trial gateway, and a checkpoint. An
+              infrastructure failure is classified and retried boundedly; a model
+              failure is scored.
+            </p>
+            <p style="margin-top:10px">
+              Trial states, attempts, tokens, cost, and evidence hashes are
+              recorded as events — not reconstructed from logs.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-num">07 — VERIFY</div>
+            <h3>Repeat the verifier on identical artifacts</h3>
+            <p>
+              The verifier runs in a separate sandbox, on the declared artifact or
+              patch, with gold material restored after the agent's changes.
+              Repeats run from the same inputs. Disagreement is
+              <code>VERIFIER_UNSTABLE</code> and is excluded, not scored.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-num">08 — PACKAGE</div>
+            <h3>Export portable evidence</h3>
+            <p>
+              The bundle contains the manifest, report, events, verification
+              result, and every content-addressed artifact. The offline verifier
+              recomputes the manifest digest and each artifact hash without the
+              API or database.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="isolation">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Isolation</span>
+            <h2>Assume the agent will try to edit the answer.</h2>
+          </div>
+          <p>
+            Isolation is not a promise in a README. It is a set of boundaries with
+            disclosed limits. Where enforcement is modeled rather than
+            kernel-enforced, the report says so.
+          </p>
+        </div>
+
+        <div class="card-grid grid-3">
+          <article class="card">
+            <div class="icon">BOX</div>
+            <h3>Separate sandboxes</h3>
+            <p>
+              Each trial runs in a fresh Docker group with no host mounts, no
+              Docker socket, <code>no-new-privileges</code>, and pids, memory,
+              CPU, and disk limits.
+            </p>
+          </article>
+          <article class="card">
+            <div class="icon">NET</div>
+            <h3>Gateway-only egress</h3>
+            <p>
+              Agent model calls route through a per-trial gateway. The network
+              policy is deny-by-default, blocks metadata and private ranges, and
+              audits denials. Host NAT filtering is modeled, not kernel-enforced;
+              this is disclosed in every report.
+            </p>
+          </article>
+          <article class="card">
+            <div class="icon">VER</div>
+            <h3>Verifier network is none</h3>
+            <p>
+              The verifier container has no interface or route. Gold tests,
+              patches, and expected files are restored after the agent's changes;
+              the verifier grades what the task declares, not what the agent left
+              behind.
+            </p>
+          </article>
+        </div>
+
+        <div class="callout warn" style="margin-top:18px">
+          <strong>Runtime honesty.</strong> <code>BENCHY_RUNTIME=process</code> is a
+          convenience mode for local iteration. It is <em>not</em> a security
+          boundary and every report labels it. Scored runs should use Docker.
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="denominator">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Denominator integrity</span>
+            <h2>A failure is a measurement only when it is reproducible.</h2>
+          </div>
+          <p>
+            Benchy separates model failures from infrastructure failures, verifier
+            instability, and task defects. Every exclusion is visible with a class
+            and a reason.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Signal</th><th>Meaning</th><th>Counted as</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>NONE</code> + PASS</td><td>Verifier passed on every repeat.</td><td>Scored pass.</td></tr>
+              <tr><td><code>MODEL_FAIL</code></td><td>The agent produced a failing artifact or patch; the verifier ran.</td><td>Scored failure.</td></tr>
+              <tr><td><code>VERIFIER_UNSTABLE</code></td><td>Repeats disagreed on identical artifacts.</td><td>Excluded with evidence; the task needs repair.</td></tr>
+              <tr><td><code>INFRA_SANDBOX</code> / <code>INFRA_MODEL</code></td><td>The environment or model gateway failed, not the agent's answer.</td><td>Retried boundedly, then excluded if still broken.</td></tr>
+              <tr><td>Broken task health</td><td>Gold fails, the untouched environment passes, or the build is not reproducible.</td><td>Task excluded before scoring.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card-grid grid-2" style="margin-top:18px">
+          <article class="card">
+            <h3>What “excluded” means</h3>
+            <p>
+              An excluded trial is not silently removed. The report lists the
+              reason, class, and evidence reference. The score is always shown
+              alongside attempted, scored, passed, failed, and excluded counts.
+            </p>
+          </article>
+          <article class="card">
+            <h3>What “verified” means</h3>
+            <p>
+              The bundle's manifest digest and every artifact hash recompute. It
+              does not mean the model is correct or the benchmark is morally
+              authoritative. It means this claim was not altered after the fact.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="recovery">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">Recovery &amp; repair</span>
+            <h2>Retry the environment. Never rewrite the measurement.</h2>
+          </div>
+          <p>
+            Guardian is a typed, audited recovery layer. It can restart, requeue,
+            rebuild, quarantine, or escalate. It can propose a recipe patch, but it
+            cannot mutate a scored result.
+          </p>
+        </div>
+
+        <div class="card-grid grid-2">
+          <article class="card">
+            <h3>Bounded actions</h3>
+            <ul class="trust-list">
+              <li class="trust-item"><span class="tick">→</span><p><strong>RESTART_TRIAL / REQUEUE</strong> — fresh sandbox, attempt count preserved.</p></li>
+              <li class="trust-item"><span class="tick">→</span><p><strong>REBUILD_ENV</strong> — invalidates the checkpoint, rebuilds from the frozen manifest.</p></li>
+              <li class="trust-item"><span class="tick">→</span><p><strong>QUARANTINE_TASK</strong> — removes a broken task from the scored denominator with a reason.</p></li>
+              <li class="trust-item"><span class="tick">→</span><p><strong>RAISE_TIMEOUT</strong> — records the extension; the original limit stays visible.</p></li>
+              <li class="trust-item"><span class="tick">→</span><p><strong>ESCALATE</strong> — hands the decision to a human.</p></li>
+              <li class="trust-item"><span class="tick">→</span><p><strong>PROPOSE_RECIPE_PATCH</strong> — proposal only; never applies itself to a measurement.</p></li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <h3>Checkpoints</h3>
+            <p>
+              Workspace state is captured as an <code>fsdiff/1</code> artifact,
+              validated against the environment digest and manifest hash, and
+              restored with a tree-hash check.
+            </p>
+            <p style="margin-top:10px">
+              A checkpoint that cannot prove its identity fails closed. Legacy
+              workspace-less checkpoints can resume at a trial boundary but are
+              rejected for mid-trial restore.
+            </p>
+            <div class="callout info" style="margin-top:14px">
+              <strong>Known residual:</strong> CLI preempt from a separate process
+              can requeue a run but cannot checkpoint a live trial (#24).
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="proven">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <span class="kicker">What is proven today</span>
+            <h2>Separate the verified from the planned.</h2>
+          </div>
+          <p>
+            Last verified 13 Nov 2026. Real runs can fail — that is the product
+            working. A real agent PASS on a healthy task is still the next proof,
+            not a claim on this page.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Claim</th><th>Status</th><th>Evidence</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Docker acceptance demo</td><td><span class="badge ok">Verified</span></td><td>2/2, 2 verifier repeats, planted OOM recovered, 18-artifact bundle verified.</td></tr>
+              <tr><td>Fixture handoff evaluation</td><td><span class="badge ok">Verified</span></td><td>2/2 scored, COMPLETED, 15-artifact bundle verified.</td></tr>
+              <tr><td>Real Terminal-Bench health</td><td><span class="badge ok">Healthy</span></td><td>Gold 3/3 PASS through Benchy's health gates.</td></tr>
+              <tr><td>Real mini-swe-agent v1 run</td><td><span class="badge fail">FAIL 0/1</span></td><td>Scored FAIL, 0 exclusions, 913.6s, bundle verified, cost unknown (30 unknown-price calls).</td></tr>
+              <tr><td>Real Aider run</td><td><span class="badge fail">FAIL 0/1</span></td><td>1 real model call, 0 exclusions, bundle verified on <code>session-window-debug</code>.</td></tr>
+              <tr><td>Oracle Terminal-Bench</td><td><span class="badge ok">PASS 12.7s</span></td><td>Gold path verified end to end.</td></tr>
+              <tr><td>Real agent PASS on an easier task</td><td><span class="badge warn">Next</span></td><td>Not yet claimed. This is the next product proof.</td></tr>
+              <tr><td>Live Modal execution</td><td><span class="badge plain">Deferred</span></td><td>Fake-transport conformance 9/9; live needs credentials and SDK.</td></tr>
+              <tr><td>Live Postgres / S3</td><td><span class="badge plain">Deferred</span></td><td>Adapters exist; no live cloud run claimed.</td></tr>
+              <tr><td>OTel export</td><td><span class="badge plain">Deferred</span></td><td>Spans are no-op without an SDK/collector.</td></tr>
+              <tr><td>Ed25519 / Sigstore signing</td><td><span class="badge plain">Deferred</span></td><td>HMAC is dev-integrity only; unsigned bundles are labeled unsigned.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="section-cta">
+          <a class="btn btn-primary" href="demo.html">Inspect the verified demo <span class="arrow">→</span></a>
+          <a class="btn" href="docs/evidence.html">Verify a bundle yourself</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="cta-section">
+      <div class="wrap">
+        <div class="cta-band">
+          <div>
+            <h2>See the whole chain in one command.</h2>
+            <p><code>benchy handoff evaluate</code> goes from repository URL to a verified bundle, including bounded repair. The console lets you inspect every stage.</p>
+          </div>
+          <div class="cta-actions">
+            <a class="btn btn-ink btn-lg" href="docs/index.html#handoff">Handoff guide <span class="arrow" style="color:var(--accent)">→</span></a>
+            <a class="btn btn-ghost btn-lg" href="docs/reference.html#cli">CLI reference</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html" aria-label="Benchy home">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 24V8h7.2c4.1 0 6.4 1.8 6.4 4.7 0 2.1-1.2 3.5-3.1 4.1 2.4.5 3.9 2.1 3.9 4.6 0 3.3-2.5 5.3-7 5.3H6Zm4.2-9.5h2.6c1.9 0 3-.8 3-2.2 0-1.4-1-2.1-2.9-2.1H10.2v4.3Zm0 6.7h3c2 0 3.1-.8 3.1-2.3 0-1.5-1.1-2.3-3.2-2.3h-2.9v4.6Z" fill="currentColor"/><circle cx="25" cy="9" r="3" fill="#c8ff4d"/></svg>
+            <span class="brand-name">benchy</span>
+          </a>
+          <p>Hands-off benchmarking and evaluation for coding agents. Private by default, defensible by construction.</p>
+          <span class="badge" style="margin-top:14px"><span class="dot"></span>Source private until OSS launch</span>
+        </div>
+        <div class="footer-col">
+          <h4>Product</h4>
+          <a href="how-it-works.html">How it works</a>
+          <a href="demo.html">Demo run</a>
+          <a href="benchmarks.html">Benchmarks</a>
+          <a href="changelog.html">Changelog</a>
+        </div>
+        <div class="footer-col">
+          <h4>Docs</h4>
+          <a href="docs/index.html#quickstart">Quickstart</a>
+          <a href="docs/index.html#onboarding">Harness onboarding</a>
+          <a href="docs/index.html#runs">Run a benchmark</a>
+          <a href="docs/evidence.html">Evidence &amp; verify</a>
+          <a href="docs/reference.html">CLI &amp; API</a>
+        </div>
+        <div class="footer-col">
+          <h4>Project</h4>
+          <a href="how-it-works.html#isolation">Security posture</a>
+          <a href="benchmarks.html#status">Known status</a>
+          <a href="docs/reference.html#self-hosting">Self-hosting</a>
+          <a href="changelog.html#roadmap">Roadmap</a>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© <span data-year>2026</span> Benchy contributors · MIT licensed</span>
+        <span>Local-first · no tracking · no cookies</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>
