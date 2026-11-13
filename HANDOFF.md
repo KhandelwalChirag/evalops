@@ -1,5 +1,9 @@
 # Benchy session handoff
 
+> **Next milestone:** public website + product-console entry UX. See
+> [`HANDOFF-WEBSITE.md`](HANDOFF-WEBSITE.md) for the current plan, user journeys,
+> routes, gaps, and first tasks.
+
 **Date:** 2026-11-06
 **Repo:** `/mnt/c/Users/hkhan/evalops`
 **Version:** Benchy `2.0.0` (package `evalops 2.0.0`)
