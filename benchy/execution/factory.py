@@ -153,7 +153,24 @@ class DockerGroup:
         return self.sandbox.tree_hash(path)
 
     def snapshot(self) -> dict[str, str]:
-        return {}
+        """Capture the workspace as text for full checkpoint fsdiff payloads.
+
+        Docker groups have no host path; copy the declared workdir out and
+        snapshot that tree. This is what makes real Docker checkpoints
+        restorable instead of an empty ``kind=fsdiff`` payload.
+        """
+        from benchy.execution.base import snapshot_tree
+
+        with tempfile.TemporaryDirectory(prefix="benchy-snapshot-") as tmp:
+            copied = self.copy_out(self.workspace, tmp)
+            if not copied:
+                return {}
+            relative = str(self.workspace).strip("/")
+            root = Path(tmp) / relative if relative else Path(tmp)
+            if not root.exists():
+                # Defensive: some providers may preserve a different root.
+                root = Path(tmp)
+            return snapshot_tree(root)
 
     def diff(self) -> str:
         return self.sandbox.diff()
@@ -437,6 +454,9 @@ class GroupManager:
                 node_id=node_id,
                 purpose=purpose,
             )
+            # The task's declared workdir is authoritative for real benchmarks
+            # (Terminal-Bench uses /app, not the demo harness /workspace).
+            group.workspace = workdir
         else:
             root = self.settings.run_dir(run_id) / "sandboxes" / group_id
             group = LocalGroup(

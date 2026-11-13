@@ -187,5 +187,12 @@ def test_docker_mode_demo_onboards_harness_and_completes_verified_bundle(tmp_pat
         assert int(checks["gateway_transcript"]["detail"].split()[0]) > 0
         bundle = Path(run.recovery["bundle"]["path"])
         assert ctx.evidence.verify_bundle(bundle).ok
+        # Docker checkpoints must contain a real workspace payload, not an
+        # empty fsdiff from a stub snapshot().
+        for trial in ctx.store.list_trials(run.run_id):
+            preview = ctx.handoff().restore_preview(run.run_id, trial.trial_id)
+            assert preview["restorable"] is True, preview
+            assert preview["restored_count"] >= 1, preview
+            assert preview["checkpoint"]["workspace"]["kind"] == "fsdiff"
     finally:
         ctx.close()
