@@ -38,7 +38,7 @@ class MiniSweAgentAdapter(HarnessAdapter):
 
     def __init__(
         self,
-        package: str = "mini-swe-agent>=2.4,<3",
+        package: str = "mini-swe-agent==2.4.6",
         command_template: str = (
             "mini -c mini.yaml -c agent.step_limit={max_steps} "
             "-t {instruction} -m {model} -y --exit-immediately"

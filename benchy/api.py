@@ -458,11 +458,14 @@ def create_app(
 
     @app.get(f"{API}/health")
     def health():
+        backend = dict(ctx.storage_backend or {})
         return {
             "status": "ok",
             "product": "benchy",
             "version": __version__,
-            "storage": "sqlite",
+            "storage": backend.get("database", "sqlite"),
+            "artifacts": backend.get("artifacts", "fs"),
+            "storage_backend": backend,
             "runtime": ctx.groups.driver,
             "isolated": ctx.groups.isolated,
             "worker": {

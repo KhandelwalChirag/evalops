@@ -552,6 +552,56 @@ class TrialExecutor:
             if trial is not None
             else benchy_attributes()
         )
+        metadata = manifest.manifest.get("metadata") or {}
+        pin = metadata.get("install_pin") or {}
+        if kind == "pip" and pin.get("kind") == "source-commit":
+            # Aider's setuptools-scm file list is derived from git. The harness
+            # copy deliberately excludes .git; create a local commit so package
+            # data (aider/resources/*.yml) is included in the installed wheel
+            # or editable install, exactly as the onboarding gate does.
+            has_git = group.exec("command -v git", cwd=cwd, timeout=30, env={}).ok
+            family = str(metadata.get("harness_family") or "")
+            if not has_git:
+                # Many benchmark images omit git. setuptools-scm then cannot
+                # discover package data; an explicit MANIFEST.in is enough for
+                # Aider's resources and keeps the source-pinned version.
+                if family != "aider":
+                    raise InfraFailure(
+                        FailureClass.INFRA_ENV,
+                        "source-pinned harness install requires git in the agent image "
+                        f"({task.environment.get('base_image') or 'unknown'})",
+                        retryable=False,
+                    )
+                manifest = group.exec(
+                    "printf 'recursive-include aider/resources *\\n' > MANIFEST.in",
+                    cwd=cwd,
+                    timeout=30,
+                    env={},
+                )
+                if not manifest.ok:
+                    raise InfraFailure(
+                        FailureClass.INFRA_ENV,
+                        f"could not write MANIFEST.in for Aider install: {manifest.combined()[:500]}",
+                        retryable=False,
+                    )
+            else:
+                prepared = group.exec(
+                    f"git config --global --add safe.directory {shlex.quote(str(cwd))} "
+                    ">/dev/null 2>&1 || true; "
+                    "git init -q . && git add -A && "
+                    "git -c user.email=benchy@local -c user.name=benchy "
+                    "commit -q -m benchy-source-pin",
+                    cwd=cwd,
+                    timeout=120,
+                    env={},
+                )
+                if not prepared.ok:
+                    raise InfraFailure(
+                        FailureClass.INFRA_ENV,
+                        "could not prepare source-pinned harness install: "
+                        f"{prepared.combined()[:800]}",
+                        retryable=False,
+                    )
         with get_tracer().span(SPAN_SANDBOX_EXEC, attrs) as span:
             span.set_attribute("benchy.sandbox.operation", "install")
             result = group.exec(command, cwd=cwd, timeout=timeout, env={})
@@ -581,7 +631,13 @@ class TrialExecutor:
             workdir = str(group.workspace)
             harness_dir = str(group.harness_dir)
         else:
-            workdir = "/workspace"
+            # Real benchmarks declare their own workdir (Terminal-Bench uses
+            # /app); do not force the demo harness /workspace.
+            workdir = str(
+                task.environment.get("workdir")
+                or getattr(group, "workspace", "")
+                or "/workspace"
+            )
             harness_dir = "/opt/benchy-harness"
         values = {
             "instruction": task.instruction,
@@ -606,6 +662,8 @@ class TrialExecutor:
         for key, value in (entry.get("env") or {}).items():
             env[str(key)] = _substitute(str(value), values)
         entry_workdir = entry.get("workdir") or harness_dir
+        if entry_workdir in {"/workspace", "workspace"} and task.environment.get("workdir"):
+            entry_workdir = str(task.environment["workdir"])
         cwd = group.map_path(entry_workdir) if isinstance(group, LocalGroup) else entry_workdir
         timeout = int(
             (manifest.manifest.get("capabilities") or {}).get("timeout_s")

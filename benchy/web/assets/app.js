@@ -1742,7 +1742,7 @@ async function renderAgents() {
   state.agents = data.items;
   const proposals = details.filter((d) => d && d.proposal).map((d) => d.proposal);
   app.innerHTML = `
-    <div class="page-head"><div><div class="eyebrow">Bounded automation</div><h1>Agents</h1><div class="sub">Benchy ships one bounded LLM agent: deterministic onboarding (kind <code class="code">onboarding</code>). It proposes a harness manifest; nine deterministic gates decide whether it can freeze. Repair in v2 is the deterministic guardian exposed on the run page, and reports are generated from persisted evidence — neither is an LLM agent run.</div></div><a class="btn" href="#/onboard">Onboard a repo</a></div>
+    <div class="page-head"><div><div class="eyebrow">Bounded automation</div><h1>Agents</h1><div class="sub">Benchy ships one bounded deterministic onboarding agent (kind <code class="code">onboarding</code>). It proposes a harness manifest; nine deterministic gates decide whether it can freeze. Repair in v2 is the deterministic guardian exposed on the run page, and reports are generated from persisted evidence — neither is an LLM agent run.</div></div><a class="btn" href="#/onboard">Onboard a repo</a></div>
 
     <div class="section-head"><div><h2>Proposals</h2><div class="sub">Human review of agent proposals. Approval records the decision; applying a recipe patch is not implemented in v2.</div></div></div>
     ${proposals.length ? `<div class="grid cols-2">${proposals.map(proposalCard).join("")}</div>` : `<div class="empty"><h3>No proposals yet</h3><p>Onboarding a repo records a HARNESS_MANIFEST proposal. Agent traces and proposals appear here.</p><a class="btn" href="#/onboard">Onboard a repo</a></div>`}

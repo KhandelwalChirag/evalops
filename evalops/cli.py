@@ -296,7 +296,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         run_id=run_id,
         tasks=list(tasks),
         harness=adapter.name,
-        harness_commit=args.harness_commit,
+        harness_commit=(
+            args.harness_commit
+            if args.harness_commit not in {"", "unknown"}
+            else getattr(adapter, "package", "unknown")
+        ),
         model=args.model,
         model_base_url=args.base_url,
         trials_per_task=args.trials,
@@ -493,7 +497,11 @@ def cmd_tb_run(args: argparse.Namespace) -> int:
         run_id=run_id,
         tasks=list(tasks),
         harness=adapter.name,
-        harness_commit=args.harness_commit,
+        harness_commit=(
+            args.harness_commit
+            if args.harness_commit not in {"", "unknown"}
+            else getattr(adapter, "package", "unknown")
+        ),
         model=args.model,
         model_base_url=args.base_url,
         trials_per_task=1,
@@ -826,7 +834,11 @@ def _run_suite_once(
         run_id=run_id,
         tasks=list(tasks),
         harness=adapter.name,
-        harness_commit=args.harness_commit,
+        harness_commit=(
+            args.harness_commit
+            if args.harness_commit not in {"", "unknown"}
+            else getattr(adapter, "package", "unknown")
+        ),
         model=model,
         model_base_url=suite.base_url,
         trials_per_task=suite.trials_per_task,

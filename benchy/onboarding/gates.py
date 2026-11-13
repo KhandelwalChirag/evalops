@@ -383,10 +383,19 @@ class HarnessGateRunner:
             # the version we recorded.
             has_git = group.exec("command -v git", cwd=cwd, timeout=30, env={}).ok
             if not has_git and metadata.get("harness_family") == "aider":
-                raise RuntimeError(
-                    "Aider source install needs git in the probe image "
-                    f"({self._probe_image(manifest)}); install git or use Docker mode"
+                # Some images omit git; an explicit MANIFEST.in keeps Aider's
+                # package data in the source-pinned install.
+                manifest_file = group.exec(
+                    "printf 'recursive-include aider/resources *\\n' > MANIFEST.in",
+                    cwd=cwd,
+                    timeout=30,
+                    env={},
                 )
+                if not manifest_file.ok:
+                    raise RuntimeError(
+                        "Aider source install could not write MANIFEST.in: "
+                        f"{manifest_file.combined()[:500]}"
+                    )
             if has_git:
                 prepared = group.exec(
                     f"git config --global --add safe.directory {shlex.quote(str(cwd))} "

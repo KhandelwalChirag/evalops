@@ -189,7 +189,7 @@ the original benchmark harness adapters.
 
 | Mode | `BENCHY_RUNTIME` | Behavior |
 |---|---|---|
-| Auto (default) | `auto` | Docker if reachable, otherwise local process. Labeled in the report. |
+| Auto (default) | `auto` | Docker if reachable, otherwise local process for execution. Harness onboarding gates fail closed unless Docker is available or `BENCHY_RUNTIME=process` is explicitly set. Labeled in the report. |
 | Docker | `docker` | Isolation profile: no host mounts/socket, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU limits, metadata hosts pinned. Verifier containers are `--network none`; the agent container needs a route to the per-trial gateway. Agent destination filtering is **modeled** (policy-checked/audited), not host iptables/NAT. |
 | Process | `process` | Local subprocess with sanitized env and `ulimit`; **not a security boundary**. |
 | Simulated | `simulated` | Deterministic fault-injection path for tests; still uses the real verifier commands and gateway. |
