@@ -17,7 +17,9 @@ from evalops.core.models import RunConfig, TrialResult, TrialState, Verdict
 from evalops.report.audit import build_automation_audit, render_automation_audit
 
 
-def build_summary(results: list[TrialResult]) -> dict:
+def build_summary(
+    results: list[TrialResult], *, unknown_price_calls: int | None = None
+) -> dict:
     scored = [r for r in results if r.state == TrialState.VERDICT and not r.excluded]
     passed = [r for r in scored if r.verdict == Verdict.PASS]
     failed = [r for r in scored if r.verdict == Verdict.FAIL]
@@ -41,6 +43,7 @@ def build_summary(results: list[TrialResult]) -> dict:
                 row["failed"] += 1
 
     pass_rate = (len(passed) / len(scored)) if scored else None
+    unknown = int(unknown_price_calls or 0)
     return {
         "attempted": len(results),
         "scored": len(scored),
@@ -51,9 +54,83 @@ def build_summary(results: list[TrialResult]) -> dict:
         "pass_rate": round(pass_rate, 4) if pass_rate is not None else None,
         "excluded_by_class": dict(Counter(r.failure_class.value for r in excluded)),
         "cost_usd": round(sum(r.cost_usd for r in results), 6),
+        # A zero cost from an unknown-price model is not a price. Carry the
+        # truth next to the number so no renderer can silently print $0.0000.
+        "unknown_price_calls": unknown,
+        "price_known": unknown == 0,
         "duration_s": round(sum(r.duration_s for r in results), 3),
         "per_task": per_task,
     }
+
+
+def count_unknown_price_calls(
+    results: list[TrialResult], artifacts_dir: str | Path
+) -> int:
+    """Count unknown-price calls from the bundled gateway transcripts.
+
+    The v1 trial runner records the transcript as an evidence artifact; the
+    report is allowed to read it so cost truth comes from the same calls the
+    audit can replay.
+    """
+    root = Path(artifacts_dir)
+    seen: set[str] = set()
+    unknown = 0
+    for result in results:
+        digest = str(result.evidence.get("gateway_log") or "")
+        if not digest or digest in seen:
+            continue
+        seen.add(digest)
+        path = root / digest
+        if not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not record.get("price_known", True):
+                unknown += 1
+    return unknown
+
+
+def _with_cost_truth(
+    summary: dict, results: list[TrialResult], run_dir: str | Path
+) -> dict:
+    """Enrich a pre-built summary with transcript-backed price truth."""
+    summary = dict(summary)
+    detected = count_unknown_price_calls(results, Path(run_dir) / "bundle" / "artifacts")
+    unknown = max(int(summary.get("unknown_price_calls") or 0), detected)
+    summary["unknown_price_calls"] = unknown
+    summary["price_known"] = unknown == 0
+    return summary
+
+
+def _cost_truth(summary: dict) -> str:
+    unknown = int(summary.get("unknown_price_calls") or 0)
+    if unknown:
+        calls = "call" if unknown == 1 else "calls"
+        return f"**unknown** — {unknown} unknown-price {calls} (not $0.0000)"
+    return f"**${summary['cost_usd']:.4f}**"
+
+
+def _render_audit_text(audit: dict, summary: dict) -> str:
+    text = render_automation_audit(audit)
+    unknown = int(summary.get("unknown_price_calls") or 0)
+    if not unknown:
+        return text
+    calls = "call" if unknown == 1 else "calls"
+    lines: list[str] = []
+    for line in text.splitlines():
+        if line.strip().startswith("agent spend:"):
+            line = (
+                "  agent spend:                   "
+                f"unknown ({unknown} unknown-price {calls}; not $0.0000)"
+            )
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _per_task_table(summary: dict) -> str:
@@ -130,12 +207,12 @@ def render_report_markdown(
     lines.append("## Cost")
     lines.append("")
     lines.append(
-        f"agent spend **${summary['cost_usd']:.4f}** · agent wall-clock {summary['duration_s']:.1f}s"
+        f"agent spend {_cost_truth(summary)} · agent wall-clock {summary['duration_s']:.1f}s"
     )
     lines.append("")
     lines.append("## Automation audit")
     lines.append("")
-    lines.append(render_automation_audit(audit))
+    lines.append(_render_audit_text(audit, summary))
     lines.append("")
     lines.append("## Reproducibility")
     lines.append("")
@@ -203,8 +280,21 @@ def render_report_html(
 
     env_items = "".join(f"<li><code>{esc(h)}</code></li>" for h in env_hashes[:5]) or "<li class='muted'>n/a</li>"
     error_items = "".join(f"<li>{esc(e)}</li>" for e in bundle_errors)
-    audit_text = render_automation_audit(audit)
+    audit_text = _render_audit_text(audit, summary)
     config_json = esc(json.dumps(config.to_dict(), indent=2, sort_keys=True))
+    unknown_prices = int(summary.get("unknown_price_calls") or 0)
+    if unknown_prices:
+        calls = "call" if unknown_prices == 1 else "calls"
+        cost_card = (
+            "<div class=\"card\"><div class=\"k\">cost</div>"
+            "<div class=\"v\">unknown</div>"
+            f"<div class=\"note\">{unknown_prices} unknown-price {calls}</div></div>"
+        )
+    else:
+        cost_card = (
+            "<div class=\"card\"><div class=\"k\">cost</div>"
+            f"<div class=\"v\">${summary['cost_usd']:.4f}</div></div>"
+        )
     status_class = "ok" if bundle_ok else "bad"
     status_text = "bundle verified" if bundle_ok else "bundle FAILED"
 
@@ -226,6 +316,7 @@ def render_report_html(
     .card { background:#121722; border:1px solid #1f2735; border-radius:10px; padding:14px 16px; }
     .card .k { color:#8b96a8; font-size:12px; text-transform:uppercase; letter-spacing:.06em; }
     .card .v { font-size:24px; color:#fff; margin-top:4px; }
+    .card .note { color:#b7791f; font-size:12px; margin-top:4px; }
     table { width:100%; border-collapse:collapse; background:#121722;
             border:1px solid #1f2735; border-radius:10px; overflow:hidden; }
     th,td { padding:9px 12px; text-align:right; border-bottom:1px solid #1b222e; }
@@ -255,7 +346,7 @@ def render_report_html(
     <div class="card"><div class="k">passed / scored</div><div class="v">{summary['passed']} / {summary['scored']}</div></div>
     <div class="card"><div class="k">attempted</div><div class="v">{summary['attempted']}</div></div>
     <div class="card"><div class="k">excluded</div><div class="v">{summary['excluded']}</div></div>
-    <div class="card"><div class="k">cost</div><div class="v">${summary['cost_usd']:.4f}</div></div>
+    {cost_card}
   </div>
 
   <h2>Denominator integrity</h2>
@@ -303,6 +394,7 @@ def write_report(
     bundle_errors: list[str],
 ) -> tuple[str, str]:
     run_path = Path(run_dir)
+    summary = _with_cost_truth(summary, results, run_path)
     markdown = render_report_markdown(
         run_id=run_id,
         config=config,
@@ -353,6 +445,7 @@ def write_report(
 
 __all__ = [
     "build_summary",
+    "count_unknown_price_calls",
     "render_report_markdown",
     "render_report_html",
     "write_report",

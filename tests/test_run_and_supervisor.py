@@ -380,3 +380,128 @@ def test_real_api_key_never_reaches_the_sandbox(tmp_path):
     assert seen["api_key"] == "evalops-gateway"
     assert "sk-real-upstream" not in json.dumps(seen)
     assert seen["model_base_url"].startswith("http://127.0.0.1:"), "harness must be pointed at the gateway"
+
+
+# --------------------------------------------------------------- report cost truth
+
+
+def _cost_result(*, cost: float = 0.0) -> TrialResult:
+    return TrialResult(
+        task_id="unknown-price-task",
+        trial_index=0,
+        state=TrialState.VERDICT,
+        verdict=Verdict.PASS,
+        cost_usd=cost,
+    )
+
+
+def _audit() -> dict:
+    return {
+        "trials": 1, "infra_retry_attempts": 0, "trials_with_retries": 0,
+        "trials_retried_then_completed": 0, "resumed_trials": 0,
+        "quarantined_tasks": [], "escalations": 0, "budget_kills": 0,
+        "tamper_events": 0, "tamper_paths": [], "semantic_mutations": 0,
+        "excluded_trials": 0, "excluded_by_class": {},
+        "agent_spend_usd": 0.0, "human_interventions": 0,
+    }
+
+
+def test_summary_and_report_render_unknown_price_as_unknown_not_zero():
+    from evalops.core.models import RunConfig
+    from evalops.report.report import build_summary, render_report_html, render_report_markdown
+
+    results = [_cost_result()]
+    summary = build_summary(results, unknown_price_calls=3)
+    assert summary["price_known"] is False
+    assert summary["unknown_price_calls"] == 3
+
+    config = RunConfig(run_id="r-cost", tasks=["unknown-price-task"], harness="fake", model="mystery-model")
+    markdown = render_report_markdown(
+        run_id="r-cost",
+        config=config,
+        summary=summary,
+        results=results,
+        audit=_audit(),
+        manifest_digest="abc123",
+        env_hashes=[],
+        bundle_ok=True,
+        bundle_errors=[],
+    )
+    assert "agent spend **unknown**" in markdown
+    assert "3 unknown-price calls" in markdown
+    assert "not $0.0000" in markdown
+    assert "agent spend:                   unknown (3 unknown-price calls" in markdown
+
+    html = render_report_html(
+        run_id="r-cost",
+        config=config,
+        summary=summary,
+        results=results,
+        audit=_audit(),
+        manifest_digest="abc123",
+        env_hashes=[],
+        bundle_ok=True,
+        bundle_errors=[],
+    )
+    assert "unknown" in html
+    assert "3 unknown-price calls" in html
+
+
+def test_write_report_reads_unknown_price_truth_from_bundled_transcript(tmp_path):
+    import hashlib
+    import json
+    from pathlib import Path
+
+    from evalops.gateway.pricing import estimate_cost
+    from evalops.report.report import build_summary, write_report
+
+    # A fake model absent from the price table: zero cost, unknown price.
+    calls = []
+    for prompt_tokens, completion_tokens in ((10, 5), (20, 10)):
+        cost, known = estimate_cost("mystery-model-unpriced", prompt_tokens, completion_tokens)
+        assert known is False
+        calls.append(
+            json.dumps(
+                {
+                    "model": "mystery-model-unpriced",
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "cost_usd": cost,
+                    "price_known": known,
+                }
+            )
+        )
+    records = "\n".join(calls) + "\n"
+    digest = hashlib.sha256(records.encode("utf-8")).hexdigest()
+    run_dir = tmp_path / "run"
+    artifacts = run_dir / "bundle" / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / digest).write_text(records, encoding="utf-8")
+
+    result = _cost_result()
+    result.evidence["gateway_log"] = digest
+    summary = build_summary([result])
+    assert summary["price_known"] is True  # only the report can see the receipt
+
+    report_md, report_json, _ = write_report(
+        run_dir,
+        run_id="r-cost",
+        config=RunConfig(run_id="r-cost", tasks=["unknown-price-task"], harness="fake", model="fake-unknown"),
+        summary=summary,
+        results=[result],
+        audit=_audit(),
+        manifest_digest="abc123",
+        env_hashes=[],
+        bundle_ok=True,
+        bundle_errors=[],
+    )
+
+    payload = json.loads(Path(report_json).read_text())
+    assert payload["summary"]["price_known"] is False
+    assert payload["summary"]["unknown_price_calls"] == 2
+    text = Path(report_md).read_text()
+    assert "agent spend **unknown**" in text
+    assert "2 unknown-price calls" in text
+    cost_section = text.split("## Cost")[1].split("##")[0]
+    assert "agent spend **$0.0000**" not in cost_section
+    assert "not $0.0000" in cost_section

@@ -418,6 +418,17 @@ def _load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _derive_verifier_mode(tasks: list[TaskDef]) -> str:
+    """A suite's mode is a property of its tasks, never a silent default."""
+    modes = sorted({task.verifier_mode for task in tasks})
+    if len(modes) > 1:
+        by_task = ", ".join(
+            f"{task.task_id}={task.verifier_mode}" for task in sorted(tasks, key=lambda t: t.task_id)
+        )
+        raise ValueError(f"mixed verifier modes are not supported in one suite: {by_task}")
+    return modes[0] if modes else "patch"
+
+
 def register_local_suite(
     store: Store,
     project_id: str,
@@ -425,7 +436,7 @@ def register_local_suite(
     *,
     name: str = "",
     license: str = "internal",
-    verifier_mode: str = "patch",
+    verifier_mode: str = "",
     version: str = "1.0.0",
 ) -> BenchmarkVersion:
     """Register a custom local suite from a directory or a suite JSON file.
@@ -434,6 +445,10 @@ def register_local_suite(
     - a directory containing ``suite.json``;
     - a ``suite.json`` file;
     - a directory of ``*.json`` task files.
+
+    ``verifier_mode`` is derived from the loaded tasks. The parameter is kept
+    for API compatibility but cannot override what the tasks declare; mixed
+    patch/artifact suites are rejected.
     """
     root = Path(path).expanduser().resolve()
     if not root.exists():
@@ -471,6 +486,7 @@ def register_local_suite(
     if not task_specs:
         raise ValueError(f"no task definitions found under {root}")
 
+    derived_mode = _derive_verifier_mode([t for t, _ in task_specs])
     benchmark = Benchmark(
         benchmark_id=benchmark_id,
         project_id=project_id,
@@ -486,10 +502,15 @@ def register_local_suite(
         benchmark_id=benchmark_id,
         version=version,
         digest="",
-        verifier_mode=verifier_mode,
+        verifier_mode=derived_mode,
         tasks=[t for t, _ in task_specs],
         requirements=suite.get("requirements", {}),
-        provenance={"source": f"local:{root}", "license": license},
+        provenance={
+            "source": f"local:{root}",
+            "license": license,
+            # Keep the requested value visible for audit; the task modes win.
+            "requested_verifier_mode": verifier_mode or derived_mode,
+        },
         health="unknown",
     )
     store.save_benchmark_version(version_obj, {t.task_id: s for t, s in task_specs})
@@ -503,17 +524,25 @@ def register_terminal_bench(
     *,
     name: str = "terminal-bench-custom",
     version: str = "2.x",
+    build_images: bool = True,
 ) -> BenchmarkVersion:
-    """Best-effort loader for Terminal-Bench task directories.
+    """Register Terminal-Bench 2.x tasks through the v1 loader contract.
 
-    Terminal-Bench 2.x tasks contain ``task.yaml`` (instruction), a Dockerfile,
-    and a separate verifier under ``tests/``. This loader is intentionally
-    conservative: it records the task material and marks health ``unknown``
-    until the health gates run. It never invents a verifier.
+    Reuses ``evalops.tasks.terminal_bench.load_terminal_bench`` so registration
+    preserves ``task.toml`` (artifacts, resources, timeouts), both Dockerfiles
+    and build contexts, the workdir, the full ``tests/`` verifier tree, and the
+    ``/logs/verifier/reward.txt`` verdict contract. Gold files are stored
+    outside the agent workspace (``/solution``). Shared-verifier tasks (no
+    ``tests/Dockerfile``) are rejected rather than silently run in a weaker
+    isolation mode.
+
+    Images are content-addressed and built at registration by default so a
+    registered task is runnable immediately; ``build_images=False`` keeps the
+    build specs for the health/verification path (used by offline tests).
     """
-    import re
+    from benchy.verification import build_image
+    from evalops.tasks.terminal_bench import load_terminal_bench
 
-    bmv_id = f"bmkv_{sha256_json({'tasks': [str(p) for p in task_dirs], 'version': version})[:12]}"
     benchmark_id = f"bmk_{sha256_json({'name': name})[:12]}"
     tasks: list[TaskDef] = []
     secrets: dict[str, dict[str, Any]] = {}
@@ -521,53 +550,102 @@ def register_terminal_bench(
         task_dir = Path(raw).expanduser().resolve()
         if not task_dir.exists():
             raise FileNotFoundError(f"task directory not found: {task_dir}")
-        task_id = task_dir.name
-        instruction = ""
-        for candidate in ("task.yaml", "task.yml", "instruction.md", "README.md"):
-            path = task_dir / candidate
-            if path.exists():
-                text = path.read_text(encoding="utf-8", errors="replace")
-                match = re.search(r"(?ms)^instruction:\s*[|>]?\s*\n?(.*)$", text)
-                instruction = (match.group(1).strip() if match else text.strip())[:8000]
-                break
-        dockerfile = task_dir / "Dockerfile"
-        base_image = "python:3.12-slim"
-        if dockerfile.exists():
-            for line in dockerfile.read_text(errors="replace").splitlines():
-                if line.upper().startswith("FROM "):
-                    base_image = line.split(None, 1)[1].strip()
-                    break
-        verification = {
-            "mode": "artifact",
-            "copy_paths": ["/app"],
-            "command": "bash test.sh",
-            "timeout_s": 300,
+        # The v1 loader owns task.toml parsing, verifier layout validation,
+        # content-addressed image tags, and gold placement. Do not re-invent
+        # any of it here.
+        tb_task, gold = load_terminal_bench(task_dir)
+        task_id = tb_task.task_id
+        if task_id in secrets:
+            raise ValueError(f"duplicate Terminal-Bench task id: {task_id}")
+        verification = dict(tb_task.verification)
+        verification["mode"] = "artifact"
+        verification["command"] = str(
+            verification.get("verify_command") or "bash /tests/test.sh"
+        )
+        verification["timeout_s"] = int(
+            verification.get("timeout_seconds")
+            or verification.get("timeout_s")
+            or 900
+        )
+        agent_spec = dict(verification.get("agent") or {})
+        verifier_spec = dict(verification.get("verifier") or {})
+        agent_image = str(agent_spec.get("image_tag") or tb_task.base_image)
+        verifier_image = str(verifier_spec.get("image_tag") or "")
+        try:
+            if build_images:
+                agent_image = build_image(
+                    build_context=str(agent_spec["build_context"]),
+                    dockerfile=str(agent_spec["dockerfile"]),
+                    image_tag=agent_image,
+                )
+                verifier_image = build_image(
+                    build_context=str(verifier_spec["build_context"]),
+                    dockerfile=str(verifier_spec["dockerfile"]),
+                    image_tag=verifier_image,
+                )
+        except Exception as exc:  # noqa: BLE001 - fail registration, not a later run
+            raise RuntimeError(
+                f"cannot materialize Terminal-Bench task {task_id}: {exc}"
+            ) from exc
+
+        env_meta = dict(tb_task.verification.get("agent") or {})
+        resources_spec = dict(env_meta.get("resources") or {})
+        resources: dict[str, Any] = {
+            "cpus": float(resources_spec.get("cpus") or 1.0),
+            "memory_mb": int(resources_spec.get("memory_mb") or 1024),
+            "disk_mb": int(resources_spec.get("disk_mb") or 10240),
+            "gpus": 0,
+            "timeout_s": int(tb_task.timeout_seconds or 900),
         }
-        verifier_files: dict[str, str] = {}
-        tests_dir = task_dir / "tests"
-        if tests_dir.is_dir():
-            for file in tests_dir.rglob("*"):
-                if file.is_file() and file.name in {"test.sh", "run-tests.sh"}:
-                    verifier_files[file.name] = file.read_text(errors="replace")
+        metadata = dict(tb_task.metadata)
+        metadata.update(
+            {
+                "source": "terminal-bench",
+                "task_dir": str(task_dir),
+                # Build identity is part of the task fingerprint: changing a
+                # Dockerfile or tests tree is a new benchmark content version.
+                "build": {
+                    "agent_image_tag": agent_image,
+                    "verifier_image_tag": verifier_image,
+                    "agent_build_context": agent_spec.get("build_context"),
+                    "agent_dockerfile": agent_spec.get("dockerfile"),
+                    "verifier_build_context": verifier_spec.get("build_context"),
+                    "verifier_dockerfile": verifier_spec.get("dockerfile"),
+                },
+            }
+        )
         task = TaskDef(
             task_id=task_id,
-            benchmark_version_id=bmv_id,
-            instruction=instruction or f"Complete the task in {task_id}.",
+            benchmark_version_id="",
+            instruction=tb_task.instruction,
             environment={
-                "base_image": base_image,
-                "workdir": "/app",
-                "files": {},
-                "setup": [],
-                "network": False,
+                "base_image": agent_image or tb_task.base_image,
+                "workdir": tb_task.workdir,
+                "files": dict(tb_task.files),
+                "setup": list(tb_task.setup),
+                "network": bool(tb_task.network),
+                "build_context": agent_spec.get("build_context"),
+                "dockerfile": agent_spec.get("dockerfile"),
+                "image_tag": agent_spec.get("image_tag"),
             },
             verification=verification,
-            resources={"cpus": 2.0, "memory_mb": 4096, "disk_mb": 10240, "gpus": 0},
-            metadata={"category": "terminal-bench", "source": str(task_dir), "health": "unknown"},
+            resources=resources,
+            metadata=metadata,
         )
         tasks.append(task)
-        secrets[task_id] = {"verifier_files": verifier_files, "source_dir": str(task_dir)}
+        secrets[task_id] = {
+            "gold_files": dict(gold.get("gold_files") or {}),
+            "gold_command": str(gold.get("gold_command") or ""),
+            "verifier_files": {},
+            "source_dir": str(task_dir),
+            "tests_dir": str(verifier_spec.get("build_context") or ""),
+        }
+
     if not tasks:
         raise ValueError("no terminal-bench tasks supplied")
+    bmv_id = _version_id_for(benchmark_id, version, [(task, secrets[task.task_id]) for task in tasks])
+    for task in tasks:
+        task.benchmark_version_id = bmv_id
     benchmark = Benchmark(
         benchmark_id=benchmark_id,
         project_id=project_id,
@@ -583,10 +661,19 @@ def register_terminal_bench(
         benchmark_id=benchmark_id,
         version=version,
         digest="",
-        verifier_mode="artifact",
+        verifier_mode=_derive_verifier_mode(tasks),
         tasks=tasks,
-        requirements={"cpus": 2, "memory_mb": 4096, "network": False},
-        provenance={"source": "terminal-bench", "license": "check-benchmark-license"},
+        requirements={
+            "cpus": max(float(t.resources.get("cpus") or 1.0) for t in tasks),
+            "memory_mb": max(int(t.resources.get("memory_mb") or 1024) for t in tasks),
+            "network": any(bool(t.environment.get("network")) for t in tasks),
+        },
+        provenance={
+            "source": "terminal-bench",
+            "license": "check-benchmark-license",
+            "separate_verifier": True,
+            "loader": "evalops.tasks.terminal_bench.load_terminal_bench",
+        },
         health="unknown",
     )
     store.save_benchmark_version(version_obj, secrets)

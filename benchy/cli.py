@@ -679,6 +679,7 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
             benchmark_version_id=args.benchmark,
             task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
             model_refs=models,
+            benchmark_family=args.family,
             freeze=not args.no_freeze,
             trials_per_task=args.trials,
             verification_repeats=args.repeats,
@@ -939,6 +940,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--benchmark", default="")
     p.add_argument("--tasks", default="")
     p.add_argument("--model", default="fixture-model")
+    p.add_argument("--family", default="terminal-bench", help="harness-family hint for the scan")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--repeats", type=int, default=2)
     p.add_argument("--timeout", type=float, default=600.0)

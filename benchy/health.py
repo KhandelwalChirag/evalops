@@ -13,10 +13,20 @@ from typing import Any, Optional
 
 from benchy.config import Settings
 from benchy.domain import BenchmarkVersion, TaskDef
+from benchy.execution.base import LocalGroup
 from benchy.execution.factory import GroupManager
+from benchy.hashing import sha256_json
 from benchy.states import FailureClass, Verdict
 from benchy.store import Store
-from benchy.verification import VerificationService
+from benchy.verification import (
+    EMPTY_TREE_HASH,
+    VerificationService,
+    build_spec,
+    collect_task_artifacts,
+    ensure_agent_image,
+    environment_spec_digest,
+    write_group_file,
+)
 
 
 @dataclass
@@ -68,27 +78,60 @@ class HealthService:
                 checks={"shared_verifier": {"status": "fail"}},
             )
 
-        # 1. environment reproducibility: two fresh provisionings hash equal.
-        digest_a = self._env_digest(task)
-        digest_b = self._env_digest(task)
-        reproducible = bool(digest_a) and digest_a == digest_b
+        # 1. environment reproducibility: validate the actual recipe/image and
+        # hash two fresh provisionings. An empty workspace hash is explicitly
+        # rejected: it proves nothing about the image or task tree.
+        try:
+            digest_a = self._env_digest(task)
+            digest_b = self._env_digest(task)
+            reproducible = (
+                bool(digest_a)
+                and digest_a != EMPTY_TREE_HASH
+                and digest_a == digest_b
+            )
+            detail = (
+                f"{digest_a[:16]}… == {digest_b[:16]}… (image + workspace tree)"
+                if reproducible
+                else f"digests differ: {digest_a[:16]}… vs {digest_b[:16]}…"
+            )
+        except Exception as exc:  # noqa: BLE001 - a broken environment is a failed gate
+            reproducible = False
+            detail = f"environment validation failed: {type(exc).__name__}: {exc}"
         checks["reproducible_env"] = {
             "status": "pass" if reproducible else "fail",
-            "detail": f"{digest_a[:16]}… == {digest_b[:16]}…" if reproducible else "digests differ",
+            "detail": detail[:1000],
         }
 
-        # 2. gold passes repeatedly on the same artifacts.
+        # 2. gold passes repeatedly on the same artifacts. Separate-verifier
+        # tasks run their gold command in a fresh agent sandbox built from
+        # environment/Dockerfile; the verifier then receives only artifacts.
+        agent_spec = build_spec(task, "agent")
+        has_agent_build = bool(
+            agent_spec.get("dockerfile") and agent_spec.get("build_context")
+        )
+        gold_files = {
+            str(k): str(v) for k, v in (secrets.get("gold_files") or {}).items()
+        }
+        gold_command = str(secrets.get("gold_command") or "")
         if task.verifier_mode == "artifact":
-            gold_artifacts = {
-                str(k): str(v) for k, v in (secrets.get("gold_files") or {}).items()
-            }
+            if has_agent_build or gold_command:
+                gold_artifacts, gold_agent_error = self._artifact_artifacts(
+                    task, secrets, run_gold=True
+                )
+            else:
+                gold_artifacts = gold_files
+                gold_agent_error = ""
             gold_patch = ""
         else:
             gold_patch = json.dumps(secrets.get("gold_patch") or {}, sort_keys=True)
             gold_artifacts = {}
+            gold_agent_error = ""
         gold_ok = False
         gold_detail = ""
-        if gold_patch or gold_artifacts:
+        report_repeats: list[dict[str, Any]] = []
+        if gold_agent_error:
+            gold_detail = gold_agent_error
+        elif gold_patch or gold_artifacts:
             outcome = self.verifier.run(
                 run_id="run_health",
                 trial_id=f"trial_health_{task.task_id}",
@@ -107,7 +150,6 @@ class HealthService:
             report_repeats = [r.to_dict() for r in outcome.repeats]
         else:
             gold_detail = "no gold material recorded; cannot establish a passing baseline"
-            report_repeats = []
         checks["gold_passes"] = {
             "status": "pass" if gold_ok else "fail",
             "detail": gold_detail,
@@ -115,13 +157,19 @@ class HealthService:
         }
 
         # 3. untouched environment fails.
+        if task.verifier_mode == "artifact" and (has_agent_build or gold_command):
+            baseline_artifacts, baseline_error = self._artifact_artifacts(
+                task, secrets, run_gold=False
+            )
+        else:
+            baseline_artifacts, baseline_error = {}, ""
         baseline = self.verifier.run(
             run_id="run_health",
             trial_id=f"trial_health_empty_{task.task_id}",
             task=task,
             secrets=secrets,
             patch="",
-            artifacts={},
+            artifacts=baseline_artifacts,
             repeats=1,
         )
         untouched_fails = baseline.verdict is Verdict.FAIL
@@ -130,7 +178,10 @@ class HealthService:
             "detail": (
                 "baseline correctly fails"
                 if untouched_fails
-                else f"baseline did not fail (verdict={baseline.verdict})"
+                else (
+                    f"baseline did not fail (verdict={baseline.verdict})"
+                    + (f"; artifact collection: {baseline_error}" if baseline_error else "")
+                )
             ),
         }
         healthy = reproducible and gold_ok and untouched_fails
@@ -159,25 +210,124 @@ class HealthService:
         )
 
     def _env_digest(self, task: TaskDef) -> str:
+        # Validate/build the declared environment first. Hash the build context
+        # and Dockerfile even when the runtime can only expose a workspace.
+        spec_digest = environment_spec_digest(task, include_images=True)
+        agent_spec = build_spec(task, "agent")
+        has_agent_build = bool(
+            agent_spec.get("dockerfile") and agent_spec.get("build_context")
+        )
+        base_image = ensure_agent_image(task)
         group = self.groups.create(
             run_id="run_health",
             trial_id="trial_health_env",
             purpose="health",
             recipe_id=f"health-{task.fingerprint[:12]}",
             environment={
-                "base_image": task.environment.get("base_image") or "python:3.12-slim",
+                "base_image": base_image,
                 "workdir": task.environment.get("workdir") or "/workspace",
             },
             resources={
                 "cpus": task.resources.get("cpus", 1.0),
                 "memory_mb": task.resources.get("memory_mb", 512),
+                "timeout_s": task.resources.get("timeout_s", 900),
             },
             seed_files={str(k): str(v) for k, v in (task.environment.get("files") or {}).items()},
         )
         try:
-            return group.tree_hash()
+            workspace_hash = group.tree_hash()
         finally:
             self.groups.destroy(group)
+        if not workspace_hash or workspace_hash == EMPTY_TREE_HASH:
+            # A plain base image with an empty workspace is not evidence of a
+            # reproducible task environment (the original false pass).
+            if not has_agent_build:
+                raise ValueError(
+                    "empty workspace hash: the task provides no files and no "
+                    "environment image/build context"
+                )
+            workspace_hash = "image:" + base_image
+        return sha256_json({"environment": spec_digest, "workspace": workspace_hash})
+
+    def _artifact_artifacts(
+        self,
+        task: TaskDef,
+        secrets: dict[str, Any],
+        *,
+        run_gold: bool,
+    ) -> tuple[dict[str, str], str]:
+        """Run (or skip) gold in a fresh agent sandbox and collect artifacts."""
+        agent_spec = build_spec(task, "agent")
+        has_agent_build = bool(
+            agent_spec.get("dockerfile") and agent_spec.get("build_context")
+        )
+        gold_files = {
+            str(k): str(v) for k, v in (secrets.get("gold_files") or {}).items()
+        }
+        gold_command = str(secrets.get("gold_command") or "")
+        if not has_agent_build and not gold_command:
+            # Simple artifact fixtures declare gold artifacts directly; there
+            # is no agent image or gold command to execute.
+            return (gold_files if run_gold else {}), ""
+
+        workdir = str(task.environment.get("workdir") or "/workspace")
+        try:
+            base_image = ensure_agent_image(task)
+        except Exception as exc:  # noqa: BLE001
+            return {}, f"agent image unavailable: {type(exc).__name__}: {exc}"
+        resources = dict(task.resources)
+        resources.setdefault("timeout_s", 900)
+        group = None
+        staging = self.settings.run_dir("run_health") / "staging" / (
+            f"{task.task_id}-{'gold' if run_gold else 'baseline'}"
+        )
+        try:
+            group = self.groups.create(
+                run_id="run_health",
+                trial_id=f"trial_health_{task.task_id}_{'gold' if run_gold else 'baseline'}",
+                purpose="health",
+                recipe_id=f"health-agent-{task.task_id}-{'gold' if run_gold else 'baseline'}",
+                environment={
+                    "base_image": base_image,
+                    "workdir": workdir,
+                    "files": dict(task.environment.get("files") or {}),
+                    "network": False,
+                },
+                resources=resources,
+                seed_files={
+                    str(k): str(v)
+                    for k, v in (task.environment.get("files") or {}).items()
+                },
+                task_metadata=dict(task.metadata or {}),
+            )
+            if run_gold:
+                # Gold lives outside the artifact tree (/solution/...) so a
+                # structural verifier cannot mistake gold for submitted work.
+                for path, content in gold_files.items():
+                    write_group_file(group, path, content)
+                if gold_command:
+                    cwd: Any = group.map_path(workdir) if isinstance(group, LocalGroup) else workdir
+                    result = group.exec(
+                        gold_command,
+                        cwd=cwd,
+                        timeout=int(resources.get("timeout_s") or 900),
+                        env={},
+                        stdin_closed=True,
+                    )
+                    if not result.ok:
+                        return {}, (
+                            f"gold command failed ({result.exit_code}): "
+                            f"{result.combined()[:800]}"
+                        )
+            artifacts, missing = collect_task_artifacts(group, task, staging)
+            if missing:
+                return artifacts, "missing declared artifact(s): " + ", ".join(missing[:5])
+            return artifacts, ""
+        except Exception as exc:  # noqa: BLE001 - surface as a failed gate
+            return {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if group is not None:
+                self.groups.destroy(group)
 
     def check_benchmark(
         self, bmv: BenchmarkVersion, *, repeats: int = 3
