@@ -12,7 +12,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -156,6 +156,32 @@ class HandoffIn(Strict):
     metadata: dict[str, Any] = Field(default_factory=dict)
     wait: bool = True
     timeout_s: float = 600.0
+
+
+class SetupSessionIn(Strict):
+    project_id: Optional[str] = None
+    repo_url: str
+    commit: str = ""
+    subdir: str = "."
+    benchmark_version_ids: list[str] = Field(min_length=1)
+    scope: Literal["full", "subset"] = "full"
+    task_ids: list[str] = Field(default_factory=list)
+    model_ref: str
+    provider: str = ""
+    base_url: str = ""
+    api_key: str = Field(default="", repr=False)
+    api_key_env: str = ""
+    assistant_harness: Literal["claude-code", "codex", "opencode", "builtin"] = "builtin"
+    benchmark_family: str = "terminal-bench"
+    trials_per_task: int = Field(1, ge=1, le=50)
+    verification_repeats: int = Field(2, ge=1, le=10)
+    max_usd: Optional[float] = Field(None, gt=0)
+    max_wall_clock_s: Optional[int] = Field(None, ge=1, le=7 * 24 * 3600)
+    auto_start: bool = False
+
+
+class SetupStartIn(Strict):
+    reason: str = "guided setup"
 
 
 class ProposalActionIn(Strict):
@@ -1274,6 +1300,56 @@ def create_app(
             return ctx.handoff().repair_run(run_id, auto=True)
 
         return idempotent(request, f"repair:{run_id}", {}, action)
+
+    # -- guided setup -----------------------------------------------------
+
+    @app.get(f"{API}/setup/options")
+    def setup_options(project_id: Optional[str] = None):
+        return ctx.setup().options(project_id_or_default(project_id))
+
+    @app.get(f"{API}/setup/sessions")
+    def list_setup_sessions(
+        project_id: Optional[str] = None,
+        limit: int = Query(50, ge=1, le=200),
+        cursor: Optional[str] = None,
+    ):
+        pid = project_id_or_default(project_id)
+        return ctx.setup().list_sessions(project_id=pid, limit=limit, cursor=cursor)
+
+    @app.post(f"{API}/setup/sessions", status_code=201)
+    def create_setup_session(body: SetupSessionIn, request: Request):
+        pid = project_id_or_default(body.project_id)
+
+        def action():
+            return ctx.setup().create_session(body.model_dump(), project_id=pid)
+
+        return idempotent(request, "setup-sessions", body.model_dump(), action, status_code=201)
+
+    @app.get(f"{API}/setup/sessions/{{session_id}}")
+    def get_setup_session(session_id: str):
+        return ctx.setup().get_session(session_id)
+
+    @app.post(f"{API}/setup/sessions/{{session_id}}:start")
+    def start_setup_session(
+        session_id: str, request: Request, body: SetupStartIn | None = None
+    ):
+        reason = body.reason if body else "guided setup"
+        payload = body.model_dump() if body else {}
+        idempotency_key = request.headers.get("Idempotency-Key", "")
+
+        def action():
+            return ctx.setup().start_session(
+                session_id,
+                reason=reason,
+                idempotency_key=idempotency_key,
+            )
+
+        return idempotent(
+            request,
+            f"setup-start:{session_id}",
+            payload,
+            action,
+        )
 
     @app.get(f"{API}/settings")
     def get_settings():

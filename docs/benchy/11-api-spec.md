@@ -68,8 +68,16 @@ CLI and SDK use the same API.
 /api/v1/runs/{id}/verify
 /api/v1/agents/runs
 /api/v1/agents/proposals
+/api/v1/setup/options
+/api/v1/setup/sessions
+/api/v1/setup/sessions/{id}
+/api/v1/setup/sessions/{id}:start
 /api/v1/health
 ```
+
+The guided setup endpoints are specified in
+[setup-api.md](setup-api.md). They compose sources, onboarding, benchmarks,
+models, and runs; the existing resource semantics below still apply.
 
 ---
 

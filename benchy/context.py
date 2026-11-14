@@ -116,6 +116,12 @@ class AppContext:
 
         return HandoffService(self)
 
+    def setup(self):
+        """Lazily-built guided setup service (avoids a context ↔ setup cycle)."""
+        from benchy.setup import SetupService
+
+        return SetupService(self)
+
     def close(self) -> None:
         with self._lock:
             if self._closed:

@@ -33,6 +33,7 @@ PREFIXES = frozenset(
         "agent",
         "prop",
         "rec",
+        "setup",
     }
 )
 

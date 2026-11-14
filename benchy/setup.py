@@ -1,0 +1,1325 @@
+"""Guided evaluation setup: compose existing services into one stable API.
+
+A setup session is the durable record behind the web wizard:
+
+    repository -> benchmarks -> model/provider/key -> scope -> assistant -> run
+
+This module deliberately does not re-implement onboarding, planning, execution,
+or verification. It validates the wizard's inputs, stores a replayable session,
+and then calls ``OnboardingService`` and ``RunService`` in the same order the
+existing handoff path does.
+
+Secrets: only a reference is persisted. A supplied ``api_key`` is written to a
+0600 file under ``BENCHY_HOME`` (``secret-file://...``); ``api_key_env`` wins
+when both are supplied. The value is resolved at use time by
+``Settings.api_key_for`` and never appears in a session record or response.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Optional
+
+from benchy.domain import Budget, ModelEndpoint, ModelInfo, ModelRef
+from benchy.errors import BenchyError, Conflict, NotFound, ValidationError
+from benchy.execution.factory import docker_available
+from benchy.hashing import now
+from benchy.ids import new_id
+from benchy.planner import local_capacity
+from benchy.states import (
+    TERMINAL_RUN_STATES,
+    TERMINAL_TRIAL_STATES,
+    ManifestStatus,
+    RunStatus,
+)
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
+    from benchy.context import AppContext
+
+
+SCHEMA_VERSION = 1
+
+PROVIDER_PRESETS: dict[str, dict[str, str]] = {
+    "nvidia-nim": {
+        "label": "NVIDIA NIM",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "api_key_env": "NVIDIA_NIM_API_KEY",
+        "selection_hint": "OpenAI-compatible NVIDIA NIM endpoint.",
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "selection_hint": "OpenAI-compatible OpenRouter endpoint.",
+    },
+    "openai-compatible": {
+        "label": "OpenAI-compatible",
+        "base_url": "",
+        "api_key_env": "OPENAI_API_KEY",
+        "selection_hint": "Any OpenAI-compatible server; base_url is required.",
+    },
+    "benchy-fake": {
+        "label": "Benchy fixture models",
+        "base_url": "fake://benchy",
+        "api_key_env": "",
+        "selection_hint": "Deterministic local fixture provider used by the demo.",
+    },
+}
+
+ASSISTANT_HARNESSES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "claude-code",
+        "label": "Claude Code",
+        "executables": ("claude", "claude-code"),
+        "selection_hint": "Install Claude Code and put `claude` on PATH.",
+        "builtin": False,
+    },
+    {
+        "id": "codex",
+        "label": "Codex",
+        "executables": ("codex",),
+        "selection_hint": "Install Codex CLI and put `codex` on PATH.",
+        "builtin": False,
+    },
+    {
+        "id": "opencode",
+        "label": "OpenCode",
+        "executables": ("opencode",),
+        "selection_hint": "Install OpenCode and put `opencode` on PATH.",
+        "builtin": False,
+    },
+    {
+        "id": "builtin",
+        "label": "Benchy built-in harness",
+        "executables": (),
+        "selection_hint": (
+            "Use the harness discovered by onboarding and run it inside Benchy's "
+            "sandbox; no host CLI is required."
+        ),
+        "builtin": True,
+    },
+)
+
+_SCOPE_VALUES = frozenset({"full", "subset"})
+_HARNESS_IDS = frozenset(item["id"] for item in ASSISTANT_HARNESSES)
+_API_KEY_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_LOCAL_PREFIXES = ("/", "./", "../", "~/")
+# One start lock per process. API requests build a fresh SetupService, so an
+# instance lock would not serialize two concurrent starts of the same session.
+_START_LOCK = threading.RLock()
+
+
+def _dedupe(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(value for value in values if value))
+
+
+def assistant_harness_options() -> list[dict[str, Any]]:
+    """Probe host PATH honestly for the selectable assistant harnesses."""
+    items: list[dict[str, Any]] = []
+    for spec in ASSISTANT_HARNESSES:
+        path = ""
+        executable = ""
+        for candidate in spec["executables"]:
+            found = shutil.which(candidate)
+            if found:
+                path = found
+                executable = candidate
+                break
+        if spec["builtin"]:
+            installed = True
+        else:
+            installed = bool(path)
+        items.append(
+            {
+                "id": spec["id"],
+                "label": spec["label"],
+                "installed": installed,
+                "executable": executable or (spec["executables"][0] if spec["executables"] else "benchy"),
+                "path": path or None,
+                "builtin": bool(spec["builtin"]),
+                "selection_hint": spec["selection_hint"],
+            }
+        )
+    return items
+
+
+class SetupService:
+    def __init__(self, context: "AppContext"):
+        self.context = context
+        self.store = context.store
+        self.settings = context.settings
+
+    # -- options ----------------------------------------------------------
+
+    def options(self, project_id: Optional[str] = None) -> dict[str, Any]:
+        pid = project_id or self.context.project.project_id
+        self.store.get_project(pid)
+
+        endpoints = self.store.list_endpoints()
+        endpoint_items: list[dict[str, Any]] = []
+        model_items: list[dict[str, Any]] = []
+        models_by_provider: dict[str, list[dict[str, Any]]] = {}
+        keys_by_provider: dict[str, bool] = {}
+        for endpoint in endpoints:
+            endpoint_items.append(self._endpoint_public(endpoint))
+            for model in endpoint.models:
+                item = self._model_public(endpoint, model)
+                model_items.append(item)
+                models_by_provider.setdefault(endpoint.provider, []).append(item)
+                if item["key_present"]:
+                    keys_by_provider[endpoint.provider] = True
+
+        provider_ids = list(PROVIDER_PRESETS)
+        for provider_id in sorted({endpoint.provider for endpoint in endpoints}):
+            if provider_id not in provider_ids:
+                provider_ids.append(provider_id)
+        providers: list[dict[str, Any]] = []
+        for provider_id in provider_ids:
+            preset = PROVIDER_PRESETS.get(provider_id, {})
+            env_name = preset.get("api_key_env", "")
+            key_present = bool(os.environ.get(env_name, "").strip()) if env_name else False
+            key_present = key_present or bool(keys_by_provider.get(provider_id))
+            provider_models = models_by_provider.get(provider_id, [])
+            providers.append(
+                {
+                    "id": provider_id,
+                    "label": preset.get("label", provider_id),
+                    "base_url": preset.get("base_url", ""),
+                    "api_key_env": env_name,
+                    "api_key_present": key_present,
+                    "key_present": key_present,
+                    "configured": bool(provider_models),
+                    "model_count": len(provider_models),
+                    "models": provider_models,
+                    "selection_hint": preset.get(
+                        "selection_hint",
+                        "Configured through an existing model endpoint.",
+                    ),
+                }
+            )
+
+        benchmark_versions: list[dict[str, Any]] = []
+        for benchmark in self.store.list_benchmarks():
+            if not self._benchmark_visible(benchmark, pid):
+                continue
+            for bmv in self.store.list_benchmark_versions(benchmark.benchmark_id):
+                health = self.store.task_health(bmv.benchmark_version_id)
+                benchmark_versions.append(
+                    {
+                        "benchmark_version_id": bmv.benchmark_version_id,
+                        "benchmark_id": bmv.benchmark_id,
+                        "benchmark_name": benchmark.name,
+                        "version": bmv.version,
+                        "digest": bmv.digest,
+                        "verifier_mode": bmv.verifier_mode,
+                        "task_count": len(bmv.tasks),
+                        "health": bmv.health,
+                        "task_ids": list(bmv.task_ids),
+                        "tasks": [
+                            {
+                                "task_id": task.task_id,
+                                "verifier_mode": task.verifier_mode,
+                                "health": health.get(task.task_id, {}).get(
+                                    "status", bmv.health
+                                ),
+                            }
+                            for task in bmv.tasks
+                        ],
+                        "license": str(bmv.provenance.get("license", "")),
+                        "source": benchmark.source,
+                        "requirements": dict(bmv.requirements),
+                    }
+                )
+        benchmark_versions.sort(key=lambda item: (item["benchmark_name"], item["version"]))
+
+        capacity = local_capacity()
+        suggested = max(
+            1,
+            min(
+                int(capacity["max_containers"]),
+                int(capacity["cpus"]),
+                int(self.settings.max_workers or 1),
+            ),
+        )
+        docker_ok = bool(docker_available())
+        capacity_payload = {
+            "cpus": capacity["cpus"],
+            "memory_mb": capacity["memory_mb"],
+            "max_containers": capacity["max_containers"],
+            "docker_reachable": docker_ok,
+            "docker_available": docker_ok,
+            "docker_cli_present": shutil.which("docker") is not None,
+            "runtime": self.context.groups.driver,
+            "isolated": self.context.groups.isolated,
+            "suggested_concurrency": suggested,
+            "suggested_concurrency_reason": (
+                "min(available containers, usable CPUs, max_workers); the planner "
+                "may reduce it further per task resources"
+            ),
+        }
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "generated_at": now(),
+            "project_id": pid,
+            "assistant_harnesses": assistant_harness_options(),
+            "providers": providers,
+            "provider_keys": {
+                provider["id"]: bool(provider["api_key_present"]) for provider in providers
+            },
+            "models": model_items,
+            "endpoints": endpoint_items,
+            "benchmark_versions": benchmark_versions,
+            "capacity": capacity_payload,
+        }
+
+    # -- create / read ----------------------------------------------------
+
+    def create_session(self, payload: dict[str, Any], *, project_id: str) -> dict[str, Any]:
+        self.store.get_project(project_id)
+        session_id = new_id("setup")
+        created = now()
+
+        repo = self._validate_repo(payload)
+        benchmarks, selected_tasks = self._select_benchmarks(payload, project_id)
+        assistant = self._validate_assistant(str(payload.get("assistant_harness") or "builtin"))
+
+        created_secrets: list[Path] = []
+        try:
+            model = self._resolve_model(
+                payload,
+                project_id=project_id,
+                session_id=session_id,
+                created_secrets=created_secrets,
+            )
+            selected_version_ids = [item["benchmark_version_id"] for item, _ in benchmarks]
+            task_ids = _dedupe([row["task_id"] for row in selected_tasks])
+            budget_body: dict[str, Any] = {}
+            if payload.get("max_usd") is not None:
+                budget_body["max_usd"] = float(payload["max_usd"])
+            if payload.get("max_wall_clock_s") is not None:
+                budget_body["max_wall_clock_s"] = int(payload["max_wall_clock_s"])
+            budget = Budget.from_dict(budget_body).to_dict()
+            capacity = local_capacity()
+            suggested = max(
+                1,
+                min(
+                    int(capacity["max_containers"]),
+                    int(capacity["cpus"]),
+                    int(self.settings.max_workers or 1),
+                ),
+            )
+
+            request = {
+                "repo_url": repo["repo_url"],
+                "commit": repo["commit"],
+                "subdir": repo["subdir"],
+                "benchmark_version_ids": selected_version_ids,
+                "scope": repo["scope"],
+                "task_ids": list(repo["requested_task_ids"]),
+                "model_ref": str(payload.get("model_ref") or ""),
+                "provider": str(payload.get("provider") or model["provider"]),
+                "base_url": str(payload.get("base_url") or model["base_url"]),
+                "api_key_env": str(payload.get("api_key_env") or ""),
+                "api_key_provided": bool(payload.get("api_key")),
+                "api_key_stored": bool(payload.get("api_key") and not payload.get("api_key_env")),
+                "assistant_harness": assistant["id"],
+                "benchmark_family": str(payload.get("benchmark_family") or "terminal-bench"),
+                "trials_per_task": int(payload.get("trials_per_task") or 1),
+                "verification_repeats": int(payload.get("verification_repeats") or 2),
+                "max_usd": budget["max_usd"],
+                "max_wall_clock_s": budget["max_wall_clock_s"],
+                "auto_start": bool(payload.get("auto_start")),
+            }
+            selection = {
+                "benchmarks": [item for item, _ in benchmarks],
+                "selected_tasks": selected_tasks,
+                "task_ids": task_ids,
+                "model": model,
+                "budget": budget,
+                "concurrency": {"max_trials": suggested, "max_per_node": suggested},
+                "assistant_harness": assistant["id"],
+                "gates": None,
+            }
+            record = {
+                "schema_version": SCHEMA_VERSION,
+                "session_id": session_id,
+                "project_id": project_id,
+                "status": "draft",
+                "created_at": created,
+                "updated_at": created,
+                "request": request,
+                "selection": selection,
+                "result": {},
+                "error": {},
+                "source_id": "",
+                "harness_manifest_id": "",
+                "agent_run_id": "",
+                "run_id": "",
+                "start_key": "",
+            }
+            self.store.save_setup_session(record)
+        except Exception:
+            for path in created_secrets:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise
+
+        if request["auto_start"]:
+            return self.start_session(session_id, reason="guided setup auto_start")
+        return self.get_session(session_id)
+
+    def list_sessions(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+    ) -> dict[str, Any]:
+        records = self.store.list_setup_sessions(
+            project_id, limit=max(1, min(200, int(limit))), cursor=cursor
+        )
+        items = [self._public_summary(record) for record in records]
+        next_cursor = str(records[-1]["created_at"]) if len(records) == limit else None
+        return {"items": items, "next_cursor": next_cursor}
+
+    def get_session(self, session_id: str) -> dict[str, Any]:
+        return self._public_session(self.store.get_setup_session(session_id))
+
+    # -- start ------------------------------------------------------------
+
+    def start_session(
+        self,
+        session_id: str,
+        *,
+        reason: str = "guided setup",
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        """Resolve, onboard, plan, and start the linked run.
+
+        Synchronous by design for the MVP. It may clone a repository and run
+        all onboarding gates before returning; callers should not assume a
+        short request. The durable session makes a retry or a later async
+        worker implementation safe.
+        """
+        with _START_LOCK:
+            record = self.store.get_setup_session(session_id)
+            if record["run_id"]:
+                return self._public_session(record)
+            if record["status"] == "starting":
+                raise Conflict("setup session is already starting")
+
+            record["status"] = "starting"
+            record["updated_at"] = now()
+            record["error"] = {}
+            if idempotency_key:
+                record["start_key"] = idempotency_key
+            self.store.save_setup_session(record)
+
+            try:
+                source = self._source_for(record)
+                record["source_id"] = source.source_id
+                record["updated_at"] = now()
+                self.store.save_setup_session(record)
+
+                harness, agent_run_id, gates = self._harness_for(record, source)
+                record["harness_manifest_id"] = harness.manifest_id
+                record["agent_run_id"] = agent_run_id
+                record["selection"]["gates"] = gates
+                record["updated_at"] = now()
+                self.store.save_setup_session(record)
+
+                if harness.status not in {ManifestStatus.GATED, ManifestStatus.FROZEN}:
+                    raise self._gate_conflict(harness)
+                if harness.status is ManifestStatus.GATED:
+                    harness = self.context.onboarding.freeze(harness.manifest_id)
+                    record["harness_manifest_id"] = harness.manifest_id
+                    record["selection"]["gates"] = gates
+                    record["updated_at"] = now()
+                    self.store.save_setup_session(record)
+                if harness.status is not ManifestStatus.FROZEN:
+                    raise self._gate_conflict(harness)
+
+                selection = record["selection"]
+                benchmark_ids = [
+                    str(item["benchmark_version_id"]) for item in selection["benchmarks"]
+                ]
+                if not benchmark_ids:
+                    raise ValidationError(
+                        "setup session has no selected benchmark versions",
+                        fields={"benchmark_version_ids": "empty"},
+                    )
+                model_ref = str((selection.get("model") or {}).get("ref") or "")
+                task_ids = list(selection.get("task_ids") or [])
+                if not task_ids:
+                    raise ValidationError(
+                        "setup session has no selected tasks",
+                        fields={"task_ids": "empty"},
+                    )
+                request = record["request"]
+                run = self.context.runs.create(
+                    project_id=record["project_id"],
+                    harness_manifest_id=harness.manifest_id,
+                    arms=[
+                        {"benchmark_version_id": benchmark_id, "model_ids": [model_ref]}
+                        for benchmark_id in benchmark_ids
+                    ],
+                    benchmark_version_id=benchmark_ids[0],
+                    task_ids=task_ids,
+                    trials_per_task=int(request.get("trials_per_task") or 1),
+                    budget=dict(selection.get("budget") or {}),
+                    concurrency=dict(selection.get("concurrency") or {}),
+                    verification={"repeats": int(request.get("verification_repeats") or 2)},
+                    metadata={
+                        "setup_session_id": session_id,
+                        "assistant_harness": request.get("assistant_harness"),
+                        "benchmark_family": request.get("benchmark_family"),
+                        "source_id": source.source_id,
+                        "scope": request.get("scope"),
+                    },
+                    idempotency_key=f"setup:{session_id}",
+                )
+                plan = self.context.runs.plan(run.run_id)
+                started = self.context.runs.start(run.run_id, reason=reason)
+                record["run_id"] = started.run_id
+                record["status"] = "started"
+                record["result"] = {
+                    "plan": plan.to_dict(),
+                    "run_status": started.status.value,
+                    "started_at": now(),
+                }
+                record["error"] = {}
+                record["updated_at"] = now()
+                self.store.save_setup_session(record)
+                return self._public_session(record)
+            except BenchyError as exc:
+                record["status"] = "failed"
+                record["error"] = {
+                    "code": exc.code,
+                    "title": exc.title,
+                    "status": exc.status,
+                    "detail": exc.detail,
+                    "fields": dict(exc.fields),
+                    "at": now(),
+                }
+                record["updated_at"] = now()
+                self.store.save_setup_session(record)
+                raise
+            except Exception as exc:
+                record["status"] = "failed"
+                record["error"] = {
+                    "code": "SETUP_START_FAILED",
+                    "title": "Setup start failed",
+                    "status": 500,
+                    "detail": f"{type(exc).__name__}: {exc}",
+                    "fields": {},
+                    "at": now(),
+                }
+                record["updated_at"] = now()
+                self.store.save_setup_session(record)
+                raise
+
+    # -- validation -------------------------------------------------------
+
+    def _validate_repo(self, payload: dict[str, Any]) -> dict[str, Any]:
+        repo_url = str(payload.get("repo_url") or "").strip()
+        if not repo_url:
+            raise ValidationError("repo_url is required", fields={"repo_url": "empty"})
+        if repo_url.startswith("http://"):
+            raise ValidationError(
+                "only HTTPS repository URLs are supported; use https:// or a local path",
+                fields={"repo_url": "http:// is not allowed"},
+            )
+        if repo_url.startswith("git@"):
+            raise ValidationError(
+                "SSH repository URLs are not supported; use https:// or a local path",
+                fields={"repo_url": "ssh is not allowed"},
+            )
+        if not (
+            repo_url.startswith("fixture://")
+            or repo_url.startswith("https://")
+            or repo_url.startswith("file://")
+            or repo_url.startswith(_LOCAL_PREFIXES)
+        ):
+            raise ValidationError(
+                "repo_url must be https://, fixture://, file://, or an absolute/relative local path",
+                fields={"repo_url": "unsupported source form"},
+            )
+        if repo_url.startswith("fixture://") and not repo_url[len("fixture://") :].strip():
+            raise ValidationError(
+                "fixture repo_url must name a fixture, e.g. fixture://demo-harness",
+                fields={"repo_url": "missing fixture name"},
+            )
+        if repo_url.startswith("file://"):
+            path = Path(repo_url[len("file://") :]).expanduser()
+            if not path.exists():
+                raise ValidationError(
+                    f"local repository does not exist: {path}",
+                    fields={"repo_url": "not found"},
+                )
+        elif repo_url.startswith(_LOCAL_PREFIXES):
+            path = Path(repo_url).expanduser()
+            if not path.exists():
+                raise ValidationError(
+                    f"local repository does not exist: {path}",
+                    fields={"repo_url": "not found"},
+                )
+
+        subdir = str(payload.get("subdir") or ".").strip() or "."
+        sub = Path(subdir)
+        if sub.is_absolute() or ".." in sub.parts:
+            raise ValidationError(
+                "subdir must be a relative path inside the repository",
+                fields={"subdir": "must not be absolute or contain '..'"},
+            )
+
+        scope = str(payload.get("scope") or "full").strip().lower()
+        if scope not in _SCOPE_VALUES:
+            raise ValidationError(
+                f"scope must be one of {sorted(_SCOPE_VALUES)}",
+                fields={"scope": scope or "empty"},
+            )
+        requested_task_ids = _dedupe(
+            [str(task_id).strip() for task_id in (payload.get("task_ids") or []) if str(task_id).strip()]
+        )
+        if scope == "full" and requested_task_ids:
+            raise ValidationError(
+                "task_ids must be empty when scope is 'full'; use scope 'subset'",
+                fields={"task_ids": "not allowed for a full benchmark"},
+            )
+        if scope == "subset" and not requested_task_ids:
+            raise ValidationError(
+                "task_ids is required when scope is 'subset'",
+                fields={"task_ids": "empty"},
+            )
+        return {
+            "repo_url": repo_url,
+            "commit": str(payload.get("commit") or "").strip(),
+            "subdir": subdir,
+            "scope": scope,
+            "requested_task_ids": requested_task_ids,
+        }
+
+    def _select_benchmarks(
+        self, payload: dict[str, Any], project_id: str
+    ) -> tuple[list[tuple[dict[str, Any], list[dict[str, Any]]]], list[dict[str, Any]]]:
+        version_ids = _dedupe(
+            [
+                str(item).strip()
+                for item in (payload.get("benchmark_version_ids") or [])
+                if str(item).strip()
+            ]
+        )
+        if not version_ids:
+            raise ValidationError(
+                "at least one benchmark_version_id is required",
+                fields={"benchmark_version_ids": "empty"},
+            )
+        scope = str(payload.get("scope") or "full").strip().lower()
+        requested_task_ids = _dedupe(
+            [str(task_id).strip() for task_id in (payload.get("task_ids") or []) if str(task_id).strip()]
+        )
+
+        selected: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+        found_task_ids: set[str] = set()
+        for version_id in version_ids:
+            try:
+                bmv = self.store.get_benchmark_version(version_id)
+            except NotFound as exc:
+                raise ValidationError(
+                    f"benchmark version not found: {version_id}",
+                    fields={"benchmark_version_ids": f"unknown: {version_id}"},
+                ) from exc
+            benchmark = self.store.get_benchmark(bmv.benchmark_id)
+            if not self._benchmark_visible(benchmark, project_id):
+                raise ValidationError(
+                    f"benchmark does not belong to this project: {benchmark.benchmark_id}",
+                    fields={"benchmark_version_ids": version_id},
+                )
+            health = self.store.task_health(bmv.benchmark_version_id)
+            by_id = {task.task_id: task for task in bmv.tasks}
+            wanted = (
+                list(bmv.task_ids)
+                if scope == "full"
+                else [task_id for task_id in requested_task_ids if task_id in by_id]
+            )
+            rows: list[dict[str, Any]] = []
+            for task_id in wanted:
+                task = by_id[task_id]
+                found_task_ids.add(task_id)
+                rows.append(
+                    {
+                        "task_id": task_id,
+                        "benchmark_version_id": bmv.benchmark_version_id,
+                        "benchmark_id": bmv.benchmark_id,
+                        "verifier_mode": task.verifier_mode,
+                        "health": health.get(task_id, {}).get("status", bmv.health),
+                    }
+                )
+            snapshot = {
+                "benchmark_version_id": bmv.benchmark_version_id,
+                "benchmark_id": bmv.benchmark_id,
+                "benchmark_name": benchmark.name,
+                "version": bmv.version,
+                "digest": bmv.digest,
+                "verifier_mode": bmv.verifier_mode,
+                "task_count": len(bmv.tasks),
+                "health": bmv.health,
+                "license": str(bmv.provenance.get("license", "")),
+                "task_ids": list(bmv.task_ids),
+            }
+            selected.append((snapshot, rows))
+
+        if scope == "subset":
+            unknown = [task_id for task_id in requested_task_ids if task_id not in found_task_ids]
+            if unknown:
+                raise ValidationError(
+                    "tasks are not part of the selected benchmark versions: "
+                    + ", ".join(unknown),
+                    fields={"task_ids": f"unknown: {', '.join(unknown)}"},
+                )
+        selected_tasks = [row for _, rows in selected for row in rows]
+        if not selected_tasks:
+            raise ValidationError(
+                "the selected benchmark versions contain no tasks",
+                fields={"benchmark_version_ids": "no tasks"},
+            )
+        return selected, selected_tasks
+
+    def _validate_assistant(self, harness_id: str) -> dict[str, Any]:
+        normalized = harness_id.strip().lower() or "builtin"
+        if normalized not in _HARNESS_IDS:
+            raise ValidationError(
+                f"unsupported assistant_harness: {harness_id}",
+                fields={
+                    "assistant_harness": (
+                        f"expected one of {', '.join(sorted(_HARNESS_IDS))}"
+                    )
+                },
+            )
+        for item in assistant_harness_options():
+            if item["id"] == normalized:
+                return item
+        raise ValidationError(  # pragma: no cover - defensive
+            f"unsupported assistant_harness: {harness_id}",
+            fields={"assistant_harness": "unknown"},
+        )
+
+    def _resolve_model(
+        self,
+        payload: dict[str, Any],
+        *,
+        project_id: str,
+        session_id: str,
+        created_secrets: list[Path],
+    ) -> dict[str, Any]:
+        model_ref = str(payload.get("model_ref") or "").strip()
+        if not model_ref:
+            raise ValidationError("model_ref is required", fields={"model_ref": "empty"})
+        provider = str(payload.get("provider") or "").strip()
+        base_url = str(payload.get("base_url") or "").strip()
+        api_key = str(payload.get("api_key") or "")
+        api_key_env = str(payload.get("api_key_env") or "").strip()
+        if api_key_env and not _API_KEY_ENV_RE.match(api_key_env):
+            raise ValidationError(
+                "api_key_env must be a valid environment variable name",
+                fields={"api_key_env": "invalid"},
+            )
+
+        try:
+            existing: Optional[ModelRef] = self.store.resolve_model(model_ref, project_id)
+        except NotFound:
+            existing = None
+
+        overrides = bool(provider or base_url or api_key or api_key_env)
+        if not overrides:
+            if existing is None:
+                raise ValidationError(
+                    f"model_ref was not found: {model_ref}",
+                    fields={
+                        "model_ref": (
+                            "not registered; pass provider/base_url or register an endpoint"
+                        )
+                    },
+                )
+            return self._selection_model(
+                existing,
+                request_model_ref=model_ref,
+                api_key_env=api_key_env,
+            )
+
+        known_providers = set(PROVIDER_PRESETS)
+        known_providers.update(endpoint.provider for endpoint in self.store.list_endpoints())
+        if provider and provider not in known_providers:
+            raise ValidationError(
+                f"unsupported provider: {provider}",
+                fields={"provider": f"expected one of {', '.join(sorted(known_providers))}"},
+            )
+
+        model_id = existing.model_id if existing is not None else model_ref
+        if "::" in model_id:
+            model_id = model_id.split("::", 1)[1]
+        provider = provider or (existing.provider if existing is not None else "openai-compatible")
+        preset = PROVIDER_PRESETS.get(provider, {})
+        if not base_url and existing is not None and existing.provider == provider:
+            base_url = existing.base_url
+        base_url = base_url or preset.get("base_url", "")
+        if provider == "benchy-fake":
+            base_url = base_url or "fake://benchy"
+        if not base_url:
+            raise ValidationError(
+                f"base_url is required for provider {provider!r}",
+                fields={"base_url": "empty"},
+            )
+        if not re.match(r"^(https?://|fake://)", base_url):
+            raise ValidationError(
+                "base_url must start with http://, https://, or fake://",
+                fields={"base_url": "unsupported scheme"},
+            )
+
+        key_ref = ""
+        if existing is not None and existing.provider == provider:
+            key_ref = existing.api_key_ref
+        if api_key_env:
+            key_ref = f"env://{api_key_env}"
+        elif api_key:
+            key_ref, secret_path = self._write_secret(session_id, api_key)
+            created_secrets.append(secret_path)
+        elif not key_ref:
+            key_ref = ""
+
+        endpoint_pricing: dict[str, Any] = {}
+        model_pricing: dict[str, Any] = {}
+        if existing is not None and existing.provider == provider:
+            try:
+                endpoint_obj = self.store.get_endpoint(existing.endpoint_id)
+                endpoint_pricing = dict(endpoint_obj.pricing)
+                for item in endpoint_obj.models:
+                    if item.model_id == existing.model_id:
+                        model_pricing = dict(item.pricing)
+                        break
+            except NotFound:
+                pass
+        model_info = ModelInfo(
+            model_id=model_id,
+            label=(existing.label if existing is not None else model_id) or model_id,
+            pricing=model_pricing,
+        )
+        endpoint = ModelEndpoint(
+            endpoint_id=new_id("mep"),
+            project_id=project_id,
+            provider=provider,
+            base_url=base_url,
+            api_key_ref=key_ref,
+            label=str(payload.get("provider") or preset.get("label") or provider),
+            models=[model_info],
+            pricing=endpoint_pricing,
+        )
+        self.store.save_endpoint(endpoint)
+        resolved = self.store.resolve_model(
+            f"{endpoint.endpoint_id}::{model_id}", project_id
+        )
+        return self._selection_model(
+            resolved,
+            request_model_ref=model_ref,
+            api_key_env=api_key_env,
+        )
+
+    def _selection_model(
+        self, model: ModelRef, *, request_model_ref: str, api_key_env: str = ""
+    ) -> dict[str, Any]:
+        env_name = ""
+        if model.api_key_ref.startswith("env://"):
+            env_name = model.api_key_ref[len("env://") :]
+        elif api_key_env:
+            env_name = api_key_env
+        return {
+            "ref": f"{model.endpoint_id}::{model.model_id}",
+            "request_model_ref": request_model_ref,
+            "endpoint_id": model.endpoint_id,
+            "model_id": model.model_id,
+            "label": model.label or model.model_id,
+            "provider": model.provider,
+            "base_url": model.base_url,
+            "price_known": model.price_known,
+            "input_per_1m": model.input_per_1m,
+            "output_per_1m": model.output_per_1m,
+            "pricing_source": model.pricing_source,
+            "api_key_ref": model.api_key_ref,
+            "api_key_env": env_name,
+            "key_present": bool(self.settings.api_key_for(model.api_key_ref)),
+        }
+
+    # -- start helpers ----------------------------------------------------
+
+    def _source_for(self, record: dict[str, Any]):
+        source = None
+        if record.get("source_id"):
+            try:
+                source = self.store.get_source(record["source_id"])
+            except NotFound:
+                source = None
+            if source is not None and source.local_path:
+                if not Path(source.local_path).exists():
+                    source = None
+        if source is None:
+            request = record["request"]
+            source = self.context.onboarding.resolve_source(
+                project_id=record["project_id"],
+                repo_url=request["repo_url"],
+                commit=request.get("commit", ""),
+                subdir=request.get("subdir", "."),
+            )
+        return source
+
+    def _harness_for(self, record: dict[str, Any], source):
+        harness = None
+        if record.get("harness_manifest_id"):
+            try:
+                candidate = self.store.get_harness(record["harness_manifest_id"])
+            except NotFound:
+                candidate = None
+            if candidate is not None and candidate.status in {
+                ManifestStatus.GATED,
+                ManifestStatus.FROZEN,
+            }:
+                harness = candidate
+        if harness is None:
+            request = record["request"]
+            agent_run, harness = self.context.onboarding.start_scan(
+                source_id=source.source_id,
+                benchmark_family=str(request.get("benchmark_family") or "terminal-bench"),
+            )
+            return harness, agent_run.agent_run_id, self._gates(harness)
+        return harness, record.get("agent_run_id", ""), self._gates(harness)
+
+    def _gates(self, harness: Any) -> Optional[dict[str, Any]]:
+        report = getattr(harness, "gate_report", None)
+        if not report:
+            return None
+        return {
+            "verdict": report.get("verdict"),
+            "checks": list(report.get("checks") or []),
+        }
+
+    def _gate_conflict(self, harness: Any) -> Conflict:
+        checks = list((getattr(harness, "gate_report", None) or {}).get("checks") or [])
+        fields: dict[str, str] = {
+            "harness_manifest_id": harness.manifest_id,
+            "harness_status": harness.status.value,
+        }
+        failing = [check for check in checks if check.get("status") != "pass"]
+        for check in failing:
+            gate_id = str(check.get("id") or "unknown")
+            fields[f"gate:{gate_id}"] = f"{check.get('status')}: {check.get('detail', '')}"[:500]
+        if failing:
+            detail = "onboarding gates did not pass: " + "; ".join(
+                f"{check.get('id')}={check.get('status')} ({check.get('detail', '')})"
+                for check in failing
+            )
+        else:
+            reason = (
+                getattr(harness, "unsupported_reason", "")
+                or "; ".join(getattr(harness, "unresolved", []) or [])
+                or "no gate report was produced"
+            )
+            fields["reason"] = str(reason)[:500]
+            detail = f"harness is {harness.status.value}: {reason}"
+        return Conflict(detail, fields=fields)
+
+    # -- secret files -----------------------------------------------------
+
+    def _write_secret(self, session_id: str, value: str) -> tuple[str, Path]:
+        relative = Path("secrets") / "setup" / f"{session_id}.key"
+        path = (self.settings.home / relative).resolve()
+        home = self.settings.home.resolve()
+        if home not in path.parents:
+            raise ValidationError("secret file path escapes BENCHY_HOME")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+        tmp = path.with_name(path.name + f".tmp-{new_id('evt')}")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, value.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+            os.chmod(path, 0o600)
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        return f"secret-file://secrets/setup/{session_id}.key", path
+
+    # -- public serialization --------------------------------------------
+
+    def _benchmark_visible(self, benchmark: Any, project_id: str) -> bool:
+        return (
+            benchmark.project_id == project_id
+            or benchmark.source.startswith("benchy://")
+            or benchmark.project_id == "benchy:builtin"
+        )
+
+    def _endpoint_public(self, endpoint: ModelEndpoint) -> dict[str, Any]:
+        ref = endpoint.api_key_ref
+        env_name = ref[len("env://") :] if ref.startswith("env://") else ""
+        return {
+            "endpoint_id": endpoint.endpoint_id,
+            "provider": endpoint.provider,
+            "label": endpoint.label,
+            "base_url": endpoint.base_url,
+            "key_present": bool(self.settings.api_key_for(ref)),
+            "api_key_env": env_name,
+            "models": [
+                {
+                    "model_id": model.model_id,
+                    "label": model.label,
+                    "context_length": model.context_length,
+                    "tools": model.tools,
+                    "reasoning": model.reasoning,
+                    "tags": list(model.tags),
+                    "pricing": dict(model.pricing),
+                }
+                for model in endpoint.models
+            ],
+        }
+
+    def _model_public(self, endpoint: ModelEndpoint, model: ModelInfo) -> dict[str, Any]:
+        pricing = dict(endpoint.pricing)
+        pricing.update(model.pricing or {})
+        price_known = bool(pricing.get("known", False)) and pricing.get(
+            "input_per_1m"
+        ) is not None
+        return {
+            "ref": f"{endpoint.endpoint_id}::{model.model_id}",
+            "endpoint_id": endpoint.endpoint_id,
+            "provider": endpoint.provider,
+            "label": endpoint.label,
+            "base_url": endpoint.base_url,
+            "model_id": model.model_id,
+            "model_label": model.label,
+            "context_length": model.context_length,
+            "tools": model.tools,
+            "reasoning": model.reasoning,
+            "tags": list(model.tags),
+            "pricing": pricing,
+            "price_known": price_known,
+            "pricing_source": str(pricing.get("source", "unknown")),
+            "key_present": bool(self.settings.api_key_for(endpoint.api_key_ref)),
+        }
+
+    def _public_session(self, record: dict[str, Any]) -> dict[str, Any]:
+        request = dict(record.get("request") or {})
+        selection = dict(record.get("selection") or {})
+        model_sel = dict(selection.get("model") or {})
+        key_ref = str(model_sel.pop("api_key_ref", "") or "")
+        key_present = bool(self.settings.api_key_for(key_ref)) if key_ref else bool(
+            model_sel.get("key_present")
+        )
+        model = {
+            "model_ref": model_sel.get("request_model_ref", request.get("model_ref", "")),
+            "endpoint_id": model_sel.get("endpoint_id", ""),
+            "provider": model_sel.get("provider", request.get("provider", "")),
+            "model_id": model_sel.get("model_id", ""),
+            "label": model_sel.get("label", ""),
+            "base_url": model_sel.get("base_url", request.get("base_url", "")),
+            "price_known": bool(model_sel.get("price_known", False)),
+            "input_per_1m": model_sel.get("input_per_1m", 0.0),
+            "output_per_1m": model_sel.get("output_per_1m", 0.0),
+            "pricing_source": model_sel.get("pricing_source", "unknown"),
+            "api_key_env": model_sel.get("api_key_env", ""),
+            "key_present": key_present,
+        }
+        assistant = next(
+            (
+                item
+                for item in assistant_harness_options()
+                if item["id"] == request.get("assistant_harness")
+            ),
+            None,
+        )
+        source = None
+        if record.get("source_id"):
+            try:
+                source = self.store.get_source(record["source_id"]).to_dict()
+            except NotFound:
+                source = None
+        harness = None
+        if record.get("harness_manifest_id"):
+            try:
+                harness_obj = self.store.get_harness(record["harness_manifest_id"])
+                harness = {
+                    "manifest_id": harness_obj.manifest_id,
+                    "name": harness_obj.name,
+                    "version": harness_obj.version,
+                    "status": harness_obj.status.value,
+                    "content_hash": harness_obj.content_hash,
+                    "engine": harness_obj.engine,
+                    "confidence": harness_obj.confidence,
+                    "unresolved": list(harness_obj.unresolved),
+                }
+            except NotFound:
+                harness = None
+        gates = selection.get("gates")
+        if gates is None and harness is not None:
+            try:
+                report = self.store.get_harness(harness["manifest_id"]).gate_report
+                if report:
+                    gates = {
+                        "verdict": report.get("verdict"),
+                        "checks": list(report.get("checks") or []),
+                    }
+            except NotFound:
+                gates = None
+        run = None
+        if record.get("run_id"):
+            try:
+                run = self._run_public(self.store.get_run(record["run_id"]))
+            except NotFound:
+                run = None
+        run_id = record.get("run_id") or None
+        dashboard_url = f"/#/runs/{run_id}" if run_id else None
+        benchmark_version_ids = [
+            str(item.get("benchmark_version_id"))
+            for item in (selection.get("benchmarks") or [])
+            if item.get("benchmark_version_id")
+        ]
+        warnings: list[str] = list(request.get("warnings") or [])
+        if assistant and not assistant["builtin"] and not assistant["installed"]:
+            warnings.append(
+                f"assistant harness {assistant['id']!r} is not installed on this host; "
+                "onboarding will still discover and install the repository harness in the sandbox"
+            )
+        if request.get("api_key_env") and request.get("api_key_provided"):
+            warnings.append(
+                "api_key_env takes precedence; the supplied api_key was not stored"
+            )
+        if model.get("price_known") is False:
+            warnings.append(
+                "model price is unknown; cost is reported as unknown and token caps "
+                "enforce the budget"
+            )
+        if (
+            request.get("api_key_env")
+            and not os.environ.get(str(request["api_key_env"]), "").strip()
+            and not key_present
+        ):
+            warnings.append(
+                f"api_key_env {request['api_key_env']} is not set in the server environment"
+            )
+        warnings = list(dict.fromkeys(warnings))
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "session_id": record["session_id"],
+            "project_id": record["project_id"],
+            "status": record["status"],
+            "created_at": record["created_at"],
+            "updated_at": record["updated_at"],
+            "repo": {
+                "repo_url": request.get("repo_url", ""),
+                "commit": request.get("commit", ""),
+                "subdir": request.get("subdir", "."),
+                "resolved_commit": (source or {}).get("commit", ""),
+                "source_id": record.get("source_id") or None,
+            },
+            "benchmark_version_ids": benchmark_version_ids,
+            "benchmarks": list(selection.get("benchmarks") or []),
+            "scope": request.get("scope", "full"),
+            "requested_task_ids": list(request.get("task_ids") or []),
+            "selected_tasks": list(selection.get("selected_tasks") or []),
+            "selected_task_ids": _dedupe(
+                [
+                    str(row.get("task_id"))
+                    for row in (selection.get("selected_tasks") or [])
+                    if row.get("task_id")
+                ]
+            ),
+            "trials_per_task": int(request.get("trials_per_task") or 1),
+            "verification_repeats": int(request.get("verification_repeats") or 2),
+            "budget": {
+                "max_usd": request.get("max_usd"),
+                "max_wall_clock_s": request.get("max_wall_clock_s"),
+            },
+            "model": model,
+            "assistant_harness": assistant
+            or {
+                "id": request.get("assistant_harness", "builtin"),
+                "label": request.get("assistant_harness", "builtin"),
+                "installed": False,
+                "executable": "",
+                "path": None,
+                "builtin": request.get("assistant_harness") == "builtin",
+                "selection_hint": "",
+            },
+            "warnings": warnings,
+            "progress": self._progress(record, run),
+            "linked": {
+                "source_id": record.get("source_id") or None,
+                "harness_manifest_id": record.get("harness_manifest_id") or None,
+                "agent_run_id": record.get("agent_run_id") or None,
+                "run_id": run_id,
+                "dashboard_url": dashboard_url,
+            },
+            "run_id": run_id,
+            "dashboard_url": dashboard_url,
+            "started": bool(run_id),
+            "source_id": record.get("source_id") or None,
+            "harness_manifest_id": record.get("harness_manifest_id") or None,
+            "agent_run_id": record.get("agent_run_id") or None,
+            "source": source,
+            "harness": harness,
+            "gates": gates,
+            "run": run,
+            "error": record.get("error") or None,
+        }
+
+    def _public_summary(self, record: dict[str, Any]) -> dict[str, Any]:
+        data = self._public_session(record)
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "session_id": data["session_id"],
+            "project_id": data["project_id"],
+            "status": data["status"],
+            "created_at": data["created_at"],
+            "updated_at": data["updated_at"],
+            "repo": data["repo"],
+            "benchmark_version_ids": data["benchmark_version_ids"],
+            "scope": data["scope"],
+            "assistant_harness": data["assistant_harness"],
+            "model": {
+                key: data["model"].get(key)
+                for key in (
+                    "model_ref",
+                    "endpoint_id",
+                    "provider",
+                    "model_id",
+                    "base_url",
+                    "key_present",
+                )
+            },
+            "trials_per_task": data["trials_per_task"],
+            "verification_repeats": data["verification_repeats"],
+            "run_id": data["run_id"],
+            "dashboard_url": data["dashboard_url"],
+            "started": data["started"],
+            "source_id": data["source_id"],
+            "harness_manifest_id": data["harness_manifest_id"],
+            "agent_run_id": data["agent_run_id"],
+            "progress": data["progress"],
+            "linked": data["linked"],
+            "error": data["error"],
+        }
+
+    def _progress(
+        self, record: dict[str, Any], run: Optional[dict[str, Any]]
+    ) -> dict[str, Any]:
+        request = record.get("request") or {}
+        selection = record.get("selection") or {}
+        selected_tasks = list(selection.get("selected_tasks") or [])
+        trials_per_task = max(1, int(request.get("trials_per_task") or 1))
+        total_trials = len(selected_tasks) * trials_per_task
+        counts: dict[str, int] = {}
+        finished = 0
+        totals = {
+            "trials": 0,
+            "passed": 0,
+            "failed": 0,
+            "excluded": 0,
+            "scored": 0,
+            "cost_usd": 0.0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "unknown_price_calls": 0,
+        }
+        if run is not None:
+            plan = run.get("plan") or {}
+            if plan.get("trials"):
+                total_trials = int(plan["trials"])
+            run_id = run.get("run_id")
+            if run_id:
+                for trial in self.store.list_trials(run_id):
+                    counts[trial.state.value] = counts.get(trial.state.value, 0) + 1
+                    if trial.state in TERMINAL_TRIAL_STATES:
+                        finished += 1
+                    if trial.excluded:
+                        totals["excluded"] += 1
+                    elif trial.verdict is not None:
+                        totals["scored"] += 1
+                        if trial.verdict.value == "PASS":
+                            totals["passed"] += 1
+                        elif trial.verdict.value == "FAIL":
+                            totals["failed"] += 1
+            totals.update(run.get("totals") or {})
+
+        status = str(record.get("status") or "draft")
+        error = record.get("error") or {}
+        if run is not None:
+            run_status = str(run.get("status") or "")
+            phase = {
+                RunStatus.DRAFT.value: "run_created",
+                RunStatus.PLANNED.value: "run_planned",
+                RunStatus.QUEUED.value: "queued",
+                RunStatus.RUNNING.value: "running",
+                RunStatus.PAUSED.value: "paused",
+                RunStatus.COMPLETED.value: "completed",
+                RunStatus.FAILED.value: "failed",
+                RunStatus.CANCELLED.value: "cancelled",
+            }.get(run_status, "started")
+            terminal_run = run_status in {item.value for item in TERMINAL_RUN_STATES}
+            percent = 100 if terminal_run else int(
+                round(100 * finished / max(1, total_trials))
+            )
+            message = {
+                "run_created": "run record created; planning is pending",
+                "run_planned": "run is planned and ready to start",
+                "queued": "run is queued for the worker",
+                "running": "run is executing trials",
+                "paused": "run is paused",
+                "completed": "run completed",
+                "failed": "run failed",
+                "cancelled": "run was cancelled",
+            }.get(phase, "run started")
+        elif status == "starting":
+            phase = "starting"
+            percent = 0
+            run_status = None
+            message = "resolving the repository and running onboarding gates"
+        elif status == "failed":
+            phase = "failed"
+            percent = 0
+            run_status = None
+            message = str(error.get("detail") or "setup start failed")
+        else:
+            phase = "draft"
+            percent = 0
+            run_status = None
+            message = "setup session is ready to start"
+
+        return {
+            "phase": phase,
+            "percent": max(0, min(100, percent)),
+            "message": message,
+            "run_status": run_status,
+            "trials_total": total_trials,
+            "trials_finished": finished,
+            "trial_counts": counts,
+            "totals": totals,
+        }
+
+    def _run_public(self, run: Any) -> dict[str, Any]:
+        from benchy.api import _run_public
+
+        return _run_public(self.context, run)

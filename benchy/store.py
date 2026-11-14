@@ -363,6 +363,25 @@ CREATE TABLE IF NOT EXISTS settings_kv (
   value_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS setup_sessions (
+  session_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  request_json TEXT NOT NULL,
+  selection_json TEXT NOT NULL DEFAULT '{}',
+  result_json TEXT NOT NULL DEFAULT '{}',
+  error_json TEXT NOT NULL DEFAULT '{}',
+  source_id TEXT NOT NULL DEFAULT '',
+  harness_manifest_id TEXT NOT NULL DEFAULT '',
+  agent_run_id TEXT NOT NULL DEFAULT '',
+  run_id TEXT NOT NULL DEFAULT '',
+  start_key TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_setup_sessions_project
+  ON setup_sessions(project_id, created_at);
+
 CREATE TABLE IF NOT EXISTS nodes (
   node_id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -2055,6 +2074,85 @@ class Store:
                 "INSERT OR REPLACE INTO settings_kv(key,value_json) VALUES(?,?)",
                 (key, canonical_json(value)),
             )
+
+    # -- guided setup sessions --------------------------------------------
+
+    def save_setup_session(self, session: dict[str, Any]) -> dict[str, Any]:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO setup_sessions(session_id,project_id,status,"
+                "created_at,updated_at,request_json,selection_json,result_json,"
+                "error_json,source_id,harness_manifest_id,agent_run_id,run_id,start_key) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    session["session_id"],
+                    session["project_id"],
+                    session["status"],
+                    session["created_at"],
+                    session["updated_at"],
+                    canonical_json(session.get("request") or {}),
+                    canonical_json(session.get("selection") or {}),
+                    canonical_json(session.get("result") or {}),
+                    canonical_json(session.get("error") or {}),
+                    session.get("source_id") or "",
+                    session.get("harness_manifest_id") or "",
+                    session.get("agent_run_id") or "",
+                    session.get("run_id") or "",
+                    session.get("start_key") or "",
+                ),
+            )
+        return session
+
+    @staticmethod
+    def _setup_session_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "session_id": row["session_id"],
+            "project_id": row["project_id"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "request": json.loads(row["request_json"] or "{}"),
+            "selection": json.loads(row["selection_json"] or "{}"),
+            "result": json.loads(row["result_json"] or "{}"),
+            "error": json.loads(row["error_json"] or "{}"),
+            "source_id": row["source_id"],
+            "harness_manifest_id": row["harness_manifest_id"],
+            "agent_run_id": row["agent_run_id"],
+            "run_id": row["run_id"],
+            "start_key": row["start_key"],
+        }
+
+    def get_setup_session(self, session_id: str) -> dict[str, Any]:
+        row = self._one("SELECT * FROM setup_sessions WHERE session_id=?", (session_id,))
+        if row is None:
+            raise NotFound(f"setup session not found: {session_id}")
+        return self._setup_session_row(row)
+
+    def list_setup_sessions(
+        self,
+        project_id: str | None = None,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM setup_sessions"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id=?")
+            params.append(project_id)
+        if cursor:
+            try:
+                clauses.append("created_at < ?")
+                params.append(float(cursor))
+            except (TypeError, ValueError):
+                pass
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(500, int(limit))))
+        return [self._setup_session_row(row) for row in self._all(sql, params)]
 
     # -- node registry / placements ---------------------------------------
     # The scheduler owns placement; these tables make the NodeManager's

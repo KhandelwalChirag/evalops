@@ -141,6 +141,32 @@ export interface ProposalActionIn {
   reason?: string;
 }
 
+export interface SetupSessionIn {
+  project_id?: string | null;
+  repo_url: string;
+  commit?: string;
+  subdir?: string;
+  benchmark_version_ids: string[];
+  scope?: "full" | "subset";
+  task_ids?: string[];
+  model_ref: string;
+  provider?: string;
+  base_url?: string;
+  api_key?: string;
+  api_key_env?: string;
+  assistant_harness?: "claude-code" | "codex" | "opencode" | "builtin";
+  benchmark_family?: string;
+  trials_per_task?: number;
+  verification_repeats?: number;
+  max_usd?: number | null;
+  max_wall_clock_s?: number | null;
+  auto_start?: boolean;
+}
+
+export interface SetupStartIn {
+  reason?: string;
+}
+
 export interface SettingsIn {
   max_workers?: number | null;
   sim_delay?: number | null;
@@ -378,6 +404,31 @@ export class BenchyClient {
 
   rejectProposal(proposalId: string, body: ProposalActionIn = {}, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {
     return this.request("POST", `/agents/proposals/${encodeURIComponent(proposalId)}:reject`, body, options);
+  }
+
+  // -- guided setup --------------------------------------------------
+  getSetupOptions(projectId?: string): Promise<Record<string, JsonValue>> {
+    const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return this.request("GET", `/setup/options${query}`);
+  }
+
+  listSetupSessions(params: { project_id?: string; limit?: number; cursor?: string } = {}): Promise<{ items: Array<Record<string, JsonValue>>; next_cursor: string | null }> {
+    const query = new URLSearchParams(
+      Object.entries(params).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)]),
+    ).toString();
+    return this.request("GET", `/setup/sessions${query ? `?${query}` : ""}`);
+  }
+
+  createSetupSession(body: SetupSessionIn, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {
+    return this.request("POST", "/setup/sessions", body, options);
+  }
+
+  getSetupSession(sessionId: string): Promise<Record<string, JsonValue>> {
+    return this.request("GET", `/setup/sessions/${encodeURIComponent(sessionId)}`);
+  }
+
+  startSetupSession(sessionId: string, body: SetupStartIn = {}, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {
+    return this.request("POST", `/setup/sessions/${encodeURIComponent(sessionId)}:start`, body, options);
   }
 
   getSettings(): Promise<Record<string, JsonValue>> {
