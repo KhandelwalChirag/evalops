@@ -72,3 +72,12 @@ Branch: `t6-monitoring-autoscale`
 - Issue center: Guardian signals, retries, exclusions, latency/cost warnings
 - Local concurrency from available CPUs/RAM/containers
 - Auto-scaling status and controls surfaced in the dashboard
+
+### T7 — Assistant incident copilot
+Status: **merged** (`T7 merge`)
+Branch: `t7-assistant-copilot`
+
+- Proposal-only diagnosis for a run/trial
+- Selected Claude Code / Codex / OpenCode / built-in assistant
+- Redacted bounded evidence, allowed repair recommendations
+- No automatic execution; human approval through run actions
