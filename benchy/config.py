@@ -153,4 +153,17 @@ class Settings:
             # Local mode: secrets are named environment variables. A keyring or
             # KMS adapter replaces this in cloud mode without changing contracts.
             return os.environ.get(name) or os.environ.get(name.upper(), "")
+        if ref.startswith("secret-file://"):
+            # Local setup-wizard keys live in a 0600 file under BENCHY_HOME.
+            # Only the reference is persisted; the value is read at use time.
+            relative = ref[len("secret-file://") :].lstrip("/")
+            path = (self.home / relative).resolve()
+            try:
+                if self.home.resolve() not in path.parents:
+                    return ""
+                if not path.is_file():
+                    return ""
+                return path.read_text(encoding="utf-8").strip()
+            except OSError:
+                return ""
         return ""

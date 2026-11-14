@@ -556,6 +556,163 @@
         "title": "SettingsIn",
         "type": "object"
       },
+      "SetupSessionIn": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key": {
+            "default": "",
+            "title": "Api Key",
+            "type": "string"
+          },
+          "api_key_env": {
+            "default": "",
+            "title": "Api Key Env",
+            "type": "string"
+          },
+          "assistant_harness": {
+            "default": "builtin",
+            "enum": [
+              "claude-code",
+              "codex",
+              "opencode",
+              "builtin"
+            ],
+            "title": "Assistant Harness",
+            "type": "string"
+          },
+          "auto_start": {
+            "default": false,
+            "title": "Auto Start",
+            "type": "boolean"
+          },
+          "base_url": {
+            "default": "",
+            "title": "Base Url",
+            "type": "string"
+          },
+          "benchmark_family": {
+            "default": "terminal-bench",
+            "title": "Benchmark Family",
+            "type": "string"
+          },
+          "benchmark_version_ids": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Benchmark Version Ids",
+            "type": "array"
+          },
+          "commit": {
+            "default": "",
+            "title": "Commit",
+            "type": "string"
+          },
+          "max_usd": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Usd"
+          },
+          "max_wall_clock_s": {
+            "anyOf": [
+              {
+                "maximum": 604800.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Wall Clock S"
+          },
+          "model_ref": {
+            "title": "Model Ref",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "provider": {
+            "default": "",
+            "title": "Provider",
+            "type": "string"
+          },
+          "repo_url": {
+            "title": "Repo Url",
+            "type": "string"
+          },
+          "scope": {
+            "default": "full",
+            "enum": [
+              "full",
+              "subset"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "subdir": {
+            "default": ".",
+            "title": "Subdir",
+            "type": "string"
+          },
+          "task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Task Ids",
+            "type": "array"
+          },
+          "trials_per_task": {
+            "default": 1,
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Trials Per Task",
+            "type": "integer"
+          },
+          "verification_repeats": {
+            "default": 2,
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Verification Repeats",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repo_url",
+          "benchmark_version_ids",
+          "model_ref"
+        ],
+        "title": "SetupSessionIn",
+        "type": "object"
+      },
+      "SetupStartIn": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "default": "guided setup",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "title": "SetupStartIn",
+        "type": "object"
+      },
       "SourceIn": {
         "additionalProperties": false,
         "properties": {
@@ -636,7 +793,7 @@
   "info": {
     "description": "Hands-off benchmarking and evaluation for coding agents.",
     "title": "Benchy API",
-    "version": "1.2.0"
+    "version": "2.0.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -2332,6 +2489,43 @@
         "summary": "Get Plan"
       }
     },
+    "/api/v1/runs/{run_id}/proposals": {
+      "get": {
+        "operationId": "list_run_proposals_api_v1_runs__run_id__proposals_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Run Proposals"
+      }
+    },
     "/api/v1/runs/{run_id}/report": {
       "get": {
         "operationId": "report_api_v1_runs__run_id__report_get",
@@ -3135,6 +3329,247 @@
           }
         },
         "summary": "Update Settings"
+      }
+    },
+    "/api/v1/setup/options": {
+      "get": {
+        "operationId": "setup_options_api_v1_setup_options_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Setup Options"
+      }
+    },
+    "/api/v1/setup/sessions": {
+      "get": {
+        "operationId": "list_setup_sessions_api_v1_setup_sessions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Setup Sessions"
+      },
+      "post": {
+        "operationId": "create_setup_session_api_v1_setup_sessions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupSessionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Setup Session"
+      }
+    },
+    "/api/v1/setup/sessions/{session_id}": {
+      "get": {
+        "operationId": "get_setup_session_api_v1_setup_sessions__session_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Setup Session"
+      }
+    },
+    "/api/v1/setup/sessions/{session_id}:start": {
+      "post": {
+        "operationId": "start_setup_session_api_v1_setup_sessions__session_id__start_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SetupStartIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Setup Session"
       }
     },
     "/api/v1/sources": {

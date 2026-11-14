@@ -62,7 +62,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     schema = build_openapi_schema(Settings.load(args.home) if args.home else None)
     paths = schema.get("paths", {})
-    required = {"/api/v1/runs", "/api/v1/health", "/api/v1/projects"}
+    required = {
+        "/api/v1/runs",
+        "/api/v1/health",
+        "/api/v1/projects",
+        "/api/v1/setup/options",
+        "/api/v1/setup/sessions",
+        "/api/v1/setup/sessions/{session_id}",
+        "/api/v1/setup/sessions/{session_id}:start",
+    }
     missing = required - set(paths)
     if missing:
         print(f"Invalid OpenAPI: missing routes {sorted(missing)}", file=sys.stderr)

@@ -1,0 +1,661 @@
+# Guided setup API
+
+**Status:** implemented (T2)
+**Base path:** `/api/v1/setup`
+**Consumers:** the setup wizard (T3), CLI/SDK integrations, and tests
+
+This API composes the existing source resolver, onboarding/gates service,
+benchmark catalog, model endpoints, and `RunService`. It does not duplicate
+their logic. The wizard can be built entirely against this document.
+
+---
+
+## 1. Lifecycle
+
+```
+GET  /setup/options                    inspect what this machine can run
+POST /setup/sessions                   persist a replayable setup session
+GET  /setup/sessions                   list sessions (newest first)
+GET  /setup/sessions/{session_id}      reload a session, progress, tasks, links
+POST /setup/sessions/{session_id}:start resolve repo -> gates -> freeze -> run
+```
+
+A session has these lifecycle states:
+
+| `status` | Meaning |
+|---|---|
+| `draft` | Validated and stored; no run has been started. |
+| `starting` | Start is currently executing (synchronous request in flight). |
+| `started` | A run id is linked. The run may still be queued/running/completed. |
+| `failed` | Start failed before a run was created. `error` and `gates` explain why. |
+
+`GET /setup/sessions/{id}` also exposes `progress.phase` derived from the linked
+run: `draft`, `starting`, `run_created`, `run_planned`, `queued`, `running`,
+`paused`, `completed`, `failed`, or `cancelled`.
+
+### Synchronous start (MVP limitation)
+
+`POST ...:start` is synchronous. It may clone a repository, run all onboarding
+gates, create the run, plan it, and queue it before returning. It should become
+an async job in a later version; the durable session is designed for that
+transition (`status=starting`, stored source/harness ids, deterministic run
+idempotency key). Clients should use a request timeout of at least several
+minutes and poll `GET /setup/sessions/{id}` for progress.
+
+---
+
+## 2. Secrets and idempotency
+
+### API keys
+
+A session may name a key in one of two ways:
+
+| Input | Behaviour |
+|---|---|
+| `api_key_env` | Preferred. The value is resolved from the server environment at use time. Nothing is written to disk. |
+| `api_key` | Written to a local secret file under `$BENCHY_HOME/secrets/setup/<session_id>.key` with mode `0600` (parent directory `0700`). The stored reference is `secret-file://secrets/setup/<session_id>.key`. |
+| both | `api_key_env` wins. The inline `api_key` is ignored and not stored. A warning is returned. |
+
+Session responses expose only booleans and safe labels:
+
+- `model.key_present` — a value can currently be resolved.
+- `model.api_key_env` — the environment variable name, if one was supplied.
+- provider-level `api_key_present` / `provider_keys` — booleans only.
+
+The raw secret is never written to the session record, returned by any setup
+endpoint, included in list responses, or logged by the API. The internal
+`api_key_ref` is not part of the public session shape. (Existing run responses
+may include a non-secret reference such as `env://OPENROUTER_API_KEY` or
+`secret-file://...`; the value is still never returned.)
+
+`GET /setup/options` reports `key_present` from the actual secret source, not
+merely from the existence of a reference. An endpoint whose env var is unset is
+honestly reported as `false`.
+
+### Idempotency
+
+- `POST /setup/sessions` honours `Idempotency-Key`. Repeating the same body with
+  the same key returns the original response (including the original
+  `session_id`).
+- `POST /setup/sessions/{id}:start` honours `Idempotency-Key` and is also
+  idempotent without it: a session can link at most one run. The internal run
+  idempotency key is `setup:<session_id>`.
+- Replaying a successful start returns the same `run_id`; it never creates a
+  second run.
+- A failed start (no run created) may be retried. A failed gate report is
+  re-run unless the harness is already gated/frozen.
+
+Errors use the existing RFC 7807-style problem response:
+
+```json
+{
+  "type": "https://benchy.dev/errors/validation",
+  "title": "Validation failed",
+  "status": 422,
+  "detail": "tasks are not part of the selected benchmark versions: nope",
+  "instance": "/api/v1/setup/sessions",
+  "code": "VALIDATION_FAILED",
+  "fields": { "task_ids": "unknown: nope" }
+}
+```
+
+---
+
+## 3. `GET /api/v1/setup/options`
+
+Query: optional `project_id` (defaults to the local project).
+
+Returns everything the first wizard steps need. No network probe of model
+providers is performed.
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": 1760000000.0,
+  "project_id": "proj_...",
+  "assistant_harnesses": [
+    {
+      "id": "claude-code",
+      "label": "Claude Code",
+      "installed": false,
+      "executable": "claude",
+      "path": null,
+      "builtin": false,
+      "selection_hint": "Install Claude Code and put `claude` on PATH."
+    },
+    {
+      "id": "builtin",
+      "label": "Benchy built-in harness",
+      "installed": true,
+      "executable": "benchy",
+      "path": null,
+      "builtin": true,
+      "selection_hint": "Use the harness discovered by onboarding..."
+    }
+  ],
+  "providers": [
+    {
+      "id": "nvidia-nim",
+      "label": "NVIDIA NIM",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "api_key_env": "NVIDIA_NIM_API_KEY",
+      "api_key_present": false,
+      "key_present": false,
+      "configured": false,
+      "model_count": 0,
+      "models": [],
+      "selection_hint": "OpenAI-compatible NVIDIA NIM endpoint."
+    }
+  ],
+  "provider_keys": {
+    "nvidia-nim": false,
+    "openrouter": false,
+    "openai-compatible": false,
+    "benchy-fake": false
+  },
+  "models": [],
+  "endpoints": [],
+  "benchmark_versions": [],
+  "capacity": {
+    "cpus": 7.0,
+    "memory_mb": 13000,
+    "max_containers": 8,
+    "docker_reachable": true,
+    "docker_available": true,
+    "docker_cli_present": true,
+    "runtime": "docker",
+    "isolated": true,
+    "suggested_concurrency": 4,
+    "suggested_concurrency_reason": "min(available containers, usable CPUs, max_workers); ..."
+  }
+}
+```
+
+### 3.1 `assistant_harnesses[]`
+
+Always contains `claude-code`, `codex`, `opencode`, and the `builtin` fallback.
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | `claude-code`, `codex`, `opencode`, or `builtin`. |
+| `label` | string | UI label. |
+| `installed` | boolean | `shutil.which` found one of the CLI names on the API host. `builtin` is always `true`. |
+| `executable` | string | Primary executable name (`claude`, `codex`, `opencode`, `benchy`). |
+| `path` | string/null | Resolved executable path, or `null` when absent. |
+| `builtin` | boolean | True only for `builtin`. |
+| `selection_hint` | string | Honest next action for a missing CLI. |
+
+`installed` is host detection, not a promise that a repository harness can run.
+Onboarding still installs the repository's discovered harness inside the
+sandbox. The wizard may render missing CLIs as unavailable but the API accepts
+the selection and records it.
+
+### 3.2 `providers[]` and `provider_keys`
+
+`providers` always includes at least `nvidia-nim`, `openrouter`, and
+`openai-compatible`; `benchy-fake` and any provider already configured through
+an endpoint are added. `provider_keys` is the same key-presence map as
+`providers[].api_key_present`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | Stable provider id. |
+| `label` | string | UI label. |
+| `base_url` | string | Preset base URL (empty for `openai-compatible`). |
+| `api_key_env` | string | Conventional env var (`NVIDIA_NIM_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or empty). |
+| `api_key_present` | boolean | True when the env var or any configured endpoint for this provider resolves a non-empty value. |
+| `key_present` | boolean | Alias of `api_key_present` for consistency with model objects. |
+| `configured` | boolean | At least one model is configured for this provider. |
+| `model_count` | integer | Number of configured models. |
+| `models` | array | Same objects as the top-level `models` array, filtered by provider. |
+| `selection_hint` | string | Safe description. |
+
+### 3.3 `models[]` and `endpoints[]`
+
+`models[]` is the flat model picker. `endpoints[]` is the endpoint inventory.
+Neither contains a secret value or an internal `api_key_ref`.
+
+Model object:
+
+| Field | Type |
+|---|---|
+| `ref` | string — stable `endpoint_id::model_id`, use as `model_ref` |
+| `endpoint_id` | string |
+| `provider` | string |
+| `label` | string — endpoint label |
+| `base_url` | string |
+| `model_id` | string |
+| `model_label` | string |
+| `context_length` | integer |
+| `tools` | boolean |
+| `reasoning` | boolean |
+| `tags` | string[] |
+| `pricing` | object (`known`, `source`, `input_per_1m`, `output_per_1m`, …) |
+| `price_known` | boolean |
+| `pricing_source` | string |
+| `key_present` | boolean |
+
+Endpoint object:
+
+| Field | Type |
+|---|---|
+| `endpoint_id` | string |
+| `provider` | string |
+| `label` | string |
+| `base_url` | string |
+| `key_present` | boolean |
+| `api_key_env` | string — env var name for `env://` refs, else `""` |
+| `models` | array of `{model_id, label, context_length, tools, reasoning, tags, pricing}` |
+
+### 3.4 `benchmark_versions[]`
+
+All versions visible to the project: project-owned suites plus `benchy://`
+built-ins.
+
+| Field | Type | Notes |
+|---|---|---|
+| `benchmark_version_id` | string | Use in `benchmark_version_ids`. |
+| `benchmark_id` | string | Stable benchmark id. |
+| `benchmark_name` | string | Display name. |
+| `version` | string | Human version. |
+| `digest` | string | Frozen content digest. |
+| `verifier_mode` | string | `artifact` or `patch`. |
+| `task_count` | integer | Number of tasks. |
+| `health` | string | `healthy`, `broken`, or `unknown`. |
+| `task_ids` | string[] | Stable task ids. |
+| `tasks` | array | `{task_id, verifier_mode, health}` per task. |
+| `license` | string | Provenance license or empty. |
+| `source` | string | e.g. `benchy://fixtures/terminal-bench-lite`. |
+| `requirements` | object | Suite-level resource hints. |
+
+### 3.5 `capacity`
+
+| Field | Type | Notes |
+|---|---|---|
+| `cpus` | number | Usable CPUs (one reserved for the API/worker). |
+| `memory_mb` | integer | Usable memory (85% of host). |
+| `max_containers` | integer | Planner ceiling. |
+| `docker_reachable` | boolean | `docker version` succeeded against a daemon. |
+| `docker_available` | boolean | Alias of `docker_reachable`. |
+| `docker_cli_present` | boolean | `docker` exists on PATH. |
+| `runtime` | string | Effective driver: `docker` or `process`. |
+| `isolated` | boolean | True when the effective driver is Docker. |
+| `suggested_concurrency` | integer | `min(max_containers, usable CPUs, max_workers)`, at least 1. |
+| `suggested_concurrency_reason` | string | Safe explanation for the UI. |
+
+---
+
+## 4. `POST /api/v1/setup/sessions`
+
+Creates and validates a setup session. Returns `201` with the **session
+resource** (section 6). Unknown fields are rejected.
+
+### 4.1 Request body
+
+| Field | Type | Required | Default | Validation |
+|---|---|---|---|---|
+| `project_id` | string/null | no | local project | Must exist. |
+| `repo_url` | string | yes | — | `fixture://name`, `https://...`, `file://...`, or an absolute/relative local path. `http://` and `git@` are rejected. Local paths must exist. |
+| `commit` | string | no | `""` | 40-hex or branch/ref; resolved at start by onboarding. |
+| `subdir` | string | no | `"."` | Relative, no `..`, no absolute path. |
+| `benchmark_version_ids` | string[] | yes | — | At least 1, known, project-scoped/built-in, duplicates collapsed. |
+| `scope` | `"full"` \| `"subset"` | no | `"full"` | `full` selects every task; `subset` requires `task_ids`. |
+| `task_ids` | string[] | subset only | `[]` | Must be empty for `full`; for `subset`, every id must exist in at least one selected version. |
+| `model_ref` | string | yes | — | An existing `endpoint_id::model_id`, model id, or a raw model id when `provider`/`base_url` is supplied. |
+| `provider` | string | no | existing/`openai-compatible` | Must be a preset or an already-configured provider. |
+| `base_url` | string | required for new endpoints unless preset | `""` | `http://`, `https://`, or `fake://`. Presets fill NVIDIA/OpenRouter. |
+| `api_key` | string | no | `""` | Stored as a `0600` file; never returned. |
+| `api_key_env` | string | no | `""` | Env-var name matching `[A-Za-z_][A-Za-z0-9_]*`; wins over `api_key`. |
+| `assistant_harness` | `"claude-code"` \| `"codex"` \| `"opencode"` \| `"builtin"` | no | `"builtin"` | Exact ids from options. |
+| `benchmark_family` | string | no | `"terminal-bench"` | Passed to onboarding as a hint. |
+| `trials_per_task` | integer | no | `1` | `1..50`. |
+| `verification_repeats` | integer | no | `2` | `1..10`. |
+| `max_usd` | number/null | no | `5.0` | `> 0` when supplied. |
+| `max_wall_clock_s` | integer/null | no | `3600` | `1..604800` when supplied. |
+| `auto_start` | boolean | no | `false` | When true, create and start in the same synchronous request; response is the started session. |
+
+Model resolution rules:
+
+1. With no `provider`, `base_url`, `api_key`, or `api_key_env`, `model_ref`
+   must resolve to an existing endpoint model. A bare `fixture-model` works for
+   the built-in fixture endpoint.
+2. With any override, the API creates a session-scoped endpoint using the
+   supplied provider/base URL/key and the model id from `model_ref`.
+3. `benchy-fake` defaults to `fake://benchy`.
+4. A price is copied from an existing model only when the provider is
+   unchanged; otherwise the model is marked `price_known: false` and the UI
+   receives a warning. Unknown price is never reported as `$0.00`.
+
+Full-benchmark example:
+
+```json
+{
+  "repo_url": "fixture://demo-harness",
+  "benchmark_version_ids": ["bmkv_tb_lite_200"],
+  "scope": "full",
+  "model_ref": "fixture-model",
+  "assistant_harness": "builtin",
+  "trials_per_task": 1,
+  "verification_repeats": 2,
+  "max_usd": 5.0,
+  "max_wall_clock_s": 600
+}
+```
+
+Subset + provider example:
+
+```json
+{
+  "repo_url": "https://github.com/org/harness",
+  "commit": "main",
+  "subdir": ".",
+  "benchmark_version_ids": ["bmkv_tb_lite_200", "bmkv_swe_lite_100"],
+  "scope": "subset",
+  "task_ids": ["write-greeting", "repair-config"],
+  "model_ref": "meta/llama-3.3-70b-instruct",
+  "provider": "nvidia-nim",
+  "api_key": "nvapi-...",
+  "assistant_harness": "opencode",
+  "trials_per_task": 2,
+  "verification_repeats": 3,
+  "max_usd": 20,
+  "max_wall_clock_s": 3600,
+  "auto_start": false
+}
+```
+
+Common `422` fields:
+
+| Situation | `fields` key |
+|---|---|
+| Empty/unknown version list | `benchmark_version_ids` |
+| `subset` without tasks, unknown task, or tasks with `full` | `task_ids` |
+| `model_ref` cannot be resolved without overrides | `model_ref` |
+| Unknown provider / missing base URL / bad scheme | `provider` or `base_url` |
+| Malformed env name | `api_key_env` |
+| Bad URL/subdir/scope/assistant | `repo_url`, `subdir`, `scope`, `assistant_harness` |
+
+---
+
+## 5. `GET /api/v1/setup/sessions/{session_id}`
+
+Returns the session resource. `404` if the id is unknown.
+
+---
+
+## 6. Session resource
+
+Every create/start/get returns this shape. Fields are additive within v1.
+
+```json
+{
+  "schema_version": 1,
+  "session_id": "setup_...",
+  "project_id": "proj_...",
+  "status": "started",
+  "created_at": 1760000000.0,
+  "updated_at": 1760000100.0,
+  "repo": {
+    "repo_url": "fixture://demo-harness",
+    "commit": "",
+    "subdir": ".",
+    "resolved_commit": "40-hex-or-empty",
+    "source_id": "src_..."
+  },
+  "benchmark_version_ids": ["bmkv_tb_lite_200"],
+  "benchmarks": [
+    {
+      "benchmark_version_id": "bmkv_tb_lite_200",
+      "benchmark_id": "bmk_terminal_bench_lite",
+      "benchmark_name": "terminal-bench-lite",
+      "version": "2.0.0",
+      "digest": "...",
+      "verifier_mode": "artifact",
+      "task_count": 2,
+      "health": "healthy",
+      "license": "MIT",
+      "task_ids": ["add-two-numbers", "write-greeting"]
+    }
+  ],
+  "scope": "full",
+  "requested_task_ids": [],
+  "selected_tasks": [
+    {
+      "task_id": "write-greeting",
+      "benchmark_version_id": "bmkv_tb_lite_200",
+      "benchmark_id": "bmk_terminal_bench_lite",
+      "verifier_mode": "artifact",
+      "health": "healthy"
+    }
+  ],
+  "selected_task_ids": ["write-greeting"],
+  "trials_per_task": 1,
+  "verification_repeats": 2,
+  "budget": { "max_usd": 5.0, "max_wall_clock_s": 600 },
+  "model": {
+    "model_ref": "fixture-model",
+    "endpoint_id": "mep_...",
+    "provider": "benchy-fake",
+    "model_id": "fixture-model",
+    "label": "Fixture model (deterministic)",
+    "base_url": "fake://benchy",
+    "price_known": true,
+    "input_per_1m": 1.0,
+    "output_per_1m": 2.0,
+    "pricing_source": "manual",
+    "api_key_env": "",
+    "key_present": false
+  },
+  "assistant_harness": {
+    "id": "builtin",
+    "label": "Benchy built-in harness",
+    "installed": true,
+    "executable": "benchy",
+    "path": null,
+    "builtin": true,
+    "selection_hint": "..."
+  },
+  "warnings": [],
+  "progress": {
+    "phase": "completed",
+    "percent": 100,
+    "message": "run completed",
+    "run_status": "COMPLETED",
+    "trials_total": 2,
+    "trials_finished": 2,
+    "trial_counts": { "VERDICT": 2 },
+    "totals": {
+      "trials": 2,
+      "passed": 2,
+      "failed": 0,
+      "excluded": 0,
+      "scored": 2,
+      "cost_usd": 0.0004,
+      "prompt_tokens": 1800,
+      "completion_tokens": 600,
+      "unknown_price_calls": 0
+    }
+  },
+  "linked": {
+    "source_id": "src_...",
+    "harness_manifest_id": "harn_...",
+    "agent_run_id": "agent_...",
+    "run_id": "run_...",
+    "dashboard_url": "/#/runs/run_..."
+  },
+  "run_id": "run_...",
+  "dashboard_url": "/#/runs/run_...",
+  "started": true,
+  "source_id": "src_...",
+  "harness_manifest_id": "harn_...",
+  "agent_run_id": "agent_...",
+  "source": { "source_id": "src_...", "repo_url": "...", "commit": "...", "subdir": ".", "license": "MIT", "tree_hash": "...", "local_path": "..." },
+  "harness": {
+    "manifest_id": "harn_...",
+    "name": "demo-harness",
+    "version": "1.0.0",
+    "status": "frozen",
+    "content_hash": "...",
+    "engine": "process",
+    "confidence": 0.98,
+    "unresolved": []
+  },
+  "gates": {
+    "verdict": "pass",
+    "checks": [
+      { "id": "clone", "required": true, "status": "pass", "detail": "...", "evidence": "sha256..." }
+    ]
+  },
+  "run": { "run_id": "run_...", "status": "COMPLETED", "spec": {}, "plan": {}, "totals": {} },
+  "error": null
+}
+```
+
+Notes:
+
+- `benchmarks` is the immutable snapshot selected at session creation.
+- `selected_tasks` is the exact task set the run will use (one row per
+  benchmark version/task pair; the same task id may appear under two versions).
+- `selected_task_ids` is the de-duplicated flat id list for previews.
+- `progress.percent` is trial completion for non-terminal runs and `100` once
+  the run reaches `COMPLETED`, `FAILED`, or `CANCELLED`.
+- `progress.totals` has a stable zero-filled shape before the run exists; after
+  a run exists it mirrors the run totals.
+- `run` is the same object as `GET /api/v1/runs/{id}` (abbreviated above) and is
+  `null` before start. Use the run id for live SSE (`/api/v1/runs/{id}/stream`).
+- `source`, `harness`, `gates`, and `run` are `null` until resolved.
+- On failure before a run, `status` is `failed`, `run_id` is `null`, `error`
+  contains `{code,title,status,detail,fields,at}`, and the last gate report (if
+  any) is still present in `gates`. Rejected/unsupported gate checks are also
+  mirrored into the immediate problem response's `fields` (`gate:<id>` or
+  `reason`).
+
+---
+
+## 7. `GET /api/v1/setup/sessions`
+
+Query:
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `project_id` | string | local project | Project scope. |
+| `limit` | integer | `50` | `1..200`. |
+| `cursor` | string | — | `next_cursor` from the previous page. |
+
+Response:
+
+```json
+{
+  "items": [
+    {
+      "schema_version": 1,
+      "session_id": "setup_...",
+      "project_id": "proj_...",
+      "status": "started",
+      "created_at": 1760000000.0,
+      "updated_at": 1760000100.0,
+      "repo": { "repo_url": "...", "commit": "", "subdir": ".", "resolved_commit": "...", "source_id": "src_..." },
+      "benchmark_version_ids": ["bmkv_..."],
+      "scope": "full",
+      "assistant_harness": { "id": "builtin", "installed": true, "...": "..." },
+      "model": {
+        "model_ref": "...",
+        "endpoint_id": "mep_...",
+        "provider": "benchy-fake",
+        "model_id": "fixture-model",
+        "base_url": "fake://benchy",
+        "key_present": false
+      },
+      "trials_per_task": 1,
+      "verification_repeats": 2,
+      "run_id": "run_...",
+      "dashboard_url": "/#/runs/run_...",
+      "started": true,
+      "source_id": "src_...",
+      "harness_manifest_id": "harn_...",
+      "agent_run_id": "agent_...",
+      "progress": { "phase": "running", "percent": 50, "run_status": "RUNNING", "...": "..." },
+      "linked": { "source_id": "...", "harness_manifest_id": "...", "agent_run_id": "...", "run_id": "...", "dashboard_url": "..." },
+      "error": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+List items omit the heavy `benchmarks`, `selected_tasks`, `source`, `harness`,
+`gates`, and `run` fields; fetch the session by id when opening a draft.
+
+---
+
+## 8. `POST /api/v1/setup/sessions/{session_id}:start`
+
+Optional body:
+
+```json
+{ "reason": "guided setup" }
+```
+
+`reason` is recorded on the run start action. The response is the **session
+resource** with `status: "started"`, `run_id`, `dashboard_url`
+(`/#/runs/<run_id>`), and the linked run/plan/harness/gates.
+
+Start order (all existing services):
+
+1. Resolve the repository with `OnboardingService.resolve_source` (reusing a
+   prior durable source when its checkout still exists).
+2. Run onboarding scan/gates with `OnboardingService.start_scan`.
+3. Freeze a gated manifest with `OnboardingService.freeze`.
+4. If the manifest is rejected/unsupported, return `409 CONFLICT` with gate
+   details and persist them on the session.
+5. Create the run with `RunService.create` (one arm per selected benchmark
+   version, one model), plan it, then start it.
+6. Persist the run id and return immediately. The worker owns execution.
+
+Run metadata contains `setup_session_id`, `assistant_harness`,
+`benchmark_family`, `source_id`, and `scope` for correlation.
+
+Start errors:
+
+| Status | Code | Meaning |
+|---|---|---|
+| `404` | `NOT_FOUND` | Unknown session id. |
+| `409` | `CONFLICT` | Already starting, gates failed, freeze failed, or the run is in an illegal state. Gate failures include `fields`. |
+| `422` | `VALIDATION_FAILED` | Source/benchmark/model/task configuration is no longer valid. |
+| `422` | `HEALTH_BLOCKED` / `CAPACITY_IMPOSSIBLE` | The planner refused every selected task. Fields explain the next command. |
+
+---
+
+## 9. T3 wizard mapping
+
+| Wizard step | API call |
+|---|---|
+| 1. Repository | render form; no API call until create (local paths are checked client-side only for UX). |
+| 2. Benchmarks | `GET /setup/options` → `benchmark_versions`; choose `task_ids` when `scope=subset`. |
+| 3. Model/provider/key | `GET /setup/options` → `providers`, `models`, `provider_keys`; send `model_ref` plus provider/base URL/key overrides. |
+| 4. Harness | `GET /setup/options` → `assistant_harnesses`; missing CLIs are shown with their `selection_hint`. |
+| 5. Review | `POST /setup/sessions` with `auto_start:false`; render `progress`, `selected_tasks`, and `warnings`. |
+| 6. Start | `POST /setup/sessions/{id}:start`; then navigate to `dashboard_url` and stream `/api/v1/runs/{run_id}/stream`. |
+| Reload | `GET /setup/sessions` then `GET /setup/sessions/{id}`. |
+
+A client that wants one round trip may send `auto_start:true` on create and use
+the returned `run_id`/`dashboard_url`. The start remains synchronous.
+
+---
+
+## 10. Limitations (honest MVP scope)
+
+- Start is synchronous; a future version should enqueue it and let the session
+  state machine advance in the worker.
+- Assistant CLIs are detected on the API host. The MVP records the selection and
+  exposes `installed`; it does not synthesize Claude Code/Codex/OpenCode
+  manifests or bypass onboarding. The repository harness discovered by gates
+  remains the executable under measurement.
+- `GET /setup/options` does not probe provider `/models` endpoints and makes no
+  network calls. Only configured endpoints are shown; use `POST /models:probe`
+  separately if a live catalog is desired.
+- There is no pause/cancel/restart on a setup session. Use the run actions for
+  execution control; a failed session with no run can be started again.
+- Secret files are local-mode (`$BENCHY_HOME`). Cloud mode needs the existing
+  keyring/KMS adapter seam; the API contract (`key_present`, env names) stays
+  the same.
