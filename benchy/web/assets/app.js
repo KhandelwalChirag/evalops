@@ -2062,12 +2062,13 @@ function setupStartingView() {
   const progress = s.session?.progress || {};
   const elapsed = s.startedAt ? Math.max(0, Math.round((Date.now() - s.startedAt) / 1000)) : 0;
   const percent = Number(progress.percent || 0);
+  const stageIndex = s.session ? 1 : 0;
   return `<div class="card setup-panel setup-starting" id="setup-panel" data-setup-starting>
     <div class="flex between center wrap gap-8"><div><div class="kicker">Setting up</div><h2 id="setup-panel-title" tabindex="-1">${esc(s.creating ? "Saving the setup session" : "Resolving the repository and starting the run")}</h2></div><span class="spinner"></span></div>
     <div class="card-sub mt-8">${esc(progress.message || (s.creating ? "Validating the selected inputs with the setup API." : "The start request is running through onboarding, gates, freeze, planning, and queue."))}</div>
     <div class="confidence mt-16"><span class="small">${percent}%</span><div class="bar"><i style="width:${percent}%"></i></div><span class="small mono">${elapsed}s elapsed</span></div>
     <div class="setup-timeline mt-20">
-      ${["Validate and save the session", "Resolve repository and run onboarding gates", "Freeze the gated harness", "Create, plan, and queue the run"].map((label, index) => `<div class="setup-stage ${index === 0 ? "active" : ""}"><span class="stage-dot"></span><span>${label}</span></div>`).join("")}
+      ${["Validate and save the session", "Resolve repository and run onboarding gates", "Freeze the gated harness", "Create, plan, and queue the run"].map((label, index) => `<div class="setup-stage ${index === stageIndex ? "active" : index < stageIndex ? "done" : ""}"><span class="stage-dot"></span><span>${label}</span></div>`).join("")}
     </div>
     <div class="muted small mt-16">The API exposes <code class="code">starting</code> until a run exists; stage detail is not fabricated. Polling <code class="code">GET /setup/sessions/${esc(s.sessionId || "…")}</code> every 1.8s.</div>
     ${s.sessionId ? `<div class="flex gap-8 mt-16 wrap"><a class="btn btn-small" href="#/runs">Leave and open runs</a><a class="btn btn-small btn-ghost" href="#/setup/${encodeURIComponent(s.sessionId)}">Session link</a></div>` : ""}

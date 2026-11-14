@@ -496,8 +496,10 @@ hr.sep { border: 0; border-top: 1px solid var(--line-soft); margin: 18px 0; }
 .setup-timeline { display: flex; flex-direction: column; gap: 10px; }
 .setup-stage { display: flex; align-items: center; gap: 10px; color: var(--faint); font-size: 12px; }
 .setup-stage.active { color: var(--text); }
+.setup-stage.done { color: var(--text-2); }
 .stage-dot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel-3); flex: none; }
 .setup-stage.active .stage-dot { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 9px rgba(200, 255, 77, 0.5); }
+.setup-stage.done .stage-dot { background: var(--green-soft); border-color: rgba(88, 227, 154, 0.45); }
 
 /* ---------------- run first screen ---------------- */
 .run-id { font-size: clamp(18px, 2.2vw, 26px); letter-spacing: -0.03em; margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
