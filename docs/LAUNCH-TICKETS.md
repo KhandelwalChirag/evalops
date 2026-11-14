@@ -24,6 +24,7 @@ Branch: `t1-launch-ux`
 - Tests for URL/doctor/up wiring
 
 ### T2 — Guided evaluation backend
+Status: **merged** (`503c055`)
 Branch: `t2-guided-backend`
 
 - `GET /api/v1/setup/options`
@@ -63,7 +64,8 @@ Branch: `t5-harness-portability`
 - Regression tests for no-git images, binary artifacts, verifier permissions
 
 ### T6 — Monitoring, issues, and resource-aware autoscaling
-Branch: `t6-monitoring-autoscale` (after T3)
+Status: **merged** (`e7ab2be`)
+Branch: `t6-monitoring-autoscale`
 
 - System health: API, worker, Docker, capacity, model endpoints
 - Issue center: Guardian signals, retries, exclusions, latency/cost warnings
