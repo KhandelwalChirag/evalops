@@ -73,11 +73,18 @@ CLI and SDK use the same API.
 /api/v1/setup/sessions/{id}
 /api/v1/setup/sessions/{id}:start
 /api/v1/health
+/api/v1/system/health
+/api/v1/system/issues
+/api/v1/system/capacity
+/api/v1/system/capacity:apply
 ```
 
 The guided setup endpoints are specified in
 [setup-api.md](setup-api.md). They compose sources, onboarding, benchmarks,
 models, and runs; the existing resource semantics below still apply.
+
+The `/api/v1/system/*` contract is documented in
+[system-health-api.md](system-health-api.md).
 
 ---
 
