@@ -20,6 +20,7 @@ from benchy.fake_model import FakeModel
 from benchy.hashing import hash_tree, sha256_json
 from benchy.ids import new_id
 from benchy.onboarding.agent import AgentOutcome, AgentSpec, OnboardingAgent
+from benchy.onboarding.assistant import SetupAssistant, resolve_setup_assistant
 from benchy.onboarding.gates import GateOutcome, HarnessGateRunner
 from benchy.onboarding.scanner import detect_license, scan
 from benchy.states import AgentRunStatus, ManifestStatus
@@ -192,6 +193,8 @@ class OnboardingService:
         benchmark_family: str = "terminal-bench",
         hints: Optional[dict[str, Any]] = None,
         agent_spec: Optional[AgentSpec] = None,
+        assistant: Optional[str | SetupAssistant] = None,
+        assistant_options: Optional[dict[str, Any]] = None,
     ) -> tuple[AgentRun, HarnessRecord]:
         source = self.store.get_source(source_id)
         source_path = Path(source.local_path)
@@ -200,6 +203,27 @@ class OnboardingService:
         scan_root = source_path / source.subdir if source.subdir not in {"", "."} else source_path
         if not scan_root.exists():
             raise ValidationError(f"source subdirectory does not exist: {scan_root}")
+        hints = dict(hints or {})
+        benchmark_family = str(hints.get("benchmark_family") or benchmark_family or "terminal-bench")
+        options = dict(assistant_options or {})
+        options.update(dict(hints.get("assistant_options") or {}))
+        for hint_key, option_key in (
+            ("assistant_command", "command"),
+            ("assistant_model", "model"),
+            ("assistant_base_url", "base_url"),
+            ("assistant_endpoint_id", "endpoint_id"),
+        ):
+            if hints.get(hint_key) not in (None, "") and option_key not in options:
+                options[option_key] = hints[hint_key]
+        selection = assistant if assistant is not None else hints.get("assistant")
+        setup_assistant, assistant_info = resolve_setup_assistant(
+            selection,
+            settings=self.settings,
+            store=self.store,
+            project_id=source.project_id,
+            options=options,
+        )
+        selected_harness_family = str(hints.get("harness_family") or "")
         agent_run = AgentRun(
             agent_run_id=new_id("agent"),
             project_id=source.project_id,
@@ -207,7 +231,7 @@ class OnboardingService:
             status=AgentRunStatus.RUNNING,
             spec_name=(agent_spec or AgentSpec()).name,
             spec_version=(agent_spec or AgentSpec()).version,
-            model="deterministic-scanner",
+            model=str(assistant_info.get("label") or "deterministic-scanner"),
         )
         self.store.save_agent_run(agent_run)
         started = time.time()
@@ -227,6 +251,9 @@ class OnboardingService:
                 ),
             )
             inventory = scan(probe_repo, repo_url=source.repo_url)
+            gate_runner = None
+            if setup_assistant is not None:
+                gate_runner = lambda manifest: self._run_gates(source, manifest)  # noqa: E731
             agent = OnboardingAgent(
                 inventory=inventory,
                 source={
@@ -236,6 +263,12 @@ class OnboardingService:
                     "license": source.license,
                 },
                 spec=agent_spec,
+                benchmark_family=benchmark_family,
+                harness_family=selected_harness_family,
+                assistant=setup_assistant,
+                assistant_info=assistant_info,
+                probe_root=probe_root,
+                gate_runner=gate_runner,
             )
             outcome = agent.run()
         finally:
@@ -247,11 +280,17 @@ class OnboardingService:
         agent_run.completion_tokens = outcome.completion_tokens
         agent_run.cost_usd = outcome.cost_usd
         agent_run.finished_at = time.time()
+        assistant_report = dict(outcome.report.get("assistant") or assistant_info)
+        if assistant_report.get("label"):
+            agent_run.model = str(assistant_report["label"])
         trace = {
             "spec": (agent_spec or AgentSpec()).to_dict(),
             "inventory": inventory.to_dict(),
             "steps": [step.to_dict() for step in outcome.steps],
             "report": outcome.report,
+            "assistant": assistant_report,
+            "rules": outcome.report.get("rules") or {},
+            "gate_attempts": outcome.report.get("gate_attempts") or [],
             "status": outcome.status.value,
         }
         trace_artifact = self.artifacts.put_json(trace, f"agent/{agent_run.agent_run_id}/trace.json")
@@ -273,7 +312,9 @@ class OnboardingService:
             return agent_run, record
 
         manifest = dict(proposal.payload.get("manifest") or {})
-        gate_outcome = self._run_gates(source, manifest)
+        gate_outcome = outcome.gate_outcome
+        if gate_outcome is None:
+            gate_outcome = self._run_gates(source, manifest)
         record = self._record_from_gates(
             source=source,
             manifest=manifest,
@@ -329,6 +370,7 @@ class OnboardingService:
             confidence=confidence,
             unresolved=outcome.proposal.unresolved if outcome.proposal else [],
             rationale=str((outcome.proposal.payload if outcome.proposal else {}).get("rationale", "")),
+            assistant=(outcome.report or {}).get("assistant") or {},
         )
         return HarnessRecord(
             manifest_id=manifest_id,
@@ -358,6 +400,7 @@ class OnboardingService:
             confidence=0.0,
             unresolved=[reason],
             rationale="Cline is a GUI-first extension; Benchy does not automate a GUI.",
+            assistant=(outcome.report or {}).get("assistant") or {},
         )
         return HarnessRecord(
             manifest_id=manifest_id,
@@ -387,6 +430,7 @@ class OnboardingService:
             confidence=0.0,
             unresolved=[outcome.error or "onboarding agent failed"],
             rationale="onboarding did not produce a manifest",
+            assistant=(outcome.report or {}).get("assistant") or {},
         )
         return HarnessRecord(
             manifest_id=manifest_id,
@@ -497,7 +541,10 @@ class OnboardingService:
         confidence: float,
         unresolved: list[str],
         rationale: str,
+        assistant: Optional[dict[str, Any]] = None,
     ) -> str:
+        assistant = dict(assistant or {})
+        selected = str(assistant.get("selected") or "")
         lines = [
             "# Onboarding report",
             "",
@@ -506,16 +553,29 @@ class OnboardingService:
             f"- Subdirectory: `{source.subdir}`",
             f"- License: {source.license or 'unknown'}",
             f"- Tree hash: `{source.tree_hash}`",
-            "",
-            "## Proposed manifest",
-            "",
-            "```json",
-            json.dumps(manifest, indent=2, sort_keys=True)[:12000],
-            "```",
-            "",
-            "## Gates",
-            "",
+            f"- Setup assistant: `{assistant.get('label') or assistant.get('kind') or 'deterministic-scanner'}`",
         ]
+        if selected:
+            lines.append(f"- Assistant selection: `{selected}`")
+        if assistant.get("used"):
+            lines.append(f"- Assistant attempts: {int(assistant.get('attempts') or 0)}")
+        if assistant.get("fallback"):
+            lines.append(f"- Assistant fallback: {assistant['fallback']}")
+        elif assistant.get("reason") and selected not in {"", "deterministic"}:
+            lines.append(f"- Assistant unavailable: {assistant['reason']}")
+        lines.extend(
+            [
+                "",
+                "## Proposed manifest",
+                "",
+                "```json",
+                json.dumps(manifest, indent=2, sort_keys=True)[:12000],
+                "```",
+                "",
+                "## Gates",
+                "",
+            ]
+        )
         if gates is None:
             lines.append("_No gate run: the harness is unsupported or onboarding failed._")
         else:

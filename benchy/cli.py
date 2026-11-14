@@ -491,7 +491,18 @@ def cmd_harness_scan(args: argparse.Namespace) -> int:
             subdir=args.subdir,
         )
         agent, harness = context.onboarding.start_scan(
-            source_id=source.source_id, benchmark_family=args.family
+            source_id=source.source_id,
+            benchmark_family=args.family,
+            assistant=args.assistant,
+            assistant_options={
+                key: value
+                for key, value in {
+                    "command": args.assistant_command,
+                    "model": args.assistant_model,
+                    "base_url": args.assistant_base_url,
+                }.items()
+                if value
+            },
         )
         frozen = None
         if harness.status.value == "gated" and args.freeze:
@@ -884,6 +895,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--commit", default="")
     p.add_argument("--subdir", default=".")
     p.add_argument("--family", default="terminal-bench")
+    p.add_argument(
+        "--assistant",
+        default=os.environ.get("BENCHY_SETUP_ASSISTANT", "deterministic"),
+        choices=["deterministic", "builtin", "claude-code", "codex", "opencode"],
+        help="environment setup assistant (default: deterministic scanner)",
+    )
+    p.add_argument("--assistant-command", default="", help="override the assistant CLI command")
+    p.add_argument("--assistant-model", default="", help="builtin model id / CLI model hint")
+    p.add_argument("--assistant-base-url", default="", help="builtin OpenAI-compatible base URL")
     p.add_argument("--freeze", action="store_true", help="freeze if all gates pass")
     p.set_defaults(func=cmd_harness_scan)
 
