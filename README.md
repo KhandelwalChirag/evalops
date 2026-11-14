@@ -45,6 +45,18 @@ Requires Python 3.11+ and `git`. Docker is optional for local runs and recommend
 for isolated scored runs. No external service, database server, or API key is
 required for the acceptance demo.
 
+One command from a checkout:
+
+```bash
+bash install.sh
+```
+
+It uses `uv` when available, then `pipx`, then a private virtualenv, and prints
+the `benchy doctor` / `benchy up --open` commands plus the dashboard URL. Once
+the repository is public, the same script can be fetched and piped to bash.
+
+Developer install from a checkout:
+
 ```bash
 cd evalops
 uv venv --python 3.12
