@@ -61,8 +61,15 @@ then exits `0` only if the bundle verifies.
 Start the product:
 
 ```bash
+uv run benchy doctor         # first-run check: Python, Docker, port, home, models
 uv run benchy up            # API + worker + web at http://127.0.0.1:8787
 ```
+
+`benchy up` prints `Dashboard: http://127.0.0.1:8787/` before it starts serving;
+add `--open` to launch that URL in your browser. `benchy dashboard` prints the
+same URL without starting a server, and `--json` is available for scripts. If
+you bind to `0.0.0.0` (or another wildcard address), the advertised dashboard URL
+stays on loopback; set `BENCHY_PUBLIC_URL` when the console is behind a proxy.
 
 Then open the web app and press **Run the 2-task demo**, or connect a repository
 in **Onboard**.
@@ -131,7 +138,9 @@ runtime dependency; the source is [`benchy/web`](benchy/web). It includes:
 ## CLI
 
 ```text
-benchy up                         # API + worker + web
+benchy up [--open]                 # API + worker + web; prints the dashboard URL
+benchy dashboard [--open] [--json] # print/open the live dashboard URL
+benchy doctor [--json]             # first-run prerequisite checks
 benchy demo                       # full acceptance demo
 benchy init                       # initialise local state and built-ins
 benchy verify BUNDLE              # verify offline, without the API or DB

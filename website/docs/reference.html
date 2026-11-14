@@ -158,6 +158,7 @@ benchy up --host 0.0.0.0 --port 8787</code></pre>
                 <tr><td><code>BENCHY_ARTIFACTS_DIR</code></td><td><code>$BENCHY_HOME/artifacts</code></td><td>Content-addressed artifact blobs.</td></tr>
                 <tr><td><code>BENCHY_HOST</code></td><td><code>127.0.0.1</code></td><td>API bind host.</td></tr>
                 <tr><td><code>BENCHY_PORT</code></td><td><code>8787</code></td><td>API and web port.</td></tr>
+                <tr><td><code>BENCHY_PUBLIC_URL</code></td><td>unset</td><td>Advertised dashboard URL when the console is behind a proxy or on another host.</td></tr>
                 <tr><td><code>BENCHY_RUNTIME</code></td><td><code>auto</code></td><td><code>auto</code>, <code>docker</code>, or <code>process</code>. Onboarding auto requires Docker; process is not a security boundary.</td></tr>
                 <tr><td><code>BENCHY_AUTO_WORKER</code></td><td><code>true</code></td><td>Start an in-process worker with <code>benchy up</code>.</td></tr>
                 <tr><td><code>BENCHY_MAX_WORKERS</code></td><td><code>4</code></td><td>Worker concurrency.</td></tr>
@@ -183,7 +184,9 @@ benchy up --host 0.0.0.0 --port 8787</code></pre>
             <table class="data-table">
               <thead><tr><th>Command</th><th>Purpose</th></tr></thead>
               <tbody>
-                <tr><td><code>benchy up</code></td><td>Start API, worker, and web console. Flags: <code>--host</code>, <code>--port</code>, <code>--home</code>, <code>--open</code>.</td></tr>
+                <tr><td><code>benchy up</code></td><td>Start API, worker, and web console. Prints <code>Dashboard: &lt;url&gt;</code>. Flags: <code>--host</code>, <code>--port</code>, <code>--home</code>, <code>--open</code>.</td></tr>
+                <tr><td><code>benchy dashboard</code></td><td>Print the live dashboard URL without starting a server. Flags: <code>--open</code>, <code>--json</code>.</td></tr>
+                <tr><td><code>benchy doctor</code></td><td>First-run checks: Python ≥ 3.11, Docker for <code>auto</code>/<code>docker</code>, dashboard port, <code>BENCHY_HOME</code>, model setup. Exit 1 on a required failure. Flags: <code>--json</code>.</td></tr>
                 <tr><td><code>benchy worker</code></td><td>Run a durable worker process separately.</td></tr>
                 <tr><td><code>benchy init</code></td><td>Create local state and built-in fixtures.</td></tr>
                 <tr><td><code>benchy demo</code></td><td>Full acceptance demo; exits 0 only if the bundle verifies.</td></tr>

@@ -1,8 +1,8 @@
 """`benchy` command-line interface.
 
-Lifecycle commands drive the HTTP API. `demo`, `verify`, `init`, and `worker`
-work locally without a running API. Machine-readable output is available on
-every command that returns data; exit codes are stable.
+Lifecycle commands drive the HTTP API. `demo`, `verify`, `init`, `worker`,
+`dashboard`, and `doctor` work locally without a running API. Machine-readable
+output is available on every command that returns data; exit codes are stable.
 """
 
 from __future__ import annotations
@@ -24,8 +24,10 @@ from benchy.benchmarks import ensure_builtins, register_local_suite, register_te
 from benchy.config import Settings
 from benchy.context import AppContext
 from benchy.demo import run_demo, wait_for_run
+from benchy.doctor import run_doctor
 from benchy.errors import BenchyError
 from benchy.hashing import canonical_json
+from benchy.launch import dashboard_source, dashboard_url
 from benchy.report import EvidenceService
 from benchy.states import RunStatus
 
@@ -166,6 +168,49 @@ def cmd_init(args: argparse.Namespace) -> int:
         context.close()
 
 
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    settings = Settings.load(args.home, ensure=False)
+    url = dashboard_url(settings)
+    payload = {
+        "url": url,
+        "source": dashboard_source(settings),
+        "public_url": bool((settings.public_url or "").strip()),
+    }
+    if args.json:
+        _print(payload, True)
+    else:
+        print(f"Dashboard: {url}")
+    if args.open:
+        _open_dashboard(url)
+    return EXIT_OK
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    settings = Settings.load(args.home, ensure=False)
+    payload = run_doctor(settings)
+    if args.json:
+        _print(payload, True)
+    else:
+        print("Benchy doctor\n")
+        for check in payload["checks"].values():
+            print(f"[{check['status']:<4}] {check['name']:<14} {check['detail']}")
+        print()
+        print(f"Dashboard: {payload['dashboard_url']}")
+        if not payload["ok"]:
+            print("Required checks failed; fix them before starting an isolated scored run.")
+    return EXIT_OK if payload["ok"] else EXIT_FAILED_MEASUREMENT
+
+
+def _open_dashboard(url: str) -> bool:
+    try:
+        opened = webbrowser.open(url)
+    except Exception:  # noqa: BLE001 - opening a browser is best-effort
+        opened = False
+    if not opened:
+        print(f"Could not open a browser automatically; open {url}", file=sys.stderr)
+    return bool(opened)
+
+
 def cmd_up(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -175,15 +220,13 @@ def cmd_up(args: argparse.Namespace) -> int:
     host = args.host or settings.host
     port = args.port or settings.port
     app = create_app(settings, start_worker=True)
-    url = f"http://{host}:{port}"
-    print(f"Benchy {__version__} starting at {url}")
-    print(f"Runtime: {app.state.context.groups.driver} · database: {settings.db_path}")
-    print("Press Ctrl-C to stop.")
+    url = dashboard_url(settings, host=host, port=port)
+    print(f"Benchy {__version__} starting at {url}", flush=True)
+    print(f"Dashboard: {url}", flush=True)
+    print(f"Runtime: {app.state.context.groups.driver} · database: {settings.db_path}", flush=True)
+    print("Press Ctrl-C to stop.", flush=True)
     if args.open:
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
+        _open_dashboard(url)
     uvicorn.run(app, host=host, port=port, log_level=args.log_level)
     return EXIT_OK
 
@@ -803,6 +846,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("health", help="check the API")
     common(p)
     p.set_defaults(func=cmd_health)
+
+    p = sub.add_parser("dashboard", help="print the live dashboard URL")
+    common(p, needs_api=False)
+    p.add_argument("--open", action="store_true", help="open the dashboard in a browser")
+    p.set_defaults(func=cmd_dashboard)
+
+    p = sub.add_parser("doctor", help="check first-run prerequisites")
+    common(p, needs_api=False)
+    p.set_defaults(func=cmd_doctor)
 
     # run
     run_parser = sub.add_parser("run", help="run lifecycle")

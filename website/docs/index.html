@@ -153,7 +153,8 @@ uv run benchy --version</code></pre>
             <pre><code># 1. full acceptance demo (Docker used when available)
 uv run benchy demo
 
-# 2. start the API, worker, and web console
+# 2. first-run check and start the API, worker, and web console
+uv run benchy doctor
 uv run benchy up
 
 # open http://127.0.0.1:8787/ and press "Run the 2-task demo"</code></pre>
@@ -186,6 +187,7 @@ Bundle: verified (18 artifacts)</code></pre>
               <thead><tr><th>Check</th><th>How</th><th>Expected</th></tr></thead>
               <tbody>
                 <tr><td>Python and CLI</td><td><code>uv run benchy --version</code></td><td>Prints the installed version.</td></tr>
+                <tr><td>Prerequisites</td><td><code>uv run benchy doctor</code></td><td>Structured pass/warn/fail for Python, Docker, the dashboard port, <code>BENCHY_HOME</code>, and model setup; exits 1 on a required failure.</td></tr>
                 <tr><td>Docker reachable</td><td><code>docker info</code></td><td>Server version printed; otherwise set <code>BENCHY_RUNTIME=process</code> explicitly for a non-isolated run.</td></tr>
                 <tr><td>Local state</td><td><code>uv run benchy init</code></td><td>Creates <code>BENCHY_HOME</code>, SQLite state, and built-in fixtures.</td></tr>
                 <tr><td>Acceptance demo</td><td><code>uv run benchy demo</code></td><td>COMPLETED, 2/2, bundle verified, exit 0.</td></tr>
