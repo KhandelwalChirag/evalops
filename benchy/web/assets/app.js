@@ -1713,7 +1713,13 @@ function ensureSetupDefaults() {
   if (!form.baseUrl) form.baseUrl = provider?.base_url || "";
   if (!form.apiKeyEnv) form.apiKeyEnv = provider?.api_key_env || "";
   if (!form.benchmarkIds.length && (opts.benchmark_versions || []).length) {
-    const first = opts.benchmark_versions.find((v) => v.health === "healthy") || opts.benchmark_versions[0];
+    const versions = opts.benchmark_versions || [];
+    // Prefer a healthy Terminal-Bench-style suite for the default fixture/demo
+    // harness; the first healthy suite may be patch-mode and not executable by
+    // that harness.
+    const first = versions.find((v) => v.health === "healthy" && /terminal-bench/i.test(`${v.benchmark_id} ${v.benchmark_name}`))
+      || versions.find((v) => v.health === "healthy")
+      || versions[0];
     form.benchmarkIds = [first.benchmark_version_id];
     form.taskIds = (first.tasks || []).map((task) => task.task_id);
   }
