@@ -72,7 +72,12 @@ class Settings:
     extra: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, home: str | os.PathLike[str] | None = None) -> "Settings":
+    def load(
+        cls,
+        home: str | os.PathLike[str] | None = None,
+        *,
+        ensure: bool = True,
+    ) -> "Settings":
         root = Path(home or _env("BENCHY_HOME") or (Path.home() / ".benchy")).expanduser()
         # Local-first convenience: a project or home .env may name secret
         # environment variables. Values are never persisted or logged.
@@ -115,7 +120,8 @@ class Settings:
             sandbox_nofile=int(_env("BENCHY_SANDBOX_NOFILE", "1024")),
             sandbox_output_cap_bytes=int(_env("BENCHY_SANDBOX_OUTPUT_CAP_BYTES", "5000000")),
         )
-        settings.ensure()
+        if ensure:
+            settings.ensure()
         return settings
 
     def ensure(self) -> None:
