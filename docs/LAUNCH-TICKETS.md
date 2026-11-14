@@ -15,6 +15,7 @@ multi-tenancy remain out of scope.
 ## Tickets
 
 ### T1 — Install, launch, and dashboard access
+Status: **merged** (`aed699f`)
 Branch: `t1-launch-ux`
 
 - `benchy dashboard [--open] [--json]`
@@ -43,6 +44,7 @@ Branch: `t3-guided-ui` (after T2)
 - Responsive and no dead buttons
 
 ### T4 — Dynamic environment setup agent
+Status: **merged** (`T4 merge`)
 Branch: `t4-setup-agent`
 
 - Repo exploration + benchmark rules + harness rules
@@ -52,6 +54,7 @@ Branch: `t4-setup-agent`
 - Trace and evidence for every step
 
 ### T5 — Harness portability and timeouts
+Status: **merged** (`T5 merge`)
 Branch: `t5-harness-portability`
 
 - Harness overlay/derived image or equivalent cached harness layer
