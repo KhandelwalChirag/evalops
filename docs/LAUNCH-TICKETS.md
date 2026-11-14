@@ -46,7 +46,7 @@ Branch: `t3-guided-ui` (after T2)
 - Responsive and no dead buttons
 
 ### T4 — Dynamic environment setup agent
-Status: **merged** (`T4 merge`)
+Status: **merged** (`b2deb87`)
 Branch: `t4-setup-agent`
 
 - Repo exploration + benchmark rules + harness rules
@@ -56,7 +56,7 @@ Branch: `t4-setup-agent`
 - Trace and evidence for every step
 
 ### T5 — Harness portability and timeouts
-Status: **merged** (`T5 merge`)
+Status: **merged** (`f0842f3`)
 Branch: `t5-harness-portability`
 
 - Harness overlay/derived image or equivalent cached harness layer
@@ -74,7 +74,7 @@ Branch: `t6-monitoring-autoscale`
 - Auto-scaling status and controls surfaced in the dashboard
 
 ### T7 — Assistant incident copilot
-Status: **merged** (`T7 merge`)
+Status: **merged** (`f3a7338`)
 Branch: `t7-assistant-copilot`
 
 - Proposal-only diagnosis for a run/trial
