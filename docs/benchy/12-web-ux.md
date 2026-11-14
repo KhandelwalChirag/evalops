@@ -1,8 +1,8 @@
 # 12 — Web UX
 
-**Status:** baseline for v1
+**Status:** T3 implemented (guided setup + command center)
 **Owner:** product/design
-**Depends on:** [11-api-spec.md](11-api-spec.md)
+**Depends on:** [11-api-spec.md](11-api-spec.md), [setup-api.md](setup-api.md), [system-health-api.md](system-health-api.md)
 
 The web app is the live control surface. It should make a long, complex run feel
 obvious and trustworthy without hiding failures.
@@ -350,3 +350,138 @@ Every error includes:
 - Unknown price is visible as unknown.
 - Evidence can be inspected and verified from the UI.
 - The UI works at `localhost` with no login.
+
+---
+
+## 14. Guided setup and live command center (T3)
+
+This is the implemented flow in `benchy/web/`. It uses only the API and adds
+no build step, framework, or external dependency.
+
+### 14.1 Navigation
+
+Primary navigation is intentionally short:
+
+```
+Overview · Runs · New evaluation · Onboard · More
+```
+
+`More` contains Benchmarks, Models, Harnesses, Agents, Compare runs, Handoff
+API, Settings, and the API docs link. Every previous route remains reachable;
+the old advanced run builder is linked from Runs as **Advanced builder**.
+The header **Start evaluation** button and the Overview primary CTA both go to
+`#/setup`.
+
+### 14.2 Overview — command center
+
+The landing page reads live state only:
+
+- **API / Worker / Runtime / Capacity** status cards from the T6 system
+  observation API (`/api/v1/system/health`, `/api/v1/system/capacity`) with the
+  older `/api/v1/health` signal as a fallback.
+- **What is happening now** shows the newest meaningful non-log event from the
+  most relevant active run (or the newest run when idle).
+- **Active and recent runs** separates active statuses from terminal runs.
+- **System health & issues** uses `/api/v1/system/health` and
+  `/api/v1/system/issues?limit=200` when T6 is present. It shows the top-level
+  `ok`/`status`, pass/warn/fail summary, every check (failures expanded first),
+  issue counts, severity-sorted issues with links to runs, and the live
+  capacity recommendation. `POST /system/capacity:apply` is available only as
+  an explicit, confirmed user action; the dashboard never auto-applies it.
+- When the system observation routes return `404` (an older server), the panel
+  says so, falls back to the core `/health` signal and run-level Guardian data,
+  and never fabricates a healthy state.
+- No static sample terminal or fake metrics are rendered.
+
+The page refreshes its status cards every 15 seconds while it is open. The
+system observation snapshot is refreshed on a 30-second TTL and by the panel's
+**Refresh** button.
+
+### 14.3 `#/setup` wizard
+
+Five steps with Back/Next and a durable session:
+
+1. **Repository** — HTTPS URL, `file://`, or local path; commit/branch; subdir;
+   benchmark-family hint. The fixture shortcut fills
+   `fixture://demo-harness`.
+2. **Benchmark** — one or more versions from `GET /setup/options` with task
+   count, health, verifier mode, license, and digest. Full run or subset with
+   explicit task checkboxes. Estimated task rows and trials update from the
+   selection.
+3. **Model** — provider from `/setup/options`, a configured model or a custom
+   model id, base URL when needed, and an API key **password** field or an
+   environment-variable name. The UI shows only `key_present` / provider key
+   state. The key is cleared from client state after the session is created and
+   is never rendered back.
+4. **Assistant harness** — Claude Code / Codex / OpenCode / built-in, with
+   honest `installed` status and `selection_hint` from the API. The step
+   explains that the assistant explores the repository and helps with the
+   environment; the repository harness remains the executable under
+   measurement, and deterministic gates decide what can freeze.
+5. **Review** — repository, benchmark versions, selected task rows, estimated
+   trials, model/key presence, assistant, budget controls, and warnings. Start
+   posts `/setup/sessions`, then `/setup/sessions/{id}:start`.
+
+### 14.4 Start behavior and reload
+
+- The API start is synchronous in this release. The wizard renders a
+  **Setting up** state with elapsed time and polls
+  `GET /setup/sessions/{id}` every 1.8 seconds while the start request is in
+  flight. Stage detail is not invented; the API's `phase`/`message` is shown.
+- A created session immediately becomes `#/setup/<session_id>` via
+  `history.replaceState`, so reloading resumes the same durable session.
+- Polling catches the linked `run_id` and navigates to the live run page.
+- On failure, the UI shows the API problem detail and `fields`, plus the gate
+  checklist when present. A failed session can be retried; editing requires a
+  new session because the API has no draft-update endpoint.
+- Draft and failed sessions opened by URL show their summary, warnings, gates,
+  and a real Start/Retry button.
+
+### 14.5 Run page first screen
+
+The first screen answers the five-second questions:
+
+- status and a plain-language status sentence;
+- live progress bar and terminal count;
+- score `passed/scored`;
+- exclusions;
+- retries;
+- spend and unknown-price disclosure;
+- elapsed time and ETA (ETA only while `RUNNING` and only from observed
+  progress; otherwise `—`);
+- token count;
+- Guardian and issue summary: exclusions, retries, verifier-instability,
+  unknown-price calls, missing evidence, plan warnings, and Guardian signals
+  or proposals;
+- a system observation block from `/system/health` and `/system/issues`
+  filtered to this run (plus global worker/docker/capacity blockers and
+  benchmark issues for the run's versions). When the API is absent it says so
+  and keeps the local evidence as the source of truth.
+
+Elapsed/ETA tick every five seconds while the run is active. The existing
+detailed tabs (Overview, Trials, Timeline, Live terminal, Evidence,
+Checkpoints, Report) remain below unchanged.
+
+### 14.6 Responsive and accessibility rules
+
+- Works at 390 px and 1440 px with no horizontal page overflow. Tables and
+  tab strips scroll inside their own containers.
+- Mobile hides the header runtime pill and settings icon; both remain in the
+  command center and the `More` menu.
+- The stepper uses real buttons with `aria-current="step"`; future steps are
+  disabled, completed steps navigate back.
+- Every field has a label; errors use `role="alert"`; focus moves to the step
+  heading after Back/Next.
+- API key fields use `type="password"` with `autocomplete="new-password"`, an
+  empty `value`, and no secret is ever interpolated into templates.
+- SSE and polling are the only live-update mechanisms. There is no fake data.
+
+### 14.7 Verification
+
+- `tests/benchy/test_benchy_web_guided.py` statically checks route/template
+  wiring, the `#/setup` route, system-health degradation paths, password-field
+  handling, and the absence of a build step.
+- Manual: start `benchy up` with a temporary `BENCHY_HOME`, exercise
+  `/api/v1/setup/options`, create and start a fixture session with `curl`, then
+  open the dashboard at 390 px and 1440 px.
+
