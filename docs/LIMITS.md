@@ -12,6 +12,16 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 - **Patch mode requires git** in the image. If git is absent, patch operations
   fail loudly and the trial is classified as an infrastructure failure; health
   gates still work because they only need the tree hash.
+- **Harness installs are image-level, not trial-level.** Docker agent groups use
+  a derived image keyed by the base image id and frozen harness content. If the
+  base image is missing or the build fails, the trial is an `INFRA_ENV`
+  exclusion with the build error; it does not silently run harness-less. The
+  process runtime and the no-git mini-swe-agent path keep the exact-PyPI
+  fallback. See [`HARNESS-PORTABILITY.md`](HARNESS-PORTABILITY.md).
+- **Trial timeouts are task-aware but bounded.** The run override, then the
+  task's declared agent timeout, then the manifest timeout; the result is
+  clamped by `budget.max_wall_clock_s` and an 8-hour runtime ceiling. The
+  manifest's 900 s is not a universal cap.
 - **Seeded workspaces are text-only.** `Task.files` / `Recipe.seed_files` carry
   string contents; binary fixtures belong in the image.
 - **Agent step bounds are adapter-specific.** mini-swe-agent supports

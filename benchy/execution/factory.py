@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -222,6 +223,12 @@ class GroupManager:
         self._docker_ok = False
         self._docker_provider = None
         self._limiters: dict[str, Any] = {}
+        self._harness_locks: dict[str, threading.Lock] = {}
+        self._harness_locks_guard = threading.Lock()
+
+    def _harness_lock(self, tag: str) -> threading.Lock:
+        with self._harness_locks_guard:
+            return self._harness_locks.setdefault(tag, threading.Lock())
 
     @property
     def driver(self) -> str:
@@ -382,6 +389,45 @@ class GroupManager:
                 pass
         return decision
 
+    def _prepare_harness_image(
+        self,
+        *,
+        base_image: str,
+        harness_manifest: dict[str, Any],
+        harness_content_hash: str,
+        harness_source_path: str | Path | None,
+        harness_source_subdir: str,
+    ) -> Any:
+        """Build/reuse the derived harness image for an agent group.
+
+        Raises :class:`HarnessImageError` (a ``SandboxError``) on an
+        unavailable base image or failed build; the executor maps that to
+        ``INFRA_ENV`` with the actionable message intact.
+        """
+        from benchy.execution.harness_image import (
+            build_docker_harness_image,
+            docker_image_exists,
+            docker_image_id,
+            prepare_harness_image,
+        )
+
+        prepared = prepare_harness_image(
+            base_image=base_image,
+            manifest=harness_manifest,
+            content_hash=harness_content_hash,
+            source_path=harness_source_path,
+            source_subdir=harness_source_subdir,
+            image_id=docker_image_id,
+            image_exists=docker_image_exists,
+            build=lambda plan, context: build_docker_harness_image(
+                plan,
+                context,
+                timeout_s=int(self.settings.harness_image_build_timeout_s or 1800),
+            ),
+            lock_for=self._harness_lock,
+        )
+        return prepared
+
     def create(
         self,
         *,
@@ -395,6 +441,9 @@ class GroupManager:
         node_id: str = "node_local",
         task_metadata: dict[str, Any] | None = None,
         harness_manifest: dict[str, Any] | None = None,
+        harness_content_hash: str = "",
+        harness_source_path: str | Path | None = None,
+        harness_source_subdir: str = ".",
     ) -> Any:
         group_id = new_id("grp")
         network_policy, hardening = self._policy_for(
@@ -413,11 +462,44 @@ class GroupManager:
             driver=self.driver,
         )
         self.store.save_group(record)
+        harness_image: dict[str, Any] = {}
         if self.driver == "docker":
             from evalops.core.recipe import Recipe
 
             base_image = str(environment.get("base_image") or "python:3.12-slim")
             workdir = str(environment.get("workdir") or "/workspace")
+            # Agent/probe groups run the harness: derive one image per
+            # (base image id, harness content) with the harness preinstalled.
+            # Verifier groups never need it. A build failure is loud (INFRA_ENV
+            # in the executor); the trial never silently runs harness-less.
+            if (
+                harness_manifest
+                and purpose in {"agent", "probe", "probe-repro", "health"}
+                and self.settings.harness_image_prepare
+            ):
+                from benchy.execution.harness_image import HarnessImageError
+
+                try:
+                    prepared = self._prepare_harness_image(
+                        base_image=base_image,
+                        harness_manifest=dict(harness_manifest),
+                        harness_content_hash=harness_content_hash,
+                        harness_source_path=harness_source_path,
+                        harness_source_subdir=harness_source_subdir,
+                    )
+                except Exception as exc:  # noqa: BLE001 - always an infra failure
+                    record.state = "FAILED"
+                    self.store.save_group(record)
+                    if isinstance(exc, HarnessImageError):
+                        raise
+                    raise HarnessImageError(
+                        f"could not prepare the harness image from {base_image!r}: {exc}",
+                        base_image=base_image,
+                        detail=str(exc),
+                    ) from exc
+                harness_image = prepared.to_dict()
+                if prepared.preinstalled:
+                    base_image = prepared.tag
             recipe = Recipe(
                 recipe_id=recipe_id,
                 base_image=base_image,
@@ -460,6 +542,13 @@ class GroupManager:
             # The task's declared workdir is authoritative for real benchmarks
             # (Terminal-Bench uses /app, not the demo harness /workspace).
             group.workspace = workdir
+            # The executor reads these attributes to skip the trial-time
+            # install and disclose the derived image in events/reports.
+            group.harness_image = harness_image.get("tag", "")
+            group.harness_image_base = harness_image.get("base_image", "")
+            group.harness_image_cache_hit = bool(harness_image.get("cache_hit"))
+            group.harness_preinstalled = bool(harness_image.get("preinstalled"))
+            group.harness_install = dict(harness_image.get("install") or {})
         else:
             root = self.settings.run_dir(run_id) / "sandboxes" / group_id
             group = LocalGroup(
@@ -474,6 +563,11 @@ class GroupManager:
                 cpus=float(resources.get("cpus") or 1.0),
                 timeout_s=int(resources.get("timeout_s") or 900),
             )
+            group.harness_image = ""
+            group.harness_image_base = ""
+            group.harness_image_cache_hit = False
+            group.harness_preinstalled = False
+            group.harness_install = {}
             if seed_files:
                 group.seed(seed_files)
         record.state = "READY"
@@ -487,6 +581,8 @@ class GroupManager:
                 "network_policy": network_policy.to_dict(),
                 "sandbox_hardening": hardening.to_dict(),
             }
+            if harness_image:
+                record.stats["harness_image"] = dict(harness_image)
         except Exception:
             record.stats = {"driver": self.driver, "isolated": self.isolated}
         self.store.save_group(record)

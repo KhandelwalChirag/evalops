@@ -22,6 +22,7 @@ from benchy.domain import Checkpoint, Run, Trial
 from benchy.hashing import canonical_json, now, sha256_bytes, sha256_file, sha256_json
 from benchy.states import FailureClass, RunStatus, TrialState, Verdict
 from benchy.store import Store
+from benchy.timeouts import DEFAULT_MAX_TRIAL_TIMEOUT_S, DEFAULT_TRIAL_TIMEOUT_S
 
 
 def _pct(numerator: int, denominator: int) -> str:
@@ -323,9 +324,37 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             "duration_s": round(float(t.duration_s or 0.0), 3),
             "calls": int((t.verification or {}).get("gateway", {}).get("calls", 0)),
             "excluded": bool(t.excluded),
+            "timeout_s": int(
+                ((t.verification or {}).get("timeout") or {}).get("effective_s") or 0
+            ),
+            "timeout_source": str(
+                ((t.verification or {}).get("timeout") or {}).get("source") or ""
+            ),
         }
         for t in sorted(trials, key=lambda x: (x.task_id, x.trial_id))
     ]
+    timeout_rows = []
+    for t in sorted(trials, key=lambda x: (x.task_id, x.trial_id)):
+        info = dict((t.verification or {}).get("timeout") or {})
+        if not info:
+            continue
+        timeout_rows.append(
+            {
+                "trial_id": t.trial_id,
+                "task_id": t.task_id,
+                **info,
+            }
+        )
+    timeouts = {
+        "run_budget_s": int(run.spec.budget.max_wall_clock_s),
+        "override_s": run.spec.budget.trial_timeout_s,
+        "ceiling_s": int(
+            ((timeout_rows[0].get("ceiling_s") if timeout_rows else 0) or 0)
+            or DEFAULT_MAX_TRIAL_TIMEOUT_S
+        ),
+        "default_s": DEFAULT_TRIAL_TIMEOUT_S,
+        "trials": timeout_rows,
+    }
     num_trials = max(1, len(trials))
     cost_dashboard = {
         "evaluated_usd": cost,
@@ -419,6 +448,7 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         "denominator": denominator,
         "cost": cost_block,
         "cost_dashboard": cost_dashboard,
+        "timeouts": timeouts,
         "recovery": recovery,
         "security": _security_posture(store, run),
         "integrity": integrity,
@@ -494,6 +524,33 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
                 f"| `{item['trial_id']}` | {item['task_id']} | {item['failure_class']} | "
                 f"{str(item['reason']).replace('|', '/')[:200]} | {item['confidence']} |"
             )
+        lines.append("")
+    timeouts = summary.get("timeouts") or {}
+    if timeouts:
+        lines.append("## Trial timeouts")
+        lines.append("")
+        lines.append(
+            f"- Run wall-clock budget: **{timeouts.get('run_budget_s', 'unknown')}s**; "
+            f"per-run override: {timeouts.get('override_s') or 'none'}; "
+            f"hard ceiling: {timeouts.get('ceiling_s', 'unknown')}s"
+        )
+        lines.append(
+            "- Precedence: run override → task-declared agent timeout → harness "
+            "manifest timeout → default, then clamped by the run budget and ceiling."
+        )
+        rows = timeouts.get("trials") or []
+        if rows:
+            lines.append("")
+            lines.append("| trial | task | effective | source | task | manifest | clamped by |")
+            lines.append("|---|---|---:|---|---:|---:|---|")
+            for row in rows:
+                lines.append(
+                    f"| `{row.get('trial_id')}` | {row.get('task_id')} | "
+                    f"{row.get('effective_s')}s | {row.get('source')} | "
+                    f"{row.get('task_s') if row.get('task_s') is not None else '—'} | "
+                    f"{row.get('manifest_s') if row.get('manifest_s') is not None else '—'} | "
+                    f"{', '.join(row.get('clamped_by') or []) or '—'} |"
+                )
         lines.append("")
     lines.append("## Per-task")
     lines.append("")
@@ -732,6 +789,7 @@ class EvidenceService:
                 "integrity": summary["integrity"],
                 "exclusions": summary["exclusions"],
                 "verification": summary["verification"],
+                "timeouts": summary.get("timeouts", {}),
                 "security": summary.get("security", {}),
             },
             "artifacts": [

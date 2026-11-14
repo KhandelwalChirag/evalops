@@ -46,6 +46,13 @@ All notable changes to this project are documented here.
   the handoff routes expose checkpoint inventory. `benchy demo` and Docker mode
   remain the isolated runtime; `BENCHY_RUNTIME=process` is disclosed as not a
   security boundary.
+- Harness runtime images: Docker agent groups use a cached derived image keyed
+  by base image id + harness name/version/content hash, with the harness
+  preinstalled; a missing base image or failed build is `INFRA_ENV`, never a
+  harness-less trial. Trial timeouts resolve run override → task agent timeout
+  → manifest fallback, clamped by the run wall-clock budget and an 8-hour
+  ceiling, and are disclosed in events/reports. See
+  [`docs/HARNESS-PORTABILITY.md`](docs/HARNESS-PORTABILITY.md).
 
 ### Verification
 - `benchy handoff evaluate --repo fixture://demo-harness` → `COMPLETED`, 2/2
