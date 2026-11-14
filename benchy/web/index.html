@@ -22,12 +22,21 @@
     <nav class="mainnav" id="mainnav" aria-label="Main navigation">
       <a href="#/" data-nav="home">Overview</a>
       <a href="#/runs" data-nav="runs">Runs</a>
+      <a href="#/setup" data-nav="setup" class="nav-primary">New evaluation</a>
       <a href="#/onboard" data-nav="onboard">Onboard</a>
-      <a href="#/handoff" data-nav="handoff">Handoff</a>
-      <a href="#/benchmarks" data-nav="benchmarks">Benchmarks</a>
-      <a href="#/models" data-nav="models">Models</a>
-      <a href="#/harnesses" data-nav="harnesses">Harnesses</a>
-      <a href="#/agents" data-nav="agents">Agents</a>
+      <details class="nav-more" id="nav-more">
+        <summary aria-label="More navigation">More</summary>
+        <div class="nav-menu">
+          <a href="#/benchmarks" data-nav="benchmarks">Benchmarks</a>
+          <a href="#/models" data-nav="models">Models</a>
+          <a href="#/harnesses" data-nav="harnesses">Harnesses</a>
+          <a href="#/agents" data-nav="agents">Agents</a>
+          <a href="#/compare" data-nav="compare">Compare runs</a>
+          <a href="#/handoff" data-nav="handoff">Handoff API</a>
+          <a href="#/settings" data-nav="settings">Settings</a>
+          <a href="/docs" target="_blank" rel="noreferrer">API docs ↗</a>
+        </div>
+      </details>
     </nav>
     <div class="top-actions">
       <span class="runtime-pill" id="runtime-pill" title="Execution runtime">
@@ -36,7 +45,7 @@
       <a class="icon-btn" href="#/settings" title="Settings" aria-label="Settings">
         <svg viewBox="0 0 24 24"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.98 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.62 15a1.7 1.7 0 0 0-1.56-1.03H3v-4h.06A1.7 1.7 0 0 0 4.6 8.95a1.7 1.7 0 0 0-.34-1.87l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 8.96 4.6 1.7 1.7 0 0 0 10 3.04V3h4v.06a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06 2.83 2.83-.06.06a1.7 1.7 0 0 0-.34 1.87A1.7 1.7 0 0 0 20.96 10H21v4h-.06A1.7 1.7 0 0 0 19.4 15Z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
       </a>
-      <button class="btn btn-primary btn-small" id="new-run-btn">New run</button>
+      <a class="btn btn-primary btn-small" id="new-run-btn" href="#/setup">Start evaluation</a>
       <button class="menu-btn" id="menu-btn" aria-label="Toggle navigation" aria-expanded="false">☰</button>
     </div>
   </header>
