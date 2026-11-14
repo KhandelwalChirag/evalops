@@ -143,6 +143,9 @@ class DockerGroup:
     def put_text(self, path: str, content: str) -> None:
         self.sandbox.put_text(path, content)
 
+    def put_bytes(self, path: str, content: bytes) -> None:
+        self.sandbox.put_bytes(path, content)
+
     def get_text(self, path: str) -> str:
         return self.sandbox.get_text(self.map_path(path))
 

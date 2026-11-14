@@ -71,7 +71,15 @@ class ArtifactStore:
         self, store: Store, run_id: str, text: str, name: str, *, kind: str = "artifact",
         media_type: str = "text/plain",
     ) -> Artifact:
-        artifact = self.put_text(text, name, media_type)
+        return self.put_run_bytes(
+            store, run_id, text.encode("utf-8"), name, kind=kind, media_type=media_type
+        )
+
+    def put_run_bytes(
+        self, store: Store, run_id: str, data: bytes, name: str, *, kind: str = "artifact",
+        media_type: str = "application/octet-stream",
+    ) -> Artifact:
+        artifact = self.put_bytes(data, name, media_type)
         store.record_artifact(run_id, artifact, kind=kind)
         return artifact
 

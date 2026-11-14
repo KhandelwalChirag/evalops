@@ -349,19 +349,33 @@ class DockerSandbox(Sandbox):
         return (proc.stdout or "") + (proc.stderr or "")
 
     def put_text(self, path: str, content: str) -> None:
+        self.put_bytes(path, content.encode("utf-8"))
+
+    def put_bytes(self, path: str, content: bytes) -> None:
         self._assert_alive()
         remote = path if path.startswith("/") else f"{self.recipe.workdir}/{path}"
         parent = os.path.dirname(remote) or "/"
         mkdir = _run(["docker", "exec", self.container_id, "mkdir", "-p", parent], timeout=60)
         if mkdir.returncode != 0:
             raise SandboxError(f"mkdir for {parent} failed: {mkdir.stderr.strip()}")
-        with tempfile.NamedTemporaryFile("w", suffix=".put", delete=False) as tmp:
+        with tempfile.NamedTemporaryFile("wb", suffix=".put", delete=False) as tmp:
             tmp.write(content)
             tmp_path = tmp.name
         try:
             proc = _run(["docker", "cp", tmp_path, f"{self.container_id}:{remote}"])
             if proc.returncode != 0:
                 raise SandboxError(f"docker cp failed: {proc.stderr.strip()}")
+            # `docker cp` preserves the host temp file's 0600 mode. Verifier
+            # workers and harness processes may run as a different uid, so
+            # make copied files world-readable; otherwise a verifier can fail
+            # with PermissionError even though the artifact is present.
+            chmod = _run(
+                ["docker", "exec", self.container_id, "bash", "-lc",
+                 f"chmod 0644 {shlex.quote(remote)}"],
+                timeout=60,
+            )
+            if chmod.returncode != 0:
+                raise SandboxError(f"chmod failed for {remote}: {chmod.stderr.strip()}")
         finally:
             os.unlink(tmp_path)
 

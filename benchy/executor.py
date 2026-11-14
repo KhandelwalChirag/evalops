@@ -564,28 +564,37 @@ class TrialExecutor:
             has_git = group.exec("command -v git", cwd=cwd, timeout=30, env={}).ok
             family = str(metadata.get("harness_family") or "")
             if not has_git:
-                # Many benchmark images omit git. setuptools-scm then cannot
-                # discover package data; an explicit MANIFEST.in is enough for
-                # Aider's resources and keeps the source-pinned version.
-                if family != "aider":
+                if family == "mini-swe-agent" and pin.get("version"):
+                    # Benchmark images are usually minimal and often omit git.
+                    # The exact package release is the same code the source
+                    # commit declares; install that instead of failing the
+                    # whole trial on a tool the harness does not need at run
+                    # time. Keep the exact version, never "latest".
+                    version = shlex.quote(str(pin["version"]))
+                    command = (
+                        "python -m pip install --quiet --no-cache-dir "
+                        f"--break-system-packages mini-swe-agent=={version} mcp"
+                    )
+                elif family != "aider":
                     raise InfraFailure(
                         FailureClass.INFRA_ENV,
                         "source-pinned harness install requires git in the agent image "
                         f"({task.environment.get('base_image') or 'unknown'})",
                         retryable=False,
                     )
-                manifest = group.exec(
-                    "printf 'recursive-include aider/resources *\\n' > MANIFEST.in",
-                    cwd=cwd,
-                    timeout=30,
-                    env={},
-                )
-                if not manifest.ok:
-                    raise InfraFailure(
-                        FailureClass.INFRA_ENV,
-                        f"could not write MANIFEST.in for Aider install: {manifest.combined()[:500]}",
-                        retryable=False,
+                else:
+                    manifest = group.exec(
+                        "printf 'recursive-include aider/resources *\\n' > MANIFEST.in",
+                        cwd=cwd,
+                        timeout=30,
+                        env={},
                     )
+                    if not manifest.ok:
+                        raise InfraFailure(
+                            FailureClass.INFRA_ENV,
+                            f"could not write MANIFEST.in for Aider install: {manifest.combined()[:500]}",
+                            retryable=False,
+                        )
             else:
                 prepared = group.exec(
                     f"git config --global --add safe.directory {shlex.quote(str(cwd))} "
@@ -1143,9 +1152,9 @@ class TrialExecutor:
 
     def _collect(
         self, group: Any, task: TaskDef, trial: Trial, staging: Path
-    ) -> tuple[str, dict[str, str], list[str]]:
+    ) -> tuple[str, dict[str, str | bytes], list[str]]:
         mode = task.verifier_mode
-        artifacts_map: dict[str, str] = {}
+        artifacts_map: dict[str, str | bytes] = {}
         missing: list[str] = []
         patch = ""
         if mode == "artifact":
@@ -1178,14 +1187,17 @@ class TrialExecutor:
                     try:
                         text = path.read_text(encoding="utf-8")
                     except UnicodeDecodeError:
-                        text = f"<binary:{path.stat().st_size}>"
-                    artifacts_map[key] = text
-                    artifact = self.artifacts.put_run_text(
+                        content: str | bytes = path.read_bytes()
+                    else:
+                        content = text
+                    artifacts_map[key] = content
+                    artifact = self.artifacts.put_run_bytes(
                         self.store,
                         trial.run_id,
-                        text,
+                        content.encode("utf-8") if isinstance(content, str) else content,
                         f"trial/{trial.trial_id}/artifacts/{normalized}",
                         kind="artifact",
+                        media_type="text/plain" if isinstance(content, str) else "application/octet-stream",
                     )
                     trial.evidence[f"artifact:{normalized}"] = artifact.sha256
                     self._event(trial, "evidence.put", {

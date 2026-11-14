@@ -196,25 +196,32 @@ def environment_spec_digest(task: TaskDef, *, include_images: bool = False) -> s
     return sha256_json(payload)
 
 
-def write_group_file(group: Any, path: str, content: str) -> None:
+def write_group_file(group: Any, path: str, content: str | bytes) -> None:
     """Write a file at its declared (often absolute) path in a group."""
     if isinstance(group, LocalGroup):
         target = group.map_path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(content), encoding="utf-8")
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(str(content), encoding="utf-8")
+    elif isinstance(content, bytes):
+        group.put_bytes(str(path), content)
     else:
         group.put_text(str(path), str(content))
 
 
 def collect_task_artifacts(
     group: Any, task: TaskDef, staging: Path
-) -> tuple[dict[str, str], list[str]]:
+) -> tuple[dict[str, str | bytes], list[str]]:
     """Copy declared artifact paths out of an agent group into a text map.
 
     Keys retain the declared absolute path (e.g. ``/app/app/events.py``) so the
-    verifier sees exactly the path the task scores.
+    verifier sees exactly the path the task scores. Binary files are preserved
+    as bytes; replacing them with a placeholder would corrupt the verifier's
+    input.
     """
-    artifacts: dict[str, str] = {}
+    artifacts: dict[str, str | bytes] = {}
     missing: list[str] = []
     for declared in task.verification.get("copy_paths") or []:
         raw = str(declared)
@@ -245,8 +252,9 @@ def collect_task_artifacts(
             try:
                 text = path.read_text(encoding="utf-8")
             except UnicodeDecodeError:
-                text = f"<binary:{path.stat().st_size}>"
-            artifacts[key] = text
+                artifacts[key] = path.read_bytes()
+            else:
+                artifacts[key] = text
     return artifacts, missing
 
 
@@ -328,7 +336,7 @@ class VerificationService:
         task: TaskDef,
         secrets: dict[str, Any],
         patch: str = "",
-        artifacts: Optional[dict[str, str]] = None,
+        artifacts: Optional[dict[str, str | bytes]] = None,
         repeats: int = 2,
         manifest_hash: str = "",
         flaky_sequence: Optional[list[str]] = None,

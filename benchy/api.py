@@ -956,7 +956,7 @@ def create_app(
         artifacts_map = {}
         for key, sha in trial.evidence.items():
             if key.startswith("artifact:") and ctx.artifacts.has(sha):
-                artifacts_map[key.split(":", 1)[1]] = ctx.artifacts.get_text(sha)
+                artifacts_map[key.split(":", 1)[1]] = ctx.artifacts.get_bytes(sha)
 
         def action():
             outcome = ctx.verifier.run(
