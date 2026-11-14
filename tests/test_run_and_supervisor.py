@@ -287,7 +287,7 @@ def test_parallel_workers_keep_results_ordered_and_auditable(tmp_path):
 
 def test_parallel_workers_actually_overlap(tmp_path):
     demo = build_demo(tmp_path / "demo")
-    adapter = _SlowAdapter(delay=0.3, scripts=demo.scripts)
+    adapter = _SlowAdapter(delay=0.6, scripts=demo.scripts)
     tasks = ["write-hello", "fix-greeting", "tamper-attempt"]
 
     import time as _time
@@ -296,8 +296,9 @@ def test_parallel_workers_actually_overlap(tmp_path):
     _run(tmp_path, demo, adapter, tasks=tasks, workers=3)
     elapsed = _time.time() - started
 
-    # Three 0.3 s tasks: ~0.9 s sequentially, ~0.3 s in parallel.
-    assert elapsed < 0.7, f"workers did not overlap (took {elapsed:.2f}s)"
+    # Three 0.6 s tasks: ~1.8 s sequentially, ~0.6 s in parallel. Leave
+    # headroom for CI/container load so overlap is not a wall-clock flake.
+    assert elapsed < 1.4, f"workers did not overlap (took {elapsed:.2f}s)"
 
 
 def test_parallel_mode_keeps_exclusions_visible(tmp_path):
