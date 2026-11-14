@@ -189,6 +189,18 @@ class ProposalActionIn(Strict):
     reason: str = "human review"
 
 
+class IncidentIn(Strict):
+    run_id: str = Field(min_length=1, max_length=200)
+    trial_id: Optional[str] = Field(default=None, max_length=200)
+    task_id: Optional[str] = Field(default=None, max_length=300)
+    assistant_harness: Optional[
+        Literal["claude-code", "codex", "opencode", "builtin", "deterministic"]
+    ] = None
+    model: Optional[str] = Field(default=None, max_length=300)
+    base_url: Optional[str] = Field(default=None, max_length=1500)
+    focus: Optional[str] = Field(default=None, max_length=1000)
+
+
 class SettingsIn(Strict):
     max_workers: Optional[int] = None
     sim_delay: Optional[float] = None
@@ -1328,6 +1340,58 @@ def create_app(
         proposal = (run.recovery or {}).get("guardian_proposal")
         items = [proposal] if isinstance(proposal, dict) else []
         return {"items": items, "next_cursor": None, "tier_c_mode": "deterministic"}
+
+    # -- assistant incident copilot ---------------------------------------
+
+    @app.post(f"{API}/assistant/incidents", status_code=201)
+    def create_assistant_incident(body: IncidentIn, request: Request):
+        def action():
+            return ctx.assistant_ops().diagnose(
+                run_id=body.run_id,
+                trial_id=body.trial_id or "",
+                task_id=body.task_id or "",
+                assistant_harness=body.assistant_harness or "",
+                model=body.model or "",
+                base_url=body.base_url or "",
+                focus=body.focus or "",
+            ).to_dict()
+
+        return idempotent(
+            request,
+            f"assistant-incident:{body.run_id}",
+            body.model_dump(),
+            action,
+            status_code=201,
+        )
+
+    @app.get(f"{API}/assistant/incidents")
+    def list_assistant_incidents(
+        run_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        limit: int = Query(20, ge=1, le=100),
+        cursor: Optional[str] = None,
+    ):
+        if run_id:
+            run = ctx.store.get_run(run_id)
+            pid = run.project_id
+        else:
+            pid = project_id_or_default(project_id)
+        items = ctx.store.list_assistant_incidents(
+            project_id=pid,
+            run_id=run_id,
+            limit=limit + 1,
+            cursor=cursor,
+        )
+        has_more = len(items) > limit
+        items = items[:limit]
+        return {
+            "items": [item.summary_dict() for item in items],
+            "next_cursor": str(items[-1].created_at) if has_more and items else None,
+        }
+
+    @app.get(f"{API}/assistant/incidents/{{incident_id}}")
+    def get_assistant_incident(incident_id: str):
+        return ctx.store.get_assistant_incident(incident_id).to_dict()
 
     # -- agents ----------------------------------------------------------
 

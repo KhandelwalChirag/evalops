@@ -32,6 +32,7 @@ PREFIXES = frozenset(
         "evt",
         "agent",
         "prop",
+        "inc",
         "rec",
         "setup",
     }
