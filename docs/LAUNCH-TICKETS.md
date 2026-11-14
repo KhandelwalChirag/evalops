@@ -35,6 +35,7 @@ Branch: `t2-guided-backend`
 - Schema doc for the UI
 
 ### T3 — Guided setup UI and live dashboard
+Status: **merged** (`3d1d347`)
 Branch: `t3-guided-ui` (after T2)
 
 - One guided flow from repo to start
