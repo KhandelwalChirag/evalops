@@ -1382,6 +1382,92 @@ class Proposal:
 
 
 @dataclass
+class AssistantIncident:
+    """A proposal-only incident diagnosis produced by the assistant copilot.
+
+    The incident is durable audit evidence, not an executable action. Its
+    ``diagnosis.recommended_actions`` are suggestions that a human may translate
+    into the existing run-actions API; ``executed_actions`` is always empty.
+    """
+
+    incident_id: str
+    project_id: str
+    run_id: str
+    status: str  # PROPOSED | FALLBACK
+    mode: str  # assistant | deterministic
+    trial_id: Optional[str] = None
+    task_id: Optional[str] = None
+    request: dict[str, Any] = field(default_factory=dict)
+    assistant: dict[str, Any] = field(default_factory=dict)
+    context: dict[str, Any] = field(default_factory=dict)
+    context_summary: dict[str, Any] = field(default_factory=dict)
+    diagnosis: dict[str, Any] = field(default_factory=dict)
+    filtered_actions: list[dict[str, Any]] = field(default_factory=list)
+    agent_run_id: str = ""
+    trace_sha: str = ""
+    error: str = ""
+    executed_actions: list[str] = field(default_factory=list)
+    created_at: float = field(default_factory=now)
+    schema_version: int = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "incident_id": self.incident_id,
+            "project_id": self.project_id,
+            "run_id": self.run_id,
+            "trial_id": self.trial_id,
+            "task_id": self.task_id,
+            "status": self.status,
+            "mode": self.mode,
+            "proposal_only": True,
+            "request": dict(self.request),
+            "assistant": dict(self.assistant),
+            "context": dict(self.context),
+            "context_summary": dict(self.context_summary),
+            "diagnosis": dict(self.diagnosis),
+            "filtered_actions": [dict(item) for item in self.filtered_actions],
+            "agent_run_id": self.agent_run_id,
+            "trace_sha": self.trace_sha,
+            "error": self.error,
+            "executed_actions": list(self.executed_actions),
+            "created_at": self.created_at,
+        }
+
+    def summary_dict(self) -> dict[str, Any]:
+        payload = self.to_dict()
+        payload.pop("context", None)
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "AssistantIncident":
+        return cls(
+            incident_id=_str(data.get("incident_id"), "incident_id"),
+            project_id=_str(data.get("project_id"), "project_id"),
+            run_id=_str(data.get("run_id"), "run_id"),
+            status=_str(data.get("status"), "status", "FALLBACK"),
+            mode=_str(data.get("mode"), "mode", "deterministic"),
+            trial_id=(data.get("trial_id") or None),
+            task_id=(data.get("task_id") or None),
+            request=_dict(data.get("request"), "request"),
+            assistant=_dict(data.get("assistant"), "assistant"),
+            context=_dict(data.get("context"), "context"),
+            context_summary=_dict(data.get("context_summary"), "context_summary"),
+            diagnosis=_dict(data.get("diagnosis"), "diagnosis"),
+            filtered_actions=[
+                dict(item)
+                for item in _list(data.get("filtered_actions"), "filtered_actions")
+                if isinstance(item, Mapping)
+            ],
+            agent_run_id=_str(data.get("agent_run_id"), "agent_run_id"),
+            trace_sha=_str(data.get("trace_sha"), "trace_sha"),
+            error=_str(data.get("error"), "error"),
+            executed_actions=[str(x) for x in _list(data.get("executed_actions"), "executed_actions")],
+            created_at=_num(data.get("created_at"), "created_at", now()),
+        )
+
+
+@dataclass
 class AgentRun:
     agent_run_id: str
     project_id: str

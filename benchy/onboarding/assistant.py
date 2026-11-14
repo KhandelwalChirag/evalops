@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from benchy.hashing import sha256_text
 from benchy.onboarding.rules import SETUP_RESPONSE_SCHEMA
@@ -138,6 +138,14 @@ class AssistantRequest:
     workdir: str = ""
     attempt: int = 0
     schema: dict[str, Any] = field(default_factory=lambda: SETUP_RESPONSE_SCHEMA)
+    # Optional response parser. Setup calls leave this unset and keep the
+    # setup-proposal parser. Other bounded assistant features (for example the
+    # incident copilot) reuse the same adapters and budgets with their own
+    # strict JSON shape.
+    parser: Optional[Callable[[str], Optional[dict[str, Any]]]] = None
+    invalid_output_error: str = (
+        "assistant response did not contain a JSON setup proposal"
+    )
 
 
 @dataclass
@@ -229,7 +237,27 @@ class SetupAssistant:
                     f"assistant completion budget exceeded: {completion_tokens} tokens > "
                     f"{self.limits.max_completion_tokens}"
                 )
-            parsed = parse_setup_payload(text)
+            try:
+                parser = request.parser or parse_setup_payload
+                parsed = parser(text)
+            except Exception as exc:  # noqa: BLE001 - a bad parser must not crash the caller
+                return AssistantResponse(
+                    status="invalid_output",
+                    text=text[: self.limits.max_output_chars],
+                    error=redact_secrets(
+                        f"assistant response parser failed: {type(exc).__name__}: {exc}"
+                    ),
+                    duration_s=time.monotonic() - started,
+                    prompt_tokens=int(usage.get("prompt_tokens") or prompt_tokens),
+                    completion_tokens=completion_tokens,
+                    cost_usd=float(usage.get("cost_usd") or 0.0),
+                    trace={
+                        **self.describe(),
+                        "attempt": request.attempt,
+                        "prompt_sha": sha256_text(prompt),
+                        "status": "invalid_output",
+                    },
+                )
             trace = {
                 **self.describe(),
                 "attempt": request.attempt,
@@ -245,7 +273,8 @@ class SetupAssistant:
                 return AssistantResponse(
                     status="invalid_output",
                     text=text[: self.limits.max_output_chars],
-                    error="assistant response did not contain a JSON setup proposal",
+                    error=request.invalid_output_error
+                    or "assistant response did not contain a JSON setup proposal",
                     duration_s=elapsed,
                     prompt_tokens=int(usage.get("prompt_tokens") or prompt_tokens),
                     completion_tokens=completion_tokens,

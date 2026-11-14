@@ -25,6 +25,7 @@ from benchy.domain import (
     Action,
     AgentRun,
     Artifact,
+    AssistantIncident,
     Attempt,
     Benchmark,
     BenchmarkVersion,
@@ -357,6 +358,30 @@ CREATE TABLE IF NOT EXISTS proposals (
   idempotency_key TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS assistant_incidents (
+  incident_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  trial_id TEXT,
+  task_id TEXT,
+  status TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  request_json TEXT NOT NULL DEFAULT '{}',
+  assistant_json TEXT NOT NULL DEFAULT '{}',
+  context_json TEXT NOT NULL DEFAULT '{}',
+  context_summary_json TEXT NOT NULL DEFAULT '{}',
+  diagnosis_json TEXT NOT NULL DEFAULT '{}',
+  filtered_actions_json TEXT NOT NULL DEFAULT '[]',
+  agent_run_id TEXT NOT NULL DEFAULT '',
+  trace_sha TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_incidents_project
+  ON assistant_incidents(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_assistant_incidents_run
+  ON assistant_incidents(run_id, created_at);
 
 CREATE TABLE IF NOT EXISTS settings_kv (
   key TEXT PRIMARY KEY,
@@ -2061,6 +2086,91 @@ class Store:
     def set_proposal_status(self, proposal_id: str, status: str) -> None:
         with self._tx() as c:
             c.execute("UPDATE proposals SET status=? WHERE proposal_id=?", (status, proposal_id))
+
+    # -- assistant incidents ---------------------------------------------
+
+    def save_assistant_incident(self, incident: AssistantIncident) -> AssistantIncident:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO assistant_incidents(incident_id,project_id,run_id,"
+                "trial_id,task_id,status,mode,request_json,assistant_json,context_json,"
+                "context_summary_json,diagnosis_json,filtered_actions_json,agent_run_id,"
+                "trace_sha,error,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    incident.incident_id,
+                    incident.project_id,
+                    incident.run_id,
+                    incident.trial_id,
+                    incident.task_id,
+                    incident.status,
+                    incident.mode,
+                    canonical_json(incident.request),
+                    canonical_json(incident.assistant),
+                    canonical_json(incident.context),
+                    canonical_json(incident.context_summary),
+                    canonical_json(incident.diagnosis),
+                    canonical_json(incident.filtered_actions),
+                    incident.agent_run_id,
+                    incident.trace_sha,
+                    incident.error,
+                    incident.created_at,
+                ),
+            )
+        return incident
+
+    def _assistant_incident_row(self, row: sqlite3.Row) -> AssistantIncident:
+        return AssistantIncident.from_dict(
+            {
+                "incident_id": row["incident_id"],
+                "project_id": row["project_id"],
+                "run_id": row["run_id"],
+                "trial_id": row["trial_id"],
+                "task_id": row["task_id"],
+                "status": row["status"],
+                "mode": row["mode"],
+                "request": json.loads(row["request_json"] or "{}"),
+                "assistant": json.loads(row["assistant_json"] or "{}"),
+                "context": json.loads(row["context_json"] or "{}"),
+                "context_summary": json.loads(row["context_summary_json"] or "{}"),
+                "diagnosis": json.loads(row["diagnosis_json"] or "{}"),
+                "filtered_actions": json.loads(row["filtered_actions_json"] or "[]"),
+                "agent_run_id": row["agent_run_id"],
+                "trace_sha": row["trace_sha"],
+                "error": row["error"],
+                "created_at": row["created_at"],
+            }
+        )
+
+    def get_assistant_incident(self, incident_id: str) -> AssistantIncident:
+        row = self._one(
+            "SELECT * FROM assistant_incidents WHERE incident_id=?", (incident_id,)
+        )
+        if row is None:
+            raise NotFound(f"assistant incident not found: {incident_id}")
+        return self._assistant_incident_row(row)
+
+    def list_assistant_incidents(
+        self,
+        *,
+        project_id: str | None = None,
+        run_id: str | None = None,
+        limit: int = 20,
+        cursor: str | None = None,
+    ) -> list[AssistantIncident]:
+        sql = "SELECT * FROM assistant_incidents WHERE 1=1"
+        params: list[Any] = []
+        if project_id:
+            sql += " AND project_id=?"
+            params.append(project_id)
+        if run_id:
+            sql += " AND run_id=?"
+            params.append(run_id)
+        if cursor:
+            sql += " AND created_at < ?"
+            params.append(float(cursor))
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(int(limit))
+        return [self._assistant_incident_row(row) for row in self._all(sql, params)]
 
     # -- settings KV ------------------------------------------------------
 

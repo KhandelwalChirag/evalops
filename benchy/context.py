@@ -122,6 +122,12 @@ class AppContext:
 
         return SetupService(self)
 
+    def assistant_ops(self):
+        """Lazily-built incident copilot (proposal-only; no execution path)."""
+        from benchy.assistant_ops import AssistantIncidentService
+
+        return AssistantIncidentService(self)
+
     def close(self) -> None:
         with self._lock:
             if self._closed:
