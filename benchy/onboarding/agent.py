@@ -1,10 +1,17 @@
-"""Bounded onboarding agent with typed tools and a proposal gate.
+"""Bounded onboarding agent with typed tools, an assistant, and a proposal gate.
 
-The agent can inspect and run safe commands in the probe repository. It cannot
-write the repo, read secrets/gold, reach the control plane, or call a tool that
-does not exist. Every step is traced and budgeted. The deterministic scanner is
-the policy/fallback; an optional model may propose the same typed output, but
-only gates decide whether a manifest freezes.
+The agent can inspect and run safe read-only commands in a disposable probe
+copy of the repository. It cannot write the repo, read secrets/gold, reach the
+control plane, or call a tool that does not exist. Every step is traced and
+budgeted.
+
+An optional :class:`~benchy.onboarding.assistant.SetupAssistant` (Claude Code,
+Codex, OpenCode, or an OpenAI-compatible builtin model) proposes the manifest
+after reading benchmark/harness rules and the deterministic inventory. Gate
+failures are fed back for at most two repair iterations. The deterministic
+scanner is the safety net: when no assistant is configured, or the assistant is
+unavailable/invalid/over budget, it produces the same baseline proposal it
+always did. Only gates decide whether a manifest can freeze.
 """
 
 from __future__ import annotations
@@ -12,18 +19,26 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import subprocess
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from benchy.domain import AgentStep, Proposal
-from benchy.hashing import canonical_json, now, sha256_json, sha256_text
+from benchy.hashing import canonical_json, hash_tree, now, sha256_json, sha256_text
 from benchy.ids import new_id
+from benchy.onboarding.assistant import (
+    AssistantBudgetExceeded,
+    AssistantRequest,
+    AssistantResponse,
+    SetupAssistant,
+    redact_secrets,
+    redact_url,
+)
+from benchy.onboarding.rules import benchmark_rules, harness_rules, rules_context
 from benchy.onboarding.scanner import Inventory, propose_manifest
 from benchy.states import AgentRunStatus
 
@@ -70,13 +85,23 @@ SAFE_COMMAND_PREFIXES = (
     "pip --version",
     "pip3 --version",
     "python -m pip --version",
+    "python -m pip show",
     "npm --version",
     "node --version",
+    "bun --version",
+    "uv --version",
+    "pnpm --version",
+    "yarn --version",
+    "go version",
+    "cargo --version",
+    "rustc --version",
+    "make --version",
     "git status",
     "git log",
     "git diff",
     "git rev-parse",
     "git show",
+    "git remote -v",
     "sed -n",
     "wc",
 )
@@ -122,9 +147,43 @@ HTTP_ALLOWLIST = (
     "docs.python.org",
 )
 
+# An assistant may ask the agent to run read-only probes before it proposes a
+# manifest. One round is enough; more would be an unbounded exploration loop.
+MAX_COMMAND_ROUNDS = 1
+MAX_COMMANDS_PER_ROUND = 5
+MAX_REPAIR_ITERATIONS = 2
+
+_FORBIDDEN_MANIFEST_COMMANDS = (
+    (re.compile(r"/var/run/docker\.sock|docker\.sock", re.IGNORECASE), "Docker socket access"),
+    (re.compile(r"/proc/|/sys/|/dev/", re.IGNORECASE), "host pseudo-filesystem access"),
+    (re.compile(r"/etc/(?:shadow|passwd)|\.ssh|id_rsa|\.aws|\.pem\b|\.key\b", re.IGNORECASE), "secret/credential access"),
+    (re.compile(r"metadata\.google\.internal|169\.254\.169\.254", re.IGNORECASE), "cloud metadata access"),
+    (re.compile(r"\b(?:sudo|nsenter|chroot|mkfs)\b", re.IGNORECASE), "privilege escalation"),
+    (re.compile(r"--privileged\b|\bmount\s+", re.IGNORECASE), "host namespace access"),
+    (re.compile(r"\|\s*(?:sh|bash|zsh)\b|bash\s+<\(|\bcurl\b[^\n]*\|\s*\w", re.IGNORECASE), "pipe-to-shell install"),
+    (re.compile(r"\$\(|`", re.IGNORECASE), "command substitution"),
+    (re.compile(r"\brm\s+-[a-z]*r[a-z]*\s+/(?:\s|$)", re.IGNORECASE), "destructive root removal"),
+)
+_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+!-]*$")
+_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bghp_[A-Za-z0-9]{16,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+)
+
 
 class ToolPolicyError(RuntimeError):
     pass
+
+
+class BudgetExhausted(RuntimeError):
+    pass
+
+
+class _GateRunnerFailure(RuntimeError):
+    """A gate runner exception that must keep its original service semantics."""
 
 
 @dataclass
@@ -190,6 +249,7 @@ class AgentOutcome:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cost_usd: float = 0.0
+    gate_outcome: Optional[Any] = None
 
 
 class ProbeTools:
@@ -269,7 +329,7 @@ class ProbeTools:
             )
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(self.proposal_dir.parent / "home"),
+            "HOME": str(self.proposal_dir / "home"),
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
         }
@@ -333,11 +393,27 @@ class OnboardingAgent:
         source: dict[str, str],
         spec: Optional[AgentSpec] = None,
         on_step: Optional[Callable[[AgentStep], None]] = None,
+        benchmark_family: str = "terminal-bench",
+        harness_family: str = "",
+        assistant: Optional[SetupAssistant] = None,
+        assistant_info: Optional[dict[str, Any]] = None,
+        probe_root: Optional[Path] = None,
+        gate_runner: Optional[Callable[[dict[str, Any]], Any]] = None,
     ):
         self.inventory = inventory
-        self.source = source
+        self.source = dict(source)
         self.spec = spec or AgentSpec()
-        self.tools = ProbeTools(Path(inventory.root), Path(inventory.root) / ".benchy-proposal")
+        self.benchmark_family = benchmark_family or "terminal-bench"
+        self.harness_family = harness_family or inventory.harness_family
+        self.bench_rules = benchmark_rules(self.benchmark_family)
+        self.harness_rules = harness_rules(self.harness_family)
+        self.assistant = assistant
+        self.assistant_info = dict(assistant_info or {})
+        self.gate_runner = gate_runner
+        self.probe_root = Path(probe_root) if probe_root else Path(inventory.root).parent / ".benchy-probe"
+        self.probe_root.mkdir(parents=True, exist_ok=True)
+        self.tools = ProbeTools(Path(inventory.root), self.probe_root / "proposal")
+        self.assistant_dir = self.probe_root / "assistant"
         self.steps: list[AgentStep] = []
         self._seen: dict[str, int] = {}
         self._tool_calls = 0
@@ -345,6 +421,16 @@ class OnboardingAgent:
         self._on_step = on_step
         self._evidence: list[str] = []
         self._report: dict[str, Any] = {}
+        self._initial_tree_hash = ""
+        self._assistant_calls = 0
+        self._assistant_prompt_tokens = 0
+        self._assistant_completion_tokens = 0
+        self._assistant_cost = 0.0
+        self._assistant_trace: list[dict[str, Any]] = []
+        self._gate_attempts: list[dict[str, Any]] = []
+        self._command_rounds = 0
+
+    # -- trace ------------------------------------------------------------
 
     def _record(
         self,
@@ -355,6 +441,9 @@ class OnboardingAgent:
         output: dict[str, Any] | None = None,
         status: str = "ok",
         duration_s: float = 0.0,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cost_usd: float = 0.0,
     ) -> AgentStep:
         step = AgentStep(
             index=len(self.steps) + 1,
@@ -364,6 +453,9 @@ class OnboardingAgent:
             output=dict(output or {}),
             status=status,
             duration_s=duration_s,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost_usd,
         )
         self.steps.append(step)
         if self._on_step is not None:
@@ -372,6 +464,21 @@ class OnboardingAgent:
             except Exception:  # noqa: BLE001
                 pass
         return step
+
+    def _assistant_label(self) -> str:
+        if self.assistant is None:
+            return "deterministic-scanner"
+        label = getattr(self.assistant, "label", "")
+        if callable(label):
+            try:
+                label = label()
+            except Exception:  # noqa: BLE001
+                label = ""
+        if label:
+            return str(label)
+        kind = str(getattr(self.assistant, "kind", "assistant") or "assistant")
+        model = str(getattr(self.assistant, "model", "") or "")
+        return f"{kind}:{model}" if model else kind
 
     def _guard(self, tool: str, payload: dict[str, Any]) -> None:
         if tool in DENIED_TOOLS:
@@ -431,11 +538,13 @@ class OnboardingAgent:
             self._evidence.append(str(result["sha256"]))
         return result
 
+    # -- run --------------------------------------------------------------
+
     def run(self) -> AgentOutcome:
         try:
             listing = self.call("fs.list", path=".")
             self._record("decision", "inventory", output={"entries": len(listing.get("entries") or [])})
-            for name in ("README.md", "pyproject.toml", "package.json", "AGENTS.md"):
+            for name in ("README.md", "AGENTS.md", "pyproject.toml", "package.json"):
                 path = Path(self.inventory.root) / name
                 if path.exists():
                     try:
@@ -448,81 +557,30 @@ class OnboardingAgent:
                     self.call("shell.run", command="python --version")
                 except Exception:
                     pass
-            proposal = propose_manifest(self.inventory, self.source)
-            if proposal.get("unsupported"):
-                payload = {
-                    "unsupported": True,
-                    "reason": proposal["reason"],
-                    "inventory": proposal.get("inventory", self.inventory.to_dict()),
-                }
-                proposal_obj = Proposal(
-                    proposal_id=new_id("prop"),
-                    agent_run_id="",
-                    kind="HARNESS_MANIFEST",
-                    payload=payload,
-                    confidence=0.0,
-                    evidence=list(self._evidence),
-                    unresolved=[str(proposal["reason"])],
-                    idempotency_key=sha256_json(payload)[:24],
-                )
-                self._record(
-                    "proposal",
-                    "manifest.propose",
-                    output={"unsupported": True, "reason": proposal["reason"]},
-                    status="blocked",
-                )
-                self._report = {
-                    "status": "unsupported",
-                    "reason": proposal["reason"],
-                    "inventory": self.inventory.to_dict(),
-                }
-                return AgentOutcome(
-                    status=AgentRunStatus.BLOCKED,
-                    steps=self.steps,
-                    proposal=proposal_obj,
-                    report=self._report,
-                )
-            manifest = proposal["manifest"]
+            baseline = propose_manifest(self.inventory, self.source)
             self._record(
-                "proposal",
-                "manifest.propose",
-                input={"name": manifest.get("name")},
+                "decision",
+                "rules",
                 output={
-                    "manifest_id": manifest.get("manifest_id"),
-                    "confidence": proposal["confidence"],
-                    "unresolved": proposal["unresolved"],
+                    "benchmark_family": self.bench_rules.family,
+                    "verifier_mode": self.bench_rules.verifier_mode,
+                    "harness_family": self.harness_rules.family,
+                    "assistant": self._assistant_label(),
                 },
             )
-            payload = {
-                "manifest": manifest,
-                "inventory": proposal.get("inventory"),
-                "confidence": proposal["confidence"],
-                "unresolved": proposal["unresolved"],
-                "rationale": proposal["rationale"],
-            }
-            proposal_obj = Proposal(
-                proposal_id=new_id("prop"),
-                agent_run_id="",
-                kind="HARNESS_MANIFEST",
-                payload=payload,
-                confidence=float(proposal["confidence"]),
-                evidence=list(self._evidence),
-                unresolved=list(proposal["unresolved"]),
-                idempotency_key=sha256_json(payload)[:24],
-            )
-            self._report = {
-                "status": "proposed",
-                "confidence": proposal["confidence"],
-                "unresolved": proposal["unresolved"],
-                "rationale": proposal["rationale"],
-                "inventory": proposal.get("inventory"),
-            }
-            self._record("decision", "report.finish", output={"status": "proposed"})
+            if self.assistant is None:
+                return self._deterministic_outcome(baseline)
+            return self._assistant_run(baseline)
+        except _GateRunnerFailure as exc:
+            self._record("error", "gate_runner_failure", output={"reason": str(exc)}, status="error")
+            raise (exc.__cause__ or exc)
+        except _AssistantRepoMutation as exc:
+            self._record("error", "assistant.repo_mutation", output={"reason": str(exc)}, status="error")
             return AgentOutcome(
-                status=AgentRunStatus.SUCCEEDED,
+                status=AgentRunStatus.BLOCKED,
                 steps=self.steps,
-                proposal=proposal_obj,
-                report=self._report,
+                error=str(exc),
+                report={"status": "blocked", "reason": str(exc), "assistant": self._assistant_report(used=True)},
             )
         except BudgetExhausted as exc:
             self._record("budget", "budget_exhausted", output={"reason": str(exc)}, status="error")
@@ -530,7 +588,7 @@ class OnboardingAgent:
                 status=AgentRunStatus.BUDGET_EXHAUSTED,
                 steps=self.steps,
                 error=str(exc),
-                report={"status": "budget_exhausted", "reason": str(exc)},
+                report={"status": "budget_exhausted", "reason": str(exc), "assistant": self._assistant_report(used=False)},
             )
         except ToolPolicyError as exc:
             self._record("error", "unsafe_action", output={"reason": str(exc)}, status="error")
@@ -538,7 +596,7 @@ class OnboardingAgent:
                 status=AgentRunStatus.BLOCKED,
                 steps=self.steps,
                 error=str(exc),
-                report={"status": "blocked", "reason": str(exc)},
+                report={"status": "blocked", "reason": str(exc), "assistant": self._assistant_report(used=False)},
             )
         except Exception as exc:  # noqa: BLE001 - agent failure is contained
             self._record("error", "agent_failure", output={"reason": str(exc)}, status="error")
@@ -546,12 +604,861 @@ class OnboardingAgent:
                 status=AgentRunStatus.FAILED,
                 steps=self.steps,
                 error=f"{type(exc).__name__}: {exc}",
-                report={"status": "failed", "reason": str(exc)},
+                report={"status": "failed", "reason": str(exc), "assistant": self._assistant_report(used=False)},
+            )
+
+    # -- deterministic path ----------------------------------------------
+
+    def _deterministic_outcome(
+        self, baseline: dict[str, Any], *, fallback_reason: str = ""
+    ) -> AgentOutcome:
+        assistant = self._assistant_report(used=False, fallback=fallback_reason)
+        rules = self._rules_report()
+        if baseline.get("unsupported"):
+            return self._unsupported_outcome(
+                str(baseline.get("reason") or "unsupported harness"),
+                baseline=baseline,
+                assistant=assistant,
+                rules=rules,
+                status=AgentRunStatus.BLOCKED,
+            )
+        manifest = baseline["manifest"]
+        self._record(
+            "proposal",
+            "manifest.propose",
+            input={"name": manifest.get("name"), "proposer": "deterministic-scanner"},
+            output={
+                "manifest_id": manifest.get("manifest_id"),
+                "confidence": baseline["confidence"],
+                "unresolved": baseline["unresolved"],
+            },
+        )
+        payload = {
+            "manifest": manifest,
+            "inventory": baseline.get("inventory"),
+            "confidence": baseline["confidence"],
+            "unresolved": baseline["unresolved"],
+            "rationale": baseline["rationale"],
+            "assistant": assistant,
+            "rules": rules,
+        }
+        proposal_obj = Proposal(
+            proposal_id=new_id("prop"),
+            agent_run_id="",
+            kind="HARNESS_MANIFEST",
+            payload=payload,
+            confidence=float(baseline["confidence"]),
+            evidence=list(self._evidence),
+            unresolved=list(baseline["unresolved"]),
+            idempotency_key=sha256_json(payload)[:24],
+        )
+        self._report = {
+            "status": "proposed",
+            "confidence": baseline["confidence"],
+            "unresolved": baseline["unresolved"],
+            "rationale": baseline["rationale"],
+            "inventory": baseline.get("inventory"),
+            "assistant": assistant,
+            "rules": rules,
+        }
+        self._record("decision", "report.finish", output={"status": "proposed", "proposer": "deterministic-scanner"})
+        return AgentOutcome(
+            status=AgentRunStatus.SUCCEEDED,
+            steps=self.steps,
+            proposal=proposal_obj,
+            report=self._report,
+        )
+
+    # -- assistant path ---------------------------------------------------
+
+    def _assistant_run(self, baseline: dict[str, Any]) -> AgentOutcome:
+        assert self.assistant is not None
+        self._initial_tree_hash = self._tree_hash()
+        self._record(
+            "decision",
+            "assistant.selected",
+            output=self._assistant_report(used=True),
+        )
+        repairs = 0
+        observations: list[dict[str, Any]] = []
+        prior_manifest: dict[str, Any] | None = None
+        failures: list[dict[str, Any]] = []
+        validation_errors: list[str] = []
+        prompt = self._assistant_prompt(
+            baseline=baseline,
+            attempt=0,
+            prior_manifest=None,
+            failures=[],
+            validation_errors=[],
+            observations=[],
+        )
+        while True:
+            try:
+                response = self._assistant_call(prompt, attempt=repairs)
+            except BudgetExhausted as exc:
+                # The agent-level wall-clock/budget guard is a hard stop.
+                raise exc
+            except Exception as exc:  # noqa: BLE001 - an assistant failure is contained
+                return self._fallback(
+                    baseline,
+                    f"assistant failed: {type(exc).__name__}: {exc}",
+                )
+            self._assert_repo_unchanged()
+            if not response.ok:
+                return self._fallback(
+                    baseline,
+                    f"assistant {response.status}: {response.error or 'no usable proposal'}",
+                )
+            parsed = response.parsed
+            if parsed.get("unsupported"):
+                reason = str(parsed.get("reason") or "assistant marked the harness unsupported")
+                return self._unsupported_outcome(
+                    reason,
+                    baseline=baseline,
+                    assistant=self._assistant_report(used=True),
+                    rules=self._rules_report(),
+                    status=AgentRunStatus.BLOCKED,
+                    assistant_reason=parsed,
+                )
+            commands = parsed.get("commands")
+            if commands and not parsed.get("manifest"):
+                if self._command_rounds >= MAX_COMMAND_ROUNDS:
+                    return self._fallback(baseline, "assistant requested more than one command round")
+                self._command_rounds += 1
+                try:
+                    observations = self._run_assistant_commands(commands)
+                except ToolPolicyError as exc:
+                    return self._fallback(
+                        baseline, f"assistant proposed a denied probe command: {exc}"
+                    )
+                prompt = self._assistant_prompt(
+                    baseline=baseline,
+                    attempt=repairs,
+                    prior_manifest=None,
+                    failures=[],
+                    validation_errors=[],
+                    observations=observations,
+                )
+                continue
+
+            manifest, errors = self._normalize_manifest(parsed.get("manifest"), baseline)
+            if errors:
+                self._record(
+                    "decision",
+                    "manifest.invalid",
+                    output={"errors": errors[:10]},
+                    status="error",
+                )
+                if repairs >= MAX_REPAIR_ITERATIONS:
+                    return self._fallback(
+                        baseline,
+                        "assistant manifest failed schema/policy validation after repairs: "
+                        + "; ".join(errors[:5]),
+                    )
+                repairs += 1
+                validation_errors = errors
+                prompt = self._assistant_prompt(
+                    baseline=baseline,
+                    attempt=repairs,
+                    prior_manifest=manifest,
+                    failures=[],
+                    validation_errors=validation_errors,
+                    observations=observations,
+                )
+                continue
+
+            self._assert_repo_unchanged()
+            if self.gate_runner is None:
+                return self._proposal_outcome(
+                    manifest=manifest,
+                    parsed=parsed,
+                    baseline=baseline,
+                    gates=None,
+                    passed=None,
+                    repairs=repairs,
+                )
+            gate_outcome = self._run_gates(manifest, attempt=repairs)
+            passed = _gate_passed(gate_outcome)
+            failures = _gate_failures(gate_outcome)
+            if passed:
+                return self._proposal_outcome(
+                    manifest=manifest,
+                    parsed=parsed,
+                    baseline=baseline,
+                    gates=gate_outcome,
+                    passed=True,
+                    repairs=repairs,
+                )
+            if repairs >= MAX_REPAIR_ITERATIONS:
+                return self._proposal_outcome(
+                    manifest=manifest,
+                    parsed=parsed,
+                    baseline=baseline,
+                    gates=gate_outcome,
+                    passed=False,
+                    repairs=repairs,
+                )
+            repairs += 1
+            prior_manifest = manifest
+            validation_errors = []
+            prompt = self._assistant_prompt(
+                baseline=baseline,
+                attempt=repairs,
+                prior_manifest=prior_manifest,
+                failures=failures,
+                validation_errors=[],
+                observations=observations,
+            )
+
+    def _assistant_call(self, prompt: str, *, attempt: int) -> AssistantResponse:
+        if len(self.steps) >= self.spec.budgets.max_steps:
+            raise BudgetExhausted("max_steps reached before assistant call")
+        if now() - self._started > self.spec.budgets.max_wall_clock_s:
+            raise BudgetExhausted("max_wall_clock_s reached before assistant call")
+        if self._assistant_prompt_tokens + self._assistant_completion_tokens >= self.spec.budgets.max_tokens:
+            raise BudgetExhausted("max_tokens reached before assistant call")
+        assert self.assistant is not None
+        self.assistant_dir.mkdir(parents=True, exist_ok=True)
+        context_inventory = self.inventory.to_dict()
+        context_inventory["root"] = "<probe>/repo"
+        context_source = dict(self.source)
+        if not str(context_source.get("repo_url", "")).startswith(("https://", "http://")):
+            context_source["repo_url"] = "<local-checkout>"
+        else:
+            context_source["repo_url"] = redact_url(str(context_source["repo_url"]))
+        request = AssistantRequest(
+            prompt=prompt,
+            system=(
+                "You are a bounded environment-setup agent for Benchy. You inspect a repository "
+                "inventory and benchmark/harness rules, then return one JSON proposal. You never "
+                "write the repository, never read secrets or gold material, and never claim that "
+                "gates passed. Return exactly one JSON object; no prose outside the JSON."
+            ),
+            context={"inventory": context_inventory, "source": context_source},
+            workdir=str(self.assistant_dir / f"attempt-{attempt}"),
+            attempt=attempt,
+        )
+        started = time.time()
+        response = self.assistant.propose(request)
+        if isinstance(response, dict):
+            response = AssistantResponse(
+                status="ok",
+                text=canonical_json(response),
+                parsed=dict(response),
+                prompt_tokens=0,
+                completion_tokens=0,
+            )
+        self._assistant_calls += 1
+        self._assistant_prompt_tokens += response.prompt_tokens
+        self._assistant_completion_tokens += response.completion_tokens
+        self._assistant_cost += response.cost_usd
+        self._assistant_trace.append(response.trace)
+        if (
+            self._assistant_prompt_tokens + self._assistant_completion_tokens
+            > self.spec.budgets.max_tokens
+        ):
+            raise BudgetExhausted("assistant token budget reached")
+        if self._assistant_cost > self.spec.budgets.max_cost_usd:
+            raise BudgetExhausted("assistant cost budget reached")
+        output = {
+            "status": response.status,
+            "error": redact_secrets(response.error)[:600],
+            "prompt_tokens": response.prompt_tokens,
+            "completion_tokens": response.completion_tokens,
+            "cost_usd": response.cost_usd,
+            "response_sha": sha256_text(response.text) if response.text else "",
+            "response_excerpt": redact_secrets(response.text[:4000]),
+            "manifest_name": ((response.parsed or {}).get("manifest") or {}).get("name", ""),
+            "unsupported": bool((response.parsed or {}).get("unsupported")),
+        }
+        self._record(
+            "assistant",
+            f"{getattr(self.assistant, 'kind', 'assistant')}.propose",
+            input={"attempt": attempt, "prompt_sha": sha256_text(prompt), "prompt_chars": len(prompt)},
+            output=output,
+            status="ok" if response.ok else "error",
+            duration_s=time.time() - started,
+            prompt_tokens=response.prompt_tokens,
+            completion_tokens=response.completion_tokens,
+            cost_usd=response.cost_usd,
+        )
+        if response.text:
+            self._evidence.append(sha256_text(response.text))
+        return response
+
+    def _assistant_prompt(
+        self,
+        *,
+        baseline: dict[str, Any],
+        attempt: int,
+        prior_manifest: dict[str, Any] | None,
+        failures: list[dict[str, Any]],
+        validation_errors: list[str],
+        observations: list[dict[str, Any]],
+    ) -> str:
+        context = rules_context(
+            benchmark_family=self.benchmark_family,
+            harness_family=self.harness_family,
+        )
+        key_files = {
+            name: text[:1500]
+            for name, text in self.inventory.key_files.items()
+            if name in {
+                "README.md", "README.rst", "README", "AGENTS.md", "pyproject.toml",
+                "package.json", "setup.py", "setup.cfg", "requirements.txt",
+                "Dockerfile", "Makefile", "Cargo.toml", "go.mod", "LICENSE",
+            }
+        }
+        baseline_manifest = baseline.get("manifest") if isinstance(baseline, dict) else None
+        inventory_payload = self.inventory.to_dict()
+        # The assistant gets repository-relative context, not the host path of
+        # the probe copy; CLI cwd is a separate scratch directory.
+        inventory_payload["root"] = "<probe>/repo"
+        source_payload = dict(self.source)
+        if not str(source_payload.get("repo_url", "")).startswith(("https://", "http://")):
+            source_payload["repo_url"] = "<local-checkout>"
+        else:
+            source_payload["repo_url"] = redact_url(str(source_payload["repo_url"]))
+        if isinstance(baseline_manifest, dict):
+            baseline_manifest = json.loads(json.dumps(baseline_manifest))
+            if isinstance(baseline_manifest.get("source"), dict):
+                baseline_manifest["source"]["repo_url"] = source_payload["repo_url"]
+        context_payload = {
+            "task": "propose one HarnessManifest draft for the selected benchmark and harness family",
+            "attempt": attempt,
+            "max_repair_iterations": MAX_REPAIR_ITERATIONS,
+            "source": source_payload,
+            "inventory": inventory_payload,
+            "key_file_excerpts": key_files,
+            "baseline_manifest": baseline_manifest,
+            "baseline_unsupported_reason": baseline.get("reason") if baseline.get("unsupported") else "",
+            "prior_manifest": prior_manifest,
+            "gate_failures": failures,
+            "validation_errors": validation_errors,
+            "probe_observations": observations,
+            "response_schema": context["response_schema"],
+        }
+        lines = [
+            "BENCHY ENVIRONMENT SETUP PROPOSAL",
+            "",
+            "You are proposing a harness manifest for a benchmark run. The repository is a",
+            "read-only probe copy; the deterministic baseline below is a safe starting point,",
+            "not a answer key. The gates are the only authority: do not claim they passed.",
+            "",
+            "HARD SAFETY CONSTRAINTS",
+            "- Never edit the repository, task files, tests, verifiers, or gold material.",
+            "- Never propose reading secrets, .env files, SSH keys, /proc, /sys, the Docker socket,",
+            "  cloud metadata, or control-plane credentials.",
+            "- Never propose GUI automation. If no headless CLI/SDK is documented, return",
+            '  {"unsupported": true, "reason": "..."} instead of inventing a command.',
+            "- Use only the placeholders {instruction}, {model}, {base_url}, {api_key}, {max_steps},",
+            "  {workdir}, {task_dir} in entrypoint.command_template.",
+            "- Pin installs to an exact version or the checked-in source commit; never latest/main.",
+            "",
+            "BENCHMARK RULES",
+            context["benchmark_prompt"],
+            "",
+            "HARNESS FAMILY RULES",
+            context["harness_prompt"],
+            "",
+            "REPOSITORY CONTEXT (trusted source identity; never invent or change it)",
+            json.dumps(context_payload, indent=2, sort_keys=True, default=str)[:60000],
+            "",
+            'Return exactly one JSON object of the form {"manifest": {...}, "confidence": 0-1,',
+            '"unresolved": [...], "rationale": "..."} or {"unsupported": true, "reason": "..."}.',
+            'You may return {"commands": ["safe read-only command", ...]} once before the manifest.',
+            "Do not include markdown fences, commentary, or a manifest id/content hash/status;",
+            "Benchy assigns identity and only gates/freeze can set status.",
+        ]
+        if attempt:
+            lines.extend(
+                [
+                    "",
+                    "REPAIR ITERATION",
+                    "The previous proposal did not pass. Address the failing gates or validation",
+                    "errors directly. Keep the same trusted source and do not weaken safety rules.",
+                ]
+            )
+        return "\n".join(lines)
+
+    def _run_assistant_commands(self, commands: Any) -> list[dict[str, Any]]:
+        if not isinstance(commands, list):
+            raise ToolPolicyError("assistant commands must be a list")
+        observations: list[dict[str, Any]] = []
+        for command in commands[:MAX_COMMANDS_PER_ROUND]:
+            if not isinstance(command, str):
+                raise ToolPolicyError("assistant command must be a string")
+            result = self.call("shell.run", command=command)
+            observations.append(
+                {
+                    "command": command,
+                    "exit_code": result.get("exit_code"),
+                    "output": str(result.get("output") or "")[:4000],
+                }
+            )
+        return observations
+
+    def _run_gates(self, manifest: dict[str, Any], *, attempt: int) -> Any:
+        assert self.gate_runner is not None
+        started = time.time()
+        try:
+            outcome = self.gate_runner(manifest)
+        except Exception as exc:  # keep the service's gate error semantics
+            self._record(
+                "gate",
+                "gates.run",
+                input={"attempt": attempt},
+                output={"error": f"{type(exc).__name__}: {exc}"[:2000]},
+                status="error",
+                duration_s=time.time() - started,
+            )
+            raise _GateRunnerFailure(str(exc)) from exc
+        checks = _gate_checks(outcome)
+        passed = _gate_passed(outcome)
+        failures = _gate_failures(outcome)
+        attempt_record = {
+            "attempt": attempt,
+            "verdict": _gate_verdict(outcome),
+            "passed": passed,
+            "failed_gates": [item["gate"] for item in failures],
+        }
+        self._gate_attempts.append(attempt_record)
+        self._record(
+            "gate",
+            "gates.run",
+            input={"attempt": attempt},
+            output={
+                **attempt_record,
+                "checks": [
+                    {
+                        "gate": _check_attr(check, "gate_id", _check_attr(check, "id", "")),
+                        "required": bool(_check_attr(check, "required", True)),
+                        "status": _check_attr(check, "status", "fail"),
+                        "detail": str(_check_attr(check, "detail", ""))[:500],
+                        "evidence": _check_attr(check, "evidence", ""),
+                    }
+                    for check in checks
+                ],
+            },
+            status="ok" if passed else "error",
+            duration_s=time.time() - started,
+        )
+        return outcome
+
+    # -- proposal construction -------------------------------------------
+
+    def _normalize_manifest(
+        self, draft: Any, baseline: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        if not isinstance(draft, dict) or not draft:
+            return None, ["manifest must be a non-empty object"]
+        base = baseline.get("manifest") if isinstance(baseline, dict) and baseline.get("manifest") else {}
+        merged = _deep_merge(base, draft)
+        # Identity, status, and source are never assistant-controlled.
+        for key in ("manifest_id", "content_hash", "status", "frozen_at", "created_at"):
+            merged.pop(key, None)
+        merged["source"] = dict(self.source)
+        metadata = merged.get("metadata")
+        if metadata is None:
+            metadata = {}
+        if not isinstance(metadata, dict):
+            return None, ["metadata must be an object"]
+        metadata = _deep_merge(
+            (base.get("metadata") if isinstance(base.get("metadata"), dict) else {}),
+            metadata,
+        )
+        metadata["provenance"] = "setup assistant + deterministic baseline"
+        metadata["assistant"] = {
+            "kind": getattr(self.assistant, "kind", "unknown"),
+            "model": getattr(self.assistant, "model", ""),
+            "calls": self._assistant_calls,
+        }
+        merged["metadata"] = metadata
+        if len(canonical_json(metadata)) > 64_000:
+            return None, ["metadata is too large"]
+        errors = _manifest_policy_errors(merged)
+        if errors:
+            return None, errors
+        from evalops.contracts.harness import HarnessManifest
+
+        try:
+            canonical = HarnessManifest.from_dict(merged)
+        except Exception as exc:  # contract errors are actionable repair text
+            return None, [str(exc)]
+        return canonical.to_dict(), []
+
+    def _proposal_outcome(
+        self,
+        *,
+        manifest: dict[str, Any],
+        parsed: dict[str, Any],
+        baseline: dict[str, Any],
+        gates: Any,
+        passed: Optional[bool],
+        repairs: int,
+    ) -> AgentOutcome:
+        assistant = self._assistant_report(used=True, repairs=repairs)
+        rules = self._rules_report()
+        raw_confidence = parsed.get("confidence")
+        try:
+            confidence = float(raw_confidence) if raw_confidence is not None else float(
+                baseline.get("confidence") or 0.5
+            )
+        except (TypeError, ValueError):
+            confidence = float(baseline.get("confidence") or 0.5)
+        confidence = max(0.0, min(1.0, confidence))
+        raw_unresolved = parsed.get("unresolved")
+        if isinstance(raw_unresolved, list):
+            unresolved = [str(item) for item in raw_unresolved if isinstance(item, str)]
+        elif isinstance(raw_unresolved, str) and raw_unresolved.strip():
+            unresolved = [raw_unresolved]
+        else:
+            unresolved = []
+        if passed is False:
+            confidence = min(confidence, 0.5)
+            failed = [item["gate"] for item in _gate_failures(gates)]
+            unresolved.append("gate failures remain after repair: " + ", ".join(failed))
+        rationale = str(
+            parsed.get("rationale")
+            or f"Assistant proposed a manifest for {self.bench_rules.family} using {self.harness_rules.family} rules."
+        )
+        payload = {
+            "manifest": manifest,
+            "inventory": self.inventory.to_dict(),
+            "confidence": confidence,
+            "unresolved": unresolved,
+            "rationale": rationale,
+            "assistant": assistant,
+            "rules": rules,
+        }
+        proposal_obj = Proposal(
+            proposal_id=new_id("prop"),
+            agent_run_id="",
+            kind="HARNESS_MANIFEST",
+            payload=payload,
+            confidence=confidence,
+            evidence=list(self._evidence),
+            unresolved=unresolved,
+            idempotency_key=sha256_json(payload)[:24],
+        )
+        self._report = {
+            "status": "proposed" if passed is not False else "gates_failed",
+            "confidence": confidence,
+            "unresolved": unresolved,
+            "rationale": rationale,
+            "inventory": self.inventory.to_dict(),
+            "assistant": assistant,
+            "rules": rules,
+            "gate_attempts": self._gate_attempts,
+            "gate_verdict": _gate_verdict(gates) if gates is not None else "",
+        }
+        self._record(
+            "proposal",
+            "manifest.propose",
+            input={
+                "name": manifest.get("name"),
+                "proposer": f"assistant:{getattr(self.assistant, 'kind', 'unknown')}",
+                "attempts": repairs + 1,
+            },
+            output={
+                "manifest_id": manifest.get("manifest_id"),
+                "confidence": confidence,
+                "unresolved": unresolved,
+                "gates_passed": passed,
+            },
+            status="ok" if passed is not False else "error",
+        )
+        self._record(
+            "decision",
+            "report.finish",
+            output={
+                "status": self._report["status"],
+                "proposer": f"assistant:{getattr(self.assistant, 'kind', 'unknown')}",
+            },
+        )
+        return AgentOutcome(
+            status=AgentRunStatus.SUCCEEDED,
+            steps=self.steps,
+            proposal=proposal_obj,
+            report=self._report,
+            gate_outcome=gates,
+            prompt_tokens=self._assistant_prompt_tokens,
+            completion_tokens=self._assistant_completion_tokens,
+            cost_usd=self._assistant_cost,
+        )
+
+    def _fallback(self, baseline: dict[str, Any], reason: str) -> AgentOutcome:
+        self._record(
+            "decision",
+            "assistant.fallback",
+            output={"reason": reason[:1000], "assistant": self._assistant_label() if self.assistant else ""},
+            status="error",
+        )
+        outcome = self._deterministic_outcome(baseline, fallback_reason=reason)
+        outcome.prompt_tokens = self._assistant_prompt_tokens
+        outcome.completion_tokens = self._assistant_completion_tokens
+        outcome.cost_usd = self._assistant_cost
+        return outcome
+
+    def _unsupported_outcome(
+        self,
+        reason: str,
+        *,
+        baseline: dict[str, Any],
+        assistant: dict[str, Any],
+        rules: dict[str, Any],
+        status: AgentRunStatus,
+        assistant_reason: dict[str, Any] | None = None,
+    ) -> AgentOutcome:
+        payload = {
+            "unsupported": True,
+            "reason": reason,
+            "inventory": baseline.get("inventory", self.inventory.to_dict()),
+            "assistant": assistant,
+            "rules": rules,
+        }
+        if assistant_reason:
+            payload["assistant_response"] = {
+                key: assistant_reason.get(key)
+                for key in ("confidence", "unresolved", "rationale")
+                if assistant_reason.get(key) is not None
+            }
+        proposal_obj = Proposal(
+            proposal_id=new_id("prop"),
+            agent_run_id="",
+            kind="HARNESS_MANIFEST",
+            payload=payload,
+            confidence=0.0,
+            evidence=list(self._evidence),
+            unresolved=[reason],
+            idempotency_key=sha256_json(payload)[:24],
+        )
+        self._record(
+            "proposal",
+            "manifest.propose",
+            output={"unsupported": True, "reason": reason},
+            status="blocked",
+        )
+        self._report = {
+            "status": "unsupported",
+            "reason": reason,
+            "inventory": baseline.get("inventory", self.inventory.to_dict()),
+            "assistant": assistant,
+            "rules": rules,
+        }
+        return AgentOutcome(
+            status=status,
+            steps=self.steps,
+            proposal=proposal_obj,
+            report=self._report,
+        )
+
+    # -- reporting helpers ------------------------------------------------
+
+    def _rules_report(self) -> dict[str, Any]:
+        return {
+            "benchmark": self.bench_rules.to_dict(),
+            "harness": self.harness_rules.to_dict(),
+        }
+
+    def _assistant_report(
+        self,
+        *,
+        used: bool,
+        fallback: str = "",
+        repairs: int = 0,
+    ) -> dict[str, Any]:
+        info = dict(self.assistant_info)
+        if not info:
+            info = {
+                "kind": getattr(self.assistant, "kind", "deterministic") if self.assistant else "deterministic",
+                "model": getattr(self.assistant, "model", "") if self.assistant else "",
+                "label": self._assistant_label(),
+            }
+        info.update(
+            {
+                "used": bool(used),
+                "attempts": self._assistant_calls,
+                "repairs": repairs,
+                "fallback": fallback,
+                "prompt_tokens": self._assistant_prompt_tokens,
+                "completion_tokens": self._assistant_completion_tokens,
+                "cost_usd": round(self._assistant_cost, 6),
+                "calls": self._assistant_trace[-5:],
+            }
+        )
+        return info
+
+    def _tree_hash(self) -> str:
+        try:
+            return hash_tree(Path(self.inventory.root))
+        except Exception:  # noqa: BLE001 - hashing is evidence, not a reason to crash
+            return ""
+
+    def _assert_repo_unchanged(self) -> None:
+        if not self._initial_tree_hash:
+            return
+        current = self._tree_hash()
+        if current and current != self._initial_tree_hash:
+            raise _AssistantRepoMutation(
+                "the assistant modified the probe repository; manifest proposal rejected"
             )
 
 
-class BudgetExhausted(RuntimeError):
+class _AssistantRepoMutation(RuntimeError):
     pass
+
+
+def _gate_checks(gate_outcome: Any) -> list[Any]:
+    if isinstance(gate_outcome, Mapping):
+        return list(gate_outcome.get("checks") or [])
+    return list(getattr(gate_outcome, "checks", []) or [])
+
+
+def _gate_verdict(gate_outcome: Any) -> str:
+    if isinstance(gate_outcome, Mapping):
+        return str(gate_outcome.get("verdict") or "")
+    return str(getattr(gate_outcome, "verdict", "") or "")
+
+
+def _gate_passed(gate_outcome: Any) -> bool:
+    if isinstance(gate_outcome, Mapping):
+        if "passed" in gate_outcome:
+            return bool(gate_outcome.get("passed"))
+        checks = _gate_checks(gate_outcome)
+        return _gate_verdict(gate_outcome) == "pass" and all(
+            str(_check_attr(check, "status", "fail")) == "pass"
+            for check in checks
+            if bool(_check_attr(check, "required", True))
+        )
+    value = getattr(gate_outcome, "passed", None)
+    if isinstance(value, bool):
+        return value
+    return _gate_verdict(gate_outcome) == "pass" and all(
+        str(_check_attr(check, "status", "fail")) == "pass"
+        for check in _gate_checks(gate_outcome)
+        if bool(_check_attr(check, "required", True))
+    )
+
+
+def _check_attr(check: Any, name: str, default: Any = "") -> Any:
+    if isinstance(check, Mapping):
+        return check.get(name, default)
+    return getattr(check, name, default)
+
+
+def _gate_failures(gate_outcome: Any) -> list[dict[str, Any]]:
+    if isinstance(gate_outcome, Mapping):
+        logs = gate_outcome.get("logs") or {}
+    else:
+        logs = getattr(gate_outcome, "logs", {}) or {}
+    failures = []
+    for check in _gate_checks(gate_outcome):
+        required = bool(_check_attr(check, "required", True))
+        status = str(_check_attr(check, "status", "fail"))
+        if required and status != "pass":
+            gate_id = str(_check_attr(check, "gate_id", _check_attr(check, "id", "")))
+            failures.append(
+                {
+                    "gate": gate_id,
+                    "status": status,
+                    "detail": str(_check_attr(check, "detail", ""))[:1500],
+                    "evidence": _check_attr(check, "evidence", ""),
+                    "log": str(logs.get(gate_id, ""))[:3000],
+                }
+            )
+    return failures
+
+
+def _deep_merge(base: Any, override: Any) -> Any:
+    if isinstance(base, dict) and isinstance(override, dict):
+        merged = dict(base)
+        for key, value in override.items():
+            merged[key] = _deep_merge(merged.get(key), value) if key in merged else value
+        return merged
+    return override
+
+
+def _manifest_policy_errors(manifest: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    version = str(manifest.get("version") or "")
+    if not _VERSION_RE.fullmatch(version) or version.lower() in {"latest", "main", "master", "head", "0.0.0"}:
+        errors.append(
+            "version must be an exact checked-in/package version, not latest/main/master/0.0.0"
+        )
+    install = manifest.get("install") or {}
+    entry = manifest.get("entrypoint") or {}
+    if not isinstance(install, dict) or not isinstance(entry, dict):
+        return errors + ["install and entrypoint must be objects"]
+    command_template = str(entry.get("command_template") or "")
+    if "{instruction}" not in command_template:
+        errors.append("entrypoint.command_template must include the {instruction} placeholder")
+    commands = [
+        ("install.command", str(install.get("command") or "")),
+        ("entrypoint.command_template", command_template),
+        ("health.version_command", str((manifest.get("health") or {}).get("version_command") or "")),
+    ]
+    for where, command in commands:
+        for pattern, label in _FORBIDDEN_MANIFEST_COMMANDS:
+            if command and pattern.search(command):
+                errors.append(f"{where}: {label} is not allowed in an onboarding manifest")
+        if command and re.search(r"[\r\n;]|&&|\|\|", command):
+            errors.append(f"{where}: command chaining is not allowed; use one command plus workdir")
+    if install.get("kind") != "none" and not str(install.get("command") or "").strip():
+        errors.append("install.command is required unless install.kind is 'none'")
+    env = entry.get("env") or {}
+    if not isinstance(env, dict):
+        errors.append("entrypoint.env must be an object")
+    else:
+        for key, value in env.items():
+            text = str(value)
+            for pattern in _SECRET_VALUE_PATTERNS:
+                if pattern.search(text):
+                    errors.append(f"entrypoint.env[{key}] contains a literal credential")
+                    break
+    artifacts = manifest.get("artifacts") or {}
+    collect = artifacts.get("collect") if isinstance(artifacts, dict) else []
+    if not collect:
+        errors.append("artifacts.collect must declare at least one workspace artifact")
+    for index, spec in enumerate(collect or []):
+        path = str((spec or {}).get("path") or "")
+        if not path:
+            errors.append(f"artifacts.collect[{index}].path is empty")
+        elif ".." in Path(path).parts:
+            errors.append(f"artifacts.collect[{index}].path escapes the workspace")
+        elif path.startswith("/") and not path.startswith("/workspace"):
+            errors.append(f"artifacts.collect[{index}].path must be inside /workspace")
+    headless = manifest.get("headless") or {}
+    if not isinstance(headless, dict):
+        errors.append("headless must be an object")
+    else:
+        if headless.get("stdin") not in {"closed", "empty"}:
+            errors.append("headless.stdin must be closed or empty")
+        if bool(headless.get("tty")):
+            errors.append("headless.tty must be false")
+    caps = manifest.get("capabilities") or {}
+    resources = manifest.get("resources") or {}
+    try:
+        if int(caps.get("timeout_s") or 0) <= 0:
+            errors.append("capabilities.timeout_s must be positive")
+        if int(caps.get("timeout_s") or 0) > 7200:
+            errors.append("capabilities.timeout_s is unreasonably large (max 7200)")
+        if int(caps.get("max_steps") or 0) > 1000:
+            errors.append("capabilities.max_steps is unreasonably large (max 1000)")
+        if float(resources.get("cpus") or 0) <= 0 or float(resources.get("cpus") or 0) > 64:
+            errors.append("resources.cpus must be between 0 and 64")
+        if int(resources.get("memory_mb") or 0) <= 0 or int(resources.get("memory_mb") or 0) > 262_144:
+            errors.append("resources.memory_mb must be between 0 and 262144")
+        if int(resources.get("disk_mb") or 0) > 1_048_576:
+            errors.append("resources.disk_mb is unreasonably large (max 1048576)")
+    except (TypeError, ValueError):
+        errors.append("capabilities/resources must contain numbers")
+    metadata = manifest.get("metadata") or {}
+    probe = metadata.get("probe") if isinstance(metadata, dict) else {}
+    image = str((probe or {}).get("base_image") or "")
+    if image and not _IMAGE_RE.fullmatch(image):
+        errors.append("metadata.probe.base_image is not a plain container image reference")
+    return errors
 
 
 def bounded_status(status: str) -> str:
