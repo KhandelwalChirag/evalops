@@ -32,6 +32,7 @@ from benchy.hashing import canonical_json, sha256_json
 from benchy.ids import new_id
 from benchy.states import ActionStatus, ActionType, ManifestStatus, RunStatus, TrialState
 from benchy.store import Store
+from benchy.system_health import SystemHealthService
 
 API = "/api/v1"
 WEB_ROOT = Path(__file__).parent / "web"
@@ -166,6 +167,13 @@ class SettingsIn(Strict):
     max_workers: Optional[int] = None
     sim_delay: Optional[float] = None
     demo_mode: Optional[bool] = None
+
+
+class CapacityApplyIn(Strict):
+    max_workers: Optional[int] = Field(default=None, ge=1, le=64)
+    # Dashboard-friendly alias for max_workers; max_workers wins if both are set.
+    concurrency: Optional[int] = Field(default=None, ge=1, le=64)
+    reason: str = "apply recommended local concurrency"
 
 
 # ---------------------------------------------------------------------------
@@ -313,11 +321,19 @@ def create_app(
     *,
     context: Optional[AppContext] = None,
     start_worker: Optional[bool] = None,
+    system_health_service: Optional[SystemHealthService] = None,
 ) -> FastAPI:
     settings = settings or Settings.load()
     ctx = context or AppContext.create(settings, start_worker=False)
     if start_worker is None:
         start_worker = settings.auto_worker and not settings.demo_mode
+    system = system_health_service or SystemHealthService(
+        settings=ctx.settings,
+        store=ctx.store,
+        worker=ctx.worker,
+        groups=ctx.groups,
+        project_id=ctx.project.project_id,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -336,6 +352,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.context = ctx
+    app.state.system_health = system
 
     @app.middleware("http")
     async def request_headers(request: Request, call_next):
@@ -497,6 +514,116 @@ def create_app(
                 for t in trials
             ),
         }
+
+    # -- system observation (T6; additive, read-only except capacity:apply) --
+
+    @app.get(f"{API}/system/health")
+    def system_health(project_id: Optional[str] = None):
+        return system.health(project_id_or_default(project_id))
+
+    @app.get(f"{API}/system/issues")
+    def system_issues(
+        project_id: Optional[str] = None,
+        severity: Optional[str] = Query(
+            None,
+            description="critical, warning, info (comma-separated allowed)",
+        ),
+        limit: int = Query(100, ge=1, le=1000),
+    ):
+        return system.issues(
+            project_id_or_default(project_id), severity=severity, limit=limit
+        )
+
+    @app.get(f"{API}/system/capacity")
+    def system_capacity(
+        project_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        per_task_cpus: Optional[float] = Query(None, gt=0),
+        per_task_memory_mb: Optional[int] = Query(None, ge=1),
+        requested: Optional[int] = Query(None, ge=1),
+    ):
+        return system.capacity(
+            project_id_or_default(project_id),
+            run_id=run_id,
+            per_task_cpus=per_task_cpus,
+            per_task_memory_mb=per_task_memory_mb,
+            requested=requested,
+        )
+
+    @app.post(f"{API}/system/capacity:apply")
+    def system_capacity_apply(
+        request: Request,
+        body: CapacityApplyIn | None = None,
+        project_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        per_task_cpus: Optional[float] = Query(None, gt=0),
+        per_task_memory_mb: Optional[int] = Query(None, ge=1),
+    ):
+        body = body or CapacityApplyIn()
+        pid = project_id_or_default(project_id)
+
+        def action():
+            snapshot = system.capacity(
+                pid,
+                run_id=run_id,
+                per_task_cpus=per_task_cpus,
+                per_task_memory_mb=per_task_memory_mb,
+            )
+            requested_value = (
+                body.max_workers
+                if body.max_workers is not None
+                else body.concurrency
+            )
+            target = (
+                int(requested_value)
+                if requested_value is not None
+                else int(snapshot["recommendation"]["concurrency"])
+            )
+            if target < 1:
+                raise ValidationError(
+                    "no local concurrency can be applied while capacity is exhausted",
+                    fields={
+                        "recommendation": snapshot["recommendation"]["reason"],
+                    },
+                )
+            target = max(1, min(64, target))
+            previous = int(ctx.settings.max_workers)
+            ctx.settings.max_workers = target
+            ctx.store.set_setting("max_workers", target)
+            applied = system.capacity(
+                pid,
+                run_id=run_id,
+                per_task_cpus=per_task_cpus,
+                per_task_memory_mb=per_task_memory_mb,
+            )
+            return {
+                "ok": True,
+                "project_id": pid,
+                "previous_max_workers": previous,
+                "max_workers": target,
+                "requested_max_workers": requested_value,
+                "reason": body.reason,
+                "applied_to": "settings.max_workers",
+                "running_plans_unchanged": True,
+                "note": (
+                    "Only the worker concurrency setting changed. Immutable run "
+                    "specs and already-planned trials keep their explicit values."
+                ),
+                "capacity": applied,
+            }
+
+        return idempotent(
+            request,
+            f"system:capacity:apply:{pid}",
+            {
+                **body.model_dump(),
+                "project_id": pid,
+                "run_id": run_id,
+                "per_task_cpus": per_task_cpus,
+                "per_task_memory_mb": per_task_memory_mb,
+            },
+            action,
+        )
 
     @app.get(f"{API}/projects")
     def list_projects():

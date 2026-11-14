@@ -69,7 +69,14 @@ CLI and SDK use the same API.
 /api/v1/agents/runs
 /api/v1/agents/proposals
 /api/v1/health
+/api/v1/system/health
+/api/v1/system/issues
+/api/v1/system/capacity
+/api/v1/system/capacity:apply
 ```
+
+The `/api/v1/system/*` contract is documented in
+[system-health-api.md](system-health-api.md).
 
 ---
 
