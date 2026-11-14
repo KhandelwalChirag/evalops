@@ -445,7 +445,7 @@ async function loadSystemSnapshot(force = false) {
 const RUN_ACTIVE = new Set(["RUNNING", "QUEUED", "PAUSED"]);
 
 function latestEventText(events) {
-  const quiet = new Set(["sandbox.log", "budget.update", "lease.acquired", "lease.released", "lease.expired", "checkpoint.created", "evidence.manifest"]);
+  const quiet = new Set(["sandbox.log", "budget.update", "lease.acquired", "lease.released", "lease.expired", "checkpoint.created", "checkpoint.accepted", "evidence.manifest"]);
   const list = events || [];
   const event = [...list].reverse().find((item) => !quiet.has(item.kind))
     || [...list].reverse().find((item) => item.kind !== "sandbox.log");
@@ -848,14 +848,14 @@ function runIssueSummary(run) {
   const unknown = Number(totals.unknown_price_calls ?? summary.cost?.unknown_price_calls ?? state.trials.reduce((n, t) => n + Number(t.verification?.gateway?.unknown_price_calls || 0), 0));
   const missingEvidence = Number((summary.integrity?.missing_evidence_trials || []).length);
   const excluded = Number(totals.excluded || 0);
+  const guardianCodes = new Set(guardian.map((signal) => signal.code));
   const issues = [];
   if (excluded) issues.push(["warn", `${excluded} trial(s) excluded — every exclusion has a reason and evidence.`]);
   if (retries) issues.push(["info", `${retries} retr${retries === 1 ? "y" : "ies"} recorded. Bounded and disclosed.`]);
   if (unstable) issues.push(["warn", `${unstable} verifier-unstable trial(s) excluded from the denominator.`]);
-  if (unknown) issues.push(["warn", `${unknown} model call(s) have no known price. Cost is unknown, never $0.00 known.`]);
+  if (unknown && !guardianCodes.has("UNKNOWN_PRICE")) issues.push(["warn", `${unknown} model call(s) have no known price. Cost is unknown, never $0.00 known.`]);
   if (run.bundle && !run.bundle.verified) issues.push(["danger", `Evidence bundle verification failed: ${(run.bundle.errors || []).join("; ")}`]);
   if (missingEvidence) issues.push(["warn", `${missingEvidence} terminal trial(s) have no evidence reference.`]);
-  (run.plan?.warnings || []).forEach((warning) => issues.push(["warn", String(warning)]));
   const guardianMessages = guardian.map((signal) => ({
     level: signal.level || "info",
     text: `${signal.code || "guardian"}${signal.task_id ? ` · ${signal.task_id}` : ""}${signal.trial_id ? ` · ${short(signal.trial_id, 14)}` : ""} — ${signal.detail || ""}`,

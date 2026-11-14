@@ -76,6 +76,26 @@ def test_run_first_screen_and_mobile_css_exist():
     assert "overflow: hidden" in css
 
 
+def test_system_observation_routes_are_available(api_client):
+    health = api_client.get("/api/v1/system/health")
+    assert health.status_code == 200
+    payload = health.json()
+    assert isinstance(payload["ok"], bool)
+    assert payload["status"] in {"pass", "warn", "fail"}
+    assert any(check["id"] == "worker" for check in payload["checks"])
+
+    issues = api_client.get("/api/v1/system/issues?limit=20")
+    assert issues.status_code == 200
+    assert "counts" in issues.json()
+    assert isinstance(issues.json()["items"], list)
+
+    capacity = api_client.get("/api/v1/system/capacity")
+    assert capacity.status_code == 200
+    recommendation = capacity.json()["recommendation"]
+    assert "concurrency" in recommendation
+    assert "capped_by" in recommendation
+
+
 def test_web_assets_are_served(api_client):
     index = api_client.get("/")
     assert index.status_code == 200
