@@ -895,6 +895,7 @@ class SetupService:
             agent_run, harness = self.context.onboarding.start_scan(
                 source_id=source.source_id,
                 benchmark_family=str(request.get("benchmark_family") or "terminal-bench"),
+                assistant=str(request.get("assistant_harness") or "builtin"),
             )
             return harness, agent_run.agent_run_id, self._gates(harness)
         return harness, record.get("agent_run_id", ""), self._gates(harness)
