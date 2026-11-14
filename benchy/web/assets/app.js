@@ -495,13 +495,16 @@ async function renderHome() {
   const workerTone = workerCheck ? checkTone(workerCheck.status) : (health?.worker?.running ? "ok" : "warn");
   const runtimeTone = runtimeCheck ? checkTone(runtimeCheck.status) : (health ? (health.isolated ? "ok" : "warn") : "bad");
   const capacityTone = rec ? (rec.concurrency > 0 ? "ok" : "bad") : capacityCheck ? checkTone(capacityCheck.status) : (capacity?.docker_reachable ? "ok" : "warn");
-  const apiValue = apiCheck ? (apiCheck.status === "pass" ? `v${apiCheck.data?.version || health?.version || "online"}` : apiCheck.status) : (health ? "online" : "offline");
+  const apiVersion = apiCheck?.data?.version || health?.version;
+  const apiValue = apiCheck ? (apiCheck.status === "pass" ? (apiVersion ? `v${apiVersion}` : "online") : apiCheck.status) : (health ? "online" : "offline");
   const apiDetail = apiCheck?.detail || (health ? `${health.storage} storage · project ${health.project_id}` : (state.healthError || "not reachable"));
   const workerValue = workerCheck ? (workerCheck.data?.running ? "running" : "stopped") : (health?.worker?.running ? "running" : "stopped");
   const workerDetail = workerCheck?.detail || (health ? `${health.worker.executed ?? 0} trials executed · ${health.worker.node_id || "local"}` : "unknown");
   const runtimeValue = runtimeCheck ? (runtimeCheck.data?.isolated ? "isolated" : runtimeCheck.data?.driver || runtimeCheck.status) : (health ? (health.isolated ? "isolated" : health.runtime) : "unknown");
   const runtimeDetail = runtimeCheck?.detail || (health ? (health.isolated ? "Docker boundary" : "local process — not a security boundary") : "API offline");
-  const capacityValue = rec ? `${fmtNum(rec.concurrency)} suggested` : capacityCheck ? `${fmtNum(capacityCheck.data?.available ?? capacityCheck.data?.recommendation?.concurrency ?? 0)} available` : capacity ? `${capacity.suggested_concurrency} suggested` : "unavailable";
+  const checkSlots = capacityCheck?.data?.available;
+  const capacitySlots = typeof checkSlots === "number" ? checkSlots : Number(checkSlots?.containers ?? capacityCheck?.data?.recommendation?.concurrency ?? 0);
+  const capacityValue = rec ? `${fmtNum(rec.concurrency)} suggested` : capacityCheck ? `${fmtNum(capacitySlots)} available` : capacity ? `${capacity.suggested_concurrency} suggested` : "unavailable";
   const capacityDetail = rec ? `${fmtNum(sysCap.active?.trials || 0)} active trial(s) · capped by ${rec.capped_by || "unknown"} · worker ${fmtNum(sysCap.worker?.max_workers ?? "?")}` : capacityCheck?.detail || (capacity ? `${capacity.cpus} CPU · ${fmtNum(capacity.memory_mb)} MB · ${capacity.docker_reachable ? "Docker reachable" : "Docker unavailable"}` : "system capacity endpoint unavailable");
   const latest = runsData.items[0];
   const recent = runsData.items.filter((run) => !RUN_ACTIVE.has(run.status)).slice(0, 8);
