@@ -475,6 +475,10 @@ class Budget:
     max_prompt_tokens: int = 2_000_000
     max_completion_tokens: int = 200_000
     max_wall_clock_s: int = 3600
+    # Per-run per-trial timeout override. None preserves the task/manifest
+    # resolution path; the value is still clamped by max_wall_clock_s and the
+    # runtime ceiling, so a run cannot authorize an unbounded trial.
+    trial_timeout_s: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.max_usd is not None:
@@ -485,18 +489,27 @@ class Budget:
             raise ValueError("budget token caps must be non-negative")
         if self.max_wall_clock_s <= 0:
             raise ValueError("budget.max_wall_clock_s must be positive")
+        if self.trial_timeout_s is not None:
+            self.trial_timeout_s = int(self.trial_timeout_s)
+            if self.trial_timeout_s <= 0:
+                raise ValueError("budget.trial_timeout_s must be positive")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "max_usd": self.max_usd,
             "max_prompt_tokens": self.max_prompt_tokens,
             "max_completion_tokens": self.max_completion_tokens,
             "max_wall_clock_s": self.max_wall_clock_s,
         }
+        # Omit the override when unset so existing run specs keep their digest.
+        if self.trial_timeout_s is not None:
+            payload["trial_timeout_s"] = self.trial_timeout_s
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Budget":
         value = data.get("max_usd", 5.0)
+        override = data.get("trial_timeout_s")
         return cls(
             max_usd=None if value is None else _num(value, "budget.max_usd"),
             max_prompt_tokens=_int(data.get("max_prompt_tokens"), "max_prompt_tokens", 2_000_000),
@@ -504,6 +517,9 @@ class Budget:
                 data.get("max_completion_tokens"), "max_completion_tokens", 200_000
             ),
             max_wall_clock_s=_int(data.get("max_wall_clock_s"), "max_wall_clock_s", 3600),
+            trial_timeout_s=(
+                None if override is None else _int(override, "budget.trial_timeout_s", 0)
+            ),
         )
 
 

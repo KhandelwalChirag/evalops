@@ -299,8 +299,9 @@ honest deviations are in
 and prioritized next steps, see [`HANDOFF.md`](HANDOFF.md).
 
 The original evalops engineering log and trust notes remain in
-[`docs/TRUST.md`](docs/TRUST.md), [`docs/LIMITS.md`](docs/LIMITS.md), and
-[`docs/FINDINGS.md`](docs/FINDINGS.md).
+[`docs/TRUST.md`](docs/TRUST.md), [`docs/LIMITS.md`](docs/LIMITS.md),
+[`docs/FINDINGS.md`](docs/FINDINGS.md), and
+[`docs/HARNESS-PORTABILITY.md`](docs/HARNESS-PORTABILITY.md).
 
 ## License
 

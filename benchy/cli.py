@@ -295,6 +295,8 @@ def cmd_run_start(args: argparse.Namespace) -> int:
         "verification": {"repeats": args.repeats},
         "metadata": json.loads(args.metadata) if args.metadata else {},
     }
+    if getattr(args, "trial_timeout", None):
+        body["budget"]["trial_timeout_s"] = int(args.trial_timeout)
     key = args.idempotency_key or f"cli-{time.time_ns()}"
     created = client.post("/runs", body, key=key)
     run_id = created["run_id"]
@@ -820,6 +822,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-prompt-tokens", type=int, default=2_000_000)
     p.add_argument("--max-completion-tokens", type=int, default=200_000)
     p.add_argument("--max-seconds", type=int, default=3600)
+    p.add_argument(
+        "--trial-timeout",
+        type=int,
+        default=0,
+        help=(
+            "per-trial timeout override in seconds (still clamped by "
+            "--max-seconds and the runtime ceiling; 0 = task/manifest)"
+        ),
+    )
     p.add_argument("--metadata", default="", help="JSON metadata (fault injection for fixtures)")
     p.add_argument("--idempotency-key", default="")
     p.add_argument("--wait", action="store_true")

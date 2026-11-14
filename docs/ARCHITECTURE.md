@@ -45,6 +45,17 @@
    hash-chained; the bundle is exported and verified.
 7. Reports (Markdown / JSON / HTML) are projections of the event log.
 
+## Harness runtime images
+
+The benchmark agent image belongs to the task. The harness is installed into a
+derived image (`benchy-harness-<name>-<hash>`) keyed by the base image id,
+harness name/version, frozen manifest content hash, and install plan. The agent
+sandbox uses that image and does not install the harness at trial time. A
+missing base image or failed build is an `INFRA_ENV` failure, never a silent
+harness-less trial. The exact-PyPI install remains only as the documented
+process-runtime / no-git fallback. See
+[`HARNESS-PORTABILITY.md`](HARNESS-PORTABILITY.md).
+
 ## Two verification modes
 
 | | patch mode | artifact mode |

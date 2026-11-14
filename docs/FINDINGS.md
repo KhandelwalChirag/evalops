@@ -302,8 +302,27 @@ scored FAIL, neither excluded. `evalops compare` now shows *which* test
 differed (the 550B model fixed the reference-window test the small one broke)
 instead of two identical FAILs.
 
+## 17. A benchmark image is not a harness runtime
 
+**Symptom:** a 12-task Terminal-Bench run hit two blockers: many agent images
+had no git, so the source-pinned harness install failed, and every trial was
+hard-capped at the manifest's 900 s even when the task declared a multi-hour
+agent timeout.
 
+**Cause:** the harness was treated as task setup. That made each trial depend
+on tools the task image never promised (git, a compiler, PyPI egress), and it
+made the manifest's capability timeout an accidental universal cap. The exact
+PyPI fallback unblocked the canary, but it still installed at trial time.
 
+**Fix:** Docker agent groups now use a derived image
+(`benchy-harness-<name>-<content hash>`) built from the benchmark image with the
+harness preinstalled and cached by `(base image id, harness name/version/hash)`.
+A missing base image or failed build is `INFRA_ENV` with the build error, never
+a silent harness-less trial. Trial timeouts now resolve
+run override → task-declared agent timeout → manifest fallback, then clamp by
+the run wall-clock budget and an 8-hour ceiling; every input is disclosed in
+events and the report. See [`HARNESS-PORTABILITY.md`](HARNESS-PORTABILITY.md).
 
-
+**Lesson:** an evaluation platform's runtime belongs outside the thing being
+evaluated. Cache it, version it, and make its failure an infrastructure
+failure — not a reason to run a different experiment.

@@ -51,6 +51,7 @@ from benchy.execution.base import (
     snapshot_tree,
 )
 from benchy.execution.factory import GroupManager
+from benchy.execution.harness_image import HarnessImageError
 from benchy.fake_model import FakeModel
 from benchy.gateway import Gateway, GatewayConfig
 from benchy.hashing import canonical_json, sha256_json, sha256_text
@@ -75,6 +76,7 @@ from benchy.states import (
     ensure_trial,
 )
 from benchy.store import Claim, Store
+from benchy.timeouts import TrialTimeout, resolve_trial_timeout
 from benchy.verification import VerificationOutcome, VerificationService
 
 
@@ -267,6 +269,17 @@ class TrialExecutor:
             "completion_tokens": completion,
         }
 
+    def _trial_timeout(
+        self, run: Run, task: TaskDef, manifest: HarnessRecord
+    ) -> TrialTimeout:
+        return resolve_trial_timeout(
+            task=task,
+            manifest=dict(manifest.manifest or {}),
+            run_budget_s=run.spec.budget.max_wall_clock_s,
+            override_s=run.spec.budget.trial_timeout_s,
+            ceiling_s=self.settings.max_trial_timeout_s,
+        )
+
     # -- main pipeline ----------------------------------------------------
 
     def _execute(self, claim: Claim, run: Run) -> Trial:
@@ -278,6 +291,11 @@ class TrialExecutor:
         model = self._model(run, trial)
         secrets = self.store.task_secrets(trial.benchmark_version_id, trial.task_id)
         source = self.store.get_source(manifest.source_id) if manifest.source_id else None
+        timeout = self._trial_timeout(run, task, manifest)
+        timeout_payload = timeout.to_dict()
+        verification = dict(trial.verification or {})
+        verification["timeout"] = timeout_payload
+        trial.verification = verification
         quarantined = set((run.recovery or {}).get("quarantined_tasks") or [])
         if trial.task_id in quarantined:
             return self._dead(claim, FailureClass.POLICY_BLOCKED, "task is quarantined", retry=False)
@@ -289,6 +307,8 @@ class TrialExecutor:
         })
         self._event(trial, "trial.attempt", {"attempt": attempt.attempt, "state": "RUNNING"})
         self._event(trial, "attempt.started", {"attempt": attempt.attempt})
+        # Disclose every input to the timeout decision, not just the number.
+        self._event(trial, "trial.timeout", timeout_payload)
 
         # Checkpoint validity: fail closed, disclose, and restart clean.
         checkpoint = self.store.latest_checkpoint(trial.trial_id)
@@ -316,7 +336,7 @@ class TrialExecutor:
         started = time.time()
         try:
             resources = dict(task.resources)
-            resources.setdefault("timeout_s", 900)
+            resources["timeout_s"] = timeout.effective_s
             recipe_id = sha256_json(
                 {
                     "task": task.fingerprint,
@@ -339,6 +359,11 @@ class TrialExecutor:
                         seed_files={str(k): str(v) for k, v in (task.environment.get("files") or {}).items()},
                         task_metadata=dict(getattr(task, "metadata", {}) or {}),
                         harness_manifest=dict(manifest.manifest or {}),
+                        harness_content_hash=manifest.content_hash,
+                        harness_source_path=(source.local_path if source is not None else None),
+                        harness_source_subdir=str(
+                            (manifest.manifest.get("source") or {}).get("subdir") or "."
+                        ),
                     )
                     create_span.set_attribute("benchy.sandbox.group_id", agent_group.group_id)
                 except Exception as exc:
@@ -347,11 +372,27 @@ class TrialExecutor:
                     raise
             self._active_groups[trial.trial_id] = agent_group
             self._active_claims[trial.trial_id] = claim
+            harness_image_info = {
+                "tag": getattr(agent_group, "harness_image", ""),
+                "base_image": getattr(agent_group, "harness_image_base", ""),
+                "preinstalled": bool(getattr(agent_group, "harness_preinstalled", False)),
+                "cache_hit": bool(getattr(agent_group, "harness_image_cache_hit", False)),
+            }
+            verification = dict(trial.verification or {})
+            verification["harness_image"] = harness_image_info
+            trial.verification = verification
             self._event(trial, "sandbox.created", {
                 "group_id": agent_group.group_id,
                 "purpose": "agent",
                 "driver": self.groups.driver,
                 "isolated": self.groups.isolated,
+                "timeout_s": timeout.effective_s,
+                "harness_image": {
+                    "tag": getattr(agent_group, "harness_image", ""),
+                    "base_image": getattr(agent_group, "harness_image_base", ""),
+                    "preinstalled": bool(getattr(agent_group, "harness_preinstalled", False)),
+                    "cache_hit": bool(getattr(agent_group, "harness_image_cache_hit", False)),
+                },
                 "network_policy": (
                     getattr(agent_group, "network_policy", None).to_dict()
                     if getattr(agent_group, "network_policy", None) is not None
@@ -386,8 +427,11 @@ class TrialExecutor:
             self._event(trial, "agent.started", {
                 "harness": manifest.name,
                 "harness_hash": manifest.content_hash,
+                "harness_image": getattr(agent_group, "harness_image", ""),
                 "model": model.model_id,
                 "runtime": self.groups.driver,
+                "timeout_s": timeout.effective_s,
+                "timeout_source": timeout.source,
             })
 
             if self._inject_oom(run, trial, attempt.attempt):
@@ -406,9 +450,15 @@ class TrialExecutor:
                 if self._is_simulated(task, run):
                     self._run_simulated_agent(agent_group, gateway, task, trial, run, model, attempt)
                 else:
-                    self._run_process_agent(agent_group, gateway, manifest, task, trial, run, model)
+                    self._run_process_agent(
+                        agent_group, gateway, manifest, task, trial, run, model,
+                        timeout_s=timeout.effective_s,
+                    )
             else:
-                self._run_process_agent(agent_group, gateway, manifest, task, trial, run, model)
+                self._run_process_agent(
+                    agent_group, gateway, manifest, task, trial, run, model,
+                    timeout_s=timeout.effective_s,
+                )
 
             gateway.stop()
             gateway = None
@@ -506,6 +556,14 @@ class TrialExecutor:
                 claim, run, exc.failure_class, exc.reason,
                 retryable=exc.retryable, group=agent_group, evidence=exc.evidence,
             )
+        except HarnessImageError as exc:
+            # Derived harness image preparation is environment infrastructure,
+            # never a model or task failure. The message is actionable.
+            return self._handle_infra(
+                claim, run, FailureClass.INFRA_ENV, str(exc),
+                retryable=False, group=agent_group,
+                evidence={"base_image": exc.base_image, "harness_image": exc.tag},
+            )
         except SandboxError as exc:
             return self._handle_infra(
                 claim, run, FailureClass.INFRA_SANDBOX, str(exc),
@@ -543,6 +601,18 @@ class TrialExecutor:
         command = str(install.get("command") or "")
         if kind == "none" or not command:
             return
+        if bool(getattr(group, "harness_preinstalled", False)):
+            # The derived harness image already contains the exact install.
+            # Never re-run an installer at trial time (that is the non-portable
+            # path this seam replaces).
+            if trial is not None:
+                self._event(trial, "harness.preinstalled", {
+                    "image": getattr(group, "harness_image", ""),
+                    "base_image": getattr(group, "harness_image_base", ""),
+                    "cache_hit": bool(getattr(group, "harness_image_cache_hit", False)),
+                    "install": dict(getattr(group, "harness_install", {}) or {}),
+                })
+            return
         workdir = install.get("workdir") or "/workspace"
         timeout = int(install.get("timeout_s") or 900)
         if isinstance(group, LocalGroup):
@@ -564,22 +634,30 @@ class TrialExecutor:
             has_git = group.exec("command -v git", cwd=cwd, timeout=30, env={}).ok
             family = str(metadata.get("harness_family") or "")
             if not has_git:
-                if family == "mini-swe-agent" and pin.get("version"):
+                from benchy.execution.harness_image import exact_pypi_fallback
+
+                fallback = exact_pypi_fallback(manifest.manifest)
+                if fallback is not None:
                     # Benchmark images are usually minimal and often omit git.
                     # The exact package release is the same code the source
                     # commit declares; install that instead of failing the
                     # whole trial on a tool the harness does not need at run
                     # time. Keep the exact version, never "latest".
-                    version = shlex.quote(str(pin["version"]))
-                    command = (
-                        "python -m pip install --quiet --no-cache-dir "
-                        f"--break-system-packages mini-swe-agent=={version} mcp"
-                    )
+                    command = fallback.command
+                    if trial is not None:
+                        self._event(trial, "harness.install_fallback", {
+                            "reason": "git is absent from the agent image",
+                            "package": fallback.package,
+                            "version": fallback.version,
+                            "base_image": task.environment.get("base_image") or "",
+                        })
                 elif family != "aider":
                     raise InfraFailure(
                         FailureClass.INFRA_ENV,
                         "source-pinned harness install requires git in the agent image "
-                        f"({task.environment.get('base_image') or 'unknown'})",
+                        f"({task.environment.get('base_image') or 'unknown'}); no exact "
+                        "PyPI fallback is available. Build a derived harness image "
+                        "(keep BENCHY_HARNESS_IMAGE_PREPARE=1) or install git in the image.",
                         retryable=False,
                     )
                 else:
@@ -633,7 +711,15 @@ class TrialExecutor:
         trial: Trial,
         run: Run,
         model: ModelRef,
+        *,
+        timeout_s: int | None = None,
     ) -> None:
+        if timeout_s is None:
+            timeout_s = int(
+                (manifest.manifest.get("capabilities") or {}).get("timeout_s")
+                or (manifest.manifest.get("entrypoint") or {}).get("timeout_s")
+                or 900
+            )
         entry = manifest.manifest.get("entrypoint") or {}
         template = str(entry.get("command_template") or "")
         if not template:
@@ -676,11 +762,6 @@ class TrialExecutor:
         if entry_workdir in {"/workspace", "workspace"} and task.environment.get("workdir"):
             entry_workdir = str(task.environment["workdir"])
         cwd = group.map_path(entry_workdir) if isinstance(group, LocalGroup) else entry_workdir
-        timeout = int(
-            (manifest.manifest.get("capabilities") or {}).get("timeout_s")
-            or (manifest.manifest.get("entrypoint") or {}).get("timeout_s")
-            or 900
-        )
         oom_after = None
         inject = (run.spec.metadata or {}).get("inject") or {}
         if inject.get("oom_harness") and trial.attempts <= 1:
@@ -698,7 +779,7 @@ class TrialExecutor:
                     command,
                     cwd=cwd,
                     env=env,
-                    timeout=timeout,
+                    timeout=timeout_s,
                     on_line=on_line,
                     oom_after_s=oom_after,
                 )
@@ -1262,6 +1343,12 @@ class TrialExecutor:
         verification_payload = outcome.to_dict()
         verification_payload["gateway"] = gateway_stats
         verification_payload["repeats_requested"] = run.spec.verification.repeats
+        timeout_payload = dict((trial.verification or {}).get("timeout") or {})
+        if timeout_payload:
+            verification_payload["timeout"] = timeout_payload
+        harness_image_payload = dict((trial.verification or {}).get("harness_image") or {})
+        if harness_image_payload:
+            verification_payload["harness_image"] = harness_image_payload
         trace_id = self._trace_ids.get(trial.trial_id, "")
         if trace_id:
             verification_payload["trace_id"] = trace_id
@@ -1349,6 +1436,7 @@ class TrialExecutor:
                 "cost_usd": trial.cost_usd,
                 "prompt_tokens": trial.prompt_tokens,
                 "completion_tokens": trial.completion_tokens,
+                "timeout_s": timeout_payload.get("effective_s"),
             },
             trial_id=trial.trial_id,
         )

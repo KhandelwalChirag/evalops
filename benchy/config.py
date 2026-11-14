@@ -58,6 +58,15 @@ class Settings:
     auto_worker: bool = True
     public_url: str = ""
     demo_mode: bool = False
+    # Hard per-trial ceiling. The task/manifest/run-budget resolution is
+    # clamped to this; it exists to stop a malformed task.toml from starting
+    # an effectively unbounded sandbox.
+    max_trial_timeout_s: int = 8 * 60 * 60
+    # Derived harness images are the default on Docker. Disable only for
+    # debugging: the executor then uses the trial-time install (with the
+    # exact-PyPI no-git fallback). Disclosed in the trial events.
+    harness_image_prepare: bool = True
+    harness_image_build_timeout_s: int = 1800
     # --- Phase 2 egress + sandbox hardening (additive; defaults preserve v1) ---
     egress_allow_hosts: tuple[str, ...] = ()
     egress_dns: tuple[str, ...] = ()
@@ -98,6 +107,11 @@ class Settings:
             auto_worker=_bool_env("BENCHY_AUTO_WORKER", True),
             public_url=_env("BENCHY_PUBLIC_URL"),
             demo_mode=_bool_env("BENCHY_DEMO", False),
+            max_trial_timeout_s=int(_env("BENCHY_MAX_TRIAL_TIMEOUT_S", str(8 * 60 * 60))),
+            harness_image_prepare=_bool_env("BENCHY_HARNESS_IMAGE_PREPARE", True),
+            harness_image_build_timeout_s=int(
+                _env("BENCHY_HARNESS_IMAGE_BUILD_TIMEOUT_S", "1800")
+            ),
             egress_allow_hosts=tuple(
                 item.strip()
                 for item in _env("BENCHY_EGRESS_ALLOW", "").split(",")
