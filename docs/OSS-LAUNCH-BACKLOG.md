@@ -286,7 +286,7 @@ Status: `READY`
 - Publish a launch post and a real example report.
 
 ### OSS-020 — Instance recovery and issue #24
-Status: `READY`
+Status: `DONE` · merge `2af91eb` · evidence: recovery 9 + worker/store/nodes/CLI 61 passed post-merge. `docs/RECOVERY.md`; durable `preempt_requests` handshake, auditable exclusions, per-attempt fences. Mid-trial resume remains explicitly unsupported (documented in `docs/LIMITS.md`).
 
 - Fix CLI preempt checkpointing a live trial, or document it as a known
   limitation with exact behavior.
