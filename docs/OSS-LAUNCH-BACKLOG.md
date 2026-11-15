@@ -103,7 +103,7 @@ Acceptance: a setup taking >5 minutes never produces a client timeout and the UI
 shows honest phases.
 
 ### OSS-002 — Setup session lifecycle
-Status: `READY` · Depends: OSS-001
+Status: `DONE` · merge `4e60300` · evidence: lifecycle 17 + post-merge lifecycle/async/setup/concurrency/API/store/worker/web 86 passed. In-place edit, duplicate, idempotent delete with reference-counted secrets, retry/cancel, audit stream, UI controls; PATCH unified with concurrency edits. · Depends: OSS-001
 
 - Edit a draft session without recreating it.
 - Duplicate a session.
