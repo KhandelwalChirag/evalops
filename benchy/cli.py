@@ -353,6 +353,8 @@ def cmd_run_start(args: argparse.Namespace) -> int:
         return EXIT_OK
     if not args.json:
         print(f"run {started['run_id']} {started['status']}")
+    for warning in (started.get("recovery") or {}).get("preflight_warnings") or []:
+        print(f"warning: preflight: {warning}", file=sys.stderr)
     if not args.wait:
         print(f"watch: benchy run watch {started['run_id']}")
         return EXIT_OK
@@ -673,6 +675,38 @@ def cmd_models_probe(args: argparse.Namespace) -> int:
     data = client.post("/models:probe", {"endpoint_id": args.endpoint_id})
     _print(data, args.json)
     return EXIT_OK if data.get("ok") else EXIT_FAILED_MEASUREMENT
+
+
+def cmd_models_preflight(args: argparse.Namespace) -> int:
+    client = _client(args)
+    body: dict[str, Any] = {
+        "model_ref": args.model_ref,
+        "task_count": int(args.tasks or 0),
+    }
+    if args.full_run is not None:
+        body["full_run"] = bool(args.full_run)
+    data = client.post("/models:preflight", body)
+    if args.json:
+        _print(data, True)
+    else:
+        print(f"verdict   {data['verdict'].upper()}  {data['reason']}")
+        for check in data.get("checks") or []:
+            status = str(check.get("status") or "").upper()
+            print(f"  [{status:>7}] {check.get('name')}: {check.get('detail')}")
+        latency = data.get("latency") or {}
+        if latency.get("measured"):
+            print(
+                f"  latency   TTFT {latency.get('ttft_ms')} ms · "
+                f"{latency.get('tokens_per_second')} tok/s · "
+                f"{latency.get('completion_tokens')} completion token(s)"
+            )
+        pricing = data.get("pricing") or {}
+        if pricing.get("free_tier") is not None:
+            print(f"  pricing   free_tier={pricing.get('free_tier')} "
+                  f"source={pricing.get('source')}")
+        if data.get("failure_class"):
+            print(f"  failure   {data['failure_class']}")
+    return EXIT_OK if data.get("verdict") in {"pass", "warn"} else EXIT_FAILED_MEASUREMENT
 
 
 def cmd_models_endpoint(args: argparse.Namespace) -> int:
@@ -1019,6 +1053,20 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--endpoint-id", required=True)
     p.set_defaults(func=cmd_models_probe)
+    p = m_sub.add_parser(
+        "preflight", help="entitlement, chat, and latency preflight for one model"
+    )
+    common(p)
+    p.add_argument("model_ref", help="endpoint::model, endpoint/model, or raw model id")
+    p.add_argument("--tasks", type=int, default=0, help="selected task count for the verdict")
+    p.add_argument(
+        "--full-run",
+        dest="full_run",
+        action="store_true",
+        default=None,
+        help="treat this as a full run even below the 12-task threshold",
+    )
+    p.set_defaults(func=cmd_models_preflight)
     p = m_sub.add_parser("endpoint", help="register an OpenAI-compatible endpoint")
     common(p)
     p.add_argument("--provider", default="openai-compatible")

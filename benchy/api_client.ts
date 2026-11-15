@@ -301,6 +301,12 @@ export class BenchyClient {
     return this.request("POST", "/models:probe", body);
   }
 
+  preflightModel(
+    body: { model_ref: string; task_count?: number; full_run?: boolean | null },
+  ): Promise<Record<string, JsonValue>> {
+    return this.request("POST", "/models:preflight", body);
+  }
+
   // -- runs ----------------------------------------------------------
   createRun(body: RunIn, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {
     return this.request("POST", "/runs", body, options);
