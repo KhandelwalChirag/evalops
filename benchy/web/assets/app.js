@@ -73,6 +73,7 @@ const state = {
     resumeLoading: false,
     resumeError: "",
     finished: false,
+    test: { loading: false, result: null, error: "" },
   },
   wizard: { step: 1, source: null, agent: null, harness: null, busy: false, edit: false, extraGate: false },
   handoff: {
@@ -2180,6 +2181,7 @@ function resetSetupState() {
     starting: false, creating: false, startError: "", formError: "", errorFields: {},
     startedAt: 0, poll: null, pollSession: "", focusStep: false,
     resumeLoading: false, resumeError: "", finished: false,
+    test: { loading: false, result: null, error: "" },
   };
   ensureSetupDefaults();
 }
@@ -2274,6 +2276,66 @@ function setupNeedsOverrides() {
     || model.provider !== form.provider
     || !!form.apiKey
     || (form.useEnvKey && !!form.apiKeyEnv);
+}
+
+/* The test-connection button is disabled only when the request has no honest
+ * meaning (no provider/model, or a new endpoint without a base URL). A missing
+ * key is not disabled: the API probes without Authorization and classifies a
+ * 401, which is more useful than hiding the action. */
+function setupTestDisabledReason() {
+  const f = state.setup.form;
+  const provider = setupProvider();
+  const model = selectedSetupModel();
+  if (!f.provider) return "Select a provider first.";
+  if (!(model?.model_id || f.modelRef)) return "Choose or enter a model id.";
+  if (f.useEnvKey && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(f.apiKeyEnv || "")) {
+    return "Enter a valid environment variable name, or untick the environment option.";
+  }
+  if (!model?.endpoint_id && !(f.baseUrl || provider?.base_url)) {
+    return "A base URL is required before testing a new endpoint.";
+  }
+  return "";
+}
+
+function setupConnectionPayload() {
+  const f = state.setup.form;
+  const provider = setupProvider();
+  const model = selectedSetupModel();
+  const body = {
+    provider: f.provider,
+    model_id: model?.model_id || f.modelRef,
+    timeout_s: 10,
+  };
+  if (model?.endpoint_id && f.modelMode === "configured") body.endpoint_id = model.endpoint_id;
+  if (!body.endpoint_id) body.base_url = f.baseUrl || provider?.base_url || "";
+  if (f.useEnvKey) body.api_key_env = f.apiKeyEnv;
+  else if (f.apiKey) body.api_key = f.apiKey;
+  return body;
+}
+
+function setupTestNotice() {
+  const test = state.setup.test || {};
+  if (test.loading) {
+    return `<div class="notice info mt-8" id="setup-test-status" role="status"><div><span class="spinner"></span> Testing the catalog and one minimal chat completion…</div></div>`;
+  }
+  if (test.error) {
+    return `<div class="notice danger mt-8" id="setup-test-status" role="alert"><div><strong>Connection test could not run.</strong><div class="mt-4">${esc(test.error)}</div></div></div>`;
+  }
+  const r = test.result;
+  if (!r) return "";
+  const cls = r.ok ? (r.verdict === "warn" ? "warn" : "ok") : "danger";
+  const keyLabel = r.key?.present
+    ? (r.key.source === "pasted" ? "pasted key used for this test only" : `key source ${r.key.source}`)
+    : "no key (unauthenticated probe)";
+  return `<div class="notice ${cls} mt-8" id="setup-test-status" role="status">
+    <div>
+      <strong>${esc(r.title || (r.ok ? "Connection OK" : "Connection failed"))}</strong>
+      <div class="mt-4">${esc(r.detail || "")}</div>
+      ${r.action ? `<div class="mt-4 small"><strong>Next:</strong> ${esc(r.action)}</div>` : ""}
+      <div class="muted tiny mt-4">${esc(r.provider || "")} · ${esc(r.model_id || "")} · ${esc(r.base_url || "")} · ${esc(keyLabel)}${r.http_status ? ` · HTTP ${esc(String(r.http_status))}` : ""}${r.failure_class ? ` · ${esc(r.failure_class)}` : ""}</div>
+      ${(r.warnings || []).length ? `<ul class="mt-4 small">${r.warnings.map((warning) => `<li>${esc(warning)}</li>`).join("")}</ul>` : ""}
+    </div>
+  </div>`;
 }
 
 function setupWarnings() {
@@ -2501,6 +2563,12 @@ function setupModelView() {
     ${f.useEnvKey
       ? `<div class="field mt-12"><label for="setup-api-key-env">API key environment variable</label><input id="setup-api-key-env" type="text" autocomplete="off" spellcheck="false" placeholder="OPENROUTER_API_KEY" value="${esc(f.apiKeyEnv)}" /><div class="hint">Name only — never the secret value.</div></div>`
       : `<div class="field mt-12"><label for="setup-api-key">API key ${configuredKey ? "(leave blank to reuse configured key)" : ""}</label><input id="setup-api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="${f.apiKey ? "key captured for this session — not displayed" : configuredKey ? "configured — not displayed" : "paste key for this session"}" value="" /><div class="hint">Written to a 0600 secret file when supplied. It is never rendered back, never logged, and never included in the run spec.</div></div>`}
+    <div class="flex between center wrap gap-8 mt-12">
+      <button type="button" class="btn" data-setup-test ${state.setup.test?.loading ? "disabled" : ""} ${setupTestDisabledReason() ? "disabled" : ""}>${state.setup.test?.loading ? "Testing…" : "Test connection"}</button>
+      <span class="muted tiny" id="setup-test-reason">${esc(setupTestDisabledReason() || "Checks GET /models and one minimal chat completion. No run is started and the key is never displayed.")}</span>
+    </div>
+    ${setupTestNotice()}
+    ${model?.endpoint_id ? `<div class="flex between center wrap gap-8 mt-12"><div><div class="kicker">Stored key</div><div class="hint">Replace writes a new value through the 0600 secret layer. Delete clears the reference and the managed file.</div></div><div class="flex gap-6 wrap"><button type="button" class="btn btn-small" data-setup-rotate-key ${f.useEnvKey && !f.apiKeyEnv && !f.apiKey ? "disabled" : ""}>Replace stored key</button><button type="button" class="btn btn-small btn-ghost" data-setup-delete-key ${configuredKey ? "" : "disabled"}>Delete stored key</button></div></div>` : ""}
     ${setupActions(true)}
   </div>`;
 }
@@ -2619,6 +2687,115 @@ function bindSetupCancel(sessionId) {
   });
 }
 
+function resetSetupTest() {
+  state.setup.test = { loading: false, result: null, error: "" };
+}
+
+async function testSetupConnection() {
+  const s = state.setup;
+  if (s.test?.loading) return;
+  captureSetupStep(3);
+  const reason = setupTestDisabledReason();
+  if (reason) {
+    s.test = { loading: false, result: null, error: reason };
+    renderSetup(s.sessionId);
+    return;
+  }
+  s.test = { loading: true, result: null, error: "" };
+  renderSetup(s.sessionId);
+  try {
+    const result = await api("/setup/provider:test-connection", {
+      method: "POST",
+      body: setupConnectionPayload(),
+    });
+    s.test = { loading: false, result, error: "" };
+  } catch (err) {
+    s.test = { loading: false, result: null, error: err.message || "Connection test failed." };
+  }
+  renderSetup(s.sessionId);
+}
+
+async function rotateSetupKey() {
+  const s = state.setup;
+  captureSetupStep(3);
+  const endpointId = selectedSetupModel()?.endpoint_id;
+  if (!endpointId) {
+    s.test = { loading: false, result: null, error: "Select a configured endpoint model first." };
+    renderSetup(s.sessionId);
+    return;
+  }
+  const body = { reason: "guided setup key rotation" };
+  if (s.form.useEnvKey && s.form.apiKeyEnv) body.api_key_env = s.form.apiKeyEnv;
+  else if (s.form.apiKey) body.api_key = s.form.apiKey;
+  else {
+    s.test = { loading: false, result: null, error: "Enter a new key or environment variable name first." };
+    renderSetup(s.sessionId);
+    return;
+  }
+  try {
+    const result = await api(`/endpoints/${encodeURIComponent(endpointId)}:rotate-key`, {
+      method: "POST",
+      body,
+      idempotencyKey: uid(),
+    });
+    s.form.apiKey = "";
+    s.form.useEnvKey = false;
+    await loadSetupOptions(true);
+    s.test = {
+      loading: false,
+      error: "",
+      result: {
+        ok: true,
+        verdict: result.key_present ? "pass" : "warn",
+        title: "Key reference replaced",
+        detail: result.key_present ? "The new key reference resolves in this API process." : "The reference was saved but does not resolve yet.",
+        action: "Test the connection, then continue to review.",
+        provider: setupProvider()?.id || s.form.provider,
+        model_id: selectedSetupModel()?.model_id || s.form.modelRef,
+        base_url: selectedSetupModel()?.base_url || s.form.baseUrl,
+        key: { source: result.key_source, present: Boolean(result.key_present), managed: Boolean(result.managed) },
+        warnings: result.warnings || [],
+      },
+    };
+  } catch (err) {
+    s.test = { loading: false, result: null, error: err.message || "Key rotation failed." };
+  }
+  renderSetup(s.sessionId);
+}
+
+async function deleteSetupKey() {
+  const s = state.setup;
+  const endpointId = selectedSetupModel()?.endpoint_id;
+  if (!endpointId) return;
+  if (!window.confirm("Delete this endpoint's key reference? The managed 0600 file is removed; an external environment variable or secret source is left in place.")) return;
+  try {
+    const result = await api(`/endpoints/${encodeURIComponent(endpointId)}/key?reason=${encodeURIComponent("guided setup key delete")}`, {
+      method: "DELETE",
+      idempotencyKey: uid(),
+    });
+    await loadSetupOptions(true);
+    s.test = {
+      loading: false,
+      error: "",
+      result: {
+        ok: true,
+        verdict: "warn",
+        title: result.already_absent ? "No stored key to delete" : "Stored key deleted",
+        detail: result.already_absent ? "The endpoint already had no key reference." : "The endpoint no longer carries a key reference.",
+        action: "Paste a new key or choose an environment variable before starting a run that needs authentication.",
+        provider: setupProvider()?.id || s.form.provider,
+        model_id: selectedSetupModel()?.model_id || s.form.modelRef,
+        base_url: selectedSetupModel()?.base_url || s.form.baseUrl,
+        key: { source: "none", present: false, managed: false },
+        warnings: result.warnings || [],
+      },
+    };
+  } catch (err) {
+    s.test = { loading: false, result: null, error: err.message || "Key delete failed." };
+  }
+  renderSetup(s.sessionId);
+}
+
 function bindSetupStep(step) {
   const s = state.setup;
   $("[data-setup-fixture]")?.addEventListener("click", () => {
@@ -2647,9 +2824,13 @@ function bindSetupStep(step) {
     renderSetup(s.sessionId);
   });
   $("[data-setup-start]")?.addEventListener("click", () => startSetup(state.generation));
+  $("[data-setup-test]")?.addEventListener("click", testSetupConnection);
+  $("[data-setup-rotate-key]")?.addEventListener("click", rotateSetupKey);
+  $("[data-setup-delete-key]")?.addEventListener("click", deleteSetupKey);
   $("#setup-provider")?.addEventListener("change", (event) => {
     captureSetupStep(3);
     s.formError = "";
+    resetSetupTest();
     s.form.provider = event.target.value;
     const provider = setupProvider();
     const models = provider?.models || [];
@@ -2662,6 +2843,7 @@ function bindSetupStep(step) {
   $$("[data-setup-model-mode]").forEach((button) => button.addEventListener("click", () => {
     captureSetupStep(3);
     s.formError = "";
+    resetSetupTest();
     s.form.modelMode = button.dataset.setupModelMode;
     if (s.form.modelMode === "configured") s.form.modelRef = setupProvider()?.models?.[0]?.ref || s.form.modelRef;
     renderSetup(s.sessionId);
@@ -2669,9 +2851,20 @@ function bindSetupStep(step) {
   $("#setup-use-env")?.addEventListener("change", (event) => {
     captureSetupStep(3);
     s.formError = "";
+    resetSetupTest();
     s.form.useEnvKey = event.target.checked;
     if (s.form.useEnvKey && !s.form.apiKeyEnv) s.form.apiKeyEnv = setupProvider()?.api_key_env || "";
     renderSetup(s.sessionId);
+  });
+  ["#setup-api-key", "#setup-api-key-env", "#setup-base-url", "#setup-model-input", "#setup-model-select"].forEach((selector) => {
+    $(selector)?.addEventListener("input", () => {
+      captureSetupStep(3);
+      resetSetupTest();
+    });
+    $(selector)?.addEventListener("change", () => {
+      captureSetupStep(3);
+      resetSetupTest();
+    });
   });
   $$("[data-setup-scope]").forEach((button) => button.addEventListener("click", () => {
     captureSetupStep(2);
@@ -3619,7 +3812,10 @@ async function renderModels() {
         return `<div class="card">
           <div class="flex between center"><div><div class="kicker">${esc(e.provider || "")}</div><div class="card-title">${esc(e.label || id)}</div><div class="card-sub mono tiny">${esc(id)}</div></div><div class="flex gap-6">${e.key_present ? '<span class="badge pass">key ref</span>' : '<span class="badge plain">no key</span>'}</div></div>
           <div class="table-wrap mt-12"><table><thead><tr><th>Model</th><th>Context</th><th>Price</th><th>Source</th></tr></thead><tbody>${group.models.map((m) => `<tr><td><strong>${esc(m.model_id)}</strong><div class="faint tiny">${esc(m.model_label)}</div></td><td class="mono tiny">${fmtNum(m.context_length)}</td><td>${costBadge(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}</td><td class="mono tiny">${esc(m.pricing_source)}</td></tr>`).join("")}</tbody></table></div>
-          <div class="flex gap-6 mt-12"><button class="btn btn-small" data-probe="${esc(id)}">Probe endpoint</button><span class="muted tiny">${esc(e.base_url || "")}</span></div>
+          <div class="flex between center gap-8 mt-12 wrap">
+            <div class="muted tiny">${esc(e.base_url || "")}${e.key_source ? ` · key source ${esc(e.key_source)}` : ""}</div>
+            <div class="flex gap-6 wrap"><button class="btn btn-small" data-test-endpoint="${esc(id)}">Test connection</button><button class="btn btn-small" data-probe="${esc(id)}">Probe endpoint</button>${group.models.length ? `<button class="btn btn-small btn-ghost" data-delete-key="${esc(id)}" ${e.key_present ? "" : "disabled"}>Delete key</button>` : ""}</div>
+          </div>
         </div>`;
       }).join("")}
     </div>
@@ -3627,6 +3823,25 @@ async function renderModels() {
   `;
   $("#add-endpoint")?.addEventListener("click", addEndpointModal);
   $$("[data-probe]").forEach((b) => b.addEventListener("click", async () => { try { const r = await api("/models:probe", { method: "POST", body: { endpoint_id: b.dataset.probe } }); toast(r.ok ? `Probe OK · ${r.models?.length || 0} models` : `Probe failed: ${r.error}`, r.ok ? "ok" : "error", 7000); } catch (err) { toast(err.message, "error"); } }));
+  $$("[data-test-endpoint]").forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    const previous = b.textContent;
+    b.textContent = "Testing…";
+    try {
+      const r = await api("/models:test-connection", { method: "POST", body: { endpoint_id: b.dataset.testEndpoint } });
+      toast(`${r.title}: ${r.detail}${r.action ? ` — ${r.action}` : ""}`, r.ok ? (r.verdict === "warn" ? "warn" : "ok") : "error", 9000);
+    } catch (err) { toast(err.message, "error", 7000); }
+    b.disabled = false;
+    b.textContent = previous;
+  }));
+  $$("[data-delete-key]").forEach((b) => b.addEventListener("click", async () => {
+    if (!window.confirm("Delete this endpoint's key reference? The managed 0600 file is removed; an external secret source is left in place.")) return;
+    try {
+      const r = await api(`/endpoints/${encodeURIComponent(b.dataset.deleteKey)}/key?reason=${encodeURIComponent("models page key delete")}`, { method: "DELETE", idempotencyKey: uid() });
+      toast(r.already_absent ? "No stored key to delete" : "Key reference deleted", "ok", 5000);
+      renderModels();
+    } catch (err) { toast(err.message, "error", 7000); }
+  }));
 }
 
 async function addEndpointModal() {
