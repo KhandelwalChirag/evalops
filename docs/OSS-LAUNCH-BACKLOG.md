@@ -230,7 +230,7 @@ Status: `READY` · Depends: T6
 - Test capacity edge cases: no Docker, low memory, one CPU.
 
 ### OSS-014 — Benchmark registration/health job
-Status: `READY` · Depends: T2/T6
+Status: `DONE` · merge `6099184` · evidence: new benchmark-jobs 13 + post-merge jobs/health/contracts/API/CLI/web 55 passed. Async phases/SSE, Terminal-Bench license propagation fixed, image reuse/rebuild + local/private tag policies. · Depends: T2/T6
 
 - Make benchmark registration and health async with progress.
 - Fix Terminal-Bench license propagation (`check-benchmark-license` bug).
