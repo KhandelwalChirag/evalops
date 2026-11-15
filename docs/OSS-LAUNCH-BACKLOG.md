@@ -114,7 +114,7 @@ Status: `READY` · Depends: OSS-001
 - UI controls + API tests.
 
 ### OSS-003 — Assistant incident UI + approve flow
-Status: `READY` · Depends: T3/T7
+Status: `DONE` · merge `2b5edc4` · evidence: `test_benchy_incident_ui.py` 10 + assistant/API/web/store 29 = 39 passed post-merge. Ask-assistant on run/trial/issue, proposal-only approve/reject with recorded actor, safe trace viewer. · Depends: T3/T7
 
 - “Ask assistant” on failed run, trial, and issue.
 - Render diagnosis, evidence, confidence, recommended actions.
