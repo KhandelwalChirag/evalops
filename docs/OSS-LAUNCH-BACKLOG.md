@@ -87,7 +87,7 @@ A new user can:
 ## 4. P0 — launch blockers
 
 ### OSS-001 — Async guided setup start
-Status: `READY` · Depends: T2/T3
+Status: `DONE` · merge `4536445` · evidence: async setup 9 + setup/API/web/worker/store 48 passed post-merge (1 load-sensitive drain flake, passes 10/10 isolated). 202 + durable `setup_jobs`, phases, cancel/retry/reload resume, idempotent start. · Depends: T2/T3
 
 `POST /api/v1/setup/sessions/{id}:start` is synchronous and can exceed the
 client timeout during clone + gates + freeze + plan.
