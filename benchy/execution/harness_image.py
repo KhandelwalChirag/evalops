@@ -179,12 +179,69 @@ def _python_bootstrap() -> str:
     )
 
 
-def _pypi_install_command(package: str, version: str, *, extra: str = "") -> str:
+_PYPI_LAUNCHERS = {
+    # package: (binary, module, attribute)
+    "mini-swe-agent": ("mini", "minisweagent.run.mini", "app"),
+    "aider-chat": ("aider", "aider.main", "main"),
+}
+
+
+def _pypi_install_command(
+    package: str, version: str, *, extra: str = "", family: str = ""
+) -> str:
     suffix = f" {extra}" if extra else ""
+    launcher = _PYPI_LAUNCHERS.get(package)
+    if launcher is None:
+        # Unknown harness: keep the historical system install so the adapter is
+        # not silently broken by an isolation path we have not exercised.
+        return (
+            _python_bootstrap()
+            + '"$PY" -m pip install --quiet --no-cache-dir --break-system-packages '
+            + f"{shlex.quote(package)}=={shlex.quote(version)}{suffix}"
+        )
+    binary, module, attribute = launcher
+    # Install into a private prefix instead of the task image's system Python.
+    # Benchmark images often ship Debian-managed numpy/scipy; a system install
+    # upgrades numpy and breaks the very task the agent is fixing. The prefix
+    # keeps the harness dependency tree (litellm pulls numpy/pandas) out of the
+    # task environment, and the launcher removes PYTHONPATH before the agent's
+    # shell commands so the task's own interpreter is untouched.
+    find_site = (
+        '"$PY" -c \'import glob,sys; p=sys.argv[1]; '
+        'c=sorted(glob.glob(p+"/**/site-packages",recursive=True)'
+        '+glob.glob(p+"/**/dist-packages",recursive=True)); '
+        'print(c[0] if c else "")\' "$PREFIX"'
+    )
+    launcher_src = (
+        "import os, sys\n"
+        "sys.path.insert(0, {site})\n"
+        "os.environ.pop('PYTHONPATH', None)\n"
+        "from {module} import {attribute}\n"
+        "sys.argv[0] = {binary!r}\n"
+        "raise SystemExit({attribute}())\n"
+    ).format(
+        site="{site}",
+        module=module,
+        attribute=attribute,
+        binary=binary,
+    )
+    # `{site}` is substituted at image build time by the small Python writer.
+    writer = (
+        '"$PY" -c \'import pathlib,sys; site=sys.argv[1]; '
+        'path=pathlib.Path("/usr/local/libexec/benchy-harness"); '
+        'path.write_text(sys.argv[2].replace("{site}", repr(site))); '
+        'path.chmod(0o755)\' "$SITE" ' + shlex.quote(launcher_src)
+    )
     return (
         _python_bootstrap()
+        + "set -e; PREFIX=/opt/benchy-harness; "
         + '"$PY" -m pip install --quiet --no-cache-dir --break-system-packages '
-        + f"{shlex.quote(package)}=={shlex.quote(version)}{suffix}"
+        + f'--ignore-installed --prefix "$PREFIX" {shlex.quote(package)}=={shlex.quote(version)}{suffix}; '
+        + f"SITE=$({find_site}); "
+        + 'if [ -z "$SITE" ]; then echo "harness image: no site-packages under $PREFIX" >&2; exit 43; fi; '
+        + f"mkdir -p /usr/local/libexec; {writer}; "
+        + f"printf '#!/bin/sh\\nexec %s /usr/local/libexec/benchy-harness \"$@\"\\n' \"$PY\" "
+        + f"> /usr/local/bin/{binary}; chmod 0755 /usr/local/bin/{binary}"
     )
 
 
@@ -242,7 +299,7 @@ def plan_harness_install(
             )
         return HarnessInstallPlan(
             kind="pypi",
-            command=_pypi_install_command(package, version),
+            command=_pypi_install_command(package, version, family=family),
             package=package,
             version=version,
             runtime_check=runtime_check,
@@ -254,7 +311,7 @@ def plan_harness_install(
         if family == "mini-swe-agent" and package and _usable_version(version):
             return HarnessInstallPlan(
                 kind="pypi",
-                command=_pypi_install_command(package, version, extra="mcp"),
+                command=_pypi_install_command(package, version, extra="mcp", family=family),
                 package=package,
                 version=version,
                 runtime_check=runtime_check,
@@ -276,7 +333,7 @@ def plan_harness_install(
             extra = " mcp" if family == "mini-swe-agent" else ""
             return HarnessInstallPlan(
                 kind="pypi",
-                command=_pypi_install_command(package, version, extra=extra.strip()),
+                command=_pypi_install_command(package, version, extra=extra.strip(), family=family),
                 package=package,
                 version=version,
                 runtime_check=runtime_check,
@@ -342,7 +399,7 @@ def exact_pypi_fallback(manifest: Mapping[str, Any]) -> Optional[HarnessInstallP
     extra = " mcp" if family == "mini-swe-agent" else ""
     return HarnessInstallPlan(
         kind="pypi",
-        command=_pypi_install_command(package, version, extra=extra.strip()),
+        command=_pypi_install_command(package, version, extra=extra.strip(), family=family),
         package=package,
         version=version,
         runtime_check=(

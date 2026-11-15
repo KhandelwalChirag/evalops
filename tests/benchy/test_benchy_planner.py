@@ -78,6 +78,23 @@ def test_capacity_impossible_excludes_with_numbers(context, frozen_harness, buil
     assert "CPUs" in str(exc.value) or "MB" in str(exc.value)
 
 
+def test_capacity_override_declares_enforced_node_capacity(monkeypatch):
+    from benchy.planner import local_capacity
+
+    monkeypatch.setenv("BENCHY_NODE_CPUS", "8")
+    monkeypatch.setenv("BENCHY_NODE_MEMORY_MB", "8192")
+    capacity = local_capacity()
+    assert capacity["cpus"] == 8.0
+    assert capacity["memory_mb"] == 8192
+
+    # Invalid or empty overrides fall back to detection, not to a larger claim.
+    monkeypatch.setenv("BENCHY_NODE_CPUS", "not-a-number")
+    monkeypatch.setenv("BENCHY_NODE_MEMORY_MB", "")
+    capacity = local_capacity()
+    assert capacity["cpus"] >= 1.0
+    assert capacity["memory_mb"] >= 1024
+
+
 def test_multi_benchmark_run_executes_each_arm_on_its_own_tasks(context, frozen_harness, builtins):
     tb = builtins["terminal_bench"]
     swe = builtins["swe_lite"]

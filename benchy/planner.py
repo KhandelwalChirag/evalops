@@ -39,8 +39,31 @@ def format_usd(value: float | None) -> str:
     return f"${text}"
 
 
+def _env_positive(name: str) -> float | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
 def local_capacity() -> dict[str, Any]:
-    cpus = float(os.cpu_count() or 2)
+    """Return the sandbox capacity this node will admit.
+
+    Detection is Linux-shaped (``os.cpu_count`` and ``/proc/meminfo``) and
+    applies an 85% headroom. An operator may declare the enforced capacity
+    explicitly with ``BENCHY_NODE_CPUS`` / ``BENCHY_NODE_MEMORY_MB``; those
+    values are used as-is because the operator is asserting what the node can
+    actually enforce (for example a cgroup limit larger than MemTotal in a
+    container). Overrides never raise a task above what the runtime enforces;
+    they only stop the planner from refusing a limit the node already accepts.
+    """
+    cpu_override = _env_positive("BENCHY_NODE_CPUS")
+    memory_override = _env_positive("BENCHY_NODE_MEMORY_MB")
+    cpus = cpu_override or float(os.cpu_count() or 2)
     memory_mb = 4096
     try:
         info = Path("/proc/meminfo").read_text()
@@ -50,10 +73,14 @@ def local_capacity() -> dict[str, Any]:
                 break
     except OSError:
         pass
-    # Leave a little headroom for the API/worker; never oversubscribe.
+    if memory_override:
+        capacity_memory = int(memory_override)
+    else:
+        # Leave a little headroom for the API/worker; never oversubscribe.
+        capacity_memory = max(1024, int(memory_mb * 0.85))
     return {
-        "cpus": max(1.0, cpus - 1.0),
-        "memory_mb": max(1024, int(memory_mb * 0.85)),
+        "cpus": max(1.0, cpus if cpu_override else cpus - 1.0),
+        "memory_mb": capacity_memory,
         "max_containers": max(1, min(16, int(cpus))),
     }
 

@@ -725,7 +725,13 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
     lines.append("| task | trials | pass | fail | excluded | attempts | cost |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for row in summary["per_task"]:
-        status = row.get("cost_status", CostStatus.UNKNOWN.value)
+        status = (
+            combine_statuses(row.get("cost_statuses") or [])
+            if row.get("cost_statuses")
+            else CostStatus.UNKNOWN.value
+        )
+        if int(row.get("unknown_price_calls", 0)) > 0:
+            status = CostStatus.UNKNOWN.value
         lines.append(
             f"| {row['task_id']} | {row['trials']} | {row['passed']} | {row['failed']} | "
             f"{row['excluded']} | {row['attempts']} | {_cost_cell(row['cost_usd'], status)} |"

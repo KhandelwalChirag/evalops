@@ -90,6 +90,16 @@ def test_resolved_models_carry_cost_status(context, builtins):
     assert known.to_dict()["cost_status"] == CostStatus.KNOWN.value
 
 
+def test_known_free_per_task_row_is_not_rendered_as_unknown(context, run_factory):
+    run = run_factory(models=["free-model"], tasks=["write-greeting"])
+    context.worker.drain(timeout_s=60)
+    report = context.store.get_report(run.run_id)
+    section = report["md"].split("## Per-task")[1].split("## Cost truth")[0]
+    assert "$0.00 (known free)" in section
+    assert "unknown" not in section.lower()
+    assert _refresh(context, run.run_id)["cost"]["cost_status"] == CostStatus.KNOWN_FREE.value
+
+
 # ---------------------------------------------------------------- unknown price
 
 
