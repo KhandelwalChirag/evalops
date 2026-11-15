@@ -38,6 +38,8 @@ def test_ci_wires_docker_browser_install_upgrade_perf_and_a11y():
         "tests/launch/test_performance_smoke.py",
         "tests/launch/test_accessibility_smoke.py",
         "tests/launch/test_install_matrix.py",
+        "release-artifacts:",
+        "scripts/release/build_release.sh",
     )
     missing = [item for item in required if item not in WORKFLOW]
     assert not missing, missing
