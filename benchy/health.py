@@ -25,6 +25,7 @@ from benchy.verification import (
     collect_task_artifacts,
     ensure_agent_image,
     environment_spec_digest,
+    secret_files,
     write_group_file,
 )
 
@@ -109,9 +110,7 @@ class HealthService:
         has_agent_build = bool(
             agent_spec.get("dockerfile") and agent_spec.get("build_context")
         )
-        gold_files = {
-            str(k): str(v) for k, v in (secrets.get("gold_files") or {}).items()
-        }
+        gold_files = secret_files(secrets.get("gold_files"))
         gold_command = str(secrets.get("gold_command") or "")
         if task.verifier_mode == "artifact":
             if has_agent_build or gold_command:
@@ -261,9 +260,7 @@ class HealthService:
         has_agent_build = bool(
             agent_spec.get("dockerfile") and agent_spec.get("build_context")
         )
-        gold_files = {
-            str(k): str(v) for k, v in (secrets.get("gold_files") or {}).items()
-        }
+        gold_files = secret_files(secrets.get("gold_files"))
         gold_command = str(secrets.get("gold_command") or "")
         if not has_agent_build and not gold_command:
             # Simple artifact fixtures declare gold artifacts directly; there

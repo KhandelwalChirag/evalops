@@ -35,6 +35,57 @@ def make_task_dir(root, *, with_verifier=True):
     return d
 
 
+def test_binary_gold_fixtures_are_preserved(tmp_path):
+    """An oracle that opens a reference PNG must receive real bytes, not a skip."""
+    from benchy.verification import decode_secret_file
+
+    task_dir = make_task_dir(tmp_path)
+    payload = b"\x89PNG\r\n\x1a\n\x00\x01gold"
+    (task_dir / "solution" / "files" / "target.png").write_bytes(payload)
+
+    _, gold = load_terminal_bench(task_dir)
+
+    encoded = gold["gold_files"]["/solution/files/target.png"]
+    assert encoded == {
+        "encoding": "base64",
+        "data": __import__("base64").b64encode(payload).decode("ascii"),
+    }
+    assert decode_secret_file(encoded) == payload
+    assert isinstance(gold["gold_files"]["/solution/files/patch.py"], str)
+
+
+def test_artifact_mappings_are_normalised_and_service_is_flagged(tmp_path):
+    """Harbor allows {source, exclude} and {source, service} artifacts.
+
+    The first is a normal directory artifact; the second needs a compose
+    service and must be surfaced as unsupported, not stringified into a
+    nonsensical path like ``/workspace/{'source': ...}``.
+    """
+    task_dir = make_task_dir(tmp_path)
+    (task_dir / "task.toml").write_text(
+        'schema_version = "1.0"\n'
+        'artifacts = [\n'
+        '  { source = "/srv/app/out", exclude = ["*.pyc", "__pycache__"] },\n'
+        '  { source = "/tmp/kafka.tgz", service = "kafka" },\n'
+        ']\n'
+        '[task]\nname = "synthetic/task"\nversion = "2.0.7"\n'
+        '[verifier]\ntimeout_sec = 123.0\nenvironment_mode = "separate"\n'
+        '[environment]\ncpus = 2\nmemory_mb = 4096\n',
+        encoding="utf-8",
+    )
+
+    task, _ = load_terminal_bench(task_dir)
+
+    assert task.verification["artifact_specs"][0] == {
+        "source": "/srv/app/out",
+        "exclude": ["*.pyc", "__pycache__"],
+    }
+    assert task.verification["artifact_specs"][1]["service"] == "kafka"
+    assert task.metadata["unsupported_features"] == [
+        "multi-container artifact service='kafka' (/tmp/kafka.tgz)"
+    ]
+
+
 def test_loader_maps_separate_verifier_task(tmp_path):
     task_dir = make_task_dir(tmp_path)
     task, gold = load_terminal_bench(task_dir)

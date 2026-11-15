@@ -569,6 +569,15 @@ def register_terminal_bench(
         # any of it here.
         tb_task, gold = load_terminal_bench(task_dir)
         task_id = tb_task.task_id
+        unsupported = list(tb_task.metadata.get("unsupported_features") or [])
+        if unsupported:
+            # Registering a task the runtime cannot execute would produce a
+            # benchmark that can never pass health. Refuse it at the boundary
+            # and keep the exact reason in the error.
+            raise NotImplementedError(
+                f"{task_id}: unsupported Terminal-Bench feature(s): "
+                + "; ".join(unsupported)
+            )
         if task_id in secrets:
             raise ValueError(f"duplicate Terminal-Bench task id: {task_id}")
         verification = dict(tb_task.verification)

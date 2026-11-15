@@ -8,6 +8,8 @@ exclusion (`VERIFIER_UNSTABLE`), never a model failure.
 
 from __future__ import annotations
 
+import base64
+import fnmatch
 import json
 import subprocess
 import time
@@ -211,6 +213,54 @@ def write_group_file(group: Any, path: str, content: str | bytes) -> None:
         group.put_text(str(path), str(content))
 
 
+def decode_secret_file(value: Any) -> str | bytes:
+    """Decode a gold/verifier file from the secret store.
+
+    Text files are stored as strings. Binary gold fixtures (e.g. a reference
+    PNG an oracle solve.py opens) are stored as ``{"encoding": "base64",
+    "data": ...}`` because the store is JSON.
+    """
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, dict) and value.get("encoding") == "base64":
+        return base64.b64decode(str(value.get("data") or ""))
+    return str(value)
+
+
+def secret_files(raw: Any) -> dict[str, str | bytes]:
+    """Materialise a secret-store file map, preserving binary payloads."""
+    return {str(path): decode_secret_file(value) for path, value in (raw or {}).items()}
+
+
+def _artifact_excluded(relative: str, patterns: list[str]) -> bool:
+    relative = relative.replace("\\", "/").lstrip("./")
+    for raw_pattern in patterns:
+        pattern = str(raw_pattern).replace("\\", "/")
+        while pattern.startswith("./"):
+            pattern = pattern[2:]
+        if not pattern:
+            continue
+        if "/" in pattern:
+            if fnmatch.fnmatch(relative, pattern) or relative.startswith(
+                pattern.rstrip("/") + "/"
+            ):
+                return True
+        elif any(fnmatch.fnmatch(part, pattern) for part in relative.split("/")):
+            return True
+    return False
+
+
+def artifact_specs(task: TaskDef) -> list[dict[str, Any]]:
+    """Declared artifact sources, excluding unsupported auxiliary services."""
+    specs = task.verification.get("artifact_specs")
+    if isinstance(specs, list) and specs:
+        return [dict(spec) for spec in specs if isinstance(spec, dict)]
+    return [
+        {"source": str(declared), "exclude": []}
+        for declared in (task.verification.get("copy_paths") or [])
+    ]
+
+
 def collect_task_artifacts(
     group: Any, task: TaskDef, staging: Path
 ) -> tuple[dict[str, str | bytes], list[str]]:
@@ -219,12 +269,21 @@ def collect_task_artifacts(
     Keys retain the declared absolute path (e.g. ``/app/app/events.py``) so the
     verifier sees exactly the path the task scores. Binary files are preserved
     as bytes; replacing them with a placeholder would corrupt the verifier's
-    input.
+    input. Harbor artifact mappings are honoured: ``source`` is copied and its
+    ``exclude`` globs are dropped before the verifier sees the tree.
     """
     artifacts: dict[str, str | bytes] = {}
     missing: list[str] = []
-    for declared in task.verification.get("copy_paths") or []:
-        raw = str(declared)
+    for spec in artifact_specs(task):
+        raw = str(spec.get("source") or "")
+        service = spec.get("service")
+        if service:
+            missing.append(
+                f"{raw} (service={service!r}: multi-container artifact "
+                "collection is unsupported)"
+            )
+            continue
+        excludes = [str(item) for item in (spec.get("exclude") or [])]
         try:
             copied = group.copy_out(raw, str(staging))
         except Exception as exc:  # noqa: BLE001 - report, never crash the gate
@@ -232,6 +291,7 @@ def collect_task_artifacts(
             missing.append(f"{raw} ({exc})")
         if not copied:
             missing.append(raw)
+        declared_rel = safe_relative(raw)
         for relative in copied:
             path = staging / relative
             if not path.is_file():
@@ -239,7 +299,6 @@ def collect_task_artifacts(
             normalized = relative
             if normalized.startswith("workspace/"):
                 normalized = normalized[len("workspace/") :]
-            declared_rel = safe_relative(raw)
             if raw.startswith("/") and not raw.startswith("/workspace"):
                 suffix = (
                     normalized[len(declared_rel) :].lstrip("/")
@@ -248,7 +307,10 @@ def collect_task_artifacts(
                 )
                 key = raw.rstrip("/") + (f"/{suffix}" if suffix else "")
             else:
+                suffix = normalized
                 key = normalized
+            if excludes and _artifact_excluded(suffix, excludes):
+                continue
             try:
                 text = path.read_text(encoding="utf-8")
             except UnicodeDecodeError:

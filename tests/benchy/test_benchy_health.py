@@ -9,9 +9,15 @@ from benchy.benchmarks import register_local_suite, register_terminal_bench
 from benchy.config import Settings
 from benchy.context import AppContext
 from benchy.execution.factory import docker_available
+from benchy.domain import TaskDef
 from benchy.health import HealthService
 from benchy.states import RunStatus
-from benchy.verification import EMPTY_TREE_HASH
+from benchy.verification import (
+    EMPTY_TREE_HASH,
+    collect_task_artifacts,
+    decode_secret_file,
+    secret_files,
+)
 
 
 def _suite(root: Path) -> Path:
@@ -241,3 +247,130 @@ def test_terminal_bench_fixture_health_with_docker(tmp_path):
         assert broken_result["tasks"][0]["checks"]["gold_passes"]["status"] == "fail"
     finally:
         context.close()
+
+
+class _ArtifactGroup:
+    """Minimal group: file tree plus copy_out with provider-shaped paths."""
+
+    def __init__(self, files: dict[str, str]):
+        self.files = files
+
+    def copy_out(self, path: str, host_dir: str) -> list[str]:
+        import pathlib
+
+        root = pathlib.Path(host_dir)
+        prefix = path.strip("/")
+        copied: list[str] = []
+        for key, content in sorted(self.files.items()):
+            if key != prefix and not key.startswith(prefix.rstrip("/") + "/"):
+                continue
+            target = root / key
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            copied.append(key)
+        return copied
+
+
+def test_artifact_mapping_excludes_match_declared_source(tmp_path):
+    """vpp-loss-divergence declares {source, exclude}; copying its dict as a
+    path produced a literal ``/workspace/{'source': ...}`` and failed gold.
+
+    The source path is preserved for the verifier and exclusion globs are
+    applied relative to that source (not to the staging root).
+    """
+    task = TaskDef(
+        task_id="mapped-artifacts",
+        benchmark_version_id="bmv",
+        instruction="fix it",
+        environment={"base_image": "python:3.12-slim", "workdir": "/app"},
+        verification={
+            "mode": "artifact",
+            "copy_paths": [],
+            "artifact_specs": [
+                {
+                    "source": "/srv/pkg",
+                    "exclude": ["*.pyc", "__pycache__", "skip.py"],
+                }
+            ],
+        },
+        resources={"cpus": 1, "memory_mb": 256},
+    )
+    group = _ArtifactGroup(
+        {
+            "srv/pkg/keep.py": "KEEP = 1\n",
+            "srv/pkg/skip.py": "SKIP = 1\n",
+            "srv/pkg/__pycache__/keep.cpython-312.pyc": "binary-ish",
+            "app/unrelated.py": "NO = 1\n",
+        }
+    )
+
+    artifacts, missing = collect_task_artifacts(group, task, tmp_path / "staging")
+
+    assert missing == []
+    assert artifacts == {"/srv/pkg/keep.py": "KEEP = 1\n"}
+
+
+def test_service_artifacts_are_reported_as_unsupported(tmp_path):
+    task = TaskDef(
+        task_id="multi-container",
+        benchmark_version_id="bmv",
+        instruction="fix it",
+        environment={"base_image": "python:3.12-slim", "workdir": "/app"},
+        verification={
+            "mode": "artifact",
+            "copy_paths": [],
+            "artifact_specs": [
+                {"source": "/tmp/kafka.tgz", "service": "kafka", "exclude": []}
+            ],
+        },
+        resources={"cpus": 1, "memory_mb": 256},
+    )
+
+    artifacts, missing = collect_task_artifacts(_ArtifactGroup({}), task, tmp_path)
+
+    assert artifacts == {}
+    assert missing and "multi-container" in missing[0]
+
+
+def test_binary_gold_secret_roundtrip():
+    payload = b"\x89PNG\r\n\x1a\n\x00\xff"
+    encoded = {"encoding": "base64", "data": __import__("base64").b64encode(payload).decode()}
+
+    assert decode_secret_file(encoded) == payload
+    assert secret_files({"/solution/x.png": encoded})["/solution/x.png"] == payload
+
+
+def test_registration_rejects_multi_container_artifacts(context, tmp_path):
+    """A compose-service artifact cannot be collected by a single container.
+
+    Refuse at registration with the exact reason instead of registering a
+    benchmark that can never pass health (payments-pipeline-fix).
+    """
+    d = tmp_path / "tb-service-artifact"
+    (d / "environment").mkdir(parents=True)
+    (d / "tests").mkdir()
+    (d / "environment" / "Dockerfile").write_text(
+        "FROM python:3.12-slim\nWORKDIR /app\n", encoding="utf-8"
+    )
+    (d / "tests" / "Dockerfile").write_text(
+        "FROM python:3.12-slim\nCOPY . /tests/\n", encoding="utf-8"
+    )
+    (d / "instruction.md").write_text("Do the thing.\n", encoding="utf-8")
+    (d / "task.toml").write_text(
+        'schema_version = "1.0"\n'
+        'artifacts = [{ source = "/tmp/kafka.tgz", service = "kafka" }]\n'
+        '[task]\nname = "fixture/service-artifact"\nversion = "1.0.0"\n'
+        '[verifier]\ntimeout_sec = 60.0\nenvironment_mode = "separate"\n'
+        '[environment]\ncpus = 1\nmemory_mb = 512\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(NotImplementedError, match="multi-container"):
+        register_terminal_bench(
+            context.store,
+            context.project.project_id,
+            [d],
+            name="service-artifact",
+            version="1.0.0",
+            build_images=False,
+        )
