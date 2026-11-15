@@ -2,125 +2,157 @@
 
 All notable changes to this project are documented here.
 
-## Unreleased
+## 2.1.0 — 2026-11-16
+
+**Release status:** locally verified release preparation. The wheel and sdist
+are built and installed in a clean virtualenv, but they are **unsigned and
+unpublished**. Tagging `v2.1.0` and publishing release notes to a public host are
+blocked on OSS-008 (public install/package-name decision) and OSS-009 (public
+repository/site). GitHub Actions CI was not executed from this host; local gates
+are green. There is still **no real coding-agent PASS**: OSS-004 is blocked on
+model quality, so the fixture demo and the real-agent FAIL runs are the only
+evidence in this release.
 
 ### Added
-- **Provider/key validation UX (OSS-016)** (`benchy/provider_check.py`):
-  `POST /setup/provider:test-connection` (alias `/models:test-connection`)
-  validates provider/model/base-URL combinations, then probes the catalog and
-  one minimal chat completion with the OSS-015 transport. Results are classified
-  (`unauthorized`, `forbidden`, `not_found`, `timeout`, `unreachable`,
-  `model_not_listed`, ...) with actionable copy and no secret echo. Endpoint keys
-  can be rotated/replaced with a pasted value (atomic `0600`
-  `secret-file://secrets/endpoints/<id>.key`), an env var, or an existing
-  reference, and deleted idempotently; every mutation is audited in
-  `BENCHY_HOME/audit/keys.jsonl`. The guided-setup UI has Test connection,
-  Rotate/Replace, and Delete controls with disabled reasons, and never renders a
-  stored value.
-- **Launch documentation set (OSS-019):** rewritten README quickstart for the
-  install → `benchy up` → guided setup → run → verified-evidence path;
-  `docs/QUICKSTART.md`, `docs/LIMITATIONS.md` (what this is not),
-  `docs/EXAMPLE-REPORT.md` with a committed real-model canary bundle,
-  `docs/DOCS-VERIFICATION.md` with the command → result record, and
-  `docs/LAUNCH-POST.md`. Real guided-flow screenshots/GIF captured from Chromium,
-  plus `tests/benchy/test_oss_docs_contract.py` to keep documented commands,
-  links, assets, and example bundles honest.
-- **Async benchmark registration and health** (`benchy/benchmark_jobs.py`):
-  durable jobs with honest phases, per-task/per-image progress, failure detail,
-  polling and SSE endpoints. Terminal-Bench license propagation now reads
-  `task.toml` metadata instead of the `check-benchmark-license` placeholder;
-  mixed/undeclared licenses are disclosed. The benchmarks UI runs registration
-  and health as jobs and renders per-task failed gates. Task images support
-  `reuse`/`rebuild` cache policies and `local`/`private` tag namespaces,
-  defaulting to local reuse with no registry push.
-- **Auto-concurrency for new runs** (`benchy/concurrency.py`): guided setup
-  uses the `/system/capacity` recommendation when concurrency is left blank and
-  records provenance (`recommended` / `explicit` / `default`) plus the reason in
-  the setup session, review payload, run spec, and `run.concurrency_resolved`
-  event. An explicit value and a planned/running run are never rewritten;
-  applying worker concurrency still requires an explicitly confirmed
-  `POST /system/capacity:apply`. Capacity probes are injectable so no-Docker,
-  low-memory, and one-CPU reviews are deterministic tests.
-- **Live setup-assistant hardening** (OSS-007): per-run `HOME`/`TMPDIR`/`XDG_*`
-  isolation for Claude Code, Codex, and OpenCode; an optional CLI version pin
-  (`--assistant-version`); process-group timeout and cancellation; OpenCode's
-  no-tool `benchy-setup` agent plus `--standalone`; host-secret scrubbing in
-  traces; assistant-vs-baseline comparison and gate-repair counts in reports;
-  and an explicit server/UI “assistant unavailable — deterministic fallback”
-  state. Live OpenCode 2.3.0 runs against mini-swe-agent and Aider are recorded
-  in `docs/benchy/assistant-setup.md`.
-- **Control-plane HTTP hardening** (`benchy/http_security.py`): per-client
+- **Security baseline (OSS-011)** — `SECURITY.md`, dependency audit
+  (`benchy/supply_chain.py`, `scripts/security_audit.py`, `make audit`) with an
+  offline pinned/hashed `uv.lock` invariant and an honest `skipped` result from
+  `pip-audit` when the advisory database is unavailable, opt-in shared-token
+  auth, log redaction, verifier `--network none` tests, and a CI `security` job.
+  Runbooks: `docs/TLS-REVERSE-PROXY.md`, `docs/KEY-STORAGE.md`.
+- **Control-plane HTTP hardening** (`benchy/http_security.py`) — per-client
   token-bucket rate limiting with `429`/`Retry-After`, trusted-proxy handling
-  for `X-Forwarded-For`, CSRF origin checks plus a signed double-submit pair
-  for cookie sessions, and browser hardening headers (CSP, framing, nosniff).
-- **Secret reference resolver** (`benchy/secrets.py`): `env://`, `secret://`,
+  for `X-Forwarded-For`, CSRF origin checks plus a signed double-submit pair for
+  cookie sessions, and browser hardening headers (CSP, framing, nosniff).
+- **Secret reference resolver** (`benchy/secrets.py`) — `env://`, `secret://`,
   `secret-file://` (atomic `0600` writes, `0700` dirs, escape/symlink refusal,
   mode tightening), and optional `keyring://` with an honest error instead of a
   plaintext fallback. Raw keys in `api_key_ref` are rejected at the API.
-- **Dependency audit** (`benchy/supply_chain.py`,
-  `scripts/security_audit.py`, `make audit`): offline pinned/hashed lockfile
-  invariants plus a `pip-audit` hand-off that reports `skipped` honestly when
-  the tool or advisory database is unavailable. `uv.lock` refreshed to 2.0.0.
-- **Security baseline tests** (`tests/benchy/test_benchy_auth.py`,
-  `test_benchy_security.py`, `test_benchy_dependencies.py`): auth, rate limit,
-  CSRF, key storage permissions, log redaction, verifier `--network none`, and
-  no-telemetry-by-default.
-- **Disclosure and runbooks:** `SECURITY.md`,
-  `docs/TLS-REVERSE-PROXY.md`, `docs/KEY-STORAGE.md`; CI `security` job.
-- **Retention and disk safety** (`benchy clean`, `benchy/retention.py`):
-  dry-run-first cleanup for runs, content-addressed artifacts, stopped
-  `benchy-*` containers, and `benchy-harness-*` images, with `--older-than`,
-  `--keep-last`, `--yes`, and JSON output. Active runs, active leases, verified
-  evidence, the home directory, shared artifacts, and every unknown Docker
-  object are never removed. The full policy is in `docs/RETENTION.md`.
-- **Pre-run disk preflight**: `statvfs` on `BENCHY_HOME` warns under
+- **Provider/key validation UX (OSS-016)** — `POST
+  /setup/provider:test-connection` (alias `/models:test-connection`) classifies
+  `unauthorized`, `forbidden`, `not_found`, `timeout`, `unreachable`, and
+  `model_not_listed` without echoing secrets. Keys can be rotated/replaced or
+  deleted idempotently, with every mutation audited in
+  `BENCHY_HOME/audit/keys.jsonl`. The guided-setup UI exposes Test connection,
+  Rotate/Replace, and Delete with disabled reasons and never renders a stored
+  value.
+- **Model and cost preflight (OSS-015/OSS-017)** — `benchy/models preflight` and
+  `benchy run preflight` (plus `POST /api/v1/models:preflight` and
+  `POST /api/v1/runs:preflight`) probe entitlement/latency and estimate full vs
+  subset cost before a run. Full runs (>=12 tasks) are refused on a failed model
+  preflight; unknown prices remain `UNKNOWN`, never `$0.00`.
+- **Async guided setup (OSS-001/OSS-002)** — `POST
+  /api/v1/setup/sessions/{id}:start` returns `202` with a durable setup job and
+  honest phases (`resolving`, `cloning`, `gates`, `freeze`, `plan`, `queued`);
+  polling/SSE progress survives reload, and cancel/retry/edit/duplicate/delete
+  are idempotent and audited.
+- **Assistant incident UI and approval flow (OSS-003)** — ask the assistant on a
+  failed run, trial, or issue; render diagnosis, evidence, confidence, and
+  recommended actions; approve/reject a **proposal-only** action through the
+  existing run-actions API with the approving actor recorded, plus a safe trace
+  viewer. Nothing is auto-executed.
+- **Live setup-assistant hardening (OSS-007)** — per-run
+  `HOME`/`TMPDIR`/`XDG_*` isolation for Claude Code, Codex, and OpenCode; an
+  optional CLI version pin (`--assistant-version`); process-group timeout and
+  cancellation; OpenCode's no-tool `benchy-setup` agent plus `--standalone`;
+  host-secret scrubbing in traces; assistant-vs-baseline comparison and
+  gate-repair counts in reports; and an explicit server/UI “assistant
+  unavailable — deterministic fallback” state. Live OpenCode 2.3.0 runs against
+  mini-swe-agent and Aider are recorded in `docs/benchy/assistant-setup.md`.
+- **Async benchmark registration and health (OSS-014)** — durable jobs with
+  honest phases, per-task/per-image progress, failure detail, polling and SSE
+  endpoints. Terminal-Bench license propagation reads `task.toml` metadata
+  instead of the `check-benchmark-license` placeholder; mixed/undeclared
+  licenses are disclosed. The benchmarks UI runs registration and health as jobs
+  and renders per-task failed gates. Task images support `reuse`/`rebuild` cache
+  policies and `local`/`private` tag namespaces, defaulting to local reuse with
+  no registry push.
+- **Auto-concurrency for new runs (OSS-013)** — guided setup uses the
+  `/system/capacity` recommendation when concurrency is left blank and records
+  provenance (`recommended` / `explicit` / `default`) plus the reason in the
+  setup session, review payload, run spec, and `run.concurrency_resolved` event.
+  An explicit value and a planned/running run are never rewritten; applying
+  worker concurrency still requires an explicitly confirmed
+  `POST /system/capacity:apply`.
+- **Retention and disk safety** — `benchy clean` / `benchy/retention.py` is
+  dry-run-first for runs, content-addressed artifacts, stopped `benchy-*`
+  containers, and `benchy-harness-*` images, with `--older-than`, `--keep-last`,
+  `--yes`, and JSON output. Active runs/leases, verified evidence, the home
+  directory, shared artifacts, and unknown Docker objects are never removed
+  (`docs/RETENTION.md`). A `statvfs` preflight warns under
   `BENCHY_DISK_WARN_GB` (default 10 GB) and refuses to start under
-  `BENCHY_DISK_ERROR_GB` (default 2 GB). Results are recorded as
-  `recovery.disk` plus `run.disk_warning` / `run.disk_blocked` events and are
-  surfaced by `benchy run start`.
+  `BENCHY_DISK_ERROR_GB` (default 2 GB), recorded as `recovery.disk` and
+  `run.disk_warning` / `run.disk_blocked`.
+- **Real harness E2E matrix (OSS-006)** — `scripts/harness_matrix.py` and
+  `docs/HARNESS-MATRIX.md` run mini-swe-agent (no-git image), Aider, and
+  OpenCode cells through a real benchmark task and re-verify every bundle.
+  `--require-pass` prevents an all-skipped matrix from looking green; the nightly
+  CI `harness-matrix` job asserts Docker and uploads the matrix and bundles.
+- **Recovery operator runbook and tests** — `docs/RECOVERY.md` and
+  `tests/benchy/test_benchy_recovery.py` cover worker crash/restart, lease
+  expiry, live and dead-worker preemption, exclusion evidence, and idempotency
+  on the simulated runtime.
+- **Launch documentation set (OSS-019)** — rewritten README quickstart for
+  install → `benchy up` → guided setup → run → verified evidence;
+  `docs/QUICKSTART.md`, `docs/LIMITATIONS.md`, `docs/EXAMPLE-REPORT.md` with a
+  committed real-model canary bundle, `docs/DOCS-VERIFICATION.md` with the
+  command → result record, and `docs/LAUNCH-POST.md`. Real guided-flow
+  screenshots/GIF captured from Chromium, plus
+  `tests/benchy/test_oss_docs_contract.py` to keep documented commands, links,
+  assets, and example bundles honest.
 
 ### Changed
 - Derived harness images are built with `benchy.managed=true` and
   `benchy.harness-image=true` labels for strict ownership checks.
+- Package, `benchy.__version__`, `evalops.__version__`, `uv.lock`, and the
+  exported OpenAPI document report `2.1.0`.
+- `uv.lock` is refreshed to the 2.1.0 project version; all registry packages
+  remain pinned and hashed.
 
 ### Fixed
-- **Terminal-Bench task triage (OSS-005).** The loader now preserves binary
-  gold fixtures (layout-config-recreation2), stages harness-owned gold in
-  non-root task images via a root fallback (risk-scorer-replay), and parses
-  Harbor artifact mappings `{source, exclude}` once in the loader for both
-  health and scored runs (vpp-loss-divergence). Service-backed artifacts are
-  refused at registration with the multi-container reason
-  (payments-pipeline-fix) instead of producing a literal dict path. Binary
-  artifact preservation was re-verified on pretrain-shard-corruption and
-  vf2-speedup-networkx. The 12-task provenance now replaces the unsupported
-  task with session-window-debug.
-- **CLI preemption of a live trial (issue #24).** `benchy nodes preempt` runs in
-  a separate process and could not reach the worker's live sandbox, yet it
-  requeued trials with a reason that claimed they had been checkpointed. It now
-  writes a durable `preempt_requests` row per affected trial, the worker that
-  owns the lease captures a real `MID_TRIAL` checkpoint on its next tick, and
-  the CLI waits (bounded, `--checkpoint-timeout`, default 10s) for an explicit
-  `DONE`/`FAILED`/`UNAVAILABLE` outcome. Requeue and exclusion reasons state
-  exactly whether a checkpoint was captured. Mid-trial resume is still not
-  implemented, so a preempted trial restarts clean either way.
+- **Terminal-Bench task triage (OSS-005).** The loader preserves binary gold
+  fixtures (layout-config-recreation2), stages harness-owned gold in non-root
+  task images via a root fallback (risk-scorer-replay), and parses Harbor
+  artifact mappings `{source, exclude}` once in the loader for both health and
+  scored runs (vpp-loss-divergence). Service-backed artifacts are refused at
+  registration with the multi-container reason (payments-pipeline-fix) instead
+  of producing a literal dict path. Binary artifact preservation was re-verified
+  on pretrain-shard-corruption and vf2-speedup-networkx; the unsupported task in
+  the 12-task provenance was replaced by session-window-debug. Full triage in
+  `docs/BENCHMARK-TRIAGE.md`.
+- **CLI preemption of a live trial (issue #24).** `benchy nodes preempt` writes a
+  durable `preempt_requests` row per affected trial; the worker that owns the
+  lease captures a real `MID_TRIAL` checkpoint on its next tick; the CLI waits
+  (bounded, `--checkpoint-timeout`, default 10s) for an explicit
+  `DONE`/`FAILED`/`UNAVAILABLE` outcome. Requeue/exclusion reasons state exactly
+  whether a checkpoint was captured. Mid-trial resume is still not implemented,
+  so a preempted trial restarts clean either way.
 - **No silent exclusions on recovery.** Lease expiry, worker restart, and node
-  preemption now write exclusion evidence (`trial.excluded` + artifact hash)
-  for every trial driven to `DEAD`, honour the run's frozen
-  `retries.max_infra` budget, and expose per-trial outcomes in
-  `run.recovery.recovery_audit` and a `worker.recovered` rollup event.
+  preemption write exclusion evidence (`trial.excluded` + artifact hash) for
+  every trial driven to `DEAD`, honour the frozen `retries.max_infra` budget, and
+  expose per-trial outcomes in `run.recovery.recovery_audit` and a
+  `worker.recovered` rollup event.
 - **Fencing across attempts.** Fences are tracked per `(trial, attempt)`, so a
-  preempted attempt that is still unwinding can no longer write with the
-  requeued attempt's fence and corrupt its state.
+  preempted attempt that is still unwinding cannot write with the requeued
+  attempt's fence and corrupt its state.
 - **Recovery idempotency.** Startup checkpoint validation no longer re-emits
-  verdicts on every pass; a restarted worker reclaims only leases held by its
-  own identity and leaves other workers' live leases to TTL expiry.
+  verdicts on every pass; a restarted worker reclaims only leases held by its own
+  identity and leaves other workers' live leases to TTL expiry.
 
-### Added
-- `docs/RECOVERY.md`: operator runbook for worker crash/restart, lease expiry,
-  CLI preemption, run recovery, and the no-silent-exclusion checks.
-- `tests/benchy/test_benchy_recovery.py`: deterministic worker-crash, lease
-  expiry, preemption (live and dead worker), exclusion-evidence, and idempotency
-  tests on the simulated runtime (no Docker).
+### Verification and known limitations
+- Locally run release gates: full `pytest -q`, `tests/test_docker_integration.py`,
+  and `tests/launch` with Docker 29.7.2. Exact counts, artifact hashes, and the
+  clean-install checks are in
+  [`docs/RELEASE-2.1.0.md`](docs/RELEASE-2.1.0.md).
+- **No real coding-agent PASS.** OSS-004 is blocked on model quality: five real
+  scored trials on four healthy Terminal-Bench tasks produced
+  `MODEL_FAIL` and no PASS. The release does not relabel fixture passes as real
+  agent results.
+- **Unsigned, unpublished artifacts.** The wheel/sdist have SHA256 checksums and
+  an offline CycloneDX SBOM derived from `uv.lock`, but no Sigstore/cosign or
+  Ed25519 release signature. No package index upload, GitHub release, public
+  release notes, or `v2.1.0` tag exists; those steps are blocked on OSS-008 and
+  OSS-009.
 
 ## Benchy 2.0.0 — handoff evaluation, repair, checkpoints + Phase 2–4
 

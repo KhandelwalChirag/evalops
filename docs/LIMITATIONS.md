@@ -1,6 +1,6 @@
 # Known limitations — what this is not
 
-**Status:** current as of 2026-11-16, Benchy 2.0.0.
+**Status:** current as of 2026-11-16, Benchy 2.1.0.
 **Companion:** [`LIMITS.md`](LIMITS.md) is the older measurement-kernel limit list;
 this document is the product-level “what this is not”, written for evaluators and
 launch readers.

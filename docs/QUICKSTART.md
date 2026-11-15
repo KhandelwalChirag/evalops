@@ -1,7 +1,7 @@
 # Quickstart — install, guided setup, run, verified evidence
 
 **Status:** verified 2026-11-16 on WSL2/Linux, Python 3.12.15, Docker 29.7.2,
-Benchy 2.0.0.
+Benchy 2.1.0.
 **Scope:** the shortest path a newcomer can follow from a checkout to a bundle
 that verifies offline. The install, API, guided-setup, run, offline-verify, and
 cleanup commands in this page were run with a throwaway `BENCHY_HOME`; the exact
@@ -42,7 +42,7 @@ benchy doctor
 Expected on a clean, free port:
 
 ```text
-benchy 2.0.0
+benchy 2.1.0
 ... "ok": true ...
 ```
 

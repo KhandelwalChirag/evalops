@@ -178,6 +178,40 @@ jobs:
           uv pip install pip-audit
           .venv/bin/python scripts/security_audit.py --live
 
+  # Release artifacts (OSS-010): build wheel/sdist, checksums, and the offline
+  # SBOM, then prove the wheel installs and `benchy doctor` runs from the
+  # artifact. This job never tags or publishes.
+  release-artifacts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Create environment
+        run: uv venv --python 3.12
+      - name: Install project + dev dependencies
+        run: uv pip install -e ".[dev]"
+      - name: Assert Docker daemon (doctor checks it)
+        run: docker version
+      - name: Build and verify release artifacts
+        env:
+          PYTHON: .venv/bin/python
+          RELEASE_CHECK_ROOT: ${{ runner.temp }}/benchy-release-check
+        run: bash scripts/release/build_release.sh
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: |
+            dist/*
+            docs/release/**
+          if-no-files-found: error
+
   # Nightly: provider conformance (Modal/Nebius with fake transport; live
   # Modal only when secrets exist, otherwise it skips — never fake green).
   provider:

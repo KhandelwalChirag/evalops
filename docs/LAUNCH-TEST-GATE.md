@@ -27,6 +27,7 @@ recorded gap, not a pass.
 | Upgrade/migration | `pytest tests/launch/test_upgrade_v2_state.py -q` | CI `launch-gate` job | v2.0.0 state no longer opens/reports/verifies |
 | Performance smoke | `pytest tests/launch/test_performance_smoke.py -q` | CI `launch-gate` job | dashboard/API exceeds the budget |
 | Accessibility smoke | `pytest tests/launch/test_accessibility_smoke.py -q` | CI `launch-gate` job + browser job | label/focus/keyboard/reduced-motion regression |
+| Release artifacts | `bash scripts/release/build_release.sh` | CI `release-artifacts` job | version drift, checksum/SBOM mismatch, or wheel install/doctor failure |
 
 Run the fast local subset:
 
@@ -280,6 +281,7 @@ Manual checklist before launch (not automated):
 | `install-matrix` | push/PR/nightly | Linux/macOS × Python matrix |
 | `install-wsl-parity` | push/PR/nightly | WSL contract on Linux |
 | `launch-gate` | push/PR/nightly | upgrade, performance, accessibility, installer contracts |
+| `release-artifacts` | push/PR/nightly | wheel/sdist + checksums + SBOM, then clean wheel install and `benchy doctor` |
 | `provider` | nightly | provider conformance; live Modal only with secrets |
 | `agent-eval` | nightly | deterministic demo/agent path with the fake model |
 
@@ -326,4 +328,26 @@ make install-matrix
 make test-upgrade
 make test-perf
 make test-a11y
+make release-build
 ```
+
+---
+
+## 12. Release artifacts
+
+```bash
+make release-build
+# or
+PYTHON=.venv/bin/python bash scripts/release/build_release.sh
+```
+
+This gate checks that `pyproject.toml`, `benchy.__version__`,
+`evalops.__version__`, `uv.lock`, and the exported OpenAPI `info.version` agree;
+builds `dist/evalops-<version>-py3-none-any.whl` and `.tar.gz` with `uv build`;
+writes `SHA256SUMS`; generates the CycloneDX SBOM under
+`docs/release/<version>/`; and installs the wheel into a throwaway virtualenv,
+where it runs `benchy --version`, `benchy doctor`, and an import check from a
+neutral directory (so the checkout cannot satisfy the import).
+
+It never tags, signs, uploads, or publishes. Artifact publication and the
+`v2.1.0` tag remain blocked on OSS-008/OSS-009.
