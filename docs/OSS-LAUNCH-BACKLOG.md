@@ -210,7 +210,7 @@ Status: `READY`
 - No telemetry by default; log redaction tests.
 
 ### OSS-012 — Launch test gate
-Status: `READY`
+Status: `DONE` · merge `477a56f` · evidence: `tests/launch` 23 passed/1 skipped; post-merge targeted 50 passed/1 skipped; Docker integration 7 passed; runbook `docs/LAUNCH-TEST-GATE.md`. Remaining CI-only cells: browser E2E (no local Playwright), macOS/3.11/3.13 installs.
 
 - Full suite in CI.
 - Docker integration suite in CI.
