@@ -125,7 +125,7 @@ Status: `DONE` · merge `2b5edc4` · evidence: `test_benchy_incident_ui.py` 10 +
 Acceptance: a user can debug and approve a repair without a terminal.
 
 ### OSS-004 — Real 12-task benchmark + first PASS
-Status: `READY` · Depends: OSS-005, T5
+Status: `BLOCKED` on model quality (open since 2026-11-16) · platform fixes merged in `64a61d0` · evidence: 5 real scored trials on 4 healthy tasks (mini-swe-agent 2.4.6, NIM `nemotron-3-ultra-550b-a55b`), **0 infrastructure exclusions**, 6 bundles independently verified; all trials `MODEL_FAIL`, no PASS. Photonic hit its 1800 s bound and is not scored. Unblock needs a stronger/paid model or longer per-trial/step budget. Report: `docs/benchmark-runs/terminal-bench-12-smoke-2026-11-16.md`.
 
 - Run the 12-task `terminal-bench-12-smoke` subset on the healthy tasks.
 - Use the derived harness image and task-aware timeout.
