@@ -5,6 +5,18 @@ All notable changes to this project are documented here.
 ## Unreleased
 
 ### Added
+- **Provider/key validation UX (OSS-016)** (`benchy/provider_check.py`):
+  `POST /setup/provider:test-connection` (alias `/models:test-connection`)
+  validates provider/model/base-URL combinations, then probes the catalog and
+  one minimal chat completion with the OSS-015 transport. Results are classified
+  (`unauthorized`, `forbidden`, `not_found`, `timeout`, `unreachable`,
+  `model_not_listed`, ...) with actionable copy and no secret echo. Endpoint keys
+  can be rotated/replaced with a pasted value (atomic `0600`
+  `secret-file://secrets/endpoints/<id>.key`), an env var, or an existing
+  reference, and deleted idempotently; every mutation is audited in
+  `BENCHY_HOME/audit/keys.jsonl`. The guided-setup UI has Test connection,
+  Rotate/Replace, and Delete controls with disabled reasons, and never renders a
+  stored value.
 - **Async benchmark registration and health** (`benchy/benchmark_jobs.py`):
   durable jobs with honest phases, per-task/per-image progress, failure detail,
   polling and SSE endpoints. Terminal-Bench license propagation now reads

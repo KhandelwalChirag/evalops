@@ -136,8 +136,11 @@ tests/benchy/        acceptance suite
    their benchmark version, and each trial executes only that arm's task set).
    The web **New run** form intentionally builds one benchmark per run for a
    clear comparison; use the API/CLI for cross-benchmark arms.
-8. **Key rotation** is a reference swap (`POST /endpoints/{id}:rotate-key`), not a
-   KMS/secret-manager integration.
+8. **Key rotation** supports reference swaps and a pasted value
+   (`POST /endpoints/{id}:rotate-key`). A pasted value is written atomically to
+   a `0600` local secret file; this is local-first, not a KMS/secret-manager
+   integration. `DELETE /endpoints/{id}/key` removes the reference and managed
+   file.
 9. **Persistence is stdlib SQLite**, not SQLAlchemy + Alembic. The repository
    layer, WAL, transactions, migrations-by-schema-version, and queue semantics are
    implemented directly. This removes two dependencies from the local kernel and

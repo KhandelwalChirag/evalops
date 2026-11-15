@@ -21,6 +21,10 @@ POST /setup/sessions/{session_id}:start  enqueue job -> worker resolves -> gates
 POST /setup/sessions/{session_id}:retry  retry a failed/cancelled session with saved inputs
 POST /setup/sessions/{session_id}:cancel cancel a queued job or ask a running job to stop
 GET  /setup/sessions/{session_id}/job    lightweight job/phase poll
+POST /setup/provider:test-connection     validate provider/model/base URL + probe catalog/chat
+POST /endpoints/{endpoint_id}:rotate-key replace or rotate a key reference
+GET  /endpoints/{endpoint_id}/key        key presence/source metadata (never a value)
+DELETE /endpoints/{endpoint_id}/key      delete the key reference and managed file
 ```
 
 A session has these lifecycle states:
@@ -82,7 +86,84 @@ may include a non-secret reference such as `env://OPENROUTER_API_KEY` or
 
 `GET /setup/options` reports `key_present` from the actual secret source, not
 merely from the existence of a reference. An endpoint whose env var is unset is
-honestly reported as `false`.
+honestly reported as `false`. It also reports `key_source` (`env`,
+`secret-file`, `keyring`, `none`, or `fixture`) and `key_required`; the same
+fields are present on `/endpoints`.
+
+### Test connection and key lifecycle (OSS-016)
+
+`POST /setup/provider:test-connection` (alias: `POST /models:test-connection`)
+validates the request shape first, then probes `GET /models` and one minimal
+`POST /chat/completions`. It reuses the OSS-015 preflight transport, but does
+not measure latency and does not persist metadata. A transient provider/base
+URL works, so the button is useful before a session exists.
+
+```json
+{
+  "provider": "openrouter",
+  "model_id": "vendor/model",
+  "base_url": "https://openrouter.ai/api/v1",
+  "api_key": "…",
+  "api_key_env": "",
+  "timeout_s": 10
+}
+```
+
+Supply at most one of `api_key` (value for this probe only), `api_key_env`
+(preferred; the API resolves it), or `endpoint_id` + `model_id` (existing
+endpoint and its stored reference). `api_key_env` wins if both a value and a
+name are supplied; the response says so. A pasted key is never persisted by the
+test path.
+
+The response is always `200` for a completed probe, with a stable
+`failure_class` and actionable copy:
+
+```json
+{
+  "ok": false,
+  "verdict": "fail",
+  "status": "unauthorized",
+  "failure_class": "unauthorized",
+  "title": "The provider rejected this key (HTTP 401)",
+  "detail": "provider /models refused entitlement …",
+  "action": "Check that the key belongs to openrouter and has not been revoked…",
+  "retryable": false,
+  "http_status": 401,
+  "key": {
+    "source": "pasted",
+    "present": true,
+    "env": "",
+    "ref": "",
+    "stored": false,
+    "managed": false
+  },
+  "disabled_reasons": [],
+  "warnings": [],
+  "checks": [{"name": "catalog", "status": "fail", "http_status": 401}]
+}
+```
+
+Failure classes: `unauthorized` (401), `forbidden` (403), `not_found` (404),
+`timeout`, `unreachable`, `rate_limited` (429), `provider_error` (5xx),
+`invalid_response`, `model_not_listed`, `missing_key`, and `config_error`
+(shape/combination errors; no network call). The UI disables the button only
+when there is no provider/model/base URL to test and renders
+`disabled_reasons` instead of guessing.
+
+Key lifecycle:
+
+| Call | Behaviour |
+|---|---|
+| `POST /endpoints/{id}:rotate-key` with `api_key` | Validates the value, writes `$BENCHY_HOME/secrets/endpoints/<id>.key` atomically with mode `0600`, stores `secret-file://…`. |
+| `POST /endpoints/{id}:rotate-key` with `api_key_env` / `api_key_ref` | Stores the reference; an unset env var is reported honestly as `key_present: false` with a warning. |
+| `GET /endpoints/{id}/key` | `key_present`, `key_source`, `api_key_ref`, `managed`, `can_rotate`, `can_delete`; never a value. |
+| `DELETE /endpoints/{id}/key` | Clears the reference, removes the managed `0600` file, and leaves an external env/secret source in place. Repeat calls return `already_absent: true`. |
+
+All three mutations honour `Idempotency-Key`; repeating the same rotation
+returns `changed: false`. Every mutation appends a value-free line to
+`$BENCHY_HOME/audit/keys.jsonl` (action, endpoint, key source, changed,
+reason). The value is never written to SQLite, a response, a log, or the audit
+file.
 
 ### Idempotency
 
@@ -690,7 +771,7 @@ session resource is the resume target after a reload.
 |---|---|
 | 1. Repository | render form; no API call until create (local paths are checked client-side only for UX). |
 | 2. Benchmarks | `GET /setup/options` → `benchmark_versions`; choose `task_ids` when `scope=subset`. |
-| 3. Model/provider/key | `GET /setup/options` → `providers`, `models`, `provider_keys`; send `model_ref` plus provider/base URL/key overrides. |
+| 3. Model/provider/key | `GET /setup/options` → `providers`, `models`, `provider_keys`; send `model_ref` plus provider/base URL/key overrides. `POST /setup/provider:test-connection` proves catalog + minimal chat before start; `POST ...:rotate-key` and `DELETE .../key` manage a pasted/env key. |
 | 4. Harness | `GET /setup/options` → `assistant_harnesses`; missing CLIs are shown with their `selection_hint`. |
 | 5. Review | `POST /setup/sessions` with `auto_start:false`; render `progress`, `selected_tasks`, and `warnings`. |
 | 6. Start | `POST /setup/sessions/{id}:start` → `202`; poll `GET /setup/sessions/{id}` (or `/job`), then navigate to `dashboard_url` and stream `/api/v1/runs/{run_id}/stream`. |
@@ -716,8 +797,11 @@ receives the `starting` session + job and polls the same way.
   manifests or bypass onboarding. The repository harness discovered by gates
   remains the executable under measurement.
 - `GET /setup/options` does not probe provider `/models` endpoints and makes no
-  network calls. Only configured endpoints are shown; use `POST /models:probe`
-  separately if a live catalog is desired.
+  network calls. Only configured endpoints are shown; use
+  `POST /setup/provider:test-connection` for one explicit, classified probe.
+- A connection test proves the catalog and one minimal chat completion. It does
+  not measure latency or guarantee that every task will run; the run preflight
+  remains the gate before queueing.
 - Secret files are local-mode (`$BENCHY_HOME`). Cloud mode needs the existing
   keyring/KMS adapter seam; the API contract (`key_present`, env names) stays
   the same.
