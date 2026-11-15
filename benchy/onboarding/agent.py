@@ -153,6 +153,35 @@ MAX_COMMAND_ROUNDS = 1
 MAX_COMMANDS_PER_ROUND = 5
 MAX_REPAIR_ITERATIONS = 2
 
+# High-signal manifest fields compared between the assistant proposal and the
+# deterministic baseline. Identity/status/source are intentionally excluded
+# because the agent assigns or overwrites them.
+_COMPARISON_FIELDS = (
+    "name",
+    "version",
+    "install.kind",
+    "install.command",
+    "install.workdir",
+    "install.timeout_s",
+    "entrypoint.command_template",
+    "entrypoint.workdir",
+    "headless.stdin",
+    "headless.tty",
+    "capabilities.timeout_s",
+    "capabilities.max_steps",
+    "capabilities.network",
+    "model_contract.api",
+    "model_contract.base_url_env",
+    "model_contract.api_key_env",
+    "model_contract.model_env",
+    "resources.cpus",
+    "resources.memory_mb",
+    "resources.disk_mb",
+    "health.version_command",
+    "artifacts.collect",
+)
+
+
 _FORBIDDEN_MANIFEST_COMMANDS = (
     (re.compile(r"/var/run/docker\.sock|docker\.sock", re.IGNORECASE), "Docker socket access"),
     (re.compile(r"/proc/|/sys/|/dev/", re.IGNORECASE), "host pseudo-filesystem access"),
@@ -641,6 +670,14 @@ class OnboardingAgent:
             "rationale": baseline["rationale"],
             "assistant": assistant,
             "rules": rules,
+            "comparison": {
+                "fallback_used": bool(fallback_reason),
+                "same_as_baseline": True,
+                "diff_count": 0,
+                "changed_fields": [],
+                "assistant_confidence": None,
+                "baseline_confidence": float(baseline["confidence"]),
+            },
         }
         proposal_obj = Proposal(
             proposal_id=new_id("prop"),
@@ -660,6 +697,8 @@ class OnboardingAgent:
             "inventory": baseline.get("inventory"),
             "assistant": assistant,
             "rules": rules,
+            "comparison": payload["comparison"],
+            "gate_attempts": self._gate_attempts,
         }
         self._record("decision", "report.finish", output={"status": "proposed", "proposer": "deterministic-scanner"})
         return AgentOutcome(
@@ -1130,6 +1169,9 @@ class OnboardingAgent:
             "rationale": rationale,
             "assistant": assistant,
             "rules": rules,
+            "comparison": self._manifest_comparison(
+                manifest, baseline, confidence=confidence
+            ),
         }
         proposal_obj = Proposal(
             proposal_id=new_id("prop"),
@@ -1149,6 +1191,7 @@ class OnboardingAgent:
             "inventory": self.inventory.to_dict(),
             "assistant": assistant,
             "rules": rules,
+            "comparison": payload["comparison"],
             "gate_attempts": self._gate_attempts,
             "gate_verdict": _gate_verdict(gates) if gates is not None else "",
         }
@@ -1254,6 +1297,40 @@ class OnboardingAgent:
         )
 
     # -- reporting helpers ------------------------------------------------
+
+    def _manifest_comparison(
+        self,
+        manifest: dict[str, Any],
+        baseline: dict[str, Any],
+        *,
+        confidence: Optional[float] = None,
+    ) -> dict[str, Any]:
+        base_manifest = (
+            baseline.get("manifest")
+            if isinstance(baseline, dict) and isinstance(baseline.get("manifest"), dict)
+            else {}
+        )
+        changed: list[str] = []
+        for path in _COMPARISON_FIELDS:
+            left = _dig(base_manifest, path)
+            right = _dig(manifest, path)
+            if left != right:
+                changed.append(path)
+        base_confidence = baseline.get("confidence") if isinstance(baseline, dict) else None
+        try:
+            base_confidence_value = float(base_confidence) if base_confidence is not None else None
+        except (TypeError, ValueError):
+            base_confidence_value = None
+        return {
+            "fallback_used": False,
+            "same_as_baseline": not changed,
+            "diff_count": len(changed),
+            "changed_fields": changed[:24],
+            "assistant_confidence": confidence,
+            "baseline_confidence": base_confidence_value,
+            "assistant_version": str(manifest.get("version") or ""),
+            "baseline_version": str(base_manifest.get("version") or ""),
+        }
 
     def _rules_report(self) -> dict[str, Any]:
         return {
@@ -1368,6 +1445,15 @@ def _gate_failures(gate_outcome: Any) -> list[dict[str, Any]]:
                 }
             )
     return failures
+
+
+def _dig(payload: Any, path: str) -> Any:
+    current = payload
+    for part in path.split("."):
+        if not isinstance(current, dict):
+            return None
+        current = current.get(part)
+    return current
 
 
 def _deep_merge(base: Any, override: Any) -> Any:

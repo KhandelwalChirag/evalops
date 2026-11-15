@@ -235,6 +235,9 @@ class OnboardingService:
             ("assistant_model", "model"),
             ("assistant_base_url", "base_url"),
             ("assistant_endpoint_id", "endpoint_id"),
+            ("assistant_version", "pinned_version"),
+            ("assistant_home", "home"),
+            ("assistant_timeout", "timeout_s"),
         ):
             if hints.get(hint_key) not in (None, "") and option_key not in options:
                 options[option_key] = hints[hint_key]
@@ -394,6 +397,8 @@ class OnboardingService:
             unresolved=outcome.proposal.unresolved if outcome.proposal else [],
             rationale=str((outcome.proposal.payload if outcome.proposal else {}).get("rationale", "")),
             assistant=(outcome.report or {}).get("assistant") or {},
+            comparison=(outcome.report or {}).get("comparison") or {},
+            gate_attempts=(outcome.report or {}).get("gate_attempts") or [],
         )
         return HarnessRecord(
             manifest_id=manifest_id,
@@ -424,6 +429,7 @@ class OnboardingService:
             unresolved=[reason],
             rationale="Cline is a GUI-first extension; Benchy does not automate a GUI.",
             assistant=(outcome.report or {}).get("assistant") or {},
+            comparison=(outcome.report or {}).get("comparison") or {},
         )
         return HarnessRecord(
             manifest_id=manifest_id,
@@ -454,6 +460,7 @@ class OnboardingService:
             unresolved=[outcome.error or "onboarding agent failed"],
             rationale="onboarding did not produce a manifest",
             assistant=(outcome.report or {}).get("assistant") or {},
+            comparison=(outcome.report or {}).get("comparison") or {},
         )
         return HarnessRecord(
             manifest_id=manifest_id,
@@ -565,8 +572,11 @@ class OnboardingService:
         unresolved: list[str],
         rationale: str,
         assistant: Optional[dict[str, Any]] = None,
+        comparison: Optional[dict[str, Any]] = None,
+        gate_attempts: Optional[list[dict[str, Any]]] = None,
     ) -> str:
         assistant = dict(assistant or {})
+        comparison = dict(comparison or {})
         selected = str(assistant.get("selected") or "")
         lines = [
             "# Onboarding report",
@@ -586,6 +596,15 @@ class OnboardingService:
             lines.append(f"- Assistant fallback: {assistant['fallback']}")
         elif assistant.get("reason") and selected not in {"", "deterministic"}:
             lines.append(f"- Assistant unavailable: {assistant['reason']}")
+        if comparison:
+            same = comparison.get("same_as_baseline")
+            if same is True:
+                lines.append("- Assistant proposal vs deterministic baseline: identical")
+            elif same is False:
+                changed = ", ".join(comparison.get("changed_fields") or []) or "manifest fields"
+                lines.append(f"- Assistant proposal vs deterministic baseline: differs ({changed})")
+        if gate_attempts:
+            lines.append(f"- Gate-repair iterations: {len(gate_attempts)}")
         lines.extend(
             [
                 "",

@@ -30,6 +30,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -48,9 +49,68 @@ DEFAULT_CLI_COMMANDS = {
     "claude-code": "claude -p --output-format json",
     # `-` tells codex exec to read the prompt from stdin.
     "codex": "codex exec --sandbox read-only --skip-git-repo-check -",
-    # `opencode run` accepts the message as arguments; the prompt is one argv item.
-    "opencode": "opencode run {prompt}",
+    # `opencode run` accepts the message as arguments; the prompt is one argv
+    # item. ``--standalone`` starts a private server instead of talking to the
+    # operator's background OpenCode service, ``--auto`` avoids interactive
+    # approval prompts, and ``--agent benchy-setup`` selects the no-tool agent
+    # injected through OPENCODE_CONFIG_CONTENT.
+    "opencode": "opencode run --agent benchy-setup --standalone --auto {prompt}",
 }
+
+# Versions observed to work with the default headless commands. This is
+# documentation and a convenient pin, not a hard default: an operator must opt
+# in with BENCHY_SETUP_ASSISTANT_VERSION or --assistant-version.
+RECOMMENDED_CLI_VERSIONS = {
+    "opencode": "2.3.0",
+}
+
+# OpenCode loads this overlay without touching the operator's config file. The
+# custom agent has no tools: the setup prompt already contains the bounded
+# repository inventory, and a headless proposal must not start exploring the
+# scratch directory or the network.
+OPENCODE_SETUP_CONFIG = {
+    "$schema": "https://opencode.ai/config.json",
+    "agent": {
+        "benchy-setup": {
+            "mode": "primary",
+            "description": "Bounded Benchy setup proposal; returns one JSON object.",
+            "prompt": (
+                "You are a bounded environment-setup agent. Do not use tools. "
+                "Return exactly one JSON object matching the response schema in "
+                "the user message."
+            ),
+            "tools": {"*": False},
+        }
+    },
+}
+
+# Values that must never be supplied through ``extra_env``: they would break
+# the per-run HOME/TMPDIR isolation or let an operator inject code into the
+# child process.
+_RESERVED_ENV_NAMES = frozenset(
+    {
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "NO_COLOR",
+        "CI",
+        "SHELL",
+        "USER",
+        "LOGNAME",
+        "PWD",
+        "OLDPWD",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+    }
+)
+
 
 _SECRET_ENV_PATTERN = re.compile(
     r"(API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE[_-]?KEY|"
@@ -108,9 +168,11 @@ class AssistantLimits:
             value = options.get(key)
             return default if value in (None, "") else int(value)
 
+        timeout_s = _int("timeout_s", 120)
+        max_wall_clock_default = max(180, timeout_s + 60)
         return cls(
-            timeout_s=_int("timeout_s", 120),
-            max_wall_clock_s=_int("max_wall_clock_s", 180),
+            timeout_s=timeout_s,
+            max_wall_clock_s=_int("max_wall_clock_s", max_wall_clock_default),
             max_output_chars=_int("max_output_chars", 120_000),
             max_prompt_tokens=_int("max_prompt_tokens", 40_000),
             max_completion_tokens=_int("max_completion_tokens", 8_000),
@@ -307,16 +369,20 @@ class SetupAssistant:
         request: AssistantRequest,
         started: float,
     ) -> AssistantResponse:
+        try:
+            description = self.describe()
+        except Exception:  # noqa: BLE001 - failure reporting must itself be safe
+            description = SetupAssistant.describe(self)
         return AssistantResponse(
             status=status,
-            error=redact_secrets(f"{type(exc).__name__}: {exc}"),
+            error=redact_host_secrets(f"{type(exc).__name__}: {exc}"),
             duration_s=time.monotonic() - started,
             trace={
-                **self.describe(),
+                **description,
                 "attempt": request.attempt,
                 "prompt_sha": sha256_text(request.prompt),
                 "status": status,
-                "error": redact_secrets(f"{type(exc).__name__}: {exc}")[:2000],
+                "error": redact_host_secrets(f"{type(exc).__name__}: {exc}")[:2000],
             },
         )
 
@@ -328,7 +394,23 @@ class SetupAssistant:
 
 
 class CliSetupAssistant(SetupAssistant):
-    """Run an installed coding-assistant CLI in a scratch directory."""
+    """Run an installed coding-assistant CLI in a scratch directory.
+
+    Isolation contract:
+
+    - the child runs with ``cwd`` set to a scratch directory outside the probe
+      repository;
+    - ``HOME`` is a per-run scratch home unless the operator explicitly points
+      ``BENCHY_SETUP_ASSISTANT_HOME`` at a pre-authenticated home;
+    - ``TMPDIR`` and ``XDG_*`` point inside that home, so a CLI cannot fall back
+      to the host's config/data directories;
+    - only a small allowlist of environment variables is inherited (never
+      provider API keys or tokens);
+    - stdout/stderr are bounded, redacted, and written under the scratch dir.
+
+    A version pin is optional. Set ``pinned_version``/``--assistant-version``
+    to fail closed when the installed CLI is not the tested version.
+    """
 
     kind = "cli"
 
@@ -341,32 +423,70 @@ class CliSetupAssistant(SetupAssistant):
         limits: Optional[AssistantLimits] = None,
         home: str = "",
         extra_env: Optional[Mapping[str, str]] = None,
+        pinned_version: str = "",
+        version_command: str = "",
+        cancel_grace_s: float = 5.0,
     ):
         if kind not in CLI_KINDS:
             raise ValueError(f"unsupported CLI assistant kind: {kind}")
         self.kind = kind
         self.command = command or DEFAULT_CLI_COMMANDS[kind]
-        self.home = home
+        self.home = str(home or "")
+        if self.home:
+            home_path = Path(self.home).expanduser()
+            if not home_path.is_absolute():
+                raise ValueError("assistant home must be an absolute path")
+            self.home = str(home_path)
+        self.pinned_version = _normalize_version(pinned_version)
+        self.version_command = str(version_command or "")
+        self.cancel_grace_s = max(0.5, float(cancel_grace_s))
         self.extra_env = dict(extra_env or {})
         for key, value in self.extra_env.items():
+            upper = str(key).upper()
             if _SECRET_ENV_PATTERN.search(key):
                 raise ValueError(
                     f"assistant env {key!r} looks secret-bearing; CLI assistants must "
                     "use their own auth store, not injected secrets"
+                )
+            if upper in _RESERVED_ENV_NAMES or upper.startswith("XDG_"):
+                raise ValueError(
+                    f"assistant env {key!r} would break per-run HOME/TMPDIR isolation"
                 )
             if _looks_like_secret(str(value)):
                 raise ValueError(
                     f"assistant env {key!r} contains a literal credential; refusing to pass it"
                 )
         super().__init__(model=model, limits=limits)
-        self._argv_template = list(command) if isinstance(command, list) else shlex.split(str(command))
+        self._argv_template = (
+            list(self.command)
+            if isinstance(self.command, list)
+            else shlex.split(str(self.command))
+        )
+        self._version_lock = threading.Lock()
+        self._version_checked = False
+        self._detected_version = ""
+        self._version_error = ""
+        self._active_lock = threading.Lock()
+        self._active_proc: Optional[subprocess.Popen[Any]] = None
+        self._cancel_event = threading.Event()
+
+    # -- description / availability --------------------------------------
 
     def describe(self) -> dict[str, Any]:
+        self._ensure_version()
         payload = super().describe()
         payload.update(
             {
                 "command": _display_command(self._argv_template),
-                "prompt_via": "stdin" if not any("{prompt}" in token for token in self._argv_template) else "argv",
+                "prompt_via": (
+                    "stdin"
+                    if not any("{prompt}" in token for token in self._argv_template)
+                    else "argv"
+                ),
+                "pinned_version": self.pinned_version,
+                "detected_version": self._detected_version,
+                "version_status": self._version_status(),
+                "version_error": self._version_error,
             }
         )
         return payload
@@ -374,18 +494,212 @@ class CliSetupAssistant(SetupAssistant):
     def available(self) -> bool:
         if not self._argv_template:
             return False
+        if self._binary_path() is None:
+            return False
+        if not self.pinned_version:
+            return True
+        self._ensure_version()
+        return self._version_status() == "matched"
+
+    def _binary_path(self) -> Optional[str]:
+        if not self._argv_template:
+            return None
         return shutil.which(
             self._argv_template[0], path=os.environ.get("PATH", "/usr/bin:/bin")
-        ) is not None
+        )
 
     def _unavailable_reason(self) -> str:
         binary = self._argv_template[0] if self._argv_template else "<empty>"
+        if self._binary_path() is None:
+            return (
+                f"{self.kind} CLI is not installed or not on PATH ({binary!r}); "
+                f"install it or configure BENCHY_SETUP_ASSISTANT_COMMAND"
+            )
+        if not self.pinned_version:
+            return f"{self.kind} assistant is not available"
+        self._ensure_version()
+        status = self._version_status()
+        if status == "unverified":
+            return (
+                f"{self.kind} CLI version could not be verified against the pinned "
+                f"version {self.pinned_version!r}"
+                + (f" ({self._version_error})" if self._version_error else "")
+                + "; install the pinned version or unset the version pin"
+            )
         return (
-            f"{self.kind} CLI is not installed or not on PATH ({binary!r}); "
-            f"install it or configure BENCHY_SETUP_ASSISTANT_COMMAND"
+            f"{self.kind} CLI version {self._detected_version!r} does not match the "
+            f"pinned version {self.pinned_version!r}; install the pinned version or "
+            "update BENCHY_SETUP_ASSISTANT_VERSION"
         )
 
+    def _version_status(self) -> str:
+        if not self.pinned_version:
+            return "unpinned"
+        if not self._detected_version:
+            return "unverified"
+        return "matched" if self._detected_version == self.pinned_version else "mismatch"
+
+    def _ensure_version(self) -> None:
+        if self._version_checked:
+            return
+        with self._version_lock:
+            if self._version_checked:
+                return
+            self._version_checked = True
+            if self._cancel_event.is_set():
+                self._version_error = "cancelled before version probe"
+                return
+            if self._binary_path() is None:
+                return
+            try:
+                self._detected_version = self._probe_version()
+            except Exception as exc:  # noqa: BLE001 - a probe is best-effort evidence
+                self._version_error = redact_host_secrets(
+                    f"{type(exc).__name__}: {exc}"
+                )[:500]
+
+    def _probe_version(self) -> str:
+        binary = self._binary_path()
+        if not binary:
+            return ""
+        template = self.version_command or "{binary} --version"
+        argv = [
+            token.replace("{binary}", binary)
+            for token in shlex.split(template)
+        ]
+        if not argv:
+            return ""
+        scratch = Path(tempfile.mkdtemp(prefix="benchy-assistant-version-"))
+        home = scratch / "home"
+        tmpdir = scratch / "tmp"
+        home.mkdir(parents=True, exist_ok=True)
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        env = self._base_env(home, tmpdir)
+        timeout = max(2, min(10, int(self.limits.timeout_s)))
+        timed_out = False
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(scratch),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            with self._active_lock:
+                self._active_proc = proc
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_process_group(proc)
+                self._reap_after_kill(proc)
+                stdout_text, stderr_text = "", ""
+            finally:
+                with self._active_lock:
+                    if self._active_proc is proc:
+                        self._active_proc = None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if timed_out:
+            self._version_error = f"version command timed out after {timeout}s"
+            return ""
+        if self._cancel_event.is_set():
+            self._version_error = "cancelled during version probe"
+            return ""
+        text = f"{stdout_text or ''}\n{stderr_text or ''}"
+        match = re.search(
+            r"(?<![\d.])v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.]+)?)(?![\w.])",
+            text,
+        )
+        if not match:
+            self._version_error = redact_host_secrets(text.strip()[:200]) or "no version output"
+            return ""
+        if proc.returncode != 0:
+            self._version_error = f"version command exited {proc.returncode}"
+        return match.group(1)
+
+    # -- cancellation ------------------------------------------------------
+
+    def cancel(self) -> None:
+        """Cancel an in-flight invocation and kill its whole process group."""
+        self._cancel_event.set()
+        with self._active_lock:
+            proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            _kill_process_group(proc)
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    # -- invocation --------------------------------------------------------
+
+    def _base_env(self, home: Path, tmpdir: Path) -> dict[str, str]:
+        config = home / ".config"
+        data = home / ".local" / "share"
+        state = home / ".local" / "state"
+        cache = home / ".cache"
+        for path in (home, tmpdir, config, data, state, cache):
+            path.mkdir(parents=True, exist_ok=True)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "TMPDIR": str(tmpdir),
+            "XDG_CONFIG_HOME": str(config),
+            "XDG_DATA_HOME": str(data),
+            "XDG_STATE_HOME": str(state),
+            "XDG_CACHE_HOME": str(cache),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "TERM": "dumb",
+            "NO_COLOR": "1",
+            "CI": "1",
+        }
+        if self.kind == "opencode":
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+                OPENCODE_SETUP_CONFIG, separators=(",", ":"), sort_keys=True
+            )
+        env.update(self.extra_env)
+        return env
+
+    def _argv_for(self, request: AssistantRequest, *, prompt_file: Path, schema_file: Path, workdir: Path) -> list[str]:
+        argv: list[str] = []
+        for token in self._argv_template:
+            if token == "{model}" and not self.model:
+                continue
+            argv.append(
+                _format_token(
+                    token,
+                    prompt=request.prompt,
+                    prompt_file=str(prompt_file),
+                    schema_file=str(schema_file),
+                    workdir=str(workdir),
+                    model=self.model,
+                )
+            )
+        return self._with_model(argv)
+
+    def _with_model(self, argv: list[str]) -> list[str]:
+        if not self.model:
+            return argv
+        if any("{model}" in token for token in self._argv_template):
+            return argv
+        if any(token in {"--model", "-m"} for token in argv):
+            return argv
+        if self.kind == "opencode" and "run" in argv:
+            index = argv.index("run") + 1
+            return [*argv[:index], "--model", self.model, *argv[index:]]
+        if self.kind == "codex":
+            index = len(argv) - 1 if argv and argv[-1] == "-" else len(argv)
+            return [*argv[:index], "-m", self.model, *argv[index:]]
+        return [*argv, "--model", self.model]
+
     def _invoke(self, request: AssistantRequest) -> tuple[str, dict[str, Any]]:
+        if self._cancel_event.is_set():
+            raise AssistantBudgetExceeded(f"{self.kind} assistant was cancelled before start")
         scratch = Path(request.workdir or tempfile.mkdtemp(prefix="benchy-assistant-"))
         scratch.mkdir(parents=True, exist_ok=True)
         prompt_file = scratch / "prompt.txt"
@@ -396,36 +710,21 @@ class CliSetupAssistant(SetupAssistant):
             encoding="utf-8",
         )
         uses_prompt_arg = any("{prompt}" in token for token in self._argv_template)
-        argv = [
-            _format_token(
-                token,
-                prompt=request.prompt,
-                prompt_file=str(prompt_file),
-                schema_file=str(schema_file),
-                workdir=str(scratch),
-            )
-            for token in self._argv_template
-        ]
+        argv = self._argv_for(
+            request,
+            prompt_file=prompt_file,
+            schema_file=schema_file,
+            workdir=scratch,
+        )
         home = Path(self.home).expanduser() if self.home else scratch / "home"
         tmpdir = scratch / "tmp"
-        home.mkdir(parents=True, exist_ok=True)
-        tmpdir.mkdir(parents=True, exist_ok=True)
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(home),
-            "TMPDIR": str(tmpdir),
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "TERM": "dumb",
-            "NO_COLOR": "1",
-            "CI": "1",
-        }
-        env.update(self.extra_env)
+        env = self._base_env(home, tmpdir)
         stdout_path = scratch / "stdout.log"
         stderr_path = scratch / "stderr.log"
         started = time.monotonic()
         exit_code = -1
         timed_out = False
+        cancelled = False
         with open(stdout_path, "wb") as stdout, open(stderr_path, "wb") as stderr:
             proc = subprocess.Popen(
                 argv,
@@ -436,6 +735,8 @@ class CliSetupAssistant(SetupAssistant):
                 stderr=stderr,
                 start_new_session=True,
             )
+            with self._active_lock:
+                self._active_proc = proc
             try:
                 proc.communicate(
                     input=None if uses_prompt_arg else request.prompt.encode("utf-8"),
@@ -444,19 +745,31 @@ class CliSetupAssistant(SetupAssistant):
             except subprocess.TimeoutExpired:
                 timed_out = True
                 _kill_process_group(proc)
-                proc.wait(timeout=5)
-        exit_code = proc.returncode
+                self._reap_after_kill(proc)
+            finally:
+                with self._active_lock:
+                    if self._active_proc is proc:
+                        self._active_proc = None
+        cancelled = self._cancel_event.is_set()
+        exit_code = proc.returncode if proc.returncode is not None else -1
         elapsed = time.monotonic() - started
         stdout_text = _read_bounded(stdout_path, self.limits.max_output_chars + 1)
         stderr_text = _read_bounded(stderr_path, self.limits.max_output_chars + 1)
         usage = {
             "exit_code": exit_code,
             "command": _display_command(argv),
-            "stderr_excerpt": redact_secrets(stderr_text[-4000:]),
-            "stdout_excerpt": redact_secrets(stdout_text[:4000]),
+            "stderr_excerpt": redact_host_secrets(stderr_text[-4000:]),
+            "stdout_excerpt": redact_host_secrets(stdout_text[:4000]),
             "timed_out": timed_out,
+            "cancelled": cancelled,
             "duration_s": round(elapsed, 3),
+            "home": "<scratch-home>",
+            "home_isolated": True,
+            "detected_version": self._detected_version,
+            "pinned_version": self.pinned_version,
         }
+        if cancelled:
+            raise AssistantBudgetExceeded(f"{self.kind} assistant was cancelled")
         if timed_out:
             raise AssistantBudgetExceeded(
                 f"{self.kind} exceeded the {self.limits.timeout_s}s wall-clock budget"
@@ -468,14 +781,32 @@ class CliSetupAssistant(SetupAssistant):
         if exit_code != 0:
             detail = (stderr_text or stdout_text).strip()[-1200:]
             raise AssistantUnavailable(
-                f"{self.kind} exited {exit_code}: {detail or 'no output'}"
+                f"{self.kind} exited {exit_code}: {redact_host_secrets(detail) or 'no output'}"
             )
         if not stdout_text.strip():
             detail = stderr_text.strip()[-1200:]
             raise AssistantOutputError(
-                f"{self.kind} produced no stdout: {detail or 'no output'}"
+                f"{self.kind} produced no stdout: {redact_host_secrets(detail) or 'no output'}"
             )
         return stdout_text, usage
+
+    def _reap_after_kill(self, proc: subprocess.Popen[Any]) -> None:
+        try:
+            proc.communicate(timeout=self.cancel_grace_s)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:  # noqa: BLE001 - best-effort reap
+            pass
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:  # noqa: BLE001
+            pass
+
 
 
 class BuiltinSetupAssistant(SetupAssistant):
@@ -615,6 +946,8 @@ class ClaudeCodeAssistant(CliSetupAssistant):
         limits: Optional[AssistantLimits] = None,
         home: str = "",
         extra_env: Optional[Mapping[str, str]] = None,
+        pinned_version: str = "",
+        version_command: str = "",
     ):
         super().__init__(
             kind="claude-code",
@@ -623,6 +956,8 @@ class ClaudeCodeAssistant(CliSetupAssistant):
             limits=limits,
             home=home,
             extra_env=extra_env,
+            pinned_version=pinned_version,
+            version_command=version_command,
         )
 
 
@@ -637,6 +972,8 @@ class CodexAssistant(CliSetupAssistant):
         limits: Optional[AssistantLimits] = None,
         home: str = "",
         extra_env: Optional[Mapping[str, str]] = None,
+        pinned_version: str = "",
+        version_command: str = "",
     ):
         super().__init__(
             kind="codex",
@@ -645,6 +982,8 @@ class CodexAssistant(CliSetupAssistant):
             limits=limits,
             home=home,
             extra_env=extra_env,
+            pinned_version=pinned_version,
+            version_command=version_command,
         )
 
 
@@ -659,6 +998,8 @@ class OpenCodeAssistant(CliSetupAssistant):
         limits: Optional[AssistantLimits] = None,
         home: str = "",
         extra_env: Optional[Mapping[str, str]] = None,
+        pinned_version: str = "",
+        version_command: str = "",
     ):
         super().__init__(
             kind="opencode",
@@ -667,6 +1008,8 @@ class OpenCodeAssistant(CliSetupAssistant):
             limits=limits,
             home=home,
             extra_env=extra_env,
+            pinned_version=pinned_version,
+            version_command=version_command,
         )
 
 
@@ -808,12 +1151,25 @@ def resolve_setup_assistant(
         )
         model = str(options.get("model") or os.environ.get("BENCHY_SETUP_ASSISTANT_MODEL") or "")
         home = str(options.get("home") or os.environ.get("BENCHY_SETUP_ASSISTANT_HOME") or "")
+        pinned_version = str(
+            options.get("pinned_version")
+            or options.get("version")
+            or os.environ.get("BENCHY_SETUP_ASSISTANT_VERSION")
+            or ""
+        )
+        version_command = str(
+            options.get("version_command")
+            or os.environ.get("BENCHY_SETUP_ASSISTANT_VERSION_COMMAND")
+            or ""
+        )
         assistant = CliSetupAssistant(
             kind=kind,
             command=command,
             model=model,
             limits=limits,
             home=home,
+            pinned_version=pinned_version,
+            version_command=version_command,
         )
         info = assistant.describe()
         info.update(
@@ -966,6 +1322,34 @@ def _looks_like_secret(value: str) -> bool:
     return any(pattern.search(value) for pattern in _SECRET_VALUE_PATTERNS)
 
 
+def _normalize_version(value: str) -> str:
+    text = str(value or "").strip()
+    if text.lower() in {"", "any", "none", "off", "*"}:
+        return ""
+    return text[1:] if text[:1] in {"v", "V"} and text[1:2].isdigit() else text
+
+
+def redact_host_secrets(text: str) -> str:
+    """Scrub host secret values that could echo through a child process.
+
+    A CLI should never receive these values (the adapter passes a minimal
+    environment), but a tool may read its own auth store and print a fragment.
+    Trace output must not repeat it.
+    """
+    result = redact_secrets(text)
+    secret_values: list[str] = []
+    for key, value in os.environ.items():
+        if not value or len(str(value)) < 8:
+            continue
+        if not _SECRET_ENV_PATTERN.search(str(key)):
+            continue
+        secret_values.append(str(value))
+    for value in sorted(set(secret_values), key=len, reverse=True):
+        if value in result:
+            result = result.replace(value, "<redacted>")
+    return result
+
+
 def redact_secrets(text: str) -> str:
     """Best-effort credential scrubbing for traces and error text."""
     result = str(text)
@@ -976,6 +1360,7 @@ def redact_secrets(text: str) -> str:
     )
     result = re.sub(r"(?i)([?&](?:api[_-]?key|token)=)[^&\s]+", r"\1<redacted>", result)
     return result
+
 
 
 def redact_url(url: str) -> str:
@@ -997,11 +1382,14 @@ __all__ = [
     "CliSetupAssistant",
     "CodexAssistant",
     "DEFAULT_CLI_COMMANDS",
+    "OPENCODE_SETUP_CONFIG",
     "OpenCodeAssistant",
+    "RECOMMENDED_CLI_VERSIONS",
     "SELECTIONS",
     "SetupAssistant",
     "estimate_tokens",
     "parse_setup_payload",
+    "redact_host_secrets",
     "redact_secrets",
     "redact_url",
     "resolve_setup_assistant",

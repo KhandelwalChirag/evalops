@@ -170,6 +170,38 @@ def test_setup_session_validation(api_client, builtins):
     )
 
 
+def test_setup_unavailable_cli_is_honest_and_falls_back(api_client, builtins, monkeypatch):
+    monkeypatch.setattr("benchy.setup.shutil.which", lambda *args, **kwargs: None)
+    options = api_client.get("/api/v1/setup/options").json()
+    harnesses = {item["id"]: item for item in options["assistant_harnesses"]}
+    assert harnesses["builtin"]["available"] is True
+    assert harnesses["builtin"]["status"] == "builtin"
+    for harness_id in ("claude-code", "codex", "opencode"):
+        item = harnesses[harness_id]
+        assert item["installed"] is False
+        assert item["available"] is False
+        assert item["status"] == "unavailable"
+        assert item["fallback"] == "deterministic scanner"
+        assert "not installed" in item["unavailable_reason"]
+        assert "no assistant command runs" in item["fallback_note"].lower()
+
+    created = api_client.post(
+        "/api/v1/setup/sessions",
+        json=_body(builtins, assistant_harness="claude-code"),
+    )
+    assert created.status_code == 201, created.text
+    session = created.json()
+    availability = session["assistant_availability"]
+    assert availability["available"] is False
+    assert availability["status"] == "unavailable"
+    assert availability["fallback"] == "deterministic scanner"
+    assert any("deterministic scanner" in warning for warning in session["warnings"])
+
+    # A missing CLI never turns into a claimed capability or an empty success.
+    assert session["assistant_harness"]["installed"] is False
+    assert session["harness"] is None
+
+
 def test_setup_api_key_is_never_returned(api_client, context, settings, builtins):
     secret = "sk-test-DO-NOT-LEAK-0123456789"
     body = _body(

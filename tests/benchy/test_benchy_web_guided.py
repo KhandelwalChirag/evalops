@@ -56,6 +56,18 @@ def test_setup_keys_are_write_only_in_templates():
     assert "provided (write-only)" in js
 
 
+def test_assistant_unavailable_ux_is_explicit_and_honest():
+    js = _read("assets/app.js")
+
+    assert "Assistant unavailable — deterministic fallback." in js
+    assert "assistant_availability" in js
+    assert "fallback: " in js
+    assert "deterministic scanner" in js
+    assert "No assistant command runs and no model capability is claimed." in js
+    # The old wording implied onboarding synthesized an assistant manifest.
+    assert "does not synthesize an assistant manifest" not in js
+
+
 def test_system_health_panel_degrades_honestly():
     js = _read("assets/app.js")
 
