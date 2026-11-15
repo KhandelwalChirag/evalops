@@ -281,17 +281,22 @@ report, or evidence bundle, and the bundle verifier scans for configured values.
 uv run pytest -q
 ```
 
-Current suite: **307 passed, 7 skipped when Docker is unavailable**. Docker became
-available later in this workspace; the 7 Docker provider integration tests then
-passed individually (**7/7**), and the fixture demo passed in Docker mode. A full
-`pytest -q` rerun with Docker active was interrupted at the end of the session;
-run it first next time (expected **314 passed, 0 skipped**) before recording that
-number as a release result.
+Current suite: run in CI on Python 3.11, 3.12, and 3.13; the CI run is the
+authoritative count. The release gate — full suite, Docker integration, real
+browser E2E, install matrix, upgrade/migration, performance smoke, and
+accessibility smoke — is documented in
+[`docs/LAUNCH-TEST-GATE.md`](docs/LAUNCH-TEST-GATE.md). Run the fast local gates
+with:
+
+```bash
+make launch-gate
+```
 
 The Benchy acceptance suite lives in
 [`tests/benchy`](tests/benchy) and covers contracts, state machines, queue/leases,
 planner, onboarding tools and gates, health, execution, verifier isolation,
-recovery, evidence, security, API/SSE, CLI, and the full demo end to end.
+recovery, evidence, security, API/SSE, CLI, and the full demo end to end. The
+launch gate lives in [`tests/launch`](tests/launch).
 
 ---
 

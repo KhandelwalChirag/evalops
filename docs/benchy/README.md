@@ -42,6 +42,10 @@ specific than a pitch deck and less specific than code.
 | 19 | [Core development plan](19-core-development-plan.md) | What do we build first, in what order? |
 | 20 | [Implementation map](20-implementation.md) | What was delivered, how is each acceptance criterion proven, and what is honestly deferred? |
 
+The release gate — browser E2E, Docker integration, install matrix,
+upgrade/migration, performance, and accessibility smoke — is documented in
+[`docs/LAUNCH-TEST-GATE.md`](../LAUNCH-TEST-GATE.md).
+
 ---
 
 ## The ten decisions that shape the build

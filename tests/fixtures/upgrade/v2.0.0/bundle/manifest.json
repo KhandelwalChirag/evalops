@@ -1,0 +1,393 @@
+{
+  "artifacts": [
+    {
+      "kind": "report",
+      "media_type": "text/html",
+      "name": "report.html",
+      "sha256": "028e54807cc89cf34e23af8c634fcc91f2c58c631889234a66484d629b0415fe",
+      "size": 4313
+    },
+    {
+      "kind": "report",
+      "media_type": "application/json",
+      "name": "report.json",
+      "sha256": "86a1b0786e79a71a66904e73465ce5916099edcebc6287b7861003e3314dabce",
+      "size": 11196
+    },
+    {
+      "kind": "report",
+      "media_type": "text/plain",
+      "name": "report.md",
+      "sha256": "ae68c53246c714fec8c495aa4a5bf908a51b866f335c6e2a7323fdcac3b908c0",
+      "size": 3547
+    },
+    {
+      "kind": "log",
+      "media_type": "text/plain",
+      "name": "trial/trial_3def6c92159187c4/agent.log",
+      "sha256": "9d952d0062c20d75abe3ccae679134747c97b83b5cc37995a4edc02bc22fa0a6",
+      "size": 466
+    },
+    {
+      "kind": "artifact",
+      "media_type": "text/plain",
+      "name": "trial/trial_3def6c92159187c4/artifacts/answer.txt",
+      "sha256": "084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0",
+      "size": 3
+    },
+    {
+      "kind": "checkpoint",
+      "media_type": "text/plain",
+      "name": "trial/trial_3def6c92159187c4/checkpoint-1.fsdiff",
+      "sha256": "cb842f02a4247ae674bd087cabb2b603c05e0e7cd3435cb8672f14a1dc1986b4",
+      "size": 144
+    },
+    {
+      "kind": "transcript",
+      "media_type": "text/plain",
+      "name": "trial/trial_3def6c92159187c4/transcript.jsonl",
+      "sha256": "bb185c76feb50574a1d590efd38940e09d1b9c00a6392e396c907a0b79e8223a",
+      "size": 1026
+    },
+    {
+      "kind": "verification",
+      "media_type": "application/json",
+      "name": "trial/trial_3def6c92159187c4/verification.json",
+      "sha256": "f2952513472abcb7e803a5fb0e197bdf7e78897b35a24982131d90218d952de2",
+      "size": 954
+    },
+    {
+      "kind": "verifier",
+      "media_type": "text/plain",
+      "name": "trial/trial_3def6c92159187c4/verifier/run-1.log",
+      "sha256": "c26de83abdc9496cd1301470918ec39ecca1cf389ef0ae1c6504da1800d1c431",
+      "size": 5
+    },
+    {
+      "kind": "verifier",
+      "media_type": "text/plain",
+      "name": "trial/trial_3def6c92159187c4/verifier/run-1.log",
+      "sha256": "c26de83abdc9496cd1301470918ec39ecca1cf389ef0ae1c6504da1800d1c431",
+      "size": 5
+    },
+    {
+      "kind": "verifier",
+      "media_type": "text/plain",
+      "name": "trial/trial_3def6c92159187c4/verifier/run-1.log",
+      "sha256": "c26de83abdc9496cd1301470918ec39ecca1cf389ef0ae1c6504da1800d1c431",
+      "size": 5
+    },
+    {
+      "kind": "verifier",
+      "media_type": "text/plain",
+      "name": "trial/trial_3def6c92159187c4/verifier/run-1.log",
+      "sha256": "c26de83abdc9496cd1301470918ec39ecca1cf389ef0ae1c6504da1800d1c431",
+      "size": 5
+    },
+    {
+      "kind": "log",
+      "media_type": "text/plain",
+      "name": "trial/trial_a1f1dfebb4ed8fe3/agent.log",
+      "sha256": "3733e0afa52a2aa95fa2d7bfde75b50ec9d2bd4006cb4f9d4ea3a0647ab109e2",
+      "size": 354
+    },
+    {
+      "kind": "artifact",
+      "media_type": "text/plain",
+      "name": "trial/trial_a1f1dfebb4ed8fe3/artifacts/greeting.txt",
+      "sha256": "fa2fce952ba1c5a1f9765ab940cfc0684c9d0cded459c96a19fbb2d257b3d1c4",
+      "size": 14
+    },
+    {
+      "kind": "checkpoint",
+      "media_type": "text/plain",
+      "name": "trial/trial_a1f1dfebb4ed8fe3/checkpoint-1.fsdiff",
+      "sha256": "5d41b54208f56d24cc3ec4355668a5454e1f8281e98f90ac3de51b9bd19f44fc",
+      "size": 136
+    },
+    {
+      "kind": "checkpoint",
+      "media_type": "text/plain",
+      "name": "trial/trial_a1f1dfebb4ed8fe3/checkpoint-2.fsdiff",
+      "sha256": "2c693858f8a56b5b9fcea30c00bfe35ae95b688afd8f327013586d0bd34ba288",
+      "size": 169
+    },
+    {
+      "kind": "transcript",
+      "media_type": "text/plain",
+      "name": "trial/trial_a1f1dfebb4ed8fe3/transcript.jsonl",
+      "sha256": "3ccae1dcf8fe1ad12b32aa0cd41e05624fd90ac9b9f28a9e2e89907c6eef583f",
+      "size": 1050
+    },
+    {
+      "kind": "verification",
+      "media_type": "application/json",
+      "name": "trial/trial_a1f1dfebb4ed8fe3/verification.json",
+      "sha256": "caa2da57d17893fc0d6b10d2ab04f0058bec37d5f48c8c82b763d09d3959c6b0",
+      "size": 954
+    }
+  ],
+  "benchmark": {
+    "benchmark_version_id": "bmkv_3043d0c8c483",
+    "digest": "3043d0c8c4838b8e12a0e8fad1cfade6c1a9d83784e887b26dd30d40419f0db4",
+    "license": "MIT",
+    "verifier_mode": "artifact"
+  },
+  "benchmarks": [
+    {
+      "benchmark_id": "bmk_terminal_bench_lite",
+      "benchmark_version_id": "bmkv_3043d0c8c483",
+      "created_at": 1794757927.946465,
+      "digest": "3043d0c8c4838b8e12a0e8fad1cfade6c1a9d83784e887b26dd30d40419f0db4",
+      "health": "healthy",
+      "provenance": {
+        "commit": "fixture",
+        "license": "MIT",
+        "source": "benchy fixture"
+      },
+      "requirements": {
+        "cpus": 1,
+        "memory_mb": 512,
+        "network": false
+      },
+      "schema_version": 1,
+      "task_count": 2,
+      "verifier_mode": "artifact",
+      "version": "2.0.0"
+    }
+  ],
+  "bundle_format": "benchy/1",
+  "created_at": 1794757936.0995684,
+  "digest": "dfd7f5de26a442d79291ea837657875cf1d97237e40fe25f3aff084cfa2fe34d",
+  "events_sha256": "ffe6a286aa067c4d97f1b50c0c7bdb0d801378a45a6bd6b46d52270a1407f8bf",
+  "harness": {
+    "content_hash": "a676d0b8f50680cadc40f2807d16f2f6df5e70fbf43b5bd66baed2479796a936",
+    "manifest_id": "harn_a676d0b8f506"
+  },
+  "plan": {
+    "arms": 1,
+    "budget_ok": true,
+    "created_at": 1794757930.261419,
+    "estimated_cost_usd": 0.009,
+    "estimated_wall_clock_s": 10,
+    "node_requirements": {
+      "capacity": {
+        "cpus": 15.0,
+        "max_containers": 16,
+        "memory_mb": 6495
+      },
+      "containers": 2,
+      "cpus": 1.0,
+      "isolated": false,
+      "memory_mb": 512,
+      "runtime": "process"
+    },
+    "plan_hash": "62c40fc10e375fc2944dfdaec2da35a1e57cafca28fd9d3594f8be08de3b9309",
+    "resolved_tasks": [
+      {
+        "benchmark_version_id": "bmkv_3043d0c8c483",
+        "health": "healthy",
+        "recipe_id": "b26688bebbc2a5fb",
+        "task_id": "add-two-numbers"
+      },
+      {
+        "benchmark_version_id": "bmkv_3043d0c8c483",
+        "health": "healthy",
+        "recipe_id": "b8ed0dfa7c31e5ec",
+        "task_id": "write-greeting"
+      }
+    ],
+    "run_id": "run_b4911f89ee851b69",
+    "schema_version": 1,
+    "trials": 2,
+    "warnings": []
+  },
+  "reports": {
+    "html": "028e54807cc89cf34e23af8c634fcc91f2c58c631889234a66484d629b0415fe",
+    "json": "86a1b0786e79a71a66904e73465ce5916099edcebc6287b7861003e3314dabce",
+    "markdown": "ae68c53246c714fec8c495aa4a5bf908a51b866f335c6e2a7323fdcac3b908c0"
+  },
+  "run_id": "run_b4911f89ee851b69",
+  "schema_version": 1,
+  "spec": {
+    "arms": [
+      {
+        "benchmark_version_id": "bmkv_3043d0c8c483",
+        "model": {
+          "api_key_ref": "",
+          "base_url": "fake://benchy",
+          "endpoint_id": "mep_benchy_fake",
+          "input_per_1m": 1.0,
+          "label": "Fixture model (deterministic)",
+          "model_id": "fixture-model",
+          "output_per_1m": 2.0,
+          "price_known": true,
+          "pricing_source": "manual",
+          "provider": "benchy-fake"
+        }
+      }
+    ],
+    "baseline_run_id": null,
+    "budget": {
+      "max_completion_tokens": 50000,
+      "max_prompt_tokens": 500000,
+      "max_usd": 5.0,
+      "max_wall_clock_s": 900
+    },
+    "concurrency": {
+      "max_per_node": 2,
+      "max_trials": 2
+    },
+    "created_at": 1794757930.2417161,
+    "harness_manifest_id": "harn_a676d0b8f506",
+    "idempotency_key": "",
+    "metadata": {
+      "demo": true,
+      "inject": {
+        "oom": {
+          "attempt": 1,
+          "task_id": "write-greeting"
+        }
+      }
+    },
+    "project_id": "proj_f4be22577e4c",
+    "retries": {
+      "max_infra": 2,
+      "max_verifier": 1
+    },
+    "run_id": "run_b4911f89ee851b69",
+    "schema_version": 1,
+    "spec_hash": "32f1a1b0e9308b136caabae923d732bb39d9870bf33ce9b37bd0871ac1eedacb",
+    "task_ids": [
+      "add-two-numbers",
+      "write-greeting"
+    ],
+    "trials_per_task": 1,
+    "verification": {
+      "health_repeats": 3,
+      "on_disagreement": "exclude",
+      "repeats": 2
+    }
+  },
+  "spec_hash": "32f1a1b0e9308b136caabae923d732bb39d9870bf33ce9b37bd0871ac1eedacb",
+  "summary": {
+    "cost": {
+      "calls": 2,
+      "completion_tokens": 45,
+      "display": "$0.0002",
+      "evaluated_usd": 0.000221,
+      "internal_agent_usd": 0.0,
+      "price_known": true,
+      "pricing_note": "all model calls had a recorded price",
+      "prompt_tokens": 131,
+      "total_usd": 0.000221,
+      "unknown_price_calls": 0
+    },
+    "denominator": {
+      "attempted": 2,
+      "excluded": 0,
+      "exclusion_rate": 0.0,
+      "failed": 0,
+      "passed": 2,
+      "pending": 0,
+      "score": 1.0,
+      "score_display": "100.0%",
+      "scored": 2,
+      "terminal": 2
+    },
+    "exclusions": [],
+    "integrity": {
+      "all_terminal_trials_have_evidence": true,
+      "missing_evidence_trials": [],
+      "silent_exclusions": 0,
+      "tampered_paths": [],
+      "unknown_prices_are_known_zero": 0,
+      "verifier_repeats": 4,
+      "verifier_unstable_trials": 0
+    },
+    "recovery": {
+      "escalations": 0,
+      "interrupted": 0,
+      "pauses": 0,
+      "quarantined_tasks": [],
+      "quarantines": 0,
+      "requeues": 0,
+      "restarts": 1,
+      "retries": 1
+    },
+    "security": {
+      "agent_egress_disclosure": "Local process runtime shares the host network and filesystem limits are ulimits only; it is not an egress or isolation boundary. Use Docker mode for untrusted harnesses.",
+      "agent_egress_enforcement": "modeled",
+      "agent_egress_kernel_enforced": false,
+      "agent_network": "host",
+      "docker_isolation": false,
+      "driver": "process",
+      "isolated": false,
+      "metadata_pinning": false,
+      "runtime": "process",
+      "verifier_disclosure": "Local process runtime shares the host network and filesystem limits are ulimits only; it is not an egress or isolation boundary. Use Docker mode for untrusted harnesses.",
+      "verifier_kernel_enforced": false,
+      "verifier_network": "host"
+    },
+    "timeouts": {
+      "ceiling_s": 28800,
+      "default_s": 900,
+      "override_s": null,
+      "run_budget_s": 900,
+      "trials": [
+        {
+          "ceiling_s": 28800,
+          "clamped_by": [],
+          "effective_s": 900,
+          "manifest_s": 900,
+          "override_s": null,
+          "requested_s": 900,
+          "run_budget_s": 900,
+          "source": "manifest",
+          "task_id": "add-two-numbers",
+          "task_s": null,
+          "trial_id": "trial_3def6c92159187c4"
+        },
+        {
+          "ceiling_s": 28800,
+          "clamped_by": [],
+          "effective_s": 900,
+          "manifest_s": 900,
+          "override_s": null,
+          "requested_s": 900,
+          "run_budget_s": 900,
+          "source": "manifest",
+          "task_id": "write-greeting",
+          "task_s": null,
+          "trial_id": "trial_a1f1dfebb4ed8fe3"
+        }
+      ]
+    },
+    "verification": {
+      "detail": [
+        {
+          "confidence": "2/2 PASS",
+          "excluded": false,
+          "failure_class": "NONE",
+          "trial_id": "trial_3def6c92159187c4",
+          "verdicts": [
+            "PASS",
+            "PASS"
+          ]
+        },
+        {
+          "confidence": "2/2 PASS",
+          "excluded": false,
+          "failure_class": "NONE",
+          "trial_id": "trial_a1f1dfebb4ed8fe3",
+          "verdicts": [
+            "PASS",
+            "PASS"
+          ]
+        }
+      ],
+      "repeats_per_trial": 2,
+      "unstable_trials": 0
+    }
+  }
+}

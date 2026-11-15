@@ -1,0 +1,7 @@
+/bin/bash: fork: retry: Resource temporarily unavailable
+/bin/bash: fork: retry: Resource temporarily unavailable
+[demo-harness] task=add-two-numbers workdir=/tmp/benchy-upgrade-fixture-s29tb_ss/home/runs/run_b4911f89ee851b69/sandboxes/grp_457f261cf209/workspace
+[demo-harness] model call model=fixture-model base=http://127.0.0.1:39131/v1
+[demo-harness] usage prompt=64 completion=21
+[demo-harness] wrote answer.txt (3 bytes)
+[demo-harness] done; 1 file(s) written

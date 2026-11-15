@@ -4,13 +4,123 @@ on:
   push:
   pull_request:
   schedule:
-    # Nightly: Docker, provider, and agent-eval jobs below run only on schedule.
+    # Nightly adds the provider and agent-eval jobs; every launch gate below
+    # also runs on push/PR.
     - cron: "0 3 * * *"
   workflow_dispatch:
 
 jobs:
-  # PR gate: keep it light. Fast suite, no Docker daemon, no cloud creds.
+  # Full suite across the supported Python matrix (OSS-012).
   test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python
+        run: uv python install ${{ matrix.python }}
+      - name: Create environment
+        run: uv venv --python ${{ matrix.python }}
+      - name: Install project + dev dependencies
+        run: uv pip install -e ".[dev]"
+      - name: Run full test suite
+        run: uv run pytest -q --durations=20
+
+  # Docker integration: genuine daemon, real containers. The suite skips
+  # without a daemon, so assert the runner daemon first (no fake green).
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Create environment
+        run: uv venv --python 3.12
+      - name: Install project + dev dependencies
+        run: uv pip install -e ".[dev]"
+      - name: Assert Docker daemon
+        run: docker version
+      - name: Docker integration suite
+        run: uv run pytest tests/test_docker_integration.py -q
+
+  # Real browser E2E: guided setup -> run -> evidence, plus keyboard/focus and
+  # reduced-motion checks in Chromium.
+  browser-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Create environment
+        run: uv venv --python 3.12
+      - name: Install project + dev + e2e dependencies
+        run: uv pip install -e ".[dev,e2e]"
+      - name: Install Chromium
+        run: uv run playwright install --with-deps chromium
+      - name: Browser E2E
+        run: uv run pytest tests/launch/test_browser_e2e.py -q -rs
+
+  # Install matrix: fresh virtualenv, editable install, installed entry point,
+  # and the installer dry-run on every supported OS/Python cell.
+  install-matrix:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install matrix smoke
+        env:
+          PYTHON_BIN: python3
+        run: bash scripts/launch/install_matrix.sh
+
+  # WSL parity: the installer's WSL branch and dry-run contract. A genuine WSL
+  # kernel is a manual launch check (see docs/LAUNCH-TEST-GATE.md).
+  install-wsl-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: WSL contract
+        run: python scripts/launch/install_matrix.py --check --platform wsl --json
+      - name: Installer dry-run
+        env:
+          BENCHY_INSTALL_DRY_RUN: "1"
+          BENCHY_INSTALL_DIR: ${{ runner.temp }}/src
+          HOME: ${{ runner.temp }}/home
+        run: |
+          bash install.sh
+          test ! -d "$BENCHY_INSTALL_DIR"
+
+  # Fast launch gates: upgrade/migration fixture, 55-run performance smoke,
+  # accessibility DOM contract, and the installer contract tests.
+  launch-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -25,33 +135,14 @@ jobs:
         run: uv venv --python 3.12
       - name: Install project + dev dependencies
         run: uv pip install -e ".[dev]"
-      - name: Run tests
-        run: uv run pytest -q
-
-  # Nightly: full Docker integration (genuine daemon, real containers).
-  docker:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    services:
-      docker:
-        image: docker:29.7.2
-        ports:
-          - 2375:2376
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Set up Python
-        run: uv python install 3.12
-      - name: Create environment
-        run: uv venv --python 3.12
-      - name: Install project + dev dependencies
-        run: uv pip install -e ".[dev]"
-      - name: Docker integration
-        run: uv run pytest tests/test_docker_integration.py -q
+      - name: Upgrade, performance, accessibility, install contracts
+        run: |
+          uv run pytest \
+            tests/launch/test_upgrade_v2_state.py \
+            tests/launch/test_performance_smoke.py \
+            tests/launch/test_accessibility_smoke.py \
+            tests/launch/test_install_matrix.py \
+            tests/launch/test_ci_contract.py -q -rs
 
   # Nightly: provider conformance (Modal/Nebius with fake transport; live
   # Modal only when secrets exist, otherwise it skips — never fake green).
