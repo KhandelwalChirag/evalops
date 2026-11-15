@@ -117,6 +117,12 @@ def test_mini_source_pin_installs_exact_pypi_release_without_git():
     assert "mini-swe-agent==2.4.6" in plan.command
     assert " mcp" in plan.command
     assert "pip install ." not in plan.command
+    # The harness dependency tree must not upgrade the task image's own
+    # numpy/scipy: install into a private prefix and launch mini through a
+    # wrapper that drops PYTHONPATH before the agent's shell commands.
+    assert "--ignore-installed" in plan.command
+    assert '--prefix "$PREFIX"' in plan.command
+    assert "/usr/local/libexec/benchy-harness" in plan.command
     assert plan.runtime_check == "command -v mini"
     # Even when the source checkout exists, the derived image uses the pinned
     # release so minimal images need no git/compiler.

@@ -363,7 +363,11 @@ class RunService:
             for result in results
             if result.verdict == "warn"
         ]
-        recovery = dict(run.recovery or {})
+        # Merge into the freshest recovery document. `start()` wrote the disk
+        # preflight into it after this call's `run` object was loaded; using the
+        # stale object would silently drop that record.
+        current = self.store.get_run(run.run_id)
+        recovery = dict(current.recovery or {})
         recovery["preflight"] = [result.to_dict() for result in results]
         recovery["preflight_warnings"] = warnings
         recovery["preflight_required"] = full_run

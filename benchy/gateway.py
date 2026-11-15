@@ -79,6 +79,10 @@ class GatewayConfig:
     transcript_path: str | Path = ""
     max_prompt_tokens: int = 0
     max_completion_tokens: int = 0
+    # A per-call output ceiling. The run budget is a *total*, not a request
+    # size: sending it verbatim as `max_tokens` asks providers for millions of
+    # tokens and is rejected (HTTP 400/402) before the model answers.
+    max_tokens_per_call: int = 32768
     max_usd: Optional[float] = None
     advertise_host: str = "127.0.0.1"
     bind_host: str = "127.0.0.1"
@@ -265,10 +269,19 @@ class Gateway:
                 return self._budget_response(reason, request_body)
 
             # Clamp the completion budget without altering provider semantics:
-            # the client's own max_tokens is a request, the cap is policy.
+            # the client's own max_tokens is a request, the cap is policy. When
+            # the client sends none, inject the per-call ceiling (or what is
+            # left of the run budget, if smaller) — never the whole run budget,
+            # which providers reject as an impossible output request.
             max_tokens = request_body.get("max_tokens")
-            if remaining and (not isinstance(max_tokens, int) or max_tokens > remaining):
-                request_body["max_tokens"] = remaining
+            per_call_cap = int(self.config.max_tokens_per_call or 0)
+            limit = per_call_cap or remaining
+            if remaining and per_call_cap:
+                limit = min(remaining, per_call_cap)
+            if limit and (
+                not isinstance(max_tokens, int) or max_tokens <= 0 or max_tokens > limit
+            ):
+                request_body["max_tokens"] = limit
                 body = json.dumps(request_body).encode("utf-8")
 
         url = self.target_url(path)

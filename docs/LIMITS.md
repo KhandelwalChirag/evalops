@@ -22,6 +22,11 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
   task's declared agent timeout, then the manifest timeout; the result is
   clamped by `budget.max_wall_clock_s` and an 8-hour runtime ceiling. The
   manifest's 900 s is not a universal cap.
+- **The run budget is not a request size.** The gateway sends
+  `max_tokens` per call as the smaller of the remaining run completion budget
+  and a 32,768-token per-call ceiling. Sending the whole run budget as one
+  completion request is rejected by providers (HTTP 400/402) before the model
+  runs; the per-call cap is recorded in the trial transcript.
 - **Seeded workspaces are text-only.** `Task.files` / `Recipe.seed_files` carry
   string contents; binary fixtures belong in the image.
 - **Agent step bounds are adapter-specific.** mini-swe-agent supports
@@ -39,6 +44,10 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
   capacity, not the rule.
 - **Capacity detection is Linux-shaped.** Host cpu/memory come from
   `os.cpu_count()` and `/proc/meminfo`; elsewhere the platform assumes 4 GB.
+  When the enforced sandbox limit differs from `/proc/meminfo` (a container or
+  WSL cgroup that accepts a larger limit), `BENCHY_NODE_CPUS` and
+  `BENCHY_NODE_MEMORY_MB` declare the capacity explicitly. The declared values
+  are used as-is and recorded in the plan; they never lower a task's own floor.
 - **Credentials live in the environment, not in manifests.** A suite reads the
   key from the environment or a `.env` file and records only the source label.
 - **Gold patches are text-only.** A local task's `gold_patch` is an
@@ -46,6 +55,9 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 - **Free model tiers are rate-limited by the provider**, not by evalops. A
   429 mid-trial is classified as infrastructure, and evalops will not retry
   until green — add credit or choose a paid endpoint for a clean measurement.
+  A zero-credit paid-model account fails at the first call with the provider's
+  402 text in the transcript and is excluded as `INFRA_MODEL`; free-tier models
+  remain usable only while their daily request allowance lasts.
 - **Artifact-mode gold payloads may be binary.** The loader stores binary gold
   fixtures (for example a reference PNG an oracle opens) base64-encoded in the
   secret store and materialises the exact bytes in the gold sandbox. Text and
@@ -123,3 +135,26 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
   optional `pip-audit` advisory audit run in CI. See `SECURITY.md`.
 - Treat this as a solid engineering foundation, not a hardened multi-tenant
   service.
+
+## Observed in a real 12-task attempt (2026-11-16)
+
+- **A free model can be the binding constraint, not the platform.** The NIM
+  free `nemotron-3-ultra-550b-a55b` completed 42–80 model steps per 1,800 s
+  trial. All four scored trials were `MODEL_FAIL`; a fifth task did not finish
+  inside the bound. This is a model-quality/latency limit, not an exclusion to
+  be hidden.
+- **The agent step bound is a real cap.** `risk-scorer-replay` used all 80
+  steps on black-box probing and had no steps left for the final implementation.
+  Raising `max_steps` raises the wall-clock cost; it does not guarantee a
+  solution.
+- **The same task can fail the same tests twice.** Two independent
+  `session-window-debug` samples both failed the same four semantic tests. That
+  is a reproducible model failure; it is reported, not averaged away.
+- **A derived harness image is portable across the tested benchmark base
+  images.** mini-swe-agent 2.4.6 installed from the exact PyPI release plus
+  `mcp` into a private prefix on Python 3.11–3.13 images; `mini --help` worked
+  while the task's own `numpy`/`scipy` versions were unchanged.
+- **A per-trial timeout is a measurement decision.** One photonic attempt was
+  still iterating against its local checker at 1,800 s and became an excluded
+  trial. A longer bound is honest only if the wall-clock budget and the
+  report's `timeouts` block carry it.

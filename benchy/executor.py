@@ -1038,6 +1038,7 @@ class TrialExecutor:
             "pricing_source": model.pricing_source,
             "max_prompt_tokens": remaining["max_prompt_tokens"],
             "max_completion_tokens": remaining["max_completion_tokens"],
+            "max_tokens_per_call": gateway.config.max_tokens_per_call,
             "max_usd": remaining["max_usd"],
             "base_url": gateway.base_url,
             "bind_host": bind,
