@@ -259,7 +259,7 @@ Status: `READY` · Depends: OSS-001
 - Add tests for 401/403/404/timeout.
 
 ### OSS-017 — Cost truth for free and unknown prices
-Status: `READY`
+Status: `DONE` · merge `f081007` · evidence: `test_benchy_cost.py` 10 passed; post-merge API/store/report/evidence/CLI/planner/contracts/web/e2e 63 passed. `benchy/costing.py`, `benchy/preflight.py`, `POST /api/v1/runs:preflight`.
 
 - Distinguish known-free (`$0.00`) from unknown price.
 - Store NIM/free-tier pricing as known-zero only when true.
