@@ -277,7 +277,7 @@ Status: `DONE` · merge `9a9078e` · evidence: retention 14 + store/CLI/evidence
 - Test dry-run and real cleanup.
 
 ### OSS-019 — Docs, quickstart, and launch content
-Status: `READY`
+Status: `DONE` · merge `9f01619` · evidence: docs contract 10 + landing/web/setup/a11y 26 passed; committed NIM canary bundle verifies offline (14 artifacts); real Chromium screenshots/GIF. `docs/QUICKSTART.md`, `LIMITATIONS.md`, `LAUNCH-POST.md`, `EXAMPLE-REPORT.md`, `DOCS-VERIFICATION.md`. No real agent PASS yet (OSS-004).
 
 - Update docs for async setup, assistant UI, auto-concurrency, install.
 - Add a real screenshot/GIF of the guided flow.
