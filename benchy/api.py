@@ -234,10 +234,44 @@ class SetupSessionIn(Strict):
 
 class SetupStartIn(Strict):
     reason: str = "guided setup"
+    actor: Optional[str] = Field(default=None, max_length=120)
 
 
 class SetupCancelIn(Strict):
     reason: str = "cancelled by user"
+    actor: Optional[str] = Field(default=None, max_length=120)
+
+
+class SetupDuplicateIn(Strict):
+    reason: str = "duplicate setup session"
+    actor: Optional[str] = Field(default=None, max_length=120)
+
+
+class SetupSessionPatchIn(Strict):
+    """Editable setup inputs. Omitted fields keep their saved value."""
+
+    repo_url: Optional[str] = None
+    commit: Optional[str] = None
+    subdir: Optional[str] = None
+    benchmark_version_ids: Optional[list[str]] = None
+    scope: Optional[Literal["full", "subset"]] = None
+    task_ids: Optional[list[str]] = None
+    model_ref: Optional[str] = None
+    provider: Optional[str] = None
+    base_url: Optional[str] = None
+    api_key: Optional[str] = Field(default=None, repr=False)
+    api_key_env: Optional[str] = None
+    assistant_harness: Optional[
+        Literal["claude-code", "codex", "opencode", "builtin"]
+    ] = None
+    benchmark_family: Optional[str] = None
+    trials_per_task: Optional[int] = Field(None, ge=1, le=50)
+    verification_repeats: Optional[int] = Field(None, ge=1, le=10)
+    max_usd: Optional[float] = Field(None, gt=0)
+    max_wall_clock_s: Optional[int] = Field(None, ge=1, le=7 * 24 * 3600)
+    concurrency: Optional[int] = Field(None, ge=1, le=64)
+    use_recommendation: bool = False
+    actor: Optional[str] = Field(default=None, max_length=120)
 
 
 class SetupConcurrencyIn(Strict):
@@ -2097,18 +2131,72 @@ def create_app(
         return ctx.setup().get_session(session_id)
 
     @app.patch(f"{API}/setup/sessions/{{session_id}}")
-    def update_setup_session(
-        session_id: str, body: SetupConcurrencyIn, request: Request
+    def edit_setup_session(
+        session_id: str, body: SetupSessionPatchIn, request: Request
     ):
+        """Edit a draft/failed session in place; the session id never changes.
+
+        Concurrency edits are applied through the auto-concurrency path so an
+        explicit value still wins and ``use_recommendation`` resets the choice.
+        """
+        payload = body.model_dump(exclude_unset=True)
+        actor = _clean_actor(payload.pop("actor", None))
+        concurrency_payload = {
+            key: payload.pop(key)
+            for key in ("concurrency", "use_recommendation")
+            if key in payload
+        }
+
         def action():
-            return ctx.setup().update_concurrency(session_id, body.model_dump())
+            result = None
+            if payload:
+                result = ctx.setup().edit_session(session_id, payload, actor=actor)
+            if concurrency_payload:
+                result = ctx.setup().update_concurrency(
+                    session_id, concurrency_payload
+                )
+            return result or ctx.setup().get_session(session_id)
 
         return idempotent(
             request,
-            f"setup-concurrency:{session_id}",
-            body.model_dump(),
+            f"setup-edit:{session_id}",
+            body.model_dump(exclude_unset=True),
             action,
+            status_code=200,
         )
+
+    @app.post(f"{API}/setup/sessions/{{session_id}}:duplicate", status_code=201)
+    def duplicate_setup_session(
+        session_id: str, request: Request, body: SetupDuplicateIn | None = None
+    ):
+        reason = body.reason if body else "duplicate setup session"
+        actor = _clean_actor(body.actor if body else None)
+        payload = body.model_dump() if body else {}
+
+        def action():
+            return ctx.setup().duplicate_session(
+                session_id, actor=actor, reason=reason
+            )
+
+        return idempotent(
+            request,
+            f"setup-duplicate:{session_id}",
+            payload,
+            action,
+            status_code=201,
+        )
+
+    @app.delete(f"{API}/setup/sessions/{{session_id}}")
+    def delete_setup_session(session_id: str, actor: Optional[str] = None):
+        """Delete a draft/failed session. Repeated DELETE is idempotent."""
+        return ctx.setup().delete_session(session_id, actor=_clean_actor(actor))
+
+    @app.get(f"{API}/setup/sessions/{{session_id}}/events")
+    def list_setup_session_events(
+        session_id: str, limit: int = Query(200, ge=1, le=1000)
+    ):
+        """Durable audit trail for this setup session (oldest first)."""
+        return ctx.setup().session_events(session_id, limit=limit)
 
     @app.post(f"{API}/setup/sessions/{{session_id}}:start", status_code=202)
     def start_setup_session(
@@ -2120,6 +2208,7 @@ def create_app(
         instead of holding a request open.
         """
         reason = body.reason if body else "guided setup"
+        actor = _clean_actor(body.actor if body else None)
         payload = body.model_dump() if body else {}
         idempotency_key = request.headers.get("Idempotency-Key", "")
 
@@ -2128,6 +2217,7 @@ def create_app(
                 session_id,
                 reason=reason,
                 idempotency_key=idempotency_key,
+                actor=actor,
             )
 
         return idempotent(
@@ -2143,6 +2233,7 @@ def create_app(
         session_id: str, request: Request, body: SetupStartIn | None = None
     ):
         reason = body.reason if body else "retry guided setup"
+        actor = _clean_actor(body.actor if body else None)
         payload = body.model_dump() if body else {}
         idempotency_key = request.headers.get("Idempotency-Key", "")
 
@@ -2151,6 +2242,7 @@ def create_app(
                 session_id,
                 reason=reason,
                 idempotency_key=idempotency_key,
+                actor=actor,
             )
 
         return idempotent(
@@ -2166,7 +2258,9 @@ def create_app(
         session_id: str, body: SetupCancelIn | None = None
     ):
         return ctx.setup().cancel_session(
-            session_id, reason=(body.reason if body else "cancelled by user")
+            session_id,
+            reason=(body.reason if body else "cancelled by user"),
+            actor=_clean_actor(body.actor if body else None),
         )
 
     @app.get(f"{API}/setup/sessions/{{session_id}}/job")

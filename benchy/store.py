@@ -457,6 +457,16 @@ CREATE INDEX IF NOT EXISTS idx_setup_jobs_session
 CREATE UNIQUE INDEX IF NOT EXISTS idx_setup_jobs_active
   ON setup_jobs(session_id) WHERE status IN ('queued', 'running');
 
+-- Deleting a setup session is idempotent: the row is removed (and its jobs
+-- cascade), while this tombstone keeps the audit answer for a repeated
+-- DELETE. It is not a soft-deleted session and is never listed.
+CREATE TABLE IF NOT EXISTS setup_session_deletions (
+  session_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  deleted_at REAL NOT NULL,
+  actor_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE TABLE IF NOT EXISTS nodes (
   node_id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -2898,6 +2908,116 @@ class Store:
         sql += " ORDER BY created_at DESC LIMIT ?"
         params.append(max(1, min(500, int(limit))))
         return [self._setup_job_row(row) for row in self._all(sql, params)]
+
+    def delete_setup_session(self, session_id: str) -> bool:
+        """Hard-delete one setup session row. Jobs are removed separately."""
+        with self._tx() as c:
+            cur = c.execute("DELETE FROM setup_sessions WHERE session_id=?", (session_id,))
+        self._notify()
+        return cur.rowcount > 0
+
+    def delete_setup_jobs(self, session_id: str) -> int:
+        """Delete every durable job row for a session, including terminal ones."""
+        with self._tx() as c:
+            cur = c.execute("DELETE FROM setup_jobs WHERE session_id=?", (session_id,))
+        self._notify()
+        return int(cur.rowcount or 0)
+
+    def record_setup_session_deletion(
+        self,
+        session_id: str,
+        *,
+        project_id: str,
+        actor: Optional[dict[str, Any]] = None,
+        deleted_at: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Keep an idempotency tombstone after a hard delete."""
+        ts = float(deleted_at if deleted_at is not None else now())
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO setup_session_deletions"
+                "(session_id,project_id,deleted_at,actor_json) VALUES(?,?,?,?)",
+                (session_id, project_id, ts, canonical_json(actor or {})),
+            )
+        self._notify()
+        return {
+            "session_id": session_id,
+            "project_id": project_id,
+            "deleted_at": ts,
+            "actor": dict(actor or {}),
+        }
+
+    def get_setup_session_deletion(self, session_id: str) -> Optional[dict[str, Any]]:
+        row = self._one(
+            "SELECT * FROM setup_session_deletions WHERE session_id=?", (session_id,)
+        )
+        if row is None:
+            return None
+        return {
+            "session_id": row["session_id"],
+            "project_id": row["project_id"],
+            "deleted_at": row["deleted_at"],
+            "actor": json.loads(row["actor_json"] or "{}"),
+        }
+
+    def setup_sessions_using_endpoint(
+        self, endpoint_id: str, *, exclude_session: str = ""
+    ) -> list[str]:
+        """Session ids whose saved selection names this endpoint.
+
+        Used before deleting a session-owned endpoint so a duplicate or a
+        second session that shares it is never broken.
+        """
+        if not endpoint_id:
+            return []
+        found: list[str] = []
+        for row in self._all("SELECT session_id,selection_json FROM setup_sessions"):
+            if row["session_id"] == exclude_session:
+                continue
+            try:
+                selection = json.loads(row["selection_json"] or "{}")
+            except ValueError:
+                continue
+            model = selection.get("model") or {}
+            if str(model.get("endpoint_id") or "") == endpoint_id:
+                found.append(row["session_id"])
+        return found
+
+    def setup_sessions_using_key_ref(
+        self, key_ref: str, *, exclude_session: str = ""
+    ) -> list[str]:
+        """Session ids whose saved model selection still references a secret."""
+        if not key_ref:
+            return []
+        found: list[str] = []
+        for row in self._all("SELECT session_id,selection_json FROM setup_sessions"):
+            if row["session_id"] == exclude_session:
+                continue
+            try:
+                selection = json.loads(row["selection_json"] or "{}")
+            except ValueError:
+                continue
+            model = selection.get("model") or {}
+            if str(model.get("api_key_ref") or "") == key_ref:
+                found.append(row["session_id"])
+        return found
+
+    def endpoints_using_key_ref(self, key_ref: str) -> list[str]:
+        if not key_ref:
+            return []
+        return [
+            row["endpoint_id"]
+            for row in self._all(
+                "SELECT endpoint_id FROM endpoints WHERE api_key_ref=?", (key_ref,)
+            )
+        ]
+
+    def delete_endpoint(self, endpoint_id: str) -> bool:
+        """Delete a session-owned endpoint row; never call for a shared one."""
+        with self._tx() as c:
+            cur = c.execute("DELETE FROM endpoints WHERE endpoint_id=?", (endpoint_id,))
+        self._notify()
+        return cur.rowcount > 0
 
     def claim_next_setup_job(
         self, *, holder_id: str, ttl_s: int = 60
