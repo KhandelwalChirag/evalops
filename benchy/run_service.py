@@ -335,6 +335,23 @@ class RunService:
         manifest = self.store.get_harness(run.spec.harness_manifest_id)
         if manifest.status is not ManifestStatus.FROZEN:
             raise ValidationError("the harness manifest is not frozen")
+        # Disk safety is part of preflight: warn loudly, refuse below the error
+        # threshold. The check is on BENCHY_HOME because runs, artifacts, and
+        # bundles all live there.
+        from benchy.retention import disk_preflight
+
+        disk = disk_preflight(self.settings)
+        recovery = dict(run.recovery or {})
+        recovery["disk"] = disk.to_dict()
+        self.store.set_run_recovery(run_id, recovery)
+        if disk.level == "error":
+            self.store.append_event(run_id, "run.disk_blocked", disk.to_dict())
+            raise ValidationError(
+                f"not enough free disk to start a run: {disk.message}",
+                fields={"disk": disk.message},
+            )
+        if disk.level == "warn":
+            self.store.append_event(run_id, "run.disk_warning", disk.to_dict())
         runnable = {
             (item["benchmark_version_id"], item["task_id"])
             for item in plan.resolved_tasks

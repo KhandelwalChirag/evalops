@@ -297,6 +297,66 @@ def cmd_demo(args: argparse.Namespace) -> int:
         context.close()
 
 
+def cmd_clean(args: argparse.Namespace) -> int:
+    from benchy.retention import (
+        RetentionOptions,
+        RetentionService,
+        default_docker_inventory,
+        parse_duration,
+        summarize,
+    )
+    from benchy.store import Store
+
+    settings = Settings.load(args.home, ensure=False)
+    selected = {
+        "runs": args.runs,
+        "artifacts": args.artifacts,
+        "images": args.images,
+        "containers": args.containers,
+    }
+    if not any(selected.values()):
+        selected = {name: True for name in selected}
+    try:
+        older_than_s = parse_duration(args.older_than)
+    except ValueError as exc:
+        print(f"clean: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    options = RetentionOptions(
+        dry_run=bool(args.dry_run),
+        older_than_s=older_than_s,
+        keep_last=max(0, int(args.keep_last)),
+        **selected,
+    )
+    store = Store(settings) if settings.db_path.is_file() else None
+    service = RetentionService(settings, store, docker=default_docker_inventory())
+    try:
+        plan = service.plan(options)
+        if not args.dry_run and not args.yes:
+            if not sys.stdin.isatty():
+                print(summarize(plan))
+                print(
+                    "\nrefusing to delete without confirmation: re-run with --yes "
+                    "(or use --dry-run to inspect)",
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE
+            print(summarize(plan))
+            answer = input("\nDelete these items? [y/N] ")
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("aborted; nothing was deleted")
+                return EXIT_OK
+        if not args.dry_run:
+            plan = service.apply(plan)
+    finally:
+        if store is not None:
+            store.close()
+    if args.json:
+        _print(plan, True)
+    else:
+        print(summarize(plan))
+    return EXIT_OK if plan.get("ok") else EXIT_INFRA
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     settings = Settings.load(args.home)
     # Verification is local and does not read the original run database.
@@ -349,6 +409,9 @@ def cmd_run_start(args: argparse.Namespace) -> int:
         print("plan is over budget:", "; ".join(planned["plan"]["warnings"]), file=sys.stderr)
         return EXIT_USAGE
     started = client.post(f"/runs/{run_id}:start", {"reason": "CLI start"}, key=f"start-{run_id}")
+    disk = (started.get("disk") or {}) if isinstance(started, dict) else {}
+    if disk.get("level") == "warn" and not args.json:
+        print(f"warning: {disk.get('message')}", file=sys.stderr)
     if args.json and not args.wait:
         _print(started, True)
         return EXIT_OK
@@ -956,6 +1019,41 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor", help="check first-run prerequisites")
     common(p, needs_api=False)
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser(
+        "clean",
+        help="remove stale runs, artifacts, and benchy-owned Docker objects",
+    )
+    p.add_argument("--home", default=None)
+    p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show exactly what would be removed; makes no changes (default: delete)",
+    )
+    p.add_argument("--runs", action="store_true", help="sweep stale runs and run directories")
+    p.add_argument(
+        "--artifacts", action="store_true", help="sweep unreferenced artifact blobs and tmp files"
+    )
+    p.add_argument(
+        "--images", action="store_true", help="remove stale benchy-harness-* images"
+    )
+    p.add_argument(
+        "--containers", action="store_true", help="remove stopped benchy-managed containers"
+    )
+    p.add_argument(
+        "--older-than",
+        default="30d",
+        help="only items older than this duration (for example 12h, 7d, 2w)",
+    )
+    p.add_argument(
+        "--keep-last",
+        type=int,
+        default=10,
+        help="always keep the newest N runs/containers/images (default: 10; 0 = none)",
+    )
+    p.add_argument("--yes", action="store_true", help="confirm deletion without prompting")
+    p.set_defaults(func=cmd_clean)
 
     # run
     run_parser = sub.add_parser("run", help="run lifecycle")

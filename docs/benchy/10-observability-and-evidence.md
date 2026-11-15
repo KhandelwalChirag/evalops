@@ -55,6 +55,8 @@ run.resumed
 run.paused
 run.finished
 run.failed
+run.disk_warning
+run.disk_blocked
 
 trial.created
 trial.state

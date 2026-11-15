@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## Unreleased — OSS-011 security baseline
+## Unreleased
 
 ### Added
 - **Control-plane HTTP hardening** (`benchy/http_security.py`): per-client
@@ -23,6 +23,21 @@ All notable changes to this project are documented here.
   no-telemetry-by-default.
 - **Disclosure and runbooks:** `SECURITY.md`,
   `docs/TLS-REVERSE-PROXY.md`, `docs/KEY-STORAGE.md`; CI `security` job.
+- **Retention and disk safety** (`benchy clean`, `benchy/retention.py`):
+  dry-run-first cleanup for runs, content-addressed artifacts, stopped
+  `benchy-*` containers, and `benchy-harness-*` images, with `--older-than`,
+  `--keep-last`, `--yes`, and JSON output. Active runs, active leases, verified
+  evidence, the home directory, shared artifacts, and every unknown Docker
+  object are never removed. The full policy is in `docs/RETENTION.md`.
+- **Pre-run disk preflight**: `statvfs` on `BENCHY_HOME` warns under
+  `BENCHY_DISK_WARN_GB` (default 10 GB) and refuses to start under
+  `BENCHY_DISK_ERROR_GB` (default 2 GB). Results are recorded as
+  `recovery.disk` plus `run.disk_warning` / `run.disk_blocked` events and are
+  surfaced by `benchy run start`.
+
+### Changed
+- Derived harness images are built with `benchy.managed=true` and
+  `benchy.harness-image=true` labels for strict ownership checks.
 
 ## Benchy 2.0.0 — handoff evaluation, repair, checkpoints + Phase 2–4
 

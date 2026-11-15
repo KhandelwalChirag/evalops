@@ -357,6 +357,7 @@ def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
     data["models"] = [arm.model.to_dict() for arm in run.spec.arms]
     data["report_ready"] = bool(context.store.get_report(run.run_id)["md"])
     data["bundle"] = (run.recovery or {}).get("bundle")
+    data["disk"] = (run.recovery or {}).get("disk")
     return data
 
 
