@@ -133,7 +133,13 @@ smoke-tested manually against an existing no-git Terminal-Bench agent image
   harness install does not depend on it.
 
 The repeatable integration check is: build a derived image for a minimal base
-(for example `python:3.11-slim` without git), run mini-swe-agent against the
+(for example `python:3.12-slim` without git), run mini-swe-agent against the
 gateway, and assert the trial emits `harness.preinstalled` and no
 `pip install`. That check is Docker/network-dependent, so it is not part of the
 offline suite.
+
+That check now lives in `scripts/harness_matrix.py` and runs nightly in the
+`harness-matrix` CI job. The matrix also covers Aider and OpenCode with exact
+pins, requires a scored `PASS`, and verifies every evidence bundle. See
+[HARNESS-MATRIX.md](HARNESS-MATRIX.md) for the compatibility table and the
+honest gaps.
