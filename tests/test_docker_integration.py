@@ -127,6 +127,26 @@ def test_git_baseline_diff_and_isolated_apply():
         verifier.destroy()
 
 
+def test_verifier_container_is_kernel_network_less():
+    """A verifier policy wins over recipe.network: only loopback exists."""
+    from benchy.network_policy import build_policy
+
+    provider = DockerProvider()
+    recipe = basic_recipe(recipe_id="docker-verifier-none", network=True)
+    verifier = provider.create(
+        recipe, "verifier-1", network_policy=build_policy("verifier-1")
+    )
+    try:
+        interfaces = set(verifier.exec("ls /sys/class/net").combined_output().split())
+        assert interfaces == {"lo"}, interfaces
+        probe = verifier.exec(
+            "python -c \"import socket; socket.create_connection(('1.1.1.1', 80), 2)\""
+        )
+        assert not probe.ok
+    finally:
+        verifier.destroy()
+
+
 def test_agent_commits_do_not_hide_the_work():
     """mini-swe-agent v2 commits its own changes; the patch must still find them.
 

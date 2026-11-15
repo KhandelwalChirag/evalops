@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import io
+import json
+import logging
 import os
+import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -145,3 +150,258 @@ def test_probe_policies_get_the_docker_host_gateway_route(context):
         flags = docker_flags_for_policy(policy)
         assert "--add-host" in flags
         assert "host.docker.internal:host-gateway" in flags
+
+
+# ---------------------------------------------------------------------------
+# OSS-011: key storage, redaction, verifier network-none, no telemetry
+# ---------------------------------------------------------------------------
+
+
+def test_secret_file_is_0600_and_reads_tighten_loose_modes(tmp_path):
+    from benchy.secrets import read_secret_file, resolve_secret_file, write_secret_file
+
+    home = tmp_path / "home"
+    path = write_secret_file("secrets/setup/s1.key", "sk-local-secret-value", home=home)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert read_secret_file("secrets/setup/s1.key", home=home) == "sk-local-secret-value"
+
+    os.chmod(path, 0o644)
+    assert resolve_secret_file("secrets/setup/s1.key", home=home)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_secret_file_rejects_escape_and_symlink(tmp_path):
+    from benchy.errors import SecretError
+    from benchy.secrets import resolve_secret_file, write_secret_file
+
+    home = tmp_path / "home"
+    home.mkdir()
+    with pytest.raises(SecretError):
+        resolve_secret_file("../outside.key", home=home)
+    with pytest.raises(SecretError):
+        write_secret_file("../outside.key", "x", home=home)
+
+    outside = tmp_path / "outside.key"
+    outside.write_text("outside-secret", encoding="utf-8")
+    link = home / "link.key"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+    with pytest.raises(SecretError):
+        resolve_secret_file("link.key", home=home)
+
+
+def test_secret_reference_validation_rejects_raw_keys():
+    from benchy.errors import SecretError
+    from benchy.secrets import validate_secret_ref
+
+    assert validate_secret_ref("env://OPENROUTER_API_KEY") == "env://OPENROUTER_API_KEY"
+    assert validate_secret_ref("secret-file://secrets/setup/a.key")
+    assert validate_secret_ref("keyring://benchy/openrouter")
+    assert validate_secret_ref("") == ""
+    for bad in (
+        "sk-" + "a" * 40,
+        "ghp_" + "b" * 36,
+        "vault://benchy/key",
+        "env://not a name",
+        "secret-file://../etc/passwd",
+        "keyring://missing-user",
+    ):
+        with pytest.raises(SecretError):
+            validate_secret_ref(bad)
+
+
+def test_keyring_is_optional_and_fails_honestly(monkeypatch):
+    import benchy.secrets as secrets
+
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert secrets.keyring_available() is False
+    assert secrets.describe_keyring()["plaintext_fallback"] is False
+    from benchy.errors import SecretError
+
+    with pytest.raises(SecretError, match="keyring"):
+        secrets.read_keyring("benchy/openrouter")
+    with pytest.raises(SecretError, match="keyring"):
+        secrets.resolve_secret_ref("keyring://benchy/openrouter")
+
+
+def test_settings_resolves_all_reference_kinds_without_persisting_values(settings, monkeypatch):
+    from benchy.secrets import write_secret_file
+
+    monkeypatch.setenv("BENCHY_SECURITY_TEST_KEY", "env-secret-value")
+    assert settings.api_key_for("env://BENCHY_SECURITY_TEST_KEY") == "env-secret-value"
+    assert settings.api_key_for("secret://BENCHY_SECURITY_TEST_KEY") == "env-secret-value"
+    write_secret_file("secrets/setup/keyring-alternative.key", "file-secret-value", home=settings.home)
+    assert (
+        settings.api_key_for("secret-file://secrets/setup/keyring-alternative.key")
+        == "file-secret-value"
+    )
+    # Raw values and unknown schemes resolve to "" (not to the raw input).
+    assert settings.api_key_for("sk-" + "z" * 40) == ""
+    assert settings.api_key_for("vault://secret/key") == ""
+
+
+def test_endpoint_rejects_a_raw_key_and_never_stores_it(api_client):
+    raw = "sk-" + "q" * 40
+    response = api_client.post(
+        "/api/v1/endpoints",
+        json={
+            "provider": "openai-compatible",
+            "base_url": "https://example.invalid/v1",
+            "api_key_ref": raw,
+            "model_id": "m1",
+        },
+    )
+    assert response.status_code == 400
+    assert raw not in response.text
+    endpoints = api_client.get("/api/v1/endpoints").json()["items"]
+    assert all(raw not in json.dumps(endpoint) for endpoint in endpoints)
+
+
+def test_api_never_returns_a_resolved_key(api_client, monkeypatch):
+    secret = "sk-live-" + "R" * 30
+    monkeypatch.setenv("BENCHY_SECURITY_KEY", secret)
+    created = api_client.post(
+        "/api/v1/endpoints",
+        json={
+            "provider": "openai-compatible",
+            "base_url": "https://example.invalid/v1",
+            "api_key_ref": "env://BENCHY_SECURITY_KEY",
+            "model_id": "security-model",
+            "pricing": {"known": False},
+        },
+    )
+    assert created.status_code == 201, created.text
+    for path in ("/api/v1/endpoints", "/api/v1/models", "/api/v1/settings"):
+        response = api_client.get(path)
+        assert response.status_code == 200
+        assert secret not in response.text, path
+    assert created.json()["api_key_ref"] == "env://BENCHY_SECURITY_KEY"
+
+
+def test_json_logs_redact_credentials_and_free_text_tokens():
+    from benchy.observability import JsonFormatter, get_logger, log_event
+
+    secret = "sk-" + "L" * 30
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(JsonFormatter())
+    logger = get_logger("benchy-test-redaction")
+    logger.handlers = [handler]
+    logger.propagate = False
+    log_event(
+        logger,
+        "gateway call",
+        authorization=f"Bearer {secret}",
+        api_key=secret,
+        nested={"access_token": secret, "safe": "visible"},
+        detail=f"upstream rejected {secret}",
+    )
+    emitted = stream.getvalue()
+    assert secret not in emitted
+    assert "***" in emitted
+    payload = json.loads(emitted)
+    assert payload["fields"]["benchy_api_key"] == "***"
+    assert payload["fields"]["benchy_nested"]["safe"] == "visible"
+    assert "visible" not in payload["message"]
+
+
+def test_verifier_network_policy_stays_none_with_declared_hosts(context):
+    """Even a task/harness that declares hosts cannot give a verifier a route."""
+    from benchy.execution.factory import GroupManager
+    from benchy.network_policy import docker_flags_for_policy
+
+    groups = GroupManager(context.settings, context.store, runtime="docker")
+    policy, _ = groups._policy_for(
+        purpose="verifier-2",
+        environment={
+            "base_image": "python:3.12-slim",
+            "workdir": "/workspace",
+            "network_hosts": ["pypi.org", "github.com"],
+        },
+        task_metadata={"network_hosts": ["api.example.com"]},
+        harness_manifest={"capabilities": {"network_hosts": ["example.org"]}},
+    )
+    assert policy.network_mode() == "none"
+    assert policy.gateway_host is None
+    assert policy.allowed_hosts == []
+    for host in ("pypi.org", "github.com", "api.example.com", "127.0.0.1"):
+        assert policy.check(host).allowed is False, host
+
+    flags = docker_flags_for_policy(policy)
+    assert flags[flags.index("--network") + 1] == "none"
+    assert "host.docker.internal:host-gateway" not in flags
+    assert "--dns" not in flags
+    # Metadata hostnames are still pinned; that is harmless without a network.
+    assert "metadata.google.internal:127.0.0.1" in " ".join(flags)
+
+
+def test_runtime_verifier_groups_record_network_none(context, run_factory):
+    run = run_factory(tasks=["write-greeting"])
+    context.worker.drain(timeout_s=30)
+    verifier_groups = [
+        group
+        for group in context.store.list_groups(run.run_id)
+        if group.purpose.startswith("verifier")
+    ]
+    assert verifier_groups
+    for group in verifier_groups:
+        policy = (group.stats or {}).get("network_policy") or {}
+        assert policy.get("network") == "none", group.group_id
+        assert policy.get("gateway_host") is None
+        assert policy.get("allowed_hosts") == []
+
+
+def test_no_telemetry_by_default(monkeypatch):
+    from benchy.observability import ObservabilityConfig, Tracer, install_otel
+
+    monkeypatch.delenv("BENCHY_OTEL_ENABLED", raising=False)
+    cfg = ObservabilityConfig.from_env({})
+    assert cfg.enabled is False
+    assert Tracer(cfg).snapshot_spans() == []
+    assert install_otel()["status"] == "disabled"
+
+
+def test_web_and_control_plane_have_no_analytics_client():
+    root = Path(__file__).resolve().parents[2]
+    markers = (
+        "posthog",
+        "segment.com",
+        "mixpanel",
+        "google-analytics",
+        "googletagmanager",
+        "sentry.io",
+        "amplitude",
+        "plausible.io",
+        "umami",
+        "hotjar",
+        "fullstory",
+        "datadoghq",
+    )
+    scanned = 0
+    for directory in (root / "benchy" / "web", root / "benchy"):
+        for path in directory.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in {
+                ".js", ".html", ".css", ".py", ".ts",
+            }:
+                continue
+            if path.name == "observability.py" or path.name == "supply_chain.py":
+                # These mention telemetry *policy* and audit vocabulary only.
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore").lower()
+            scanned += 1
+            for marker in markers:
+                assert marker not in text, f"{marker} appears in {path}"
+    assert scanned > 20
+
+
+def test_settings_surface_reports_telemetry_off_and_key_store(api_client):
+    settings = api_client.get("/api/v1/settings").json()
+    assert settings["telemetry"]["enabled"] is False
+    assert settings["telemetry"]["exporter"] == "none"
+    assert settings["key_store"]["plaintext_fallback"] is False
+    assert settings["http_security"]["csrf_enabled"] is True
+    assert settings["http_security"]["session_secret_configured"] is False
+    assert "session_secret" not in settings["http_security"]
