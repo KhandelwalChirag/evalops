@@ -348,6 +348,28 @@ class DockerSandbox(Sandbox):
         proc = _run(["docker", "logs", "--tail", str(max(1, tail)), self.container_id], timeout=30)
         return (proc.stdout or "") + (proc.stderr or "")
 
+    def _ensure_parent(self, parent: str) -> None:
+        """Create a parent dir, falling back to root for non-root images.
+
+        Task images may declare ``USER nobody`` (risk-scorer-replay does), while
+        gold and verifier inputs are staged by the harness at absolute paths
+        such as ``/solution``. The default exec user then cannot create the
+        directory even though the harness owns container provisioning. Retry
+        as root before calling it an infrastructure failure; only the parent
+        directory is created by root, and files remain world-readable.
+        """
+        mkdir = _run(
+            ["docker", "exec", self.container_id, "mkdir", "-p", parent], timeout=60
+        )
+        if mkdir.returncode == 0:
+            return
+        root = _run(
+            ["docker", "exec", "-u", "0", self.container_id, "mkdir", "-p", parent],
+            timeout=60,
+        )
+        if root.returncode != 0:
+            raise SandboxError(f"mkdir for {parent} failed: {mkdir.stderr.strip()}")
+
     def put_text(self, path: str, content: str) -> None:
         self.put_bytes(path, content.encode("utf-8"))
 
@@ -355,9 +377,7 @@ class DockerSandbox(Sandbox):
         self._assert_alive()
         remote = path if path.startswith("/") else f"{self.recipe.workdir}/{path}"
         parent = os.path.dirname(remote) or "/"
-        mkdir = _run(["docker", "exec", self.container_id, "mkdir", "-p", parent], timeout=60)
-        if mkdir.returncode != 0:
-            raise SandboxError(f"mkdir for {parent} failed: {mkdir.stderr.strip()}")
+        self._ensure_parent(parent)
         with tempfile.NamedTemporaryFile("wb", suffix=".put", delete=False) as tmp:
             tmp.write(content)
             tmp_path = tmp.name
@@ -374,6 +394,14 @@ class DockerSandbox(Sandbox):
                  f"chmod 0644 {shlex.quote(remote)}"],
                 timeout=60,
             )
+            if chmod.returncode != 0:
+                # A root-owned file written by docker cp cannot be chmodded by
+                # a non-root image user; root owns the staging action too.
+                chmod = _run(
+                    ["docker", "exec", "-u", "0", self.container_id, "bash", "-lc",
+                     f"chmod 0644 {shlex.quote(remote)}"],
+                    timeout=60,
+                )
             if chmod.returncode != 0:
                 raise SandboxError(f"chmod failed for {remote}: {chmod.stderr.strip()}")
         finally:
