@@ -1029,6 +1029,70 @@ class Store:
         params.append(int(limit))
         return [self.get_run(r["run_id"]) for r in self._all(sql, params)]
 
+    def list_all_runs(self) -> list[Run]:
+        """Every run, newest first. Retention needs an unbounded view."""
+        return [
+            self.get_run(r["run_id"])
+            for r in self._all("SELECT run_id FROM runs ORDER BY created_at DESC")
+        ]
+
+    def active_run_ids(self) -> set[str]:
+        """Run ids that must never be swept by retention.
+
+        Non-terminal statuses are active by definition. A terminal row with an
+        ``ACTIVE`` lease is also protected: the worker still owns a sandbox and
+        the lease is the lock that proves it.
+        """
+        rows = self._all(
+            "SELECT run_id FROM runs WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')"
+        )
+        ids = {r["run_id"] for r in rows}
+        rows = self._all("SELECT DISTINCT run_id FROM leases WHERE status='ACTIVE'")
+        ids.update(r["run_id"] for r in rows)
+        return ids
+
+    def delete_run(self, run_id: str) -> dict[str, int]:
+        """Remove one run and every row that belongs to it.
+
+        Artifact blobs are content-addressed and shared; they are not removed
+        here. ``delete_artifacts`` is the separate, reference-counted sweep.
+        """
+        counts: dict[str, int] = {}
+        with self._tx() as c:
+            trials = c.execute(
+                "SELECT trial_id FROM trials WHERE run_id=?", (run_id,)
+            ).fetchall()
+            attempts = 0
+            for row in trials:
+                attempts += c.execute(
+                    "DELETE FROM attempts WHERE trial_id=?", (row["trial_id"],)
+                ).rowcount
+            counts["attempts"] = attempts
+            for table in (
+                "checkpoints",
+                "actions",
+                "events",
+                "run_artifacts",
+                "sandbox_groups",
+                "leases",
+                "trials",
+                "assistant_incidents",
+                "node_placements",
+            ):
+                counts[table] = c.execute(
+                    f"DELETE FROM {table} WHERE run_id=?", (run_id,)
+                ).rowcount
+            # Guided-setup history is useful evidence about how a run was
+            # created; detach it instead of deleting it.
+            counts["setup_sessions_detached"] = c.execute(
+                "UPDATE setup_sessions SET run_id='' WHERE run_id=?", (run_id,)
+            ).rowcount
+            counts["runs"] = c.execute(
+                "DELETE FROM runs WHERE run_id=?", (run_id,)
+            ).rowcount
+        self._notify()
+        return counts
+
     def add_trials(self, run_id: str, trials: list[Trial]) -> None:
         with self._tx() as c:
             for trial in trials:
@@ -1876,6 +1940,43 @@ class Store:
             (run_id,),
         )
         return [dict(r) for r in rows]
+
+    def artifact_usage(self) -> dict[str, set[str]]:
+        """Map sha256 -> run ids that reference it (retention refcount)."""
+        usage: dict[str, set[str]] = {}
+        for row in self._all("SELECT sha256,run_id FROM run_artifacts"):
+            usage.setdefault(row["sha256"], set()).add(row["run_id"])
+        return usage
+
+    def artifact_referenced(self, sha256: str) -> bool:
+        return (
+            self._one(
+                "SELECT 1 FROM run_artifacts WHERE sha256=? LIMIT 1", (sha256,)
+            )
+            is not None
+        )
+
+    def artifact_rows(self) -> list[dict[str, Any]]:
+        """Every artifact row with its live reference count."""
+        rows = self._all(
+            "SELECT a.sha256,a.name,a.size,a.media_type,a.created_at,"
+            "COUNT(ra.run_id) AS refs "
+            "FROM artifacts a LEFT JOIN run_artifacts ra ON ra.sha256=a.sha256 "
+            "GROUP BY a.sha256"
+        )
+        return [dict(r) for r in rows]
+
+    def delete_artifacts(self, shas: list[str]) -> int:
+        """Delete index rows that no surviving run references."""
+        removed = 0
+        with self._tx() as c:
+            for sha in shas:
+                removed += c.execute(
+                    "DELETE FROM artifacts WHERE sha256=? AND NOT EXISTS ("
+                    "SELECT 1 FROM run_artifacts WHERE run_artifacts.sha256=?)",
+                    (sha, sha),
+                ).rowcount
+        return removed
 
     def get_artifact(self, run_id: str, sha256: str) -> dict[str, Any]:
         row = self._one(

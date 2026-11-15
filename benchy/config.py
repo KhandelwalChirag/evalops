@@ -78,6 +78,10 @@ class Settings:
     sandbox_disk_mb: int = 2048
     sandbox_nofile: int = 1024
     sandbox_output_cap_bytes: int = 5_000_000
+    # Disk safety: a run warns below the warn threshold and refuses to start
+    # below the error threshold. Set either to 0 to disable that level.
+    disk_warn_gb: float = 10.0
+    disk_error_gb: float = 2.0
     extra: dict[str, str] = field(default_factory=dict)
 
     @classmethod
@@ -133,6 +137,8 @@ class Settings:
             sandbox_disk_mb=int(_env("BENCHY_SANDBOX_DISK_MB", "2048")),
             sandbox_nofile=int(_env("BENCHY_SANDBOX_NOFILE", "1024")),
             sandbox_output_cap_bytes=int(_env("BENCHY_SANDBOX_OUTPUT_CAP_BYTES", "5000000")),
+            disk_warn_gb=float(_env("BENCHY_DISK_WARN_GB", "10")),
+            disk_error_gb=float(_env("BENCHY_DISK_ERROR_GB", "2")),
         )
         if ensure:
             settings.ensure()
