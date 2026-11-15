@@ -273,8 +273,16 @@ def test_setup_start_fixture_harness_and_builtin_benchmark(api_client, context, 
         f"/api/v1/setup/sessions/{session['session_id']}:start",
         json={"reason": "setup test"},
     )
-    assert started.status_code == 200, started.text
+    assert started.status_code == 202, started.text
     payload = started.json()
+    assert payload["status"] == "starting"
+    assert payload["run_id"] is None
+    assert payload["job"]["status"] in {"queued", "running"}
+    assert payload["job"]["job_id"]
+    context.worker.drain(timeout_s=90)
+    refreshed = api_client.get(f"/api/v1/setup/sessions/{session['session_id']}")
+    assert refreshed.status_code == 200
+    payload = refreshed.json()
     run_id = payload["run_id"]
     assert run_id
     assert payload["dashboard_url"] == f"/#/runs/{run_id}"
@@ -287,10 +295,9 @@ def test_setup_start_fixture_harness_and_builtin_benchmark(api_client, context, 
     assert payload["harness"]["content_hash"]
     assert payload["gates"]["verdict"] == "pass"
     assert payload["status"] == "started"
+    assert payload["job"]["status"] == "succeeded"
+    assert [item["phase"] for item in payload["job"]["phases"]][-1] == "queued"
 
-    context.worker.drain(timeout_s=60)
-    refreshed = api_client.get(f"/api/v1/setup/sessions/{session['session_id']}")
-    assert refreshed.status_code == 200
     current = refreshed.json()
     assert current["progress"]["run_status"] == RunStatus.COMPLETED.value
     assert current["progress"]["phase"] == "completed"
@@ -316,11 +323,14 @@ def test_setup_auto_start(api_client, context, builtins):
     response = api_client.post("/api/v1/setup/sessions", json=body)
     assert response.status_code == 201, response.text
     session = response.json()
-    assert session["started"] is True
-    assert session["run_id"]
-    assert session["dashboard_url"] == f"/#/runs/{session['run_id']}"
-    context.worker.drain(timeout_s=60)
+    assert session["status"] == "starting"
+    assert session["run_id"] is None
+    assert session["job"]["status"] in {"queued", "running"}
+    context.worker.drain(timeout_s=90)
     final = api_client.get(f"/api/v1/setup/sessions/{session['session_id']}").json()
+    assert final["started"] is True
+    assert final["run_id"]
+    assert final["dashboard_url"] == f"/#/runs/{final['run_id']}"
     assert final["progress"]["run_status"] == RunStatus.COMPLETED.value
     assert final["progress"]["totals"]["passed"] == 1
 
@@ -356,11 +366,15 @@ def test_setup_create_and_start_are_idempotent(api_client, context, builtins):
     without_key = api_client.post(
         f"/api/v1/setup/sessions/{session_id}:start", json={}
     )
-    assert started.status_code == replayed.status_code == without_key.status_code == 200
-    run_id = started.json()["run_id"]
-    assert replayed.json()["run_id"] == run_id
-    assert without_key.json()["run_id"] == run_id
+    assert started.status_code == replayed.status_code == without_key.status_code == 202
+    job_id = started.json()["job"]["job_id"]
+    assert replayed.json()["job"]["job_id"] == job_id
+    assert without_key.json()["job"]["job_id"] == job_id
+    assert started.json()["run_id"] is None
+    context.worker.drain(timeout_s=90)
 
+    run_id = api_client.get(f"/api/v1/setup/sessions/{session_id}").json()["run_id"]
+    assert run_id
     matching = [
         run
         for run in context.store.list_runs(
@@ -370,7 +384,7 @@ def test_setup_create_and_start_are_idempotent(api_client, context, builtins):
     ]
     assert len(matching) == 1
     assert matching[0].run_id == run_id
-    context.worker.drain(timeout_s=60)
+    assert len(context.store.list_setup_jobs(session_id=session_id)) == 1
 
 
 def test_setup_start_gate_failure_exposes_details(api_client, context, builtins, tmp_path):
@@ -396,16 +410,18 @@ def test_setup_start_gate_failure_exposes_details(api_client, context, builtins,
     session_id = created.json()["session_id"]
 
     failed = api_client.post(f"/api/v1/setup/sessions/{session_id}:start", json={})
-    assert failed.status_code == 409, failed.text
-    problem = failed.json()
-    assert problem["code"] == "CONFLICT"
-    assert "harness" in problem["detail"].lower() or "headless" in problem["detail"].lower()
-    assert problem["fields"]
+    assert failed.status_code == 202, failed.text
+    job_id = failed.json()["job"]["job_id"]
+    context.worker.drain(timeout_s=90)
 
     current = api_client.get(f"/api/v1/setup/sessions/{session_id}").json()
     assert current["status"] == "failed"
     assert current["run_id"] is None
+    assert current["job"]["job_id"] == job_id
+    assert current["job"]["status"] == "failed"
     assert current["error"]["detail"]
+    assert current["error"]["fields"]
+    assert "harness" in current["error"]["detail"].lower() or "headless" in current["error"]["detail"].lower()
     assert current["linked"]["harness_manifest_id"]
     assert current["harness"]["status"] in {"unsupported", "rejected"}
     assert current["gates"] is None or current["gates"]["verdict"] != "pass"
