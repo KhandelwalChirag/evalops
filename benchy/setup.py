@@ -939,32 +939,14 @@ class SetupService:
     # -- secret files -----------------------------------------------------
 
     def _write_secret(self, session_id: str, value: str) -> tuple[str, Path]:
+        from benchy.errors import SecretError
+        from benchy.secrets import write_secret_file
+
         relative = Path("secrets") / "setup" / f"{session_id}.key"
-        path = (self.settings.home / relative).resolve()
-        home = self.settings.home.resolve()
-        if home not in path.parents:
-            raise ValidationError("secret file path escapes BENCHY_HOME")
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
-        tmp = path.with_name(path.name + f".tmp-{new_id('evt')}")
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, value.encode("utf-8"))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp, path)
-            os.chmod(path, 0o600)
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+            path = write_secret_file(str(relative), value, home=self.settings.home)
+        except SecretError as exc:
+            raise ValidationError(str(exc)) from exc
         return f"secret-file://secrets/setup/{session_id}.key", path
 
     # -- public serialization --------------------------------------------

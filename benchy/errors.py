@@ -38,6 +38,22 @@ class PolicyError(BenchyError):
     title = "Blocked by policy"
 
 
+class CsrfError(BenchyError):
+    """Unsafe cross-site or cookie request without a valid CSRF token."""
+
+    status = 403
+    code = "CSRF_BLOCKED"
+    title = "Request blocked by CSRF policy"
+
+
+class RateLimited(BenchyError):
+    """The per-client API token bucket is empty."""
+
+    status = 429
+    code = "RATE_LIMITED"
+    title = "Too many requests"
+
+
 class IllegalTransition(BenchyError):
     status = 409
     code = "ILLEGAL_TRANSITION"

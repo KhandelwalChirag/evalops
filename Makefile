@@ -1,4 +1,4 @@
-.PHONY: install test acceptance demo up verify lint clean \
+.PHONY: install test acceptance demo up verify lint clean audit audit-live security-test \
 	launch-gate launch-gate-all test-docker test-e2e test-upgrade test-perf \
 	test-a11y test-install-matrix install-matrix
 
@@ -18,6 +18,16 @@ acceptance:
 
 demo:
 	$(BENCHY) demo
+
+audit:
+	$(PY) scripts/security_audit.py
+
+audit-live:
+	$(PY) scripts/security_audit.py --live
+
+security-test:
+	$(PYTEST) tests/benchy/test_benchy_auth.py tests/benchy/test_benchy_security.py \
+		tests/benchy/test_benchy_egress.py tests/benchy/test_benchy_dependencies.py -q
 
 up:
 	$(BENCHY) up

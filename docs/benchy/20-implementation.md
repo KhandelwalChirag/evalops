@@ -207,14 +207,25 @@ reproduce.txt          # command to reproduce the frozen inputs
 
 ## 7. Security posture in local mode
 
-- loopback bind by default; no auth (local single-user);
-- no secret values in contracts, events, reports, or bundles;
+- loopback bind by default; no token required on loopback (local single-user);
+- exposing it beyond loopback requires `BENCHY_AUTH_TOKEN` and TLS at a reverse
+  proxy (`SECURITY.md`, `docs/TLS-REVERSE-PROXY.md`); the API enforces a
+  per-client rate limit, CSRF checks for unsafe/cookie requests, and browser
+  hardening headers (`benchy/http_security.py`);
+- no secret values in contracts, events, reports, or bundles; references are
+  `env://`, `secret://`, `secret-file://` (`0600` under a `0700` directory), or
+  optional `keyring://` with an honest error when unavailable
+  (`benchy/secrets.py`, `docs/KEY-STORAGE.md`);
+- no telemetry or analytics by default; OTel export is off unless explicitly
+  enabled and stays in memory without a collector;
+- `uv.lock` pins every dependency with sha256; `scripts/security_audit.py`
+  (offline) and `pip-audit` (advisory) are CI gates;
 - process sandbox env is constructed, not inherited;
 - Docker profile drops capabilities except the narrow set needed for staged
   files/package installers, denies new privileges, pins metadata hosts, limits
   pids/memory/CPU, and has no host mount or Docker socket;
-- verifier is a separately provisioned group with gold material restored after
-  the patch;
+- verifier is a separately provisioned `--network none` group with gold
+  material restored after the patch;
 - agent tools are deny-by-default and have no measurement-mutation verbs;
 - every intervention is a typed action with a reason and audit event.
 

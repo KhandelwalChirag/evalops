@@ -148,14 +148,25 @@ def authenticate_token(provided: str | None, config: AuthConfig) -> Principal:
     )
 
 
+def _header_value(headers: Mapping[str, str], name: str) -> str:
+    """Case-insensitive header lookup (ASGI/httpx lower-case names)."""
+    if name in headers:
+        return headers[name]
+    lowered = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == lowered:
+            return value
+    return ""
+
+
 def principal_from_headers(headers: Mapping[str, str], config: AuthConfig) -> Principal:
     """Resolve a principal from ``Authorization: Bearer …`` or ``X-Benchy-Token``."""
     if not config.enforcement_on:
         return LOCAL_PRINCIPAL
-    auth = headers.get("Authorization") or headers.get("authorization") or ""
+    auth = _header_value(headers, "Authorization")
     if auth.lower().startswith("bearer "):
         return authenticate_token(auth[7:].strip(), config)
-    token = headers.get("X-Benchy-Token") or headers.get("X-BENCHY-TOKEN") or ""
+    token = _header_value(headers, "X-Benchy-Token")
     return authenticate_token(token, config)
 
 

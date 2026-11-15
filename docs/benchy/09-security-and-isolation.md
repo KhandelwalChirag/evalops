@@ -104,6 +104,12 @@ Required:
 - Cloud: KMS/Secrets Manager; short-lived tokens.
 - Tenant isolation: per-tenant key namespace.
 
+Implemented in `benchy/secrets.py` (`env://`, `secret://`, `secret-file://`,
+optional `keyring://`) and reviewed in
+[`../KEY-STORAGE.md`](../KEY-STORAGE.md); raw keys in a reference are rejected
+at the API, and OSS-011 tests pin permissions, escape refusal, and honest
+keyring absence.
+
 ---
 
 ## 5. Network and egress
