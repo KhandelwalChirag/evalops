@@ -1,0 +1,2 @@
+benchy verify .
+benchy run start --harness harn_cce1deee8652 --benchmark bmkv_3f95ce4ee42b --tasks cargo-flight-dispatch

@@ -85,12 +85,14 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 
 ## Product surface
 
-- No web UI, no multi-tenancy, no auth, no billing/credits. v1.0 is a CLI and
-  an evidence format. (See the product doc for why: portfolio scope, CLI-first.)
+- The product surface is a **local** API + worker + dependency-free web console
+  plus the CLI. There is no hosted service, account system, billing/credits, or
+  multi-tenancy; the optional control-plane token is a single shared operator
+  secret, not RBAC. See [`LIMITATIONS.md`](LIMITATIONS.md).
 - Outputs are optimized for the operator, not for public leaderboard hosting.
 - Cost accounting depends on the editable price table in
   `gateway/pricing.py`; unknown models are *flagged*, never silently priced at
-  zero.
+  zero. The guided setup and CLI preflight surface the same cost truth.
 - **Retention is local-filesystem and Docker-only.** `benchy clean` sweeps the
   local artifact store and `benchy-harness-*` images / `benchy-*` containers.
   The opt-in S3 artifact adapter and remote providers are not swept. See

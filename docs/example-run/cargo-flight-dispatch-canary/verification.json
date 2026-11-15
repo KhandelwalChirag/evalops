@@ -1,0 +1,50 @@
+{
+  "artifacts_checked": 14,
+  "bundle_digest": "1d173d8187fb4f714e8178c5003b438c9a8a4280b3c6f4cd80e62c755df665fe",
+  "denominator": {
+    "attempted": 1,
+    "excluded": 0,
+    "exclusion_rate": 0.0,
+    "failed": 1,
+    "passed": 0,
+    "pending": 0,
+    "score": 0.0,
+    "score_display": "0.0%",
+    "scored": 1,
+    "terminal": 1
+  },
+  "errors": [],
+  "events_sha256": "cf05f379e1fc6d71d488aba51df5abe93543dd77023abb2c669de957f3343b5c",
+  "note": "Run `benchy verify <bundle>` to recompute every hash independently.",
+  "ok": true,
+  "sbom": null,
+  "schema_version": 1,
+  "signature": {
+    "ok": false,
+    "status": "unsigned",
+    "warnings": [
+      "bundle is unsigned; v1 bundles may be unsigned"
+    ]
+  },
+  "signing": {
+    "status": "unsigned"
+  },
+  "verified_at": 1794647157.6209397,
+  "verifier_repeats": {
+    "detail": [
+      {
+        "confidence": "0/2 PASS",
+        "excluded": false,
+        "failure_class": "MODEL_FAIL",
+        "trial_id": "trial_35853471496bf137",
+        "verdicts": [
+          "FAIL",
+          "FAIL"
+        ]
+      }
+    ],
+    "repeats_per_trial": 2,
+    "unstable_trials": 0
+  },
+  "warnings": []
+}

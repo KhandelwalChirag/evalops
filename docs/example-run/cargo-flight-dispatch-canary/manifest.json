@@ -1,0 +1,310 @@
+{
+  "artifacts": [
+    {
+      "kind": "report",
+      "media_type": "text/html",
+      "name": "report.html",
+      "sha256": "e35481ba1e1e449366bbe738afcc05ffe2c043cda819ea351114f8d9ff0b2b48",
+      "size": 3596
+    },
+    {
+      "kind": "report",
+      "media_type": "application/json",
+      "name": "report.json",
+      "sha256": "96603730a69b720437b4de99a55eb231b5fd1ac08f08acc777665e008ed030a6",
+      "size": 47497
+    },
+    {
+      "kind": "report",
+      "media_type": "text/plain",
+      "name": "report.md",
+      "sha256": "5a81bca290974accb39854785e576c0a4a88c9a448d0401d48a5a891ce0ee2e7",
+      "size": 2886
+    },
+    {
+      "kind": "log",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/agent.log",
+      "sha256": "d882a27dc11de18c3c43393e3b0f36e7c86c61b0d9ec72a96045d82dcad408c5",
+      "size": 78279
+    },
+    {
+      "kind": "artifact",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/artifacts/app/aircraft.py",
+      "sha256": "801e89183ae51872dddb3aee972e75e98a26dbaeba322031470c4d33afe1865f",
+      "size": 2467
+    },
+    {
+      "kind": "artifact",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/artifacts/app/apt-packages.txt",
+      "sha256": "39be10d5d69e03fcaa17fcfa1346a6373d30b78a16ed732407956309ba58058a",
+      "size": 38
+    },
+    {
+      "kind": "artifact",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/artifacts/app/dispatch.py",
+      "sha256": "bc63e64e1961dc6fbcd4d2dae207480b6610c8b63089c93e3ba077b86be969b7",
+      "size": 13634
+    },
+    {
+      "kind": "artifact",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/artifacts/app/navigation.py",
+      "sha256": "b7932e8f60649e22f106b3bf5b6c2542971a76d07a0f6202802651aebac1494e",
+      "size": 2482
+    },
+    {
+      "kind": "artifact",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/artifacts/app/requirements.txt",
+      "sha256": "9671a07027daa5157f2a93993a2ed7c48977df5f8a7296dd968eeb500d08e271",
+      "size": 72
+    },
+    {
+      "kind": "checkpoint",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/checkpoint-1.fsdiff",
+      "sha256": "5b4c3a7f1c5b3330c716f1572934a9d4f112064277e6d9a3c91d5739be2e0931",
+      "size": 25732
+    },
+    {
+      "kind": "transcript",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/transcript.jsonl",
+      "sha256": "cf577b13c27e115472763f2bc175831ab5b974a0fe60fa6365b56538e21307bd",
+      "size": 1899274
+    },
+    {
+      "kind": "verification",
+      "media_type": "application/json",
+      "name": "trial/trial_35853471496bf137/verification.json",
+      "sha256": "e7d1264920fe7b41bd1150d8a716024a0b64113a7b91c602aca6639b7c04d822",
+      "size": 39087
+    },
+    {
+      "kind": "verifier",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/verifier/run-1.log",
+      "sha256": "8df44e59ba5bb4ff15241638e5b81a64eb553312bd3d4b592f22612ae81ce2c0",
+      "size": 18558
+    },
+    {
+      "kind": "verifier",
+      "media_type": "text/plain",
+      "name": "trial/trial_35853471496bf137/verifier/run-2.log",
+      "sha256": "1e37d65a7020fae135c5d3aa66bf01149d6012e57d9847d06f928a258a32eaa2",
+      "size": 18558
+    }
+  ],
+  "benchmark": {
+    "benchmark_version_id": "bmkv_3f95ce4ee42b",
+    "digest": "6e0835c2d906077040200f24730d211a87c962e925a95f7edf334fa525281eff",
+    "license": "check-benchmark-license",
+    "verifier_mode": "artifact"
+  },
+  "benchmarks": [
+    {
+      "benchmark_id": "bmk_0d250cc120b4",
+      "benchmark_version_id": "bmkv_3f95ce4ee42b",
+      "created_at": 1794643017.5705156,
+      "digest": "6e0835c2d906077040200f24730d211a87c962e925a95f7edf334fa525281eff",
+      "health": "broken",
+      "provenance": {
+        "license": "check-benchmark-license",
+        "loader": "evalops.tasks.terminal_bench.load_terminal_bench",
+        "separate_verifier": true,
+        "source": "terminal-bench"
+      },
+      "requirements": {
+        "cpus": 4.0,
+        "memory_mb": 8192,
+        "network": true
+      },
+      "schema_version": 1,
+      "task_count": 12,
+      "verifier_mode": "artifact",
+      "version": "2026.11.14"
+    }
+  ],
+  "bundle_format": "benchy/1",
+  "created_at": 1794647157.6197453,
+  "digest": "1d173d8187fb4f714e8178c5003b438c9a8a4280b3c6f4cd80e62c755df665fe",
+  "events_sha256": "cf05f379e1fc6d71d488aba51df5abe93543dd77023abb2c669de957f3343b5c",
+  "harness": {
+    "content_hash": "cce1deee865263a4f523a3a41c6c1c0a96e47a524ccdf9bf4af206f204e38776",
+    "manifest_id": "harn_cce1deee8652"
+  },
+  "plan": {
+    "arms": 1,
+    "budget_ok": true,
+    "created_at": 1794646737.7662015,
+    "estimated_cost_usd": null,
+    "estimated_wall_clock_s": 10,
+    "node_requirements": {
+      "capacity": {
+        "cpus": 15.0,
+        "max_containers": 16,
+        "memory_mb": 6495
+      },
+      "containers": 1,
+      "cpus": 2.0,
+      "isolated": true,
+      "memory_mb": 4096,
+      "runtime": "docker"
+    },
+    "plan_hash": "802745a6ee4b3610b2a0c8f7ac01e1059d6e3f9c276c58baadddfbc3b26607cc",
+    "resolved_tasks": [
+      {
+        "benchmark_version_id": "bmkv_3f95ce4ee42b",
+        "health": "healthy",
+        "recipe_id": "fb37226cb7902685",
+        "task_id": "cargo-flight-dispatch"
+      }
+    ],
+    "run_id": "run_f76354d9ed14a6e5",
+    "schema_version": 1,
+    "trials": 1,
+    "warnings": [
+      "at least one model has an unknown price; cost is reported as unknown, never $0.00, and token caps enforce the budget",
+      "unknown-price model: prompt/completion token caps are the hard budget"
+    ]
+  },
+  "reports": {
+    "html": "e35481ba1e1e449366bbe738afcc05ffe2c043cda819ea351114f8d9ff0b2b48",
+    "json": "96603730a69b720437b4de99a55eb231b5fd1ac08f08acc777665e008ed030a6",
+    "markdown": "5a81bca290974accb39854785e576c0a4a88c9a448d0401d48a5a891ce0ee2e7"
+  },
+  "run_id": "run_f76354d9ed14a6e5",
+  "schema_version": 1,
+  "spec": {
+    "arms": [
+      {
+        "benchmark_version_id": "bmkv_3f95ce4ee42b",
+        "model": {
+          "api_key_ref": "env://NVIDIA_NIM_API_KEY",
+          "base_url": "https://integrate.api.nvidia.com/v1",
+          "endpoint_id": "mep_7b4352756bf2",
+          "input_per_1m": 0.0,
+          "label": "nvidia/nemotron-3-ultra-550b-a55b",
+          "model_id": "nvidia/nemotron-3-ultra-550b-a55b",
+          "output_per_1m": 0.0,
+          "price_known": false,
+          "pricing_source": "NVIDIA NIM free endpoint",
+          "provider": "nvidia-nim"
+        }
+      }
+    ],
+    "baseline_run_id": null,
+    "budget": {
+      "max_completion_tokens": 200000,
+      "max_prompt_tokens": 2000000,
+      "max_usd": 10.0,
+      "max_wall_clock_s": 3600
+    },
+    "concurrency": {
+      "max_per_node": 1,
+      "max_trials": 1
+    },
+    "created_at": 1794646737.7521832,
+    "harness_manifest_id": "harn_cce1deee8652",
+    "idempotency_key": "canary-cargo-1794646737",
+    "metadata": {},
+    "project_id": "proj_2c795a690e47",
+    "retries": {
+      "max_infra": 2,
+      "max_verifier": 1
+    },
+    "run_id": "run_f76354d9ed14a6e5",
+    "schema_version": 1,
+    "spec_hash": "556471585e01db962c539fc78b956cdfaeeb9c5ba37f1254b3f6a72c143f3e8c",
+    "task_ids": [
+      "cargo-flight-dispatch"
+    ],
+    "trials_per_task": 1,
+    "verification": {
+      "health_repeats": 3,
+      "on_disagreement": "exclude",
+      "repeats": 2
+    }
+  },
+  "spec_hash": "556471585e01db962c539fc78b956cdfaeeb9c5ba37f1254b3f6a72c143f3e8c",
+  "summary": {
+    "cost": {
+      "calls": 27,
+      "completion_tokens": 21300,
+      "display": "unknown",
+      "evaluated_usd": 0.0,
+      "internal_agent_usd": 0.0,
+      "price_known": false,
+      "pricing_note": "at least one model call had no known price; cost is reported as unknown, not $0.00",
+      "prompt_tokens": 548581,
+      "total_usd": 0.0,
+      "unknown_price_calls": 27
+    },
+    "denominator": {
+      "attempted": 1,
+      "excluded": 0,
+      "exclusion_rate": 0.0,
+      "failed": 1,
+      "passed": 0,
+      "pending": 0,
+      "score": 0.0,
+      "score_display": "0.0%",
+      "scored": 1,
+      "terminal": 1
+    },
+    "exclusions": [],
+    "integrity": {
+      "all_terminal_trials_have_evidence": true,
+      "missing_evidence_trials": [],
+      "silent_exclusions": 0,
+      "tampered_paths": [],
+      "unknown_prices_are_known_zero": 0,
+      "verifier_repeats": 2,
+      "verifier_unstable_trials": 0
+    },
+    "recovery": {
+      "escalations": 0,
+      "interrupted": 0,
+      "pauses": 0,
+      "quarantined_tasks": [],
+      "quarantines": 0,
+      "requeues": 0,
+      "restarts": 0,
+      "retries": 0
+    },
+    "security": {
+      "agent_egress_disclosure": "enforcement=docker-bridge (custom bridge + controlled DNS + metadata pinned to loopback). Destination filtering is modeled by the policy checker and audited as policy.denied; host iptables/NAT kernel enforcement is not installed on this box (see HostNatAdapter seam).",
+      "agent_egress_enforcement": "docker-bridge",
+      "agent_egress_kernel_enforced": false,
+      "agent_network": "benchy-egress",
+      "docker_isolation": true,
+      "driver": "docker",
+      "isolated": true,
+      "metadata_pinning": true,
+      "runtime": "docker",
+      "verifier_disclosure": "enforcement=network-none (no interface/route; kernel-isolated)",
+      "verifier_kernel_enforced": true,
+      "verifier_network": "none"
+    },
+    "verification": {
+      "detail": [
+        {
+          "confidence": "0/2 PASS",
+          "excluded": false,
+          "failure_class": "MODEL_FAIL",
+          "trial_id": "trial_35853471496bf137",
+          "verdicts": [
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      ],
+      "repeats_per_trial": 2,
+      "unstable_trials": 0
+    }
+  }
+}
