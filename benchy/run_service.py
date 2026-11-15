@@ -309,6 +309,7 @@ class RunService:
                 "trials": planned.plan.trials,
                 "arms": planned.plan.arms,
                 "estimated_cost_usd": planned.plan.estimated_cost_usd,
+                "cost_status": planned.plan.cost_status,
                 "estimated_wall_clock_s": planned.plan.estimated_wall_clock_s,
                 "warnings": planned.plan.warnings,
                 "budget_ok": planned.plan.budget_ok,

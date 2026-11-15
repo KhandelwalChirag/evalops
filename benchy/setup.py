@@ -24,6 +24,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from benchy.costing import resolve_pricing
 from benchy.domain import Budget, ModelEndpoint, ModelInfo, ModelRef
 from benchy.errors import BenchyError, Conflict, NotFound, ValidationError
 from benchy.execution.factory import docker_available
@@ -848,6 +849,7 @@ class SetupService:
             "provider": model.provider,
             "base_url": model.base_url,
             "price_known": model.price_known,
+            "cost_status": model.cost_status,
             "input_per_1m": model.input_per_1m,
             "output_per_1m": model.output_per_1m,
             "pricing_source": model.pricing_source,
@@ -1001,9 +1003,7 @@ class SetupService:
     def _model_public(self, endpoint: ModelEndpoint, model: ModelInfo) -> dict[str, Any]:
         pricing = dict(endpoint.pricing)
         pricing.update(model.pricing or {})
-        price_known = bool(pricing.get("known", False)) and pricing.get(
-            "input_per_1m"
-        ) is not None
+        price_known, input_rate, output_rate, cost_status = resolve_pricing(pricing)
         return {
             "ref": f"{endpoint.endpoint_id}::{model.model_id}",
             "endpoint_id": endpoint.endpoint_id,
@@ -1018,6 +1018,9 @@ class SetupService:
             "tags": list(model.tags),
             "pricing": pricing,
             "price_known": price_known,
+            "cost_status": cost_status,
+            "input_per_1m": input_rate,
+            "output_per_1m": output_rate,
             "pricing_source": str(pricing.get("source", "unknown")),
             "key_present": bool(self.settings.api_key_for(endpoint.api_key_ref)),
         }
@@ -1038,6 +1041,7 @@ class SetupService:
             "label": model_sel.get("label", ""),
             "base_url": model_sel.get("base_url", request.get("base_url", "")),
             "price_known": bool(model_sel.get("price_known", False)),
+            "cost_status": model_sel.get("cost_status", "UNKNOWN"),
             "input_per_1m": model_sel.get("input_per_1m", 0.0),
             "output_per_1m": model_sel.get("output_per_1m", 0.0),
             "pricing_source": model_sel.get("pricing_source", "unknown"),

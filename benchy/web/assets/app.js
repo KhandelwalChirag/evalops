@@ -101,6 +101,35 @@ const fmtMoney = (n, known = true) => {
   if (v < 0.01) return "$" + v.toFixed(4);
   return "$" + v.toFixed(2);
 };
+const costStatusOf = (value, fallbackKnown = true) => {
+  const s = String(value || "").toUpperCase();
+  if (s === "UNKNOWN" || s === "KNOWN_FREE" || s === "KNOWN") return s;
+  return fallbackKnown ? "KNOWN" : "UNKNOWN";
+};
+const fmtCost = (n, status, fallbackKnown = true) => {
+  const s = costStatusOf(status, fallbackKnown);
+  if (s === "UNKNOWN") return "unknown";
+  if (s === "KNOWN_FREE") return "$0.00 free";
+  return fmtMoney(n, true);
+};
+const costBadge = (status) => {
+  const s = costStatusOf(status);
+  const cls = s === "UNKNOWN" ? "warn" : "pass";
+  const label = s === "UNKNOWN" ? "unknown" : s === "KNOWN_FREE" ? "known free" : "priced";
+  return `<span class="badge ${cls}">${label}</span>`;
+};
+const costStatusLabel = (status) => {
+  const s = costStatusOf(status);
+  return s === "UNKNOWN" ? "price unknown" : s === "KNOWN_FREE" ? "known free" : "priced";
+};
+const fmtBudget = (budget) => {
+  if (!budget) return "";
+  const usd = budget.max_usd == null ? "no USD cap" : `USD cap ${fmtMoney(budget.max_usd)}`;
+  const enforce = budget.usd_cap_enforceable === false ? " (not enforceable for unpriced calls)" : "";
+  const prompt = `${budget.prompt_tokens ?? 0}/${budget.max_prompt_tokens ?? "?"} prompt`;
+  const completion = `${budget.completion_tokens ?? 0}/${budget.max_completion_tokens ?? "?"} completion`;
+  return `${usd}${enforce} · ${prompt} · ${completion}`;
+};
 const fmtDuration = (s) => {
   const v = Number(s ?? 0);
   if (!v) return "—";
@@ -546,7 +575,7 @@ async function renderHome() {
         </div>
         ${focus ? `
           <div class="now-line mt-12"><span class="pulse ${RUN_ACTIVE.has(focus.status) ? "live" : ""}"></span>${esc(latestEventText(focusEvents))}</div>
-          <div class="muted small mt-8">${esc(focus.harness?.name || "harness")} on ${esc(focus.benchmark ? `${focus.benchmark.benchmark_id.replace("bmk_", "")} @${focus.benchmark.version}` : "—")} · ${focus.totals?.passed ?? 0}/${focus.totals?.scored ?? 0} scored · ${fmtMoney(focus.totals?.cost_usd, !(focus.totals?.unknown_price_calls))}</div>
+          <div class="muted small mt-8">${esc(focus.harness?.name || "harness")} on ${esc(focus.benchmark ? `${focus.benchmark.benchmark_id.replace("bmk_", "")} @${focus.benchmark.version}` : "—")} · ${focus.totals?.passed ?? 0}/${focus.totals?.scored ?? 0} scored · ${fmtCost(focus.totals?.cost_usd, focus.totals?.cost_status, !(focus.totals?.unknown_price_calls))}</div>
           <div class="flex gap-8 mt-12 wrap"><a class="btn btn-small btn-primary" href="#/runs/${encodeURIComponent(focus.run_id)}">${RUN_ACTIVE.has(focus.status) ? "Watch live run" : "Open run"}</a><a class="btn btn-small" href="#/runs">All runs</a></div>
         ` : `
           <div class="now-line mt-12"><span class="pulse"></span>Ready for the first evaluation. The wizard resolves the repo, runs onboarding gates, and starts a measured run.</div>
@@ -749,7 +778,7 @@ function runRow(run) {
     <div class="id">${esc(run.run_id)}</div>
     <div class="what"><div class="name">${esc(harness)} <span class="faint">on</span> ${esc(bench)}</div><div class="meta">${esc(run.spec.task_ids.join(", "))}</div></div>
     <div class="score">${totals.passed ?? 0}<span class="den">/${totals.scored ?? 0}</span> scored <span class="faint">· ${totals.excluded ?? 0} excl</span></div>
-    <div class="score">${fmtMoney(totals.cost_usd, known)}</div>
+    <div class="score">${fmtCost(totals.cost_usd, totals.cost_status, known)}</div>
     <div class="right">${badge(run.status)}</div>
   </a>`;
 }
@@ -958,10 +987,11 @@ function renderRunShell(gen = state.generation) {
         <div class="snapshot-metric"><span class="kicker">Score</span><strong class="mono">${totals.passed ?? 0}<span class="faint">/${totals.scored ?? 0}</span></strong><span class="snap-label">${totals.scored ? Math.round(100 * (totals.passed || 0) / totals.scored) : 0}% pass</span></div>
         <div class="snapshot-metric"><span class="kicker">Excluded</span><strong class="mono">${totals.excluded ?? 0}</strong><span class="snap-label">reasons recorded</span></div>
         <div class="snapshot-metric"><span class="kicker">Retries</span><strong class="mono">${issueSummary.retries}</strong><span class="snap-label">bounded + disclosed</span></div>
-        <div class="snapshot-metric"><span class="kicker">Spend</span><strong class="mono">${fmtMoney(totals.cost_usd, costKnown)}</strong><span class="snap-label">${unknown ? `${unknown} unknown-price calls` : "all calls priced"}</span></div>
+        <div class="snapshot-metric"><span class="kicker">Spend</span><strong class="mono">${fmtCost(totals.cost_usd, totals.cost_status ?? (costKnown ? "KNOWN" : "UNKNOWN"), costKnown)}</strong><span class="snap-label">${unknown ? `${unknown} unknown-price calls` : (costStatusOf(totals.cost_status ?? run.summary?.cost?.cost_status) === "KNOWN_FREE" ? "known free (explicit $0.00)" : "all calls priced")}</span></div>
         <div class="snapshot-metric"><span class="kicker">Elapsed</span><strong class="mono" id="run-elapsed-value">${fmtSpan(clock.elapsed)}</strong><span class="snap-label">${active ? "since start" : "total"}</span></div>
         <div class="snapshot-metric"><span class="kicker">ETA</span><strong class="mono" id="run-eta-value">${clock.eta == null ? "—" : fmtSpan(clock.eta)}</strong><span class="snap-label">${clock.eta != null ? "estimate from progress" : ["COMPLETED", "FAILED", "CANCELLED"].includes(run.status) ? "run terminal" : run.status === "PAUSED" ? "paused" : "not enough data"}</span></div>
       </div>
+      <div class="muted tiny mt-8">Budget: ${esc(fmtBudget(totals.budget || run.plan?.budget || {max_usd: run.spec?.budget?.max_usd, max_prompt_tokens: run.spec?.budget?.max_prompt_tokens, max_completion_tokens: run.spec?.budget?.max_completion_tokens, prompt_tokens: totals.prompt_tokens || 0, completion_tokens: totals.completion_tokens || 0, usd_cap_enforceable: costStatusOf(totals.cost_status, !(totals.unknown_price_calls)) !== "UNKNOWN"}))}</div>
     </div>
 
     <div class="card run-issues mt-12">
@@ -1093,7 +1123,7 @@ function viewTrialsTable() {
     <tbody>${state.trials.map((t) => `<tr data-trial="${esc(t.trial_id)}" style="cursor:pointer">
       <td class="mono tiny">${short(t.trial_id, 16)}</td><td><strong>${esc(t.task_id)}</strong></td><td class="mono tiny">${esc(t.model_id)}</td>
       <td>${badge(t.state)}</td><td>${badge(t.excluded ? "excluded" : (t.verdict || "—"))}</td><td class="mono tiny">${esc(t.failure_class === "NONE" ? "—" : t.failure_class)}</td>
-      <td class="mono">${t.attempts}</td><td class="mono tiny">${esc(t.verification?.confidence || "—")}</td><td class="mono">${fmtMoney(t.cost_usd, t.verification?.gateway?.price_known !== false)}</td><td class="mono">${fmtDuration(t.duration_s)}</td>
+      <td class="mono">${t.attempts}</td><td class="mono tiny">${esc(t.verification?.confidence || "—")}</td><td class="mono">${fmtCost(t.cost_usd, t.cost_status, t.verification?.gateway?.price_known !== false)}</td><td class="mono">${fmtDuration(t.duration_s)}</td>
     </tr>`).join("")}</tbody></table></div></div>`;
 }
 
@@ -1106,7 +1136,7 @@ function viewTimeline(limit = 200) {
     let cls = "";
     if (e.kind === "trial.state") msg = `<span class="k">${esc(d.from)}</span> → <span class="k">${esc(d.to)}</span>${d.verdict ? ` · ${esc(d.verdict)}` : ""}${d.reason ? ` · ${esc(String(d.reason).slice(0, 160))}` : ""}`;
     else if (e.kind === "trial.result") { msg = `verdict=${esc(d.verdict || "none")} class=${esc(d.failure_class || "NONE")}${d.excluded ? " · excluded" : ""}`; cls = d.verdict === "PASS" ? "s" : d.verdict === "FAIL" ? "e" : ""; }
-    else if (e.kind === "gateway.call") msg = `model call · ${esc(d.model || "")} · ${d.prompt_tokens || 0}+${d.completion_tokens || 0} tok · ${fmtMoney(d.cost_usd, d.price_known !== false)} · HTTP ${d.status || 200}`;
+    else if (e.kind === "gateway.call") msg = `model call · ${esc(d.model || "")} · ${d.prompt_tokens || 0}+${d.completion_tokens || 0} tok · ${fmtCost(d.cost_usd, d.cost_status, d.price_known !== false)} · HTTP ${d.status || 200}`;
     else if (e.kind === "verifier.repeat") { msg = `verifier ${d.repeat}: ${esc(d.verdict)} · ${fmtDuration(d.duration_s)}`; cls = d.verdict === "PASS" ? "s" : "e"; }
     else if (e.kind === "verifier.unstable") { msg = `VERIFIER_UNSTABLE · ${esc(d.confidence || "")} · trial excluded, not a model loss`; cls = "e"; }
     else if (e.kind === "sandbox.log") return "";
@@ -1459,7 +1489,7 @@ function drawerBody(t, tab) {
         <div class="small mt-8"><div class="flex between"><span class="muted">Model</span><span class="mono">${esc(d.model_id)}</span></div>
         <div class="flex between mt-4"><span class="muted">Trial index</span><span class="mono">${d.trial_index}</span></div>
         <div class="flex between mt-4"><span class="muted">Attempts</span><span class="mono">${d.attempts}</span></div>
-        <div class="flex between mt-4"><span class="muted">Cost</span><span class="mono">${fmtMoney(d.cost_usd, v.gateway?.price_known !== false)}</span></div>
+        <div class="flex between mt-4"><span class="muted">Cost</span><span class="mono">${fmtCost(d.cost_usd, d.cost_status, v.gateway?.price_known !== false)}</span></div>
         <div class="flex between mt-4"><span class="muted">Tokens</span><span class="mono">${fmtNum(d.prompt_tokens)} / ${fmtNum(d.completion_tokens)}</span></div>
         <div class="flex between mt-4"><span class="muted">Duration</span><span class="mono">${fmtDuration(d.duration_s)}</span></div></div>
       </div>
@@ -1505,7 +1535,7 @@ async function loadTranscript(drawer, runId, trialId) {
     const text = await response.text();
     if (!host.isConnected) return;
     const calls = text.split("\n").filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
-    host.innerHTML = calls.length ? calls.map((c) => `<div class="card mb-8"><div class="flex between"><span class="mono tiny">${esc(c.model)} · HTTP ${c.status} · ${c.usage?.prompt_tokens || 0}+${c.usage?.completion_tokens || 0} tok</span><span class="badge ${c.price_known ? "pass" : "warn"}">${c.price_known ? fmtMoney(c.cost_usd) : "price unknown"}</span></div><details class="mt-8"><summary class="muted small">request</summary><pre class="codeblock">${esc((c.request?.messages || []).map((m) => `[${m.role}]\n${m.content}`).join("\n\n"))}</pre></details><details class="mt-4"><summary class="muted small">response</summary><pre class="codeblock">${esc(c.response || "")}</pre></details></div>`).join("") : `<div class="empty"><h3>Empty transcript</h3></div>`;
+    host.innerHTML = calls.length ? calls.map((c) => `<div class="card mb-8"><div class="flex between"><span class="mono tiny">${esc(c.model)} · HTTP ${c.status} · ${c.usage?.prompt_tokens || 0}+${c.usage?.completion_tokens || 0} tok</span>${costBadge(c.cost_status ?? (c.price_known ? "KNOWN" : "UNKNOWN"))}</div><details class="mt-8"><summary class="muted small">request</summary><pre class="codeblock">${esc((c.request?.messages || []).map((m) => `[${m.role}]\n${m.content}`).join("\n\n"))}</pre></details><details class="mt-4"><summary class="muted small">response</summary><pre class="codeblock">${esc(c.response || "")}</pre></details></div>`).join("") : `<div class="empty"><h3>Empty transcript</h3></div>`;
   } catch (err) {
     if (host.isConnected) host.innerHTML = `<div class="empty"><h3>No transcript</h3><p>${esc(err.message)}</p></div>`;
   }
@@ -2004,7 +2034,7 @@ function setupModelView() {
       ${provider ? `<div class="hint">${esc(provider.selection_hint)}${provider.base_url ? ` · ${esc(provider.base_url)}` : ""}</div>` : ""}
     </div>
     ${models.length ? `<div class="flex between center wrap gap-8 mt-4"><div class="kicker">Model source</div><div class="seg" role="group" aria-label="Model source"><button type="button" data-setup-model-mode="configured" class="${f.modelMode === "configured" ? "active" : ""}">Configured model</button><button type="button" data-setup-model-mode="custom" class="${f.modelMode === "custom" ? "active" : ""}">Other model id</button></div></div>` : ""}
-    ${usesCustom ? `<div class="field mt-12"><label for="setup-model-input">Model id</label><input id="setup-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="vendor/model or fixture-model" value="${esc(f.modelRef)}" /><div class="hint">Sent as <code class="code">model_ref</code>. The provider and base URL are stored with this session.</div></div>` : `<div class="field mt-12"><label for="setup-model-select">Model</label><select id="setup-model-select">${models.map((m) => `<option value="${esc(m.ref)}" ${f.modelRef === m.ref ? "selected" : ""}>${esc(m.model_label || m.model_id)} · ${esc(m.model_id)} · ${m.price_known ? "priced" : "price unknown"}</option>`).join("")}</select><div class="hint">${model ? `${esc(model.label || "")} · ${esc(model.base_url || "base URL from endpoint")} · ${model.price_known ? "price known" : "price unknown"}` : "Configured endpoint model."}</div></div>`}
+    ${usesCustom ? `<div class="field mt-12"><label for="setup-model-input">Model id</label><input id="setup-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="vendor/model or fixture-model" value="${esc(f.modelRef)}" /><div class="hint">Sent as <code class="code">model_ref</code>. The provider and base URL are stored with this session.</div></div>` : `<div class="field mt-12"><label for="setup-model-select">Model</label><select id="setup-model-select">${models.map((m) => `<option value="${esc(m.ref)}" ${f.modelRef === m.ref ? "selected" : ""}>${esc(m.model_label || m.model_id)} · ${esc(m.model_id)} · ${costStatusLabel(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}</option>`).join("")}</select><div class="hint">${model ? `${esc(model.label || "")} · ${esc(model.base_url || "base URL from endpoint")} · ${costStatusLabel(model.cost_status ?? (model.price_known ? "KNOWN" : "UNKNOWN"))}` : "Configured endpoint model."}</div></div>`}
     ${usesCustom || f.provider === "openai-compatible" || !provider?.base_url ? `<div class="field"><label for="setup-base-url">Base URL ${f.provider === "openai-compatible" || usesCustom ? "" : "(optional)"}</label><input id="setup-base-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1" value="${esc(f.baseUrl || provider?.base_url || "")}" /><div class="hint">Required for a new endpoint. Presets can fill this in when left empty.</div></div>` : ""}
     <div class="notice ${fake || configuredKey ? "ok" : "warn"} mt-8"><div><strong>${fake ? "No API key required." : configuredKey ? "A key is already configured for this provider." : "No API key detected for this provider."}</strong> ${fake ? "The fixture provider is deterministic and local." : configuredKey ? "Leave the key field blank to reuse it. Supplying a new key replaces the session-scoped reference." : "Enter a key for this session, or name an environment variable that the API host can read."}</div></div>
     <label class="check mt-12"><input type="checkbox" id="setup-use-env" ${f.useEnvKey ? "checked" : ""} /><span><span class="name">Use an environment variable instead of a pasted key</span><span class="meta">The API resolves the value at use time; nothing is written to disk.</span></span></label>
@@ -2051,7 +2081,7 @@ function setupReviewView() {
     <div class="card-sub mb-16">Everything below comes from the selected API records. Starting saves a replayable setup session, then resolves the repo, gates the manifest, plans, and queues the run.</div>
     <div class="review-grid">
       <div class="review-block"><div class="kicker">Repository</div><div class="mono small break">${esc(f.repoUrl)}</div><div class="muted tiny mt-4">${f.commit ? `commit ${esc(f.commit)}` : "HEAD"} · subdir ${esc(f.subdir || ".")} · ${esc(f.benchmarkFamily)}</div></div>
-      <div class="review-block"><div class="kicker">Model</div><div class="small">${esc(model?.model_label || f.modelRef)}</div><div class="muted tiny mt-4">${esc(provider?.label || f.provider)} · ${esc(model?.model_id || f.modelRef)} · ${f.useEnvKey ? `env ${esc(f.apiKeyEnv || "not set")}` : provider?.id === "benchy-fake" ? "no key required" : "key " + (provider?.key_present || model?.key_present ? "configured" : f.apiKey ? "provided (write-only)" : "not configured")}</div><div class="muted tiny mt-4">${model?.price_known ? "price known" : "price unknown — cost will be disclosed as unknown if observed"}</div></div>
+      <div class="review-block"><div class="kicker">Model</div><div class="small">${esc(model?.model_label || f.modelRef)}</div><div class="muted tiny mt-4">${esc(provider?.label || f.provider)} · ${esc(model?.model_id || f.modelRef)} · ${f.useEnvKey ? `env ${esc(f.apiKeyEnv || "not set")}` : provider?.id === "benchy-fake" ? "no key required" : "key " + (provider?.key_present || model?.key_present ? "configured" : f.apiKey ? "provided (write-only)" : "not configured")}</div><div class="muted tiny mt-4">${costStatusOf(model?.cost_status ?? (model?.price_known ? "KNOWN" : "UNKNOWN")) === "UNKNOWN" ? "price unknown — cost will be disclosed as unknown if observed" : costStatusOf(model?.cost_status ?? "KNOWN") === "KNOWN_FREE" ? "known free — $0.00 is the true price" : "price known"}</div></div>
       <div class="review-block"><div class="kicker">Assistant</div><div class="small">${esc(assistant?.label || f.assistantHarness)}</div><div class="muted tiny mt-4">${assistant?.installed ? "installed on API host" : "not installed — recorded selection"}</div></div>
       <div class="review-block"><div class="kicker">Scope</div><div class="small">${f.scope === "full" ? "Full benchmark" : `${(f.taskIds || []).length} selected task id(s)`}</div><div class="muted tiny mt-4">${versions.length} version(s) · ${est.tasks} task row(s) · ${est.trials} trial(s)</div></div>
     </div>
@@ -2618,7 +2648,7 @@ async function renderHandoff() {
 
         <div class="card mt-16">
           <div class="kicker">Model arms</div>
-          ${state.models.map((m) => `<label class="check mb-6"><input type="checkbox" name="handoff-model" value="${esc(m.ref)}" ${selectedModels.has(m.ref) ? "checked" : ""} /><span class="grow"><span class="name">${esc(m.model_label || m.model_id)}</span><span class="meta">${esc(m.model_id)} · ${m.price_known ? "priced" : "price unknown"}</span></span></label>`).join("")}
+          ${state.models.map((m) => `<label class="check mb-6"><input type="checkbox" name="handoff-model" value="${esc(m.ref)}" ${selectedModels.has(m.ref) ? "checked" : ""} /><span class="grow"><span class="name">${esc(m.model_label || m.model_id)}</span><span class="meta">${esc(m.model_id)} · ${costStatusLabel(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}</span></span></label>`).join("")}
         </div>
 
         <div class="card mt-16">
@@ -2641,7 +2671,7 @@ async function renderHandoff() {
           <div class="small mt-12">
             <div class="flex between gap-8"><span class="muted">run</span><a class="link mono tiny" href="#/runs/${encodeURIComponent(run?.run_id || "")}">${esc(run?.run_id || "—")}</a></div>
             <div class="flex between mt-4"><span class="muted">score</span><span class="mono">${run?.totals?.passed ?? 0}/${run?.totals?.scored ?? 0} scored · ${run?.totals?.excluded ?? 0} excluded</span></div>
-            <div class="flex between mt-4"><span class="muted">cost</span><span class="mono">${fmtMoney(run?.totals?.cost_usd)}</span></div>
+            <div class="flex between mt-4"><span class="muted">cost</span><span class="mono">${fmtCost(run?.totals?.cost_usd, run?.totals?.cost_status, !(run?.totals?.unknown_price_calls))}</span></div>
             <div class="flex between mt-4"><span class="muted">plan</span><span class="mono">${result.plan?.trials ?? "—"} trials</span></div>
           </div>
           ${result.plan?.warnings?.length ? `<div class="notice warn mt-12"><div>${result.plan.warnings.map(esc).join("<br/>")}</div></div>` : ""}
@@ -2813,7 +2843,7 @@ async function renderNewRun(query) {
         <div class="card mt-16">
           <div class="kicker">Models</div>
           <div class="card-sub mb-12">All model calls go through a per-trial gateway. Unknown price is explicit and token caps still enforce the budget.</div>
-          ${models.items.map((m) => `<label class="check mb-6"><input type="checkbox" name="model" value="${esc(m.ref)}" ${m.model_id === "fixture-model" ? "checked" : ""} /><span class="grow"><span class="name">${esc(m.model_label || m.model_id)}</span><span class="meta">${esc(m.model_id)} · ${esc(m.provider)} · ${m.price_known ? `${m.pricing?.input_per_1m ?? "?"}/${m.pricing?.output_per_1m ?? "?"} per 1M` : "price unknown"} · ${esc(m.pricing_source)}</span></span><span class="badge ${m.price_known ? "pass" : "warn"}">${m.price_known ? "priced" : "unknown"}</span></label>`).join("")}
+          ${models.items.map((m) => `<label class="check mb-6"><input type="checkbox" name="model" value="${esc(m.ref)}" ${m.model_id === "fixture-model" ? "checked" : ""} /><span class="grow"><span class="name">${esc(m.model_label || m.model_id)}</span><span class="meta">${esc(m.model_id)} · ${esc(m.provider)} · ${costStatusOf(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN")) === "UNKNOWN" ? "price unknown" : `${m.pricing?.input_per_1m ?? m.input_per_1m ?? "?"}/${m.pricing?.output_per_1m ?? m.output_per_1m ?? "?"} per 1M`} · ${esc(m.pricing_source)}</span></span>${costBadge(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}</label>`).join("")}
         </div>
         <div class="card mt-16">
           <div class="kicker">Controls</div>
@@ -2885,7 +2915,7 @@ async function buildPlan() {
     const card = $("#plan-card");
     if (!card) return;
     card.innerHTML = `<div class="kicker">Plan</div><div class="card-title mt-8">${plan.trials} trials · ${plan.arms} arm(s)</div>
-      <div class="small mt-12"><div class="flex between"><span class="muted">tasks</span><span class="mono">${plan.resolved_tasks.length}</span></div><div class="flex between mt-4"><span class="muted">estimated cost</span><span class="mono">${plan.estimated_cost_usd == null ? "unknown" : fmtMoney(plan.estimated_cost_usd)}</span></div><div class="flex between mt-4"><span class="muted">estimated wall clock</span><span class="mono">${fmtDuration(plan.estimated_wall_clock_s)}</span></div><div class="flex between mt-4"><span class="muted">node floor</span><span class="mono">${plan.node_requirements.cpus} cpu / ${plan.node_requirements.memory_mb} MB</span></div><div class="flex between mt-4"><span class="muted">runtime</span><span class="mono">${esc(plan.node_requirements.runtime)}${plan.node_requirements.isolated ? " · isolated" : " · local process"}</span></div></div>
+      <div class="small mt-12"><div class="flex between"><span class="muted">tasks</span><span class="mono">${plan.resolved_tasks.length}</span></div><div class="flex between mt-4"><span class="muted">estimated cost</span><span class="mono">${plan.estimated_cost_usd == null ? "unknown" : fmtCost(plan.estimated_cost_usd, plan.cost_status, true)}</span></div><div class="flex between mt-4"><span class="muted">estimated wall clock</span><span class="mono">${fmtDuration(plan.estimated_wall_clock_s)}</span></div><div class="flex between mt-4"><span class="muted">node floor</span><span class="mono">${plan.node_requirements.cpus} cpu / ${plan.node_requirements.memory_mb} MB</span></div><div class="flex between mt-4"><span class="muted">runtime</span><span class="mono">${esc(plan.node_requirements.runtime)}${plan.node_requirements.isolated ? " · isolated" : " · local process"}</span></div></div>
       ${plan.warnings?.length ? `<div class="notice warn mt-12"><div>${plan.warnings.map(esc).join("<br/>")}</div></div>` : ""}
       ${plan.budget_ok ? `<button class="btn btn-primary btn-wide mt-16" id="start-run">Start run</button>` : `<div class="notice danger mt-12"><div>Plan exceeds a hard budget. Adjust the controls and rebuild.</div></div>`}
       <div class="muted tiny mt-8">run ${esc(run.run_id)} · spec ${short(run.spec_hash, 16)}</div>`;
@@ -2940,7 +2970,7 @@ async function renderModels() {
         const e = group.endpoint || {};
         return `<div class="card">
           <div class="flex between center"><div><div class="kicker">${esc(e.provider || "")}</div><div class="card-title">${esc(e.label || id)}</div><div class="card-sub mono tiny">${esc(id)}</div></div><div class="flex gap-6">${e.key_present ? '<span class="badge pass">key ref</span>' : '<span class="badge plain">no key</span>'}</div></div>
-          <div class="table-wrap mt-12"><table><thead><tr><th>Model</th><th>Context</th><th>Price</th><th>Source</th></tr></thead><tbody>${group.models.map((m) => `<tr><td><strong>${esc(m.model_id)}</strong><div class="faint tiny">${esc(m.model_label)}</div></td><td class="mono tiny">${fmtNum(m.context_length)}</td><td>${m.price_known ? `<span class="badge pass">priced</span>` : `<span class="badge warn">unknown</span>`}</td><td class="mono tiny">${esc(m.pricing_source)}</td></tr>`).join("")}</tbody></table></div>
+          <div class="table-wrap mt-12"><table><thead><tr><th>Model</th><th>Context</th><th>Price</th><th>Source</th></tr></thead><tbody>${group.models.map((m) => `<tr><td><strong>${esc(m.model_id)}</strong><div class="faint tiny">${esc(m.model_label)}</div></td><td class="mono tiny">${fmtNum(m.context_length)}</td><td>${costBadge(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}</td><td class="mono tiny">${esc(m.pricing_source)}</td></tr>`).join("")}</tbody></table></div>
           <div class="flex gap-6 mt-12"><button class="btn btn-small" data-probe="${esc(id)}">Probe endpoint</button><span class="muted tiny">${esc(e.base_url || "")}</span></div>
         </div>`;
       }).join("")}
@@ -3142,9 +3172,10 @@ async function renderCompare() {
         return `<tr><td><strong>${esc(id)}</strong></td><td>${taskCell(a)}</td><td>${taskCell(b)}</td><td class="${delta > 0 ? "delta-up" : delta < 0 ? "delta-down" : "delta-flat"} mono">${delta > 0 ? "+" : ""}${delta}</td></tr>`;
       });
       const dc = (ra.cost.evaluated_usd ?? 0) - (rb.cost.evaluated_usd ?? 0);
+      const costDeltaUnknown = costStatusOf(ra.cost.cost_status) === "UNKNOWN" || costStatusOf(rb.cost.cost_status) === "UNKNOWN";
       currentResult.innerHTML = `<div class="grid cols-4 mb-16">
         <div class="card"><div class="kicker">Delta pass rate</div><div class="stat-value mono">${(ra.denominator.score ?? 0) - (rb.denominator.score ?? 0) >= 0 ? "+" : ""}${(((ra.denominator.score ?? 0) - (rb.denominator.score ?? 0)) * 100).toFixed(1)}pp</div><div class="stat-label">A minus B</div></div>
-        <div class="card"><div class="kicker">Delta cost</div><div class="stat-value mono">${dc >= 0 ? "+" : ""}${fmtMoney(dc)}</div><div class="stat-label">${fmtMoney(ra.cost.evaluated_usd, ra.cost.price_known)} vs ${fmtMoney(rb.cost.evaluated_usd, rb.cost.price_known)}</div></div>
+        <div class="card"><div class="kicker">Delta cost</div><div class="stat-value mono">${costDeltaUnknown ? "unknown" : `${dc >= 0 ? "+" : ""}${fmtMoney(dc)}`}</div><div class="stat-label">${fmtCost(ra.cost.evaluated_usd, ra.cost.cost_status, ra.cost.price_known)} vs ${fmtCost(rb.cost.evaluated_usd, rb.cost.cost_status, rb.cost.price_known)}</div></div>
         <div class="card"><div class="kicker">Unpaired</div><div class="stat-value mono">${ids.filter((id) => !mapA[id] || !mapB[id]).length}</div><div class="stat-label">excluded from win/loss</div></div>
         <div class="card"><div class="kicker">Evidence</div><div class="small mt-8"><a class="link" href="#/runs/${encodeURIComponent(l)}">A report</a><br/><a class="link" href="#/runs/${encodeURIComponent(r)}">B report</a></div></div>
       </div>
@@ -3161,7 +3192,7 @@ async function renderCompare() {
 }
 
 function compareSummary(r) {
-  return `<div class="small"><div class="flex between"><span class="muted">status</span>${badge(r.run.status)}</div><div class="flex between mt-4"><span class="muted">score</span><span class="mono">${r.denominator.passed}/${r.denominator.scored}</span></div><div class="flex between mt-4"><span class="muted">excluded</span><span class="mono">${r.denominator.excluded}</span></div><div class="flex between mt-4"><span class="muted">cost</span><span class="mono">${fmtMoney(r.cost.evaluated_usd, r.cost.price_known)}</span></div><div class="flex between mt-4"><span class="muted">unknown price</span><span class="mono">${r.cost.unknown_price_calls}</span></div></div>`;
+  return `<div class="small"><div class="flex between"><span class="muted">status</span>${badge(r.run.status)}</div><div class="flex between mt-4"><span class="muted">score</span><span class="mono">${r.denominator.passed}/${r.denominator.scored}</span></div><div class="flex between mt-4"><span class="muted">excluded</span><span class="mono">${r.denominator.excluded}</span></div><div class="flex between mt-4"><span class="muted">cost</span><span class="mono">${fmtCost(r.cost.evaluated_usd, r.cost.cost_status, r.cost.price_known)}</span></div><div class="flex between mt-4"><span class="muted">unknown price</span><span class="mono">${r.cost.unknown_price_calls}</span></div></div>`;
 }
 
 function taskCell(t) {

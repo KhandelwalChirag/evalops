@@ -18,6 +18,12 @@ from typing import Any, Optional
 
 from benchy.artifacts import ArtifactStore
 from benchy.config import Settings
+from benchy.costing import (
+    CostStatus,
+    combine_statuses,
+    display_cost,
+    normalize_status,
+)
 from benchy.domain import Checkpoint, Run, Trial
 from benchy.hashing import canonical_json, now, sha256_bytes, sha256_file, sha256_json
 from benchy.states import FailureClass, RunStatus, TrialState, Verdict
@@ -29,6 +35,20 @@ def _pct(numerator: int, denominator: int) -> str:
     if not denominator:
         return "0.0%"
     return f"{100.0 * numerator / denominator:.1f}%"
+
+
+def _gateway(trial: Trial) -> dict[str, Any]:
+    return dict((trial.verification or {}).get("gateway") or {})
+
+
+def _cost_cell(cost_usd: Any, status: str, *, digits: int = 4) -> str:
+    """Markdown/HTML cell that never renders unknown price as a known zero."""
+    status = normalize_status(status)
+    if status == CostStatus.UNKNOWN.value:
+        return "unknown"
+    if status == CostStatus.KNOWN_FREE.value and float(cost_usd or 0.0) == 0.0:
+        return "$0.00 (known free)"
+    return f"${float(cost_usd or 0.0):.{digits}f}"
 
 
 def _security_posture(store: Store, run: Run) -> dict[str, Any]:
@@ -138,9 +158,24 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
     scored = passed + failed
     terminal = [t for t in trials if t.state in {TrialState.VERDICT, TrialState.DEAD}]
     unknown_price_calls = sum(
-        int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0)) for t in trials
+        int(_gateway(t).get("unknown_price_calls", 0)) for t in trials
+    )
+    unknown_prompt_tokens = sum(
+        int(_gateway(t).get("unknown_prompt_tokens", 0)) for t in trials
+    )
+    unknown_completion_tokens = sum(
+        int(_gateway(t).get("unknown_completion_tokens", 0)) for t in trials
     )
     cost = round(sum(t.cost_usd for t in trials), 6)
+    price_status = combine_statuses([arm.model.cost_status for arm in run.spec.arms])
+    called_trials = [t for t in trials if int(_gateway(t).get("calls", 0)) > 0]
+    cost_status = (
+        combine_statuses([t.cost_status for t in called_trials])
+        if called_trials
+        else price_status
+    )
+    if unknown_price_calls:
+        cost_status = CostStatus.UNKNOWN.value
     prompt_tokens = sum(t.prompt_tokens for t in trials)
     completion_tokens = sum(t.completion_tokens for t in trials)
     verifier_repeats = sum(
@@ -169,6 +204,8 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
                 "excluded": 0,
                 "running": 0,
                 "cost_usd": 0.0,
+                "unknown_price_calls": 0,
+                "cost_statuses": [],
                 "attempts": 0,
                 "verdicts": [],
                 "failure_classes": [],
@@ -177,6 +214,8 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         )
         row["trials"] += 1
         row["cost_usd"] = round(row["cost_usd"] + trial.cost_usd, 6)
+        row["unknown_price_calls"] += int(_gateway(trial).get("unknown_price_calls", 0))
+        row["cost_statuses"].append(trial.cost_status)
         row["attempts"] += trial.attempts
         if trial.excluded:
             row["excluded"] += 1
@@ -194,17 +233,19 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         row["latest_state"] = trial.state.value
 
     per_model: dict[str, dict[str, Any]] = {}
+    model_price_status = {arm.model.model_id: arm.model.cost_status for arm in run.spec.arms}
     for trial in trials:
         row = per_model.setdefault(
             trial.model_id,
             {"model_id": trial.model_id, "trials": 0, "passed": 0, "failed": 0,
-             "excluded": 0, "cost_usd": 0.0, "unknown_price_calls": 0},
+             "excluded": 0, "cost_usd": 0.0, "unknown_price_calls": 0,
+             "price_status": model_price_status.get(trial.model_id, CostStatus.UNKNOWN.value),
+             "cost_statuses": []},
         )
         row["trials"] += 1
         row["cost_usd"] = round(row["cost_usd"] + trial.cost_usd, 6)
-        row["unknown_price_calls"] += int(
-            (trial.verification or {}).get("gateway", {}).get("unknown_price_calls", 0)
-        )
+        row["unknown_price_calls"] += int(_gateway(trial).get("unknown_price_calls", 0))
+        row["cost_statuses"].append(trial.cost_status)
         if trial.excluded:
             row["excluded"] += 1
         elif trial.verdict is Verdict.PASS:
@@ -252,16 +293,23 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         "total_usd": round(cost + internal_spend, 6),
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
-        "calls": sum(
-            int((t.verification or {}).get("gateway", {}).get("calls", 0)) for t in trials
-        ),
+        "calls": sum(int(_gateway(t).get("calls", 0)) for t in trials),
         "unknown_price_calls": unknown_price_calls,
+        "unknown_prompt_tokens": unknown_prompt_tokens,
+        "unknown_completion_tokens": unknown_completion_tokens,
         "price_known": unknown_price_calls == 0,
-        "display": "unknown" if unknown_price_calls else f"${cost:.4f}",
+        "cost_status": cost_status,
+        "price_status": price_status,
+        "known_free": cost_status == CostStatus.KNOWN_FREE.value,
+        "usd_is_lower_bound": cost_status == CostStatus.UNKNOWN.value,
+        "display": display_cost(cost, cost_status),
         "pricing_note": (
             "at least one model call had no known price; cost is reported as unknown, "
             "not $0.00"
-            if unknown_price_calls
+            if cost_status == CostStatus.UNKNOWN.value
+            else "every model call used an explicitly known zero price; $0.00 is the "
+                 "true cost, not unknown"
+            if cost_status == CostStatus.KNOWN_FREE.value
             else "all model calls had a recorded price"
         ),
     }
@@ -270,16 +318,24 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
     internal_share = round(internal_spend / total_spend, 6) if total_spend > 0 else 0.0
     evaluated_share = round(cost / total_spend, 6) if total_spend > 0 else 0.0
     estimated = float(run.plan.estimated_cost_usd) if run.plan and run.plan.estimated_cost_usd is not None else None
-    if estimated is None:
+    estimated_status = normalize_status(
+        run.plan.cost_status if run.plan is not None else price_status
+    )
+    if cost_status == CostStatus.UNKNOWN.value:
+        accuracy = "unknown"
+        ratio = round(cost / estimated, 6) if estimated and estimated > 0 else None
+        delta_pct = round((cost - estimated) / estimated * 100.0, 2) if estimated and estimated > 0 else None
+        accuracy_note = "unknown-price calls present; actual is a lower bound and accuracy is unknown"
+    elif estimated is None:
         accuracy = "unknown"
         ratio = None
         delta_pct = None
-        accuracy_note = "plan had no cost estimate (unknown price or no estimate); actual is reported as observed"
-    elif unknown_price_calls:
-        accuracy = "unknown"
-        ratio = round(cost / estimated, 6) if estimated > 0 else None
-        delta_pct = round((cost - estimated) / estimated * 100.0, 2) if estimated > 0 else None
-        accuracy_note = "unknown-price calls present; actual is a lower bound and accuracy is unknown"
+        accuracy_note = "plan had no cost estimate; actual is reported as observed"
+    elif estimated == 0 and cost_status == CostStatus.KNOWN_FREE.value:
+        accuracy = "exact (known free)"
+        ratio = 1.0
+        delta_pct = 0.0
+        accuracy_note = "both the plan and the actual spend are explicitly known $0.00"
     elif estimated > 0:
         ratio = round(cost / estimated, 6)
         delta_pct = round((cost - estimated) / estimated * 100.0, 2)
@@ -303,11 +359,18 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             for t in trials
             if t.task_id == row["task_id"]
         )
+        task_status = normalize_status(
+            combine_statuses(row.get("cost_statuses") or []) if row.get("cost_statuses") else cost_status
+        )
+        if int(row.get("unknown_price_calls", 0)) > 0:
+            task_status = CostStatus.UNKNOWN.value
         per_task_cost.append(
             {
                 "task_id": row["task_id"],
                 "trials": row["trials"],
                 "cost_usd": row["cost_usd"],
+                "cost_status": task_status,
+                "display": display_cost(row["cost_usd"], task_status),
                 "cost_per_trial": round(float(row["cost_usd"]) / task_trials, 6),
                 "tokens_per_trial": round(task_tokens / task_trials, 1),
                 "share": round(float(row["cost_usd"]) / cost, 6) if cost > 0 else 0.0,
@@ -319,10 +382,12 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             "task_id": t.task_id,
             "model_id": t.model_id,
             "cost_usd": round(float(t.cost_usd or 0.0), 6),
+            "cost_status": t.cost_status,
+            "display": display_cost(float(t.cost_usd or 0.0), t.cost_status),
             "prompt_tokens": int(t.prompt_tokens or 0),
             "completion_tokens": int(t.completion_tokens or 0),
             "duration_s": round(float(t.duration_s or 0.0), 3),
-            "calls": int((t.verification or {}).get("gateway", {}).get("calls", 0)),
+            "calls": int(_gateway(t).get("calls", 0)),
             "excluded": bool(t.excluded),
             "timeout_s": int(
                 ((t.verification or {}).get("timeout") or {}).get("effective_s") or 0
@@ -356,16 +421,62 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         "trials": timeout_rows,
     }
     num_trials = max(1, len(trials))
+    per_model_cost = []
+    for row in sorted(per_model.values(), key=lambda r: r["model_id"]):
+        model_status = normalize_status(
+            combine_statuses(row.get("cost_statuses") or [])
+            if row.get("cost_statuses")
+            else row.get("price_status", CostStatus.UNKNOWN.value)
+        )
+        if int(row.get("unknown_price_calls", 0)) > 0:
+            model_status = CostStatus.UNKNOWN.value
+        per_model_cost.append(
+            {
+                "model_id": row["model_id"],
+                "trials": row["trials"],
+                "cost_usd": row["cost_usd"],
+                "cost_status": model_status,
+                "price_status": normalize_status(row.get("price_status")),
+                "display": display_cost(row["cost_usd"], model_status),
+                "unknown_price_calls": row.get("unknown_price_calls", 0),
+                "prompt_tokens": sum(
+                    int(t.prompt_tokens or 0)
+                    for t in trials
+                    if t.model_id == row["model_id"]
+                ),
+                "completion_tokens": sum(
+                    int(t.completion_tokens or 0)
+                    for t in trials
+                    if t.model_id == row["model_id"]
+                ),
+            }
+        )
+    budget = run.spec.budget
+    usd_cap_enforceable = cost_status != CostStatus.UNKNOWN.value
+    budget_remaining_usd = (
+        round(max(0.0, float(budget.max_usd) - cost), 6)
+        if budget.max_usd is not None
+        else None
+    )
+    prompt_remaining = max(0, int(budget.max_prompt_tokens) - prompt_tokens)
+    completion_remaining = max(0, int(budget.max_completion_tokens) - completion_tokens)
     cost_dashboard = {
         "evaluated_usd": cost,
         "internal_agent_usd": internal_spend,
         "total_usd": total_spend,
         "internal_share": internal_share,
         "evaluated_share": evaluated_share,
+        "shares_are_observed_only": cost_status == CostStatus.UNKNOWN.value,
         "estimated_cost_usd": estimated,
+        "estimated_cost_status": estimated_status,
+        "cost_status": cost_status,
+        "display": display_cost(cost, cost_status),
         "actual_vs_estimate": {
             "estimated_usd": estimated,
+            "estimated_cost_status": estimated_status,
             "actual_usd": cost,
+            "actual_status": cost_status,
+            "actual_display": display_cost(cost, cost_status),
             "ratio": ratio,
             "delta_pct": delta_pct,
             "accuracy": accuracy,
@@ -373,6 +484,7 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         },
         "per_task": per_task_cost,
         "per_trial": per_trial_cost,
+        "per_model": per_model_cost,
         "tokens": {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -380,22 +492,40 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             "avg_per_trial": round((prompt_tokens + completion_tokens) / num_trials, 1),
             "avg_prompt_per_trial": round(prompt_tokens / num_trials, 1),
             "avg_completion_per_trial": round(completion_tokens / num_trials, 1),
+            "unknown_price_prompt_tokens": unknown_prompt_tokens,
+            "unknown_price_completion_tokens": unknown_completion_tokens,
         },
         "unknown_price": {
             "unknown_price_calls": unknown_price_calls,
+            "unknown_prompt_tokens": unknown_prompt_tokens,
+            "unknown_completion_tokens": unknown_completion_tokens,
             "price_known": unknown_price_calls == 0,
+            "cost_status": cost_status,
             "unknown_cost_note": (
                 "at least one call had no known price; evaluated_usd is observed spend only, not the true total"
-                if unknown_price_calls
+                if cost_status == CostStatus.UNKNOWN.value
                 else "all calls had a recorded price"
             ),
         },
         "budget": {
-            "max_usd": run.spec.budget.max_usd,
+            "max_usd": budget.max_usd,
             "spent_usd": cost,
-            "remaining_usd": (round(max(0.0, float(run.spec.budget.max_usd) - cost), 6) if run.spec.budget.max_usd is not None else None),
-            "max_prompt_tokens": run.spec.budget.max_prompt_tokens,
-            "max_completion_tokens": run.spec.budget.max_completion_tokens,
+            "spent_display": display_cost(cost, cost_status),
+            "remaining_usd": budget_remaining_usd,
+            "remaining_usd_is_lower_bound": cost_status == CostStatus.UNKNOWN.value,
+            "usd_cap_enforceable": usd_cap_enforceable,
+            "usd_cap_status": (
+                "unknown-price calls cannot be evaluated against the USD cap; token caps are the hard limit"
+                if not usd_cap_enforceable
+                else "all calls priced"
+            ),
+            "max_prompt_tokens": budget.max_prompt_tokens,
+            "prompt_tokens": prompt_tokens,
+            "remaining_prompt_tokens": prompt_remaining,
+            "max_completion_tokens": budget.max_completion_tokens,
+            "completion_tokens": completion_tokens,
+            "remaining_completion_tokens": completion_remaining,
+            "token_caps_are_hard_limit": cost_status == CostStatus.UNKNOWN.value,
         },
     }
     recovery = {
@@ -430,9 +560,47 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         }
         for t in excluded
     ]
+    per_model_rows = []
+    for row in sorted(per_model.values(), key=lambda r: r["model_id"]):
+        model_status = normalize_status(
+            combine_statuses(row.get("cost_statuses") or [])
+            if row.get("cost_statuses")
+            else row.get("price_status", CostStatus.UNKNOWN.value)
+        )
+        if int(row.get("unknown_price_calls", 0)) > 0:
+            model_status = CostStatus.UNKNOWN.value
+        per_model_rows.append(
+            {
+                "model_id": row["model_id"],
+                "trials": row["trials"],
+                "passed": row["passed"],
+                "failed": row["failed"],
+                "excluded": row["excluded"],
+                "cost_usd": row["cost_usd"],
+                "cost_status": model_status,
+                "price_status": normalize_status(row.get("price_status")),
+                "display": display_cost(row["cost_usd"], model_status),
+                "unknown_price_calls": row.get("unknown_price_calls", 0),
+            }
+        )
+    unknown_prices_as_zero = sum(
+        1
+        for t in trials
+        if int(_gateway(t).get("unknown_price_calls", 0)) > 0
+        and t.cost_status == CostStatus.KNOWN_FREE.value
+    )
+    cost_status_conflicts = sum(
+        1
+        for t in trials
+        if int(_gateway(t).get("unknown_price_calls", 0)) > 0
+        and t.cost_status != CostStatus.UNKNOWN.value
+    )
     integrity = {
         "silent_exclusions": 0,
-        "unknown_prices_are_known_zero": 0,
+        "unknown_prices_are_known_zero": unknown_prices_as_zero,
+        "cost_status_conflicts": cost_status_conflicts,
+        "cost_status": cost_status,
+        "cost_display": display_cost(cost, cost_status),
         "verifier_repeats": verifier_repeats,
         "verifier_unstable_trials": unstable,
         "tampered_paths": tampered,
@@ -454,7 +622,7 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         "integrity": integrity,
         "exclusions": exclusions,
         "per_task": sorted(per_task.values(), key=lambda row: row["task_id"]),
-        "per_model": sorted(per_model.values(), key=lambda row: row["model_id"]),
+        "per_model": per_model_rows,
         "counts": counts,
         "trials": [t.to_dict() for t in trials],
         "benchmark": benchmark.to_dict(include_tasks=False) if benchmark else None,
@@ -557,17 +725,21 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
     lines.append("| task | trials | pass | fail | excluded | attempts | cost |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for row in summary["per_task"]:
+        status = row.get("cost_status", CostStatus.UNKNOWN.value)
         lines.append(
             f"| {row['task_id']} | {row['trials']} | {row['passed']} | {row['failed']} | "
-            f"{row['excluded']} | {row['attempts']} | ${row['cost_usd']:.4f} |"
+            f"{row['excluded']} | {row['attempts']} | {_cost_cell(row['cost_usd'], status)} |"
         )
     lines.append("")
     lines.append("## Cost truth")
     lines.append("")
+    lines.append(f"- Cost status: **{cost.get('cost_status', 'UNKNOWN')}**")
     lines.append(f"- Evaluated agent: **{cost['display']}** ({cost['calls']} calls, "
                  f"{cost['prompt_tokens']} prompt / {cost['completion_tokens']} completion tokens)")
     lines.append(f"- Benchy internal agents: ${cost['internal_agent_usd']:.4f}")
-    lines.append(f"- Unknown-price calls: {cost['unknown_price_calls']}")
+    lines.append(f"- Unknown-price calls: {cost['unknown_price_calls']} "
+                 f"({cost.get('unknown_prompt_tokens', 0)} prompt / "
+                 f"{cost.get('unknown_completion_tokens', 0)} completion tokens)")
     lines.append(f"- {cost['pricing_note']}")
     lines.append("")
     lines.append("### Cost dashboard")
@@ -577,15 +749,22 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
         total = float(dash.get("total_usd") or 0.0)
         ev = float(dash.get("evaluated_usd") or 0.0)
         internal = float(dash.get("internal_agent_usd") or 0.0)
-        lines.append(f"- Evaluated vs internal: ${ev:.4f} ({float(dash.get('evaluated_share') or 0.0)*100:.1f}%) "
-                     f"vs internal ${internal:.4f} ({float(dash.get('internal_share') or 0.0)*100:.1f}%) "
-                     f"= total ${total:.4f}")
+        eval_share = dash.get("evaluated_share")
+        internal_share_value = dash.get("internal_share")
+        share_suffix = " (observed spend only; true share unknown)" if dash.get("shares_are_observed_only") else ""
+        lines.append(
+            f"- Evaluated vs internal: {display_cost(ev, dash.get('cost_status', 'UNKNOWN'))} "
+            f"({float(eval_share or 0.0)*100:.1f}%) vs internal ${internal:.4f} "
+            f"({float(internal_share_value or 0.0)*100:.1f}%) = total "
+            f"{display_cost(total, dash.get('cost_status', 'UNKNOWN'))}{share_suffix}"
+        )
         acc = dash.get("actual_vs_estimate") or {}
         est = acc.get("estimated_usd")
         actual = acc.get("actual_usd", ev)
         lines.append(f"- Estimate accuracy: **{acc.get('accuracy', 'unknown')}** "
                      f"({acc.get('note', '')}) — estimate "
-                     f"{'$%.4f' % est if est is not None else 'unknown'} vs actual ${float(actual or 0.0):.4f}"
+                     f"{'$%.4f' % est if est is not None else 'unknown'} vs actual "
+                     f"{_cost_cell(actual, acc.get('actual_status', 'UNKNOWN'))}"
                      + (f", ratio {acc.get('ratio')}, delta {acc.get('delta_pct')}%" if acc.get('ratio') is not None else ""))
         tok = dash.get("tokens") or {}
         lines.append(f"- Tokens: {tok.get('total_tokens', 0)} total "
@@ -593,17 +772,36 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
                      f"avg {tok.get('avg_per_trial', 0)}/trial")
         unk = dash.get("unknown_price") or {}
         if unk.get("unknown_price_calls"):
-            lines.append(f"- Unknown-price spend: {unk.get('unknown_price_calls')} calls — "
+            lines.append(f"- Unknown-price spend: {unk.get('unknown_price_calls')} calls "
+                         f"({unk.get('unknown_prompt_tokens', 0)} prompt / "
+                         f"{unk.get('unknown_completion_tokens', 0)} completion tokens) — "
                          f"{unk.get('unknown_cost_note', '')}")
+        if dash.get("per_model"):
+            lines.append("")
+            lines.append("| model | trials | cost | status | unknown-price calls |")
+            lines.append("|---|---:|---:|---|---:|")
+            for row in dash["per_model"]:
+                lines.append(
+                    f"| {row['model_id']} | {row['trials']} | "
+                    f"{_cost_cell(row['cost_usd'], row.get('cost_status', 'UNKNOWN'))} | "
+                    f"{row.get('cost_status', 'UNKNOWN')} | {row.get('unknown_price_calls', 0)} |"
+                )
         if dash.get("per_task"):
             lines.append("")
             lines.append("| task | trials | cost | cost/trial | tokens/trial | share |")
             lines.append("|---|---:|---:|---:|---:|---:|")
             for row in dash["per_task"]:
+                status = row.get("cost_status", CostStatus.UNKNOWN.value)
+                share = (
+                    "unknown"
+                    if status == CostStatus.UNKNOWN.value
+                    else f"{float(row['share'])*100:.1f}%"
+                )
                 lines.append(
-                    f"| {row['task_id']} | {row['trials']} | ${float(row['cost_usd']):.4f} | "
-                    f"${float(row['cost_per_trial']):.4f} | {row['tokens_per_trial']} | "
-                    f"{float(row['share'])*100:.1f}% |"
+                    f"| {row['task_id']} | {row['trials']} | "
+                    f"{_cost_cell(row['cost_usd'], status)} | "
+                    f"{_cost_cell(row['cost_per_trial'], status)} | {row['tokens_per_trial']} | "
+                    f"{share} |"
                 )
         if dash.get("per_trial"):
             lines.append("")
@@ -611,15 +809,34 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
             lines.append("|---|---:|---:|---:|---:|")
             for row in dash["per_trial"]:
                 lines.append(
-                    f"| `{row['trial_id']}` | ${float(row['cost_usd']):.4f} | {row['prompt_tokens']} | "
-                    f"{row['completion_tokens']} | {row['duration_s']}s |"
+                    f"| `{row['trial_id']}` | "
+                    f"{_cost_cell(row['cost_usd'], row.get('cost_status', 'UNKNOWN'))} | "
+                    f"{row['prompt_tokens']} | {row['completion_tokens']} | {row['duration_s']}s |"
                 )
         budget = dash.get("budget") or {}
-        if budget.get("max_usd") is not None:
-            lines.append("")
-            lines.append(f"- Budget: spent ${float(budget.get('spent_usd') or 0.0):.4f} of "
-                         f"${float(budget.get('max_usd') or 0.0):.4f} "
-                         f"(remaining ${float(budget.get('remaining_usd') or 0.0):.4f})")
+        lines.append("")
+        max_usd = budget.get("max_usd")
+        if max_usd is None:
+            lines.append(
+                f"- Budget: no USD cap · observed spend "
+                f"{_cost_cell(budget.get('spent_usd'), dash.get('cost_status', 'UNKNOWN'))}"
+            )
+        else:
+            remaining = budget.get("remaining_usd")
+            lines.append(
+                f"- Budget: spent {_cost_cell(budget.get('spent_usd'), dash.get('cost_status', 'UNKNOWN'))} of "
+                f"${float(max_usd):.4f} "
+                f"(remaining {'lower bound $' if budget.get('remaining_usd_is_lower_bound') else '$'}"
+                f"{float(remaining or 0.0):.4f})"
+            )
+        lines.append(
+            f"- Token caps: prompt {budget.get('prompt_tokens', 0)}/{budget.get('max_prompt_tokens', 0)} "
+            f"(remaining {budget.get('remaining_prompt_tokens', 0)}), completion "
+            f"{budget.get('completion_tokens', 0)}/{budget.get('max_completion_tokens', 0)} "
+            f"(remaining {budget.get('remaining_completion_tokens', 0)})"
+        )
+        if not budget.get("usd_cap_enforceable", True):
+            lines.append(f"- USD cap: {budget.get('usd_cap_status', '')}")
     lines.append("")
     lines.append("## Verifier repeatability")
     lines.append("")
@@ -648,6 +865,7 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
     lines.append(f"- Silent exclusions: **{summary['integrity']['silent_exclusions']}**")
     lines.append(f"- Unknown price rendered as known zero: "
                  f"**{summary['integrity']['unknown_prices_are_known_zero']}**")
+    lines.append(f"- Cost status conflicts: **{summary['integrity'].get('cost_status_conflicts', 0)}**")
     lines.append(f"- Tampered paths: {', '.join(summary['integrity']['tampered_paths']) or 'none'}")
     lines.append(f"- All terminal trials have evidence: "
                  f"**{summary['integrity']['all_terminal_trials_have_evidence']}**")

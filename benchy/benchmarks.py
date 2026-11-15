@@ -297,6 +297,20 @@ def ensure_builtins(store: Store, settings: Settings, project_id: str) -> dict[s
                     tags=["chat", "unknown-price"],
                     pricing={"known": False, "source": "unknown"},
                 ),
+                ModelInfo(
+                    model_id="free-model",
+                    label="Free tier (known $0.00)",
+                    context_length=128000,
+                    tools=True,
+                    tags=["chat", "known-free"],
+                    pricing={
+                        "known": True,
+                        "free": True,
+                        "source": "manual-free",
+                        "input_per_1m": 0.0,
+                        "output_per_1m": 0.0,
+                    },
+                ),
             ],
             pricing={
                 "source": "manual",

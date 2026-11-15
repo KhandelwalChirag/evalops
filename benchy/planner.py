@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from benchy.config import Settings
+from benchy.costing import CostStatus, combine_statuses
 from benchy.domain import (
     BenchmarkVersion,
     RunPlan,
@@ -212,8 +213,10 @@ class Planner:
         )
         if not trials:
             raise ValidationError("no runnable trials after exclusions")
+        arm_statuses = [arm.model.cost_status for arm in spec.arms]
+        cost_status = combine_statuses(arm_statuses)
         estimated_cost: float | None = 0.0
-        unknown_price = False
+        unknown_price = cost_status == CostStatus.UNKNOWN.value
         for bmv_id, task in runnable:
             simulate = task.metadata.get("simulate") or {}
             calls = int(simulate.get("calls") or 2)
@@ -235,9 +238,16 @@ class Planner:
         if estimated_cost is not None:
             estimated_cost = round(estimated_cost, 4)
         if unknown_price:
+            cost_status = CostStatus.UNKNOWN.value
+            estimated_cost = None
             warnings.append(
                 "at least one model has an unknown price; cost is reported as unknown, "
                 "never $0.00, and token caps enforce the budget"
+            )
+        elif cost_status == CostStatus.KNOWN_FREE.value:
+            warnings.append(
+                "every model price is explicitly zero (free tier); the plan estimate "
+                "is $0.00 and the report will say known free, not unknown"
             )
         if spec.budget.max_prompt_tokens and any(
             not arm.model.price_known for arm in spec.arms
@@ -287,6 +297,7 @@ class Planner:
                 "capacity": capacity,
             },
             budget_ok=budget_ok,
+            cost_status=cost_status,
             warnings=warnings,
         )
         return PlannedRun(plan=plan, excluded=excluded)

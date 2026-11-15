@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
 from benchy.config import Settings
+from benchy.costing import resolve_pricing
 from benchy.domain import (
     Action,
     AgentRun,
@@ -903,14 +904,14 @@ class Store:
                 }:
                     pricing = dict(endpoint.pricing)
                     pricing.update(model.pricing or {})
-                    known = bool(pricing.get("known", False)) and pricing.get("input_per_1m") is not None
+                    known, input_rate, output_rate, _status = resolve_pricing(pricing)
                     return ModelRef(
                         endpoint_id=endpoint.endpoint_id,
                         model_id=model.model_id,
                         label=model.label,
                         price_known=known,
-                        input_per_1m=float(pricing.get("input_per_1m") or 0.0),
-                        output_per_1m=float(pricing.get("output_per_1m") or 0.0),
+                        input_per_1m=input_rate,
+                        output_per_1m=output_rate,
                         pricing_source=str(pricing.get("source", "unknown")),
                         provider=endpoint.provider,
                         base_url=endpoint.base_url,

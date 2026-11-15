@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 from benchy.artifacts import ArtifactStore
 from benchy.checkpointing import CheckpointManager
 from benchy.config import Settings
+from benchy.costing import CostStatus, observed_cost_status, price_status
 from benchy.domain import (
     Action,
     Artifact,
@@ -998,6 +999,9 @@ class TrialExecutor:
         self._event(trial, "gateway.started", {
             "model": model.model_id,
             "price_known": model.price_known,
+            "cost_status": price_status(
+                model.price_known, model.input_per_1m, model.output_per_1m
+            ),
             "pricing_source": model.pricing_source,
             "max_prompt_tokens": remaining["max_prompt_tokens"],
             "max_completion_tokens": remaining["max_completion_tokens"],
@@ -1017,6 +1021,9 @@ class TrialExecutor:
         attrs["benchy.gateway.status"] = status
         attrs["benchy.gateway.duration_s"] = float(call.get("duration_s") or 0.0)
         attrs["benchy.gateway.cost_usd"] = float(call.get("cost_usd") or 0.0)
+        attrs["benchy.gateway.cost_status"] = str(
+            call.get("cost_status") or CostStatus.UNKNOWN.value
+        )
         attrs["benchy.gateway.prompt_tokens"] = int(call.get("prompt_tokens") or 0)
         attrs["benchy.gateway.completion_tokens"] = int(call.get("completion_tokens") or 0)
         if status >= 400:
@@ -1031,6 +1038,7 @@ class TrialExecutor:
                     "completion_tokens": call.get("completion_tokens", 0),
                     "cost_usd": call.get("cost_usd", 0.0),
                     "price_known": call.get("price_known", True),
+                    "cost_status": call.get("cost_status", CostStatus.UNKNOWN.value),
                     "status": status,
                     "duration_s": call.get("duration_s", 0.0),
                     "request_sha": call.get("request_sha", ""),
@@ -1045,6 +1053,8 @@ class TrialExecutor:
                     "prompt_tokens": call.get("prompt_tokens", 0),
                     "completion_tokens": call.get("completion_tokens", 0),
                     "price_known": call.get("price_known", True),
+                    "cost_status": call.get("cost_status", CostStatus.UNKNOWN.value),
+                    "usd_cap_enforceable": bool(call.get("price_known", True)),
                 },
             )
 
@@ -1065,8 +1075,21 @@ class TrialExecutor:
             )
             if not call.get("price_known", True):
                 gateway["unknown_price_calls"] = int(gateway.get("unknown_price_calls", 0)) + 1
+                gateway["unknown_prompt_tokens"] = int(
+                    gateway.get("unknown_prompt_tokens", 0)
+                ) + int(call.get("prompt_tokens") or 0)
+                gateway["unknown_completion_tokens"] = int(
+                    gateway.get("unknown_completion_tokens", 0)
+                ) + int(call.get("completion_tokens") or 0)
             gateway["cost_usd"] = round(float(gateway.get("cost_usd", 0.0)) + float(call.get("cost_usd") or 0.0), 6)
             gateway["price_known"] = int(gateway.get("unknown_price_calls", 0)) == 0
+            gateway["cost_status"] = observed_cost_status(
+                calls=int(gateway.get("calls", 0)),
+                unknown_price_calls=int(gateway.get("unknown_price_calls", 0)),
+                cost_usd=float(gateway.get("cost_usd", 0.0)),
+                fallback=str(call.get("cost_status") or CostStatus.UNKNOWN.value),
+            )
+            gateway["usd_cap_enforceable"] = int(gateway.get("unknown_price_calls", 0)) == 0
             verification["gateway"] = gateway
             self.store.set_trial_state(
                 trial.trial_id,
@@ -1087,9 +1110,12 @@ class TrialExecutor:
         completion = 0
         cost = 0.0
         unknown = 0
+        unknown_prompt = 0
+        unknown_completion = 0
         errors = 0
         statuses: list[int] = []
         budget_exceeded = False
+        fallback_status = CostStatus.UNKNOWN.value
         if log_path.exists():
             for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 try:
@@ -1104,16 +1130,37 @@ class TrialExecutor:
                 statuses.append(status)
                 if not row.get("price_known", True):
                     unknown += 1
+                    unknown_prompt += int(row.get("prompt_tokens") or 0)
+                    unknown_completion += int(row.get("completion_tokens") or 0)
+                if row.get("cost_status"):
+                    fallback_status = str(row["cost_status"])
                 if status >= 400:
                     errors += 1
                 if row.get("budget_exceeded"):
                     budget_exceeded = True
+        if unknown:
+            fallback_status = CostStatus.UNKNOWN.value
+        elif calls == 0:
+            fallback_status = str(
+                ((trial.verification or {}).get("gateway") or {}).get("cost_status")
+                or CostStatus.UNKNOWN.value
+            )
+        cost_status = observed_cost_status(
+            calls=calls,
+            unknown_price_calls=unknown,
+            cost_usd=cost,
+            fallback=fallback_status,
+        )
         return {
             "calls": calls,
             "prompt_tokens": prompt,
             "completion_tokens": completion,
             "cost_usd": round(cost, 6),
             "unknown_price_calls": unknown,
+            "unknown_prompt_tokens": unknown_prompt,
+            "unknown_completion_tokens": unknown_completion,
+            "cost_status": cost_status,
+            "usd_cap_enforceable": unknown == 0,
             "errors": errors,
             "statuses": statuses,
             "budget_exceeded": budget_exceeded,
@@ -1413,6 +1460,7 @@ class TrialExecutor:
                 float(trial.cost_usd or 0.0),
                 trial_id=trial.trial_id,
                 model_id=trial.model_id,
+                cost_status=trial.cost_status,
             )
         except Exception:
             pass
@@ -1434,6 +1482,7 @@ class TrialExecutor:
                 "excluded": trial.excluded,
                 "confidence": outcome.confidence,
                 "cost_usd": trial.cost_usd,
+                "cost_status": trial.cost_status,
                 "prompt_tokens": trial.prompt_tokens,
                 "completion_tokens": trial.completion_tokens,
                 "timeout_s": timeout_payload.get("effective_s"),
