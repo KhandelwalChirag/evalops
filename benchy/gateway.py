@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from benchy.costing import CostStatus, observed_cost_status, price_status
 from benchy.domain import ModelRef
 from benchy.hashing import canonical_json, sha256_text
 
@@ -103,6 +104,7 @@ class CallRecord:
     response_sha: str = ""
     error: str = ""
     budget_exceeded: str = ""
+    cost_status: str = CostStatus.UNKNOWN.value
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,6 +116,7 @@ class CallRecord:
             "completion_tokens": self.completion_tokens,
             "cost_usd": self.cost_usd,
             "price_known": self.price_known,
+            "cost_status": self.cost_status,
             "status": self.status,
             "duration_s": round(self.duration_s, 4),
             "path": self.path,
@@ -132,6 +135,7 @@ class GatewayStats:
     completion_tokens: int = 0
     cost_usd: float = 0.0
     unknown_price_calls: int = 0
+    cost_status: str = CostStatus.UNKNOWN.value
     errors: int = 0
     budget_exceeded: bool = False
     budget_reason: str = ""
@@ -143,6 +147,8 @@ class GatewayStats:
             "completion_tokens": self.completion_tokens,
             "cost_usd": round(self.cost_usd, 6),
             "unknown_price_calls": self.unknown_price_calls,
+            "cost_status": self.cost_status,
+            "usd_cap_enforceable": self.unknown_price_calls == 0,
             "errors": self.errors,
             "budget_exceeded": self.budget_exceeded,
             "budget_reason": self.budget_reason,
@@ -373,7 +379,12 @@ class Gateway:
 
         model = str(request_body.get("model") or self.config.model.model_id)
         model_ref = self.config.model
-        price_known = model_ref.price_known
+        status_value = price_status(
+            model_ref.price_known,
+            model_ref.input_per_1m,
+            model_ref.output_per_1m,
+        )
+        price_known = status_value != CostStatus.UNKNOWN.value
         cost = 0.0
         if price_known:
             cost = round(
@@ -407,6 +418,7 @@ class Gateway:
                 else ""
             ),
             budget_exceeded=budget_reason,
+            cost_status=status_value,
         )
         self._append(record, request_body, response_payload)
         with self._lock:
@@ -416,6 +428,12 @@ class Gateway:
             self.stats.cost_usd = round(self.stats.cost_usd + cost, 6)
             if not price_known:
                 self.stats.unknown_price_calls += 1
+            self.stats.cost_status = observed_cost_status(
+                calls=self.stats.calls,
+                unknown_price_calls=self.stats.unknown_price_calls,
+                cost_usd=self.stats.cost_usd,
+                fallback=status_value,
+            )
             if status >= 400:
                 self.stats.errors += 1
             if budget_reason:
@@ -529,16 +547,25 @@ class RunBudget:
     spent_usd: float = 0.0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    calls: int = 0
     unknown_price_calls: int = 0
+    cost_status: str = CostStatus.UNKNOWN.value
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
     def add(self, call: dict[str, Any]) -> None:
         with self._lock:
+            self.calls += 1
             self.spent_usd = round(self.spent_usd + float(call.get("cost_usd", 0.0)), 6)
             self.prompt_tokens += int(call.get("prompt_tokens", 0))
             self.completion_tokens += int(call.get("completion_tokens", 0))
             if not call.get("price_known", True):
                 self.unknown_price_calls += 1
+            self.cost_status = observed_cost_status(
+                calls=self.calls,
+                unknown_price_calls=self.unknown_price_calls,
+                cost_usd=self.spent_usd,
+                fallback=str(call.get("cost_status") or CostStatus.UNKNOWN.value),
+            )
 
     def remaining(self) -> dict[str, Any]:
         with self._lock:
@@ -551,5 +578,8 @@ class RunBudget:
                 "spent_usd": self.spent_usd,
                 "prompt_tokens": self.prompt_tokens,
                 "completion_tokens": self.completion_tokens,
+                "calls": self.calls,
                 "unknown_price_calls": self.unknown_price_calls,
+                "cost_status": self.cost_status,
+                "usd_cap_enforceable": self.unknown_price_calls == 0,
             }

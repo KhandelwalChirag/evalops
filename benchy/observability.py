@@ -410,8 +410,23 @@ class Metrics:
         tags = {"trial_id": trial_id} if trial_id else {}
         self.inc("benchy.verifier_disagreements", 1.0, tags)
 
-    def cost_per_trial(self, cost_usd: float, *, trial_id: str = "", model_id: str = "") -> None:
-        tags = {k: v for k, v in {"trial_id": trial_id, "model_id": model_id}.items() if v}
+    def cost_per_trial(
+        self,
+        cost_usd: float,
+        *,
+        trial_id: str = "",
+        model_id: str = "",
+        cost_status: str = "UNKNOWN",
+    ) -> None:
+        tags = {
+            k: v
+            for k, v in {
+                "trial_id": trial_id,
+                "model_id": model_id,
+                "cost_status": cost_status,
+            }.items()
+            if v
+        }
         self.observe("benchy.cost_per_trial_usd", float(cost_usd), tags)
         self.inc("benchy.cost_usd", float(cost_usd), tags)
 

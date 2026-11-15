@@ -26,6 +26,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping
 
+from benchy.costing import CostStatus, price_status
+
 if TYPE_CHECKING:  # pragma: no cover
     from benchy.nodes import LocalNodeManager
     from benchy.store import Store
@@ -409,9 +411,10 @@ def plan_sweep(
     """
     runs: list[dict[str, Any]] = []
     alerts: list[dict[str, Any]] = []
+    cost_status = price_status(price_known, input_per_1m, output_per_1m)
     for model in models:
         trials = max(1, tasks_per_model * trials_per_task)
-        if price_known:
+        if cost_status != CostStatus.UNKNOWN.value:
             est = trials * (prompt_tokens_per_trial / 1_000_000 * input_per_1m
                             + completion_tokens_per_trial / 1_000_000 * output_per_1m)
             est = round(est, 6)
@@ -430,6 +433,7 @@ def plan_sweep(
             "model_id": model,
             "trials": trials,
             "estimated_cost_usd": est,
+            "cost_status": cost_status,
             "price_known": price_known,
             "ceiling_usd": ceiling_usd,
             "budget_ok": not over,
@@ -437,4 +441,4 @@ def plan_sweep(
     total = sum(r["estimated_cost_usd"] for r in runs if r["estimated_cost_usd"] is not None) \
         if all(r["estimated_cost_usd"] is not None for r in runs) else None
     return {"runs": runs, "alerts": alerts, "total_estimated_usd": total,
-            "price_known": price_known}
+            "cost_status": cost_status, "price_known": price_known}

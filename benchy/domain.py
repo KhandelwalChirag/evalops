@@ -12,6 +12,12 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Optional
 
 from benchy import SCHEMA_VERSION
+from benchy.costing import (
+    CostStatus,
+    normalize_status,
+    observed_cost_status,
+    price_status,
+)
 from benchy.hashing import canonical_json, now, sha256_json
 from benchy.ids import new_id
 from benchy.states import (
@@ -434,12 +440,20 @@ class ModelRef:
     base_url: str = ""
     api_key_ref: str = ""
 
+    @property
+    def cost_status(self) -> str:
+        """Price truth for this frozen arm (KNOWN / KNOWN_FREE / UNKNOWN)."""
+        return price_status(
+            self.price_known, self.input_per_1m, self.output_per_1m
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "endpoint_id": self.endpoint_id,
             "model_id": self.model_id,
             "label": self.label or self.model_id,
             "price_known": self.price_known,
+            "cost_status": self.cost_status,
             "input_per_1m": self.input_per_1m,
             "output_per_1m": self.output_per_1m,
             "pricing_source": self.pricing_source,
@@ -636,11 +650,19 @@ class RunSpec:
             raise ValueError("run_spec.spec_hash does not match the measurement")
 
     def measurement_payload(self) -> dict[str, Any]:
+        # ``cost_status`` is derived from the frozen price fields. Keep it in
+        # the public spec but out of the measurement digest so adding a derived
+        # status never invalidates an already-stored run spec.
+        arms = []
+        for arm in self.arms:
+            payload = arm.to_dict()
+            payload["model"].pop("cost_status", None)
+            arms.append(payload)
         return {
             "schema_version": self.schema_version,
             "project_id": self.project_id,
             "harness_manifest_id": self.harness_manifest_id,
-            "arms": [a.to_dict() for a in self.arms],
+            "arms": arms,
             "task_ids": self.task_ids,
             "trials_per_task": self.trials_per_task,
             "budget": self.budget.to_dict(),
@@ -715,6 +737,7 @@ class RunPlan:
     estimated_wall_clock_s: int
     node_requirements: dict[str, Any]
     budget_ok: bool
+    cost_status: str = CostStatus.UNKNOWN.value
     warnings: list[str] = field(default_factory=list)
     plan_hash: str = ""
     created_at: float = field(default_factory=now)
@@ -731,6 +754,7 @@ class RunPlan:
                     "estimated_cost_usd": self.estimated_cost_usd,
                     "estimated_wall_clock_s": self.estimated_wall_clock_s,
                     "node_requirements": self.node_requirements,
+                    "cost_status": self.cost_status,
                     "warnings": self.warnings,
                 }
             )
@@ -746,6 +770,7 @@ class RunPlan:
             "estimated_wall_clock_s": self.estimated_wall_clock_s,
             "node_requirements": dict(self.node_requirements),
             "budget_ok": self.budget_ok,
+            "cost_status": normalize_status(self.cost_status),
             "warnings": list(self.warnings),
             "plan_hash": self.plan_hash,
             "created_at": self.created_at,
@@ -766,6 +791,7 @@ class RunPlan:
             estimated_wall_clock_s=_int(data.get("estimated_wall_clock_s"), "wall_clock", 0),
             node_requirements=_dict(data.get("node_requirements"), "node_requirements"),
             budget_ok=bool(data.get("budget_ok", False)),
+            cost_status=normalize_status(data.get("cost_status")),
             warnings=[str(w) for w in _list(data.get("warnings"), "warnings")],
             plan_hash=_str(data.get("plan_hash"), "plan_hash"),
             created_at=_num(data.get("created_at"), "created_at", now()),
@@ -840,6 +866,25 @@ class Trial:
     def model_label(self) -> str:
         return self.model_id
 
+    @property
+    def cost_status(self) -> str:
+        """Observed cost truth for this trial's gateway ledger."""
+        gateway = (self.verification or {}).get("gateway") or {}
+        fallback = normalize_status(
+            gateway.get("cost_status"),
+            default=(
+                CostStatus.KNOWN.value
+                if gateway.get("price_known") is True
+                else CostStatus.UNKNOWN.value
+            ),
+        )
+        return observed_cost_status(
+            calls=int(gateway.get("calls", 0) or 0),
+            unknown_price_calls=int(gateway.get("unknown_price_calls", 0) or 0),
+            cost_usd=float(self.cost_usd or 0.0),
+            fallback=fallback,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
@@ -856,6 +901,7 @@ class Trial:
             "exclude_reason": self.exclude_reason,
             "attempts": self.attempts,
             "cost_usd": round(self.cost_usd, 6),
+            "cost_status": self.cost_status,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "duration_s": round(self.duration_s, 3),
