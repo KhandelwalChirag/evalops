@@ -375,3 +375,133 @@ def test_cli_models_preflight_exit_code_reflects_a_broken_model(context, capsys)
     payload = json.loads(capsys.readouterr().out)
     assert payload["verdict"] == "fail"
     assert payload["failure_class"] == "forbidden"
+
+
+def test_cli_models_test_connection_classifies_failure_and_success(context, capsys, monkeypatch):
+    from benchy.domain import ModelEndpoint, ModelInfo
+    from benchy.model_preflight import ModelPreflight, TransportResponse
+
+    secret = "sk-cli-" + "C" * 32
+    monkeypatch.setenv("BENCHY_CLI_PROVIDER_KEY", secret)
+    endpoint = ModelEndpoint(
+        endpoint_id="mep_cli_connection",
+        project_id=context.project.project_id,
+        provider="openai-compatible",
+        base_url="https://provider.test/v1",
+        api_key_ref="env://BENCHY_CLI_PROVIDER_KEY",
+        label="cli connection",
+        models=[ModelInfo(model_id="vendor/model", label="model")],
+    )
+    context.store.save_endpoint(endpoint)
+
+    class _Transport:
+        def __init__(self, status_for_chat=None):
+            self.status_for_chat = status_for_chat
+
+        def request(self, *args, **kwargs):
+            method, url = args[0], args[1]
+            if method == "GET":
+                return TransportResponse(
+                    status=200,
+                    body=json.dumps({"data": [{"id": "vendor/model"}]}).encode(),
+                    first_byte_s=0.01,
+                    elapsed_s=0.02,
+                )
+            if self.status_for_chat:
+                return TransportResponse(
+                    status=self.status_for_chat,
+                    body=b'{"error":{"message":"denied"}}',
+                    first_byte_s=0.01,
+                    elapsed_s=0.02,
+                )
+            return TransportResponse(
+                status=200,
+                body=json.dumps(
+                    {"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]}
+                ).encode(),
+                first_byte_s=0.01,
+                elapsed_s=0.02,
+            )
+
+    context.preflight = ModelPreflight(
+        context.settings, context.store, transport=_Transport(status_for_chat=401)
+    )
+    with _serve_api(context) as url:
+        code = main(
+            [
+                "models", "test-connection", "--url", url,
+                "--endpoint-id", endpoint.endpoint_id, "--json",
+            ]
+        )
+    assert code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["failure_class"] == "unauthorized"
+    assert payload["http_status"] == 401
+    assert secret not in json.dumps(payload)
+
+    context.preflight = ModelPreflight(
+        context.settings, context.store, transport=_Transport()
+    )
+    with _serve_api(context) as url:
+        code = main(
+            [
+                "models", "test-connection", "--url", url,
+                "--endpoint-id", endpoint.endpoint_id, "--json",
+            ]
+        )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["key"]["source"] == "env"
+    assert secret not in json.dumps(payload)
+
+
+def test_cli_models_rotate_and_delete_key(context, capsys, monkeypatch):
+    import io
+
+    from benchy.domain import ModelEndpoint, ModelInfo
+
+    pasted = "sk-cli-pasted-" + "P" * 28
+    endpoint = ModelEndpoint(
+        endpoint_id="mep_cli_rotate",
+        project_id=context.project.project_id,
+        provider="openai-compatible",
+        base_url="https://provider.test/v1",
+        api_key_ref="",
+        label="cli rotate",
+        models=[ModelInfo(model_id="vendor/model", label="model")],
+    )
+    context.store.save_endpoint(endpoint)
+    with _serve_api(context) as url:
+        monkeypatch.setattr("sys.stdin", io.StringIO(pasted + "\n"))
+        code = main(
+            [
+                "models", "rotate-key", "--url", url,
+                "--endpoint-id", endpoint.endpoint_id,
+                "--api-key-stdin", "--json",
+            ]
+        )
+        assert code == 0
+        rotated = json.loads(capsys.readouterr().out)
+        assert rotated["key_source"] == "secret-file"
+        assert rotated["key_present"] is True
+        assert rotated["api_key_ref"].startswith("secret-file://secrets/endpoints/")
+        assert pasted not in json.dumps(rotated)
+        path = (
+            context.settings.home
+            / "secrets/endpoints"
+            / f"{endpoint.endpoint_id}.key"
+        )
+        assert path.read_text(encoding="utf-8") == pasted
+
+        code = main(
+            [
+                "models", "delete-key", "--url", url,
+                "--endpoint-id", endpoint.endpoint_id, "--json",
+            ]
+        )
+        assert code == 0
+        deleted = json.loads(capsys.readouterr().out)
+        assert deleted["deleted"] is True
+        assert deleted["file_removed"] is True
+        assert not path.exists()
