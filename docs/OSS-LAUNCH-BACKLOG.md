@@ -221,7 +221,7 @@ Status: `DONE` · merge `477a56f` · evidence: `tests/launch` 23 passed/1 skippe
 - Accessibility smoke: keyboard, focus, labels, reduced motion.
 
 ### OSS-013 — Auto-concurrency for new runs
-Status: `READY` · Depends: T6
+Status: `DONE` · merge `a1b4d0e` · evidence: auto-concurrency 18 + post-merge setup/async/API/web/system-health 56 passed (tests adapted to async start). `benchy/concurrency.py`, provenance `recommended|explicit|default`, immutable sealed spec, `capacity:apply` needs confirmation. · Depends: T6
 
 - Use `/system/capacity` recommendation when the user does not set concurrency.
 - Show the recommendation and reason in review.
