@@ -23,6 +23,7 @@ const blankSetupForm = () => ({
   apiKey: "", apiKeyEnv: "", useEnvKey: false,
   assistantHarness: "builtin",
   trialsPerTask: 1, verificationRepeats: 2, maxUsd: 5, maxWallClockS: 3600,
+  concurrency: null,
 });
 
 const state = {
@@ -705,7 +706,7 @@ async function applyCapacity(target) {
   try {
     await api("/system/capacity:apply", {
       method: "POST",
-      body: { max_workers: Number(target), reason: "apply dashboard capacity recommendation" },
+      body: { max_workers: Number(target), confirm: true, reason: "apply dashboard capacity recommendation" },
       idempotencyKey: uid(),
     });
     toast(`Worker concurrency set to ${target}`, "ok");
@@ -1807,6 +1808,30 @@ function selectedSetupModel() {
   return models.find((m) => m.ref === state.setup.form.modelRef) || null;
 }
 
+function setupConcurrencyPreview() {
+  const form = state.setup.form;
+  const capacity = state.setup.options?.capacity || {};
+  const resolution = capacity.concurrency || {};
+  const chosen = form.concurrency === null || form.concurrency === undefined || form.concurrency === ""
+    ? null
+    : Number(form.concurrency);
+  const recommended = Number(resolution.recommended ?? resolution.concurrency ?? capacity.suggested_concurrency ?? 0);
+  if (chosen) {
+    return {
+      value: chosen,
+      source: "explicit",
+      recommended,
+      reason: `explicit choice: ${chosen} concurrent trial(s); the capacity recommendation (${recommended}) is recorded but never applied`,
+    };
+  }
+  return {
+    value: Number(resolution.concurrency ?? capacity.suggested_concurrency ?? 0),
+    source: resolution.source || "recommended",
+    recommended,
+    reason: resolution.reason || capacity.suggested_concurrency_reason || "Capacity is read from /setup/options.",
+  };
+}
+
 function setupNeedsOverrides() {
   const form = state.setup.form;
   const model = selectedSetupModel();
@@ -1925,6 +1950,7 @@ function setupAside() {
   const est = setupEstimated();
   const options = s.options || {};
   const capacity = options.capacity;
+  const concurrency = setupConcurrencyPreview();
   const provider = setupProvider();
   const model = selectedSetupModel();
   return `<div class="card setup-summary">
@@ -1934,13 +1960,14 @@ function setupAside() {
       <div class="flex between gap-8 mt-4"><span class="muted">benchmarks</span><span class="mono">${est.versions}</span></div>
       <div class="flex between gap-8 mt-4"><span class="muted">task rows</span><span class="mono">${est.tasks}</span></div>
       <div class="flex between gap-8 mt-4"><span class="muted">estimated trials</span><span class="mono">${est.trials}</span></div>
+      <div class="flex between gap-8 mt-4"><span class="muted">concurrency</span><span class="mono">${fmtNum(concurrency.value)} · ${esc(concurrency.source)}</span></div>
       <div class="flex between gap-8 mt-4"><span class="muted">model</span><span class="mono tiny truncate">${esc(model?.model_id || s.form.modelRef || "not set")}</span></div>
       <div class="flex between gap-8 mt-4"><span class="muted">key</span><span class="mono">${provider?.id === "benchy-fake" ? "not required" : provider?.key_present || model?.key_present ? "configured" : (s.form.apiKey || (s.form.useEnvKey && s.form.apiKeyEnv) ? "provided for this session" : "not configured")}</span></div>
       <div class="flex between gap-8 mt-4"><span class="muted">assistant</span><span class="mono tiny">${esc(s.form.assistantHarness)}</span></div>
     </div>
     <hr class="sep" />
     <div class="kicker">This machine</div>
-    <div class="muted small mt-8">${capacity ? `${esc(capacity.runtime)}${capacity.isolated ? " · isolated" : " · local process"}<br/>${capacity.suggested_concurrency} concurrent trial(s) suggested<br/>${capacity.docker_reachable ? "Docker daemon reachable" : "Docker unavailable"}` : "Capacity is read from /setup/options when available."}</div>
+    <div class="muted small mt-8">${capacity ? `${esc(capacity.runtime)}${capacity.isolated ? " · isolated" : " · local process"}<br/><strong class="mono">${fmtNum(concurrency.value)}</strong> concurrent trial(s) · ${esc(concurrency.source)}<br/>${capacity.docker_reachable ? "Docker daemon reachable" : "Docker unavailable"}<br/><span class="tiny">${esc(concurrency.reason)}</span>` : "Capacity is read from /setup/options when available."}</div>
     <div class="notice info mt-12"><div><strong>No fake data.</strong> The review uses the selected API records. Keys are write-only and only key presence is ever returned.</div></div>
   </div>`;
 }
@@ -2074,6 +2101,7 @@ function setupReviewView() {
   const model = selectedSetupModel();
   const assistant = (state.setup.options?.assistant_harnesses || []).find((a) => a.id === f.assistantHarness);
   const est = setupEstimated();
+  const concurrency = setupConcurrencyPreview();
   const warnings = setupWarnings();
   return `<div class="card setup-panel" id="setup-panel">
     <div class="kicker">Step 5 of 5</div>
@@ -2095,6 +2123,12 @@ function setupReviewView() {
       <div class="field"><label for="setup-wall-clock">Max wall clock (seconds)</label><input id="setup-wall-clock" type="number" min="1" max="604800" value="${Number(f.maxWallClockS || 3600)}" /></div>
       <div class="field"><span class="kicker">Estimated trials</span><div class="estimate-box"><strong class="mono">${est.trials}</strong><span class="muted small">${est.tasks} task rows × ${Number(f.trialsPerTask || 1)} trial(s) × 1 model</span></div></div>
     </div>
+    <div class="form-row mt-16">
+      <div class="field"><label for="setup-concurrency">Max concurrency</label><input id="setup-concurrency" type="number" min="1" max="64" placeholder="recommended (${fmtNum(concurrency.recommended || concurrency.value)})" value="${f.concurrency ?? ""}" /><div class="hint">Leave blank to use the <code class="code">/system/capacity</code> recommendation. An explicit value always wins.</div></div>
+      <div class="field"><span class="kicker">Concurrency source</span><div class="estimate-box"><strong class="mono">${fmtNum(concurrency.value)} · ${esc(concurrency.source)}</strong><span class="muted small">${esc(concurrency.reason)}</span></div></div>
+    </div>
+    ${concurrency.source === "default" ? `<div class="notice warn mt-4"><div><strong>Capacity has no usable recommendation right now.</strong> ${esc(concurrency.reason)}</div></div>` : ""}
+    <div class="notice info mt-8"><div><strong>Auto-concurrency does not change the worker.</strong> The review uses the capacity recommendation when you leave concurrency blank. Applying the worker limit is a separate, explicitly confirmed action in the system panel; a planned or running run is never rewritten.</div></div>
     ${warnings.length ? `<div class="notice warn mt-4"><div>${warnings.map(esc).join("<br/>")}</div></div>` : ""}
     <div class="notice info mt-12"><div><strong>Start is synchronous in this release.</strong> Cloning and onboarding gates can take minutes. This page polls the saved session and shows an honest setup state. Keep the tab open until the run is created.</div></div>
     ${setupActions(true, "start")}
@@ -2249,6 +2283,7 @@ function captureSetupStep(step) {
     if ($("#setup-repeats")) f.verificationRepeats = Number($("#setup-repeats").value || 2);
     if ($("#setup-max-usd")) f.maxUsd = $("#setup-max-usd").value === "" ? null : Number($("#setup-max-usd").value);
     if ($("#setup-wall-clock")) f.maxWallClockS = $("#setup-wall-clock").value === "" ? null : Number($("#setup-wall-clock").value);
+    if ($("#setup-concurrency")) f.concurrency = $("#setup-concurrency").value === "" ? null : Number($("#setup-concurrency").value);
   }
   return true;
 }
@@ -2281,6 +2316,7 @@ function validateSetupStep(step) {
     else if (!(Number(f.verificationRepeats) >= 1 && Number(f.verificationRepeats) <= 10)) error = "Verifier repeats must be between 1 and 10.";
     else if (f.maxUsd !== null && f.maxUsd !== undefined && !(Number(f.maxUsd) > 0)) error = "Budget must be greater than zero, or left blank.";
     else if (f.maxWallClockS !== null && f.maxWallClockS !== undefined && !(Number(f.maxWallClockS) >= 1 && Number(f.maxWallClockS) <= 604800)) error = "Max wall clock must be between 1 and 604800 seconds.";
+    else if (f.concurrency !== null && f.concurrency !== undefined && !(Number(f.concurrency) >= 1 && Number(f.concurrency) <= 64)) error = "Max concurrency must be between 1 and 64, or left blank for the capacity recommendation.";
   }
   state.setup.formError = error;
   return !error;
@@ -2306,6 +2342,7 @@ function setupPayload() {
     verification_repeats: Number(f.verificationRepeats || 2),
     max_usd: f.maxUsd === null || f.maxUsd === undefined || f.maxUsd === "" ? null : Number(f.maxUsd),
     max_wall_clock_s: f.maxWallClockS === null || f.maxWallClockS === undefined || f.maxWallClockS === "" ? null : Number(f.maxWallClockS),
+    concurrency: f.concurrency === null || f.concurrency === undefined || f.concurrency === "" ? null : Number(f.concurrency),
     auto_start: false,
   };
   if (needsOverrides) {
@@ -2536,6 +2573,8 @@ function setupSessionBody(session) {
           <div class="flex between gap-8 mt-4"><span class="muted">benchmarks</span><span class="mono">${benchmarks.length || session.benchmark_version_ids?.length || 0}</span></div>
           <div class="flex between gap-8 mt-4"><span class="muted">selected tasks</span><span class="mono">${session.selected_task_ids?.length || 0}</span></div>
           <div class="flex between gap-8 mt-4"><span class="muted">trials</span><span class="mono">${progress.trials_total ?? "?"}</span></div>
+          <div class="flex between gap-8 mt-4"><span class="muted">concurrency</span><span class="mono">${fmtNum(session.concurrency?.max_trials ?? "?")} · ${esc(session.concurrency?.source || "unknown")}${session.concurrency?.immutable ? " · locked" : ""}</span></div>
+          ${session.concurrency?.reason ? `<div class="muted tiny mt-4">${esc(session.concurrency.reason)}</div>` : ""}
           <div class="flex between gap-8 mt-4"><span class="muted">model</span><span class="mono tiny">${esc(model.model_id || model.model_ref || "")} · ${esc(model.provider || "")}</span></div>
           <div class="flex between gap-8 mt-4"><span class="muted">key</span><span class="mono">${model.key_present ? "configured" : "not configured"}</span></div>
           <div class="flex between gap-8 mt-4"><span class="muted">assistant</span><span class="mono tiny">${esc(session.assistant_harness?.id || "")}${session.assistant_harness?.installed ? " · installed" : " · not installed"}</span></div>
