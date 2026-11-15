@@ -239,7 +239,7 @@ Status: `READY` · Depends: T2/T6
 - Test registration/health with 12 tasks and a slow image build.
 
 ### OSS-015 — Model entitlement and latency preflight
-Status: `READY`
+Status: `DONE` · merge `a3d85c5` · evidence: preflight 19 + post-merge preflight/cost/CLI/API/store 54 passed. `benchy/model_preflight.py`, `POST /api/v1/models:preflight`, `benchy models preflight`; full runs (>=12 tasks) refused on failed preflight.
 
 - Probe provider `/models` and actual chat completion before run.
 - Record entitlement failures (404/401/403) honestly.
