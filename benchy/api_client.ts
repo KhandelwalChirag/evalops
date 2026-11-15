@@ -128,13 +128,30 @@ export interface RotateKeyIn {
 
 export interface RegisterBenchmarkIn {
   name: string;
-  source: string;
+  source?: string;
   license?: string;
   verifier_mode?: string;
   version?: string;
   terminal_bench?: boolean;
   task_dirs?: string[];
   description?: string;
+  build_images?: boolean;
+  async_job?: boolean;
+  image_cache?: "reuse" | "rebuild";
+  image_visibility?: "local" | "private";
+  image_namespace?: string;
+}
+
+export interface BenchmarkJob {
+  job_id: string;
+  kind: string;
+  status: "queued" | "running" | "succeeded" | "failed";
+  phase: string;
+  message: string;
+  progress: { current: number; total: number; percent: number; [key: string]: JsonValue };
+  result: Record<string, JsonValue> | null;
+  error: Record<string, JsonValue> | null;
+  terminal: boolean;
 }
 
 export interface ProposalActionIn {
@@ -281,6 +298,31 @@ export class BenchyClient {
 
   registerBenchmark(body: RegisterBenchmarkIn, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {
     return this.request("POST", "/benchmarks:register", body, options);
+  }
+
+  listBenchmarkJobs(projectId?: string, status?: string, limit = 50): Promise<{ items: BenchmarkJob[]; next_cursor: string | null }> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (projectId) params.set("project_id", projectId);
+    if (status) params.set("status", status);
+    return this.request("GET", `/benchmarks/jobs?${params.toString()}`);
+  }
+
+  getBenchmarkJob(jobId: string): Promise<BenchmarkJob> {
+    return this.request("GET", `/benchmarks/jobs/${encodeURIComponent(jobId)}`);
+  }
+
+  getBenchmarkJobEvents(jobId: string, afterSeq = 0): Promise<Record<string, JsonValue>> {
+    return this.request(
+      "GET",
+      `/benchmarks/jobs/${encodeURIComponent(jobId)}/events?after_seq=${afterSeq}`,
+    );
+  }
+
+  runBenchmarkHealth(benchmarkId: string, version: string, repeats = 3, asyncJob = true): Promise<Record<string, JsonValue>> {
+    return this.request(
+      "POST",
+      `/benchmarks/${encodeURIComponent(benchmarkId)}/versions/${encodeURIComponent(version)}:health?repeats=${repeats}&async=${asyncJob}`,
+    );
   }
 
   // -- models / endpoints --------------------------------------------

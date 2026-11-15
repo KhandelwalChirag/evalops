@@ -781,6 +781,12 @@ def cmd_benchmarks_register(args: argparse.Namespace) -> int:
         "terminal_bench": args.terminal_bench,
         "task_dirs": args.task_dir or [],
     }
+    if args.image_cache:
+        body["image_cache"] = args.image_cache
+    if args.image_visibility:
+        body["image_visibility"] = args.image_visibility
+    if args.image_namespace:
+        body["image_namespace"] = args.image_namespace
     data = client.post("/benchmarks:register", body, key=f"register-{args.name}")
     _print(data, args.json)
     return EXIT_OK
@@ -788,11 +794,10 @@ def cmd_benchmarks_register(args: argparse.Namespace) -> int:
 
 def cmd_benchmarks_health(args: argparse.Namespace) -> int:
     client = _client(args)
-    body = {"repeats": args.repeats}
     data = client.post(
         f"/benchmarks/{urllib.parse.quote(args.benchmark_id)}/versions/"
-        f"{urllib.parse.quote(args.version)}:health",
-        body,
+        f"{urllib.parse.quote(args.version)}:health?repeats={int(args.repeats)}",
+        {},
         key=f"health-{args.benchmark_id}-{args.version}",
     )
     if args.json:
@@ -1226,11 +1231,22 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--name", required=True)
     p.add_argument("--source", required=True, help="suite directory or task directory")
-    p.add_argument("--license", default="internal")
+    p.add_argument(
+        "--license",
+        default="",
+        help="license override; Terminal-Bench derives it from task.toml metadata",
+    )
     p.add_argument("--verifier-mode", default="patch", choices=["patch", "artifact"])
     p.add_argument("--version", default="1.0.0")
     p.add_argument("--terminal-bench", action="store_true")
     p.add_argument("--task-dir", action="append", default=[])
+    p.add_argument(
+        "--image-cache", default="", choices=["", "reuse", "rebuild"]
+    )
+    p.add_argument(
+        "--image-visibility", default="", choices=["", "local", "private"]
+    )
+    p.add_argument("--image-namespace", default="")
     p.set_defaults(func=cmd_benchmarks_register)
     p = b_sub.add_parser("health", help="run task health gates for a benchmark version")
     common(p)

@@ -145,6 +145,21 @@ CREATE TABLE IF NOT EXISTS task_health (
   PRIMARY KEY (benchmark_version_id, task_id)
 );
 
+CREATE TABLE IF NOT EXISTS benchmark_jobs (
+  job_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  job_json TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_benchmark_jobs_project
+  ON benchmark_jobs(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_benchmark_jobs_status
+  ON benchmark_jobs(status, created_at);
+
 CREATE TABLE IF NOT EXISTS endpoints (
   endpoint_id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL,
@@ -857,6 +872,93 @@ class Store:
             }
             for row in rows
         }
+
+    # -- async benchmark jobs --------------------------------------------
+
+    def save_benchmark_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        job_id = str(job["job_id"])
+        updated = float(job.get("updated_at") or now())
+        job["updated_at"] = updated
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO benchmark_jobs(job_id,project_id,kind,status,job_json,"
+                "created_at,updated_at,finished_at) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    job_id,
+                    str(job.get("project_id") or ""),
+                    str(job.get("kind") or ""),
+                    str(job.get("status") or "queued"),
+                    canonical_json(job),
+                    float(job.get("created_at") or updated),
+                    updated,
+                    job.get("finished_at"),
+                ),
+            )
+        return job
+
+    def get_benchmark_job(self, job_id: str) -> dict[str, Any]:
+        row = self._one("SELECT job_json FROM benchmark_jobs WHERE job_id=?", (job_id,))
+        if row is None:
+            raise NotFound(f"benchmark job not found: {job_id}")
+        return json.loads(row["job_json"] or "{}")
+
+    def list_benchmark_jobs(
+        self,
+        project_id: Optional[str] = None,
+        *,
+        status: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT job_json FROM benchmark_jobs"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id=?")
+            params.append(project_id)
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        return [json.loads(row["job_json"] or "{}") for row in self._all(sql, params)]
+
+    def fail_interrupted_benchmark_jobs(
+        self, reason: str = "interrupted by process restart"
+    ) -> int:
+        """Mark queued/running jobs failed after a crash.
+
+        A job's thread cannot survive the process. Leaving the persisted row as
+        ``running`` would make the UI poll forever, so recovery discloses the
+        interruption instead of inventing a result.
+        """
+        rows = self._all(
+            "SELECT job_json FROM benchmark_jobs WHERE status IN ('queued','running')"
+        )
+        count = 0
+        for row in rows:
+            job = json.loads(row["job_json"] or "{}")
+            if job.get("status") not in {"queued", "running"}:
+                continue
+            job.update(
+                {
+                    "status": "failed",
+                    "phase": "failed",
+                    "message": reason,
+                    "error": {
+                        "type": "JobInterrupted",
+                        "message": reason,
+                        "phase": job.get("phase"),
+                        "task_id": job.get("active_task_id"),
+                    },
+                    "finished_at": now(),
+                    "updated_at": now(),
+                }
+            )
+            self.save_benchmark_job(job)
+            count += 1
+        return count
 
     # -- endpoints / models ----------------------------------------------
 
@@ -1906,6 +2008,7 @@ class Store:
         trial_id: Optional[str] = None,
         node_id: Optional[str] = None,
         actor: Optional[dict[str, str]] = None,
+        mirror: bool = True,
     ) -> Event:
         actor = actor or {"type": "system", "id": "benchy"}
         with self._tx() as c:
@@ -1937,7 +2040,8 @@ class Store:
                     canonical_json(event.data),
                 ),
             )
-        self._append_jsonl(event)
+        if mirror:
+            self._append_jsonl(event)
         self._notify()
         return event
 

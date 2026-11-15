@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from benchy.config import Settings
 from benchy.domain import BenchmarkVersion, TaskDef
@@ -330,9 +330,32 @@ class HealthService:
                 self.groups.destroy(group)
 
     def check_benchmark(
-        self, bmv: BenchmarkVersion, *, repeats: int = 3
+        self,
+        bmv: BenchmarkVersion,
+        *,
+        repeats: int = 3,
+        on_task: Optional[
+            Callable[[int, int, TaskDef, Optional[TaskHealth]], None]
+        ] = None,
     ) -> dict[str, Any]:
-        results = [self.check_task(bmv, task, repeats=repeats) for task in bmv.tasks]
+        """Check every task, reporting honest per-task progress.
+
+        ``on_task(index, total, task, result)`` is called with ``result=None``
+        immediately before a task starts and with the real result afterwards.
+        A task is never reported healthy until its gates have actually passed.
+        If a check raises unexpectedly the exception propagates; the job fails
+        with its detail and the task's previous health is left untouched rather
+        than being relabelled.
+        """
+        total = len(bmv.tasks)
+        results: list[TaskHealth] = []
+        for index, task in enumerate(bmv.tasks, start=1):
+            if on_task is not None:
+                on_task(index, total, task, None)
+            result = self.check_task(bmv, task, repeats=repeats)
+            results.append(result)
+            if on_task is not None:
+                on_task(index, total, task, result)
         broken = [result for result in results if result.status == "broken"]
         health = "broken" if broken else "healthy"
         self.store.set_benchmark_health(bmv.benchmark_version_id, health)

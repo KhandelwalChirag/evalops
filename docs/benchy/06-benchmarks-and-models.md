@@ -58,11 +58,37 @@ If health fails, the task is excluded from the scored run with a reason.
 ### 1.5 Provenance and licensing
 
 - Every benchmark records its license and source.
+- Terminal-Bench registration propagates the license declared in each task's
+  `task.toml` metadata (`[metadata] license`, `[task] license`, or a top-level
+  `license`). An explicit registration override wins. Mixed or undeclared task
+  licenses are disclosed as `multiple: ...` / `unknown`; there is no
+  `check-benchmark-license` placeholder and no permissive assumption.
 - Public hosting requires explicit legal review.
 - Private use is the default.
 - A benchmark catalog entry without provenance cannot be used in a hosted
   public run.
 - Task content is never modified by Benchy.
+
+### 1.6 Async registration and task health
+
+Registration and health can run as durable background jobs
+(`benchy/benchmark_jobs.py`) with persisted phases, per-task/per-image
+progress, and failure detail (`phase`, `task_id`, exception type/message).
+The API exposes `async_job: true` / `?async=true`, job polling, an event list,
+and an SSE stream. A job that completes with broken tasks is `succeeded` but
+its health result stays `broken`; broken tasks are never relabelled healthy or
+silently dropped. A process restart marks an interrupted job `failed`
+(`JobInterrupted`) rather than leaving a spinner.
+
+### 1.7 Task image cache and visibility
+
+Task images are content-addressed by loader version, task content, and build
+context. `image_cache=reuse` (default) reuses an existing local image;
+`rebuild` runs `docker build --no-cache` and says so. `image_visibility=local`
+keeps the plain tag; `private` prefixes a local namespace (default
+`benchy-private/`) so private task images cannot be confused with public
+registry tags. Benchy never pulls or pushes a task image as part of these
+controls; both are recorded in task metadata and benchmark provenance.
 
 ---
 

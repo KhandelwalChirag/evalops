@@ -175,6 +175,14 @@ tests/benchy/        acceptance suite
     `run.preflight` event. The HTTP transport is injectable, so the acceptance
     tests are deterministic and make no live model calls. Fixture models skip
     the live latency probe and are reported as unmeasured, not as fast.
+16. **Async benchmark registration and health (OSS-014).**
+    `benchy/benchmark_jobs.py` persists jobs and emits progress events for
+    registration (load/build/persist) and health (per task). The API keeps the
+    synchronous path and adds `async_job` / `?async=true`, job polling, event
+    listing, and SSE. Terminal-Bench licenses propagate from `task.toml`
+    metadata instead of the old `check-benchmark-license` literal. Task images
+    expose `reuse`/`rebuild` and `local`/`private` controls with local-only,
+    no-push defaults; the UI renders job failures and per-task failed gates.
 
 ---
 

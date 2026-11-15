@@ -64,18 +64,82 @@ def image_identity(tag: str) -> str:
     return proc.stdout.strip()
 
 
+IMAGE_CACHE_POLICIES = ("reuse", "rebuild")
+IMAGE_VISIBILITIES = ("local", "private")
+
+
+def validate_image_policy(
+    cache: str = "reuse",
+    visibility: str = "local",
+    namespace: str = "",
+) -> tuple[str, str, str]:
+    """Validate image cache/visibility controls and return normalized values.
+
+    ``reuse`` is the safe default: a content-addressed image that already
+    exists locally is not rebuilt. ``rebuild`` is explicit and uses
+    ``--no-cache`` so the disclosure is honest (Docker's layer cache would
+    otherwise make a "rebuild" look like a no-op).
+
+    ``local`` keeps the plain content-addressed tag. ``private`` adds a local
+    namespace prefix (never a push) so private task images cannot be confused
+    with a public/shared registry tag. No code path pushes an image.
+    """
+    normalized_cache = str(cache or "reuse").strip().lower()
+    if normalized_cache not in IMAGE_CACHE_POLICIES:
+        raise ValueError(
+            f"image cache must be one of {IMAGE_CACHE_POLICIES}, got {cache!r}"
+        )
+    normalized_visibility = str(visibility or "local").strip().lower()
+    if normalized_visibility not in IMAGE_VISIBILITIES:
+        raise ValueError(
+            f"image visibility must be one of {IMAGE_VISIBILITIES}, got {visibility!r}"
+        )
+    normalized_namespace = str(namespace or "").strip().strip("/")
+    if normalized_namespace and (
+        ".." in normalized_namespace
+        or any(char.isspace() for char in normalized_namespace)
+        or normalized_namespace.startswith("-")
+    ):
+        raise ValueError(f"invalid image namespace: {namespace!r}")
+    return normalized_cache, normalized_visibility, normalized_namespace
+
+
+def image_reference(
+    tag: str,
+    *,
+    visibility: str = "local",
+    namespace: str = "",
+) -> str:
+    """Qualify an image tag for the selected visibility (local only)."""
+    _, normalized_visibility, normalized_namespace = validate_image_policy(
+        "reuse", visibility, namespace
+    )
+    if normalized_visibility == "local":
+        return tag
+    prefix = normalized_namespace or "benchy-private"
+    return f"{prefix}/{tag}"
+
+
 def build_image(
     *,
     build_context: str | Path,
     dockerfile: str | Path,
     image_tag: str = "",
     timeout: int = 3600,
+    cache: str = "reuse",
+    visibility: str = "local",
+    namespace: str = "",
+    labels: dict[str, str] | None = None,
 ) -> str:
     """Build (or reuse) a content-addressed task image.
 
     Terminal-Bench separates the agent image (`environment/Dockerfile`) from
     the verifier image (`tests/Dockerfile`). Both are real build contexts; a
     loader that only stores the base `FROM` line cannot run the task.
+
+    ``cache="reuse"`` (default) returns an existing local image unchanged.
+    ``cache="rebuild"`` forces a Docker build with ``--no-cache``. Neither
+    policy pulls or pushes a registry image.
     """
     context = Path(build_context)
     dockerfile_path = Path(dockerfile)
@@ -86,6 +150,7 @@ def build_image(
     text = dockerfile_path.read_text(encoding="utf-8", errors="replace")
     if not text.strip():
         raise ValueError(f"empty Dockerfile: {dockerfile_path}")
+    cache, visibility, _ = validate_image_policy(cache, visibility, namespace)
 
     from benchy.execution.factory import docker_available
 
@@ -97,17 +162,15 @@ def build_image(
     tag = image_tag or (
         "benchy-task-" + sha256_text(f"{context}:{text}:{hash_tree(context)}")[:16]
     )
-    if docker_image_exists(tag):
+    if cache == "reuse" and docker_image_exists(tag):
         return tag
-    proc = _docker(
-        "build",
-        "-t",
-        tag,
-        "-f",
-        str(dockerfile_path),
-        str(context),
-        timeout=timeout,
-    )
+    args = ["build", "-t", tag, "-f", str(dockerfile_path)]
+    if cache == "rebuild":
+        args.append("--no-cache")
+    for key, value in sorted((labels or {}).items()):
+        args.extend(["--label", f"{key}={value}"])
+    args.append(str(context))
+    proc = _docker(*args, timeout=timeout)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[-3000:]
         raise RuntimeError(f"image build failed for {dockerfile_path} ({tag}): {detail}")
