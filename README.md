@@ -235,10 +235,13 @@ block:
 ### Credentials
 
 Endpoints store a **reference**, never a key:
-`env://OPENROUTER_API_KEY` (or `secret://…`). A local `.env` next to the working
-directory or in `BENCHY_HOME` may name the variable. The gateway owns the real
-value; the harness receives `benchy-gateway`. Keys never enter a sandbox, event,
-report, or evidence bundle, and the bundle verifier scans for configured values.
+`env://OPENROUTER_API_KEY`, `secret://…`, `secret-file://…`, or
+`keyring://service/username`. A local `.env` next to the working directory or in
+`BENCHY_HOME` may name the variable. The gateway owns the real value; the
+harness receives `benchy-gateway`. Keys never enter a sandbox, event, report, or
+evidence bundle, and the bundle verifier scans for configured values. Local
+files are `0600` under a `0700` directory; the optional OS keyring fails
+honestly when it is unavailable. See [`docs/KEY-STORAGE.md`](docs/KEY-STORAGE.md).
 
 ### Storage and evidence signing (opt-in, local by default)
 
@@ -268,6 +271,10 @@ report, or evidence bundle, and the bundle verifier scans for configured values.
 | No duplicate completed trials | terminal trial is the resume unit; deterministic ids | `test_benchy_worker.py` |
 | Evidence tamper detection | manifest digest + artifact hashes + root report hashes | `test_benchy_evidence.py` |
 | No secrets in sandbox/bundle | sanitized process env, gateway placeholder, bundle secret scan | `test_benchy_security.py`, `test_benchy_evidence.py` |
+| Control-plane auth, limits, CSRF | opt-in token; per-client bucket; origin + signed double-submit guard; hardening headers | `test_benchy_auth.py` |
+| Keys stay references | `env://`/`secret-file://`/`keyring://`; raw key rejected; `0600` files; redacted logs | `test_benchy_security.py`, `test_benchy_setup.py` |
+| No telemetry by default | OTel off unless enabled; no analytics in the SPA | `test_benchy_security.py` |
+| Dependencies pinned and audited | exact versions + sha256 in `uv.lock`; offline audit + `pip-audit` hand-off | `test_benchy_dependencies.py` |
 | Agent cannot mutate measurement | typed tool allowlist; no write/test/verifier/gold verbs | `test_benchy_onboarding.py` |
 | Checkpoints fail closed | digest/hash compatibility; reject and restart clean | `test_benchy_worker.py::test_corrupt_checkpoint…` |
 | Egress posture is disclosed | verifier `--network none`; Docker agent metadata pinning is real, destination filtering is modeled and audited | `test_benchy_egress.py`, report `security` block |
@@ -293,6 +300,19 @@ The Benchy acceptance suite lives in
 planner, onboarding tools and gates, health, execution, verifier isolation,
 recovery, evidence, security, API/SSE, CLI, and the full demo end to end.
 
+Security baseline checks (auth/rate-limit/CSRF, key storage, log redaction,
+verifier `--network none`, no telemetry, pinned lockfile):
+
+```bash
+uv run pytest tests/benchy/test_benchy_auth.py \
+  tests/benchy/test_benchy_security.py \
+  tests/benchy/test_benchy_egress.py \
+  tests/benchy/test_benchy_dependencies.py -q
+uv run python scripts/security_audit.py          # offline lockfile audit
+```
+
+The disclosure path is in [`SECURITY.md`](SECURITY.md).
+
 ---
 
 ## Deploying
@@ -301,9 +321,14 @@ Local mode is the target for v1:
 
 - SQLite WAL + filesystem artifacts under `BENCHY_HOME` (default `~/.benchy`);
 - one API process and one worker (`benchy up` supervises both);
-- API binds loopback by default. There is **no auth in v1**; do not expose it to
-  an untrusted network. Postgres, S3, OIDC/GitHub OAuth, multi-tenancy, and remote
-  providers are the documented v2/v1.1 work.
+- API binds loopback by default. Local-open is the default (single user) and
+  no token is required on loopback. For anything beyond loopback, set
+  `BENCHY_AUTH_TOKEN` and terminate TLS at a reverse proxy; the API also has a
+  per-client rate limit, CSRF guards for cookie sessions, and browser hardening
+  headers. See [`SECURITY.md`](SECURITY.md) and
+  [`docs/TLS-REVERSE-PROXY.md`](docs/TLS-REVERSE-PROXY.md). Do not expose the
+  unauthenticated default to an untrusted network. Postgres, S3, OIDC/GitHub
+  OAuth, multi-tenancy, and remote providers are the documented v1.1/v2 work.
 
 Remote compute providers (Modal/Nebius/SSH) and Postgres/S3 are behind the same
 interfaces but are not part of this v1 delivery.
@@ -322,7 +347,10 @@ and prioritized next steps, see [`HANDOFF.md`](HANDOFF.md).
 The original evalops engineering log and trust notes remain in
 [`docs/TRUST.md`](docs/TRUST.md), [`docs/LIMITS.md`](docs/LIMITS.md),
 [`docs/FINDINGS.md`](docs/FINDINGS.md), and
-[`docs/HARNESS-PORTABILITY.md`](docs/HARNESS-PORTABILITY.md).
+[`docs/HARNESS-PORTABILITY.md`](docs/HARNESS-PORTABILITY.md). Operator security
+runbooks: [`SECURITY.md`](SECURITY.md),
+[`docs/TLS-REVERSE-PROXY.md`](docs/TLS-REVERSE-PROXY.md), and
+[`docs/KEY-STORAGE.md`](docs/KEY-STORAGE.md).
 
 ## License
 

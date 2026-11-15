@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased — OSS-011 security baseline
+
+### Added
+- **Control-plane HTTP hardening** (`benchy/http_security.py`): per-client
+  token-bucket rate limiting with `429`/`Retry-After`, trusted-proxy handling
+  for `X-Forwarded-For`, CSRF origin checks plus a signed double-submit pair
+  for cookie sessions, and browser hardening headers (CSP, framing, nosniff).
+- **Secret reference resolver** (`benchy/secrets.py`): `env://`, `secret://`,
+  `secret-file://` (atomic `0600` writes, `0700` dirs, escape/symlink refusal,
+  mode tightening), and optional `keyring://` with an honest error instead of a
+  plaintext fallback. Raw keys in `api_key_ref` are rejected at the API.
+- **Dependency audit** (`benchy/supply_chain.py`,
+  `scripts/security_audit.py`, `make audit`): offline pinned/hashed lockfile
+  invariants plus a `pip-audit` hand-off that reports `skipped` honestly when
+  the tool or advisory database is unavailable. `uv.lock` refreshed to 2.0.0.
+- **Security baseline tests** (`tests/benchy/test_benchy_auth.py`,
+  `test_benchy_security.py`, `test_benchy_dependencies.py`): auth, rate limit,
+  CSRF, key storage permissions, log redaction, verifier `--network none`, and
+  no-telemetry-by-default.
+- **Disclosure and runbooks:** `SECURITY.md`,
+  `docs/TLS-REVERSE-PROXY.md`, `docs/KEY-STORAGE.md`; CI `security` job.
+
 ## Benchy 2.0.0 — handoff evaluation, repair, checkpoints + Phase 2–4
 
 ### Added

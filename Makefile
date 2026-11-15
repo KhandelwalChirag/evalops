@@ -1,4 +1,4 @@
-.PHONY: install test demo up verify lint clean
+.PHONY: install test acceptance demo up verify lint clean audit
 
 PY := .venv/bin/python
 BENCHY := .venv/bin/benchy
@@ -16,6 +16,16 @@ acceptance:
 
 demo:
 	$(BENCHY) demo
+
+audit:
+	$(PY) scripts/security_audit.py
+
+audit-live:
+	$(PY) scripts/security_audit.py --live
+
+security-test:
+	$(PYTEST) tests/benchy/test_benchy_auth.py tests/benchy/test_benchy_security.py \
+		tests/benchy/test_benchy_egress.py tests/benchy/test_benchy_dependencies.py -q
 
 up:
 	$(BENCHY) up

@@ -88,5 +88,18 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 - Provider credentials live in the gateway process only; the agent sandbox
   receives a placeholder key even when a real endpoint is used. Scoped,
   short-lived per-run credentials are still a Phase 5 item.
+- **Control plane:** loopback by default; local-open without a token. Beyond
+  loopback, set `BENCHY_AUTH_TOKEN` and terminate TLS at a reverse proxy. Auth
+  is a single shared operator token — there is no RBAC, OIDC login, or
+  multi-tenant key isolation. Rate limiting is per API process, so multiple
+  workers each keep their own bucket; enforce a global limit at the proxy if
+  needed. CSRF signatures and session cookies are not a substitute for TLS.
+- **Key storage:** `env://`, `secret-file://` (mode `0600`), or optional
+  `keyring://`. A same-user process can read the environment or secret file;
+  the OS keyring is only as strong as the unlocked login session.
+- **Telemetry:** none by default. OpenTelemetry export is opt-in
+  (`BENCHY_OTEL_ENABLED=1`) and stays in memory without a collector.
+- **Dependencies:** `uv.lock` is pinned and hashed; offline lockfile audit and
+  optional `pip-audit` advisory audit run in CI. See `SECURITY.md`.
 - Treat this as a solid engineering foundation, not a hardened multi-tenant
   service.
