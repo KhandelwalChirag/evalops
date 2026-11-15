@@ -318,6 +318,35 @@ def describe_keyring() -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
+def secret_ref_kind(ref: str) -> str:
+    """Return the scheme of a reference (``""`` when empty/no scheme).
+
+    This is a *description* helper for status surfaces: it never resolves or
+    returns a value.  Callers use it to show ``env``, ``secret-file``, etc.
+    without exposing the credential.
+    """
+    scheme, _ = _split_ref(ref)
+    return scheme
+
+
+def describe_secret_ref(ref: str) -> dict[str, object]:
+    """Safe metadata about a reference, suitable for API/UI status payloads.
+
+    The returned mapping contains the scheme, the environment variable name
+    when applicable, and whether the path is a Benchy-managed endpoint key.
+    It never contains a value and never resolves the reference.
+    """
+    scheme, target = _split_ref(ref)
+    managed_prefix = "secrets/endpoints/"
+    return {
+        "kind": scheme or "none",
+        "env": target if scheme in {"env", "secret"} else "",
+        "managed": bool(
+            scheme == "secret-file" and target.lstrip("/").startswith(managed_prefix)
+        ),
+    }
+
+
 def resolve_secret_ref(
     ref: str,
     *,
@@ -343,12 +372,14 @@ def resolve_secret_ref(
 __all__ = [
     "SECRET_SCHEMES",
     "describe_keyring",
+    "describe_secret_ref",
     "keyring_available",
     "looks_like_raw_secret",
     "read_keyring",
     "read_secret_file",
     "resolve_secret_file",
     "resolve_secret_ref",
+    "secret_ref_kind",
     "validate_secret_ref",
     "write_secret_file",
 ]

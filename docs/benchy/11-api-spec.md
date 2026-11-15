@@ -201,6 +201,21 @@ Returns live catalog or cached catalog with capabilities and pricing source.
 
 Sends one tiny request per model; returns live status.
 
+### `POST /models:test-connection`
+
+Validates the provider/model/base URL shape and probes `GET /models` plus one
+minimal chat completion. Returns a classified result (`unauthorized`,
+`forbidden`, `not_found`, `timeout`, `unreachable`, `model_not_listed`, ...)
+with actionable copy. A pasted `api_key` is used in memory only and is never
+returned. `/setup/provider:test-connection` is the guided-setup alias.
+
+### `POST /endpoints/{endpoint_id}:rotate-key` · `GET|DELETE /endpoints/{id}/key`
+
+Rotate/replace a key (`api_key`, `api_key_env`, or `api_key_ref`), read safe key
+metadata, or delete the reference. A pasted value is stored atomically as a
+`0600` secret file and never echoed; mutations are audited under
+`BENCHY_HOME/audit/keys.jsonl`.
+
 ---
 
 ## 7. Runs

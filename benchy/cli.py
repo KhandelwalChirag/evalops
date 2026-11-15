@@ -836,6 +836,106 @@ def cmd_models_probe(args: argparse.Namespace) -> int:
     return EXIT_OK if data.get("ok") else EXIT_FAILED_MEASUREMENT
 
 
+def _stdin_key(args: argparse.Namespace) -> str:
+    if not getattr(args, "api_key_stdin", False):
+        return ""
+    value = sys.stdin.readline().strip()
+    if not value:
+        raise ValueError("no key was read from stdin")
+    return value
+
+
+def cmd_models_test_connection(args: argparse.Namespace) -> int:
+    client = _client(args)
+    body: dict[str, Any] = {
+        "provider": args.provider or "",
+        "model_id": args.model_id or "",
+        "base_url": args.base_url or "",
+        "api_key_env": args.api_key_env or "",
+        "timeout_s": float(args.timeout or 10.0),
+    }
+    if args.endpoint_id:
+        body["endpoint_id"] = args.endpoint_id
+    try:
+        body["api_key"] = _stdin_key(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    data = client.post("/models:test-connection", body)
+    if args.json:
+        _print(data, True)
+    else:
+        print(f"{data.get('title') or data.get('status')}: {data.get('detail') or ''}".rstrip())
+        if data.get("action"):
+            print(f"next: {data['action']}")
+        key = data.get("key") or {}
+        print(
+            "key: "
+            + (
+                f"source={key.get('source')} present={bool(key.get('present'))}"
+                if key.get("source") not in {None, "", "none"}
+                else "not configured (unauthenticated probe)"
+            )
+        )
+        if data.get("failure_class"):
+            print(f"classified: {data['failure_class']}")
+    return EXIT_OK if data.get("ok") else EXIT_FAILED_MEASUREMENT
+
+
+def cmd_models_rotate_key(args: argparse.Namespace) -> int:
+    client = _client(args)
+    body: dict[str, Any] = {
+        "api_key_env": args.api_key_env or "",
+        "api_key_ref": args.api_key_ref or "",
+        "reason": args.reason or "cli key rotation",
+    }
+    try:
+        body["api_key"] = _stdin_key(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    data = client.request(
+        "POST",
+        f"/endpoints/{urllib.parse.quote(args.endpoint_id)}:rotate-key",
+        body,
+        idempotency_key=args.idempotency_key or "",
+    )
+    if args.json:
+        _print(data, True)
+    else:
+        print(
+            f"key reference {'changed' if data.get('changed') else 'unchanged'} · "
+            f"source={data.get('key_source')} present={bool(data.get('key_present'))}"
+        )
+        for warning in data.get("warnings") or []:
+            print(f"  warning: {warning}")
+    return EXIT_OK
+
+
+def cmd_models_delete_key(args: argparse.Namespace) -> int:
+    client = _client(args)
+    query = urllib.parse.urlencode({"reason": args.reason or "cli key delete"})
+    data = client.request(
+        "DELETE",
+        f"/endpoints/{urllib.parse.quote(args.endpoint_id)}/key?{query}",
+        None,
+        idempotency_key=args.idempotency_key or "",
+    )
+    if args.json:
+        _print(data, True)
+    else:
+        if data.get("already_absent"):
+            print("no stored key reference; nothing to delete")
+        else:
+            print(
+                "key reference deleted"
+                + (" (managed file removed)" if data.get("file_removed") else "")
+            )
+        for warning in data.get("warnings") or []:
+            print(f"  warning: {warning}")
+    return EXIT_OK
+
+
 def cmd_models_preflight(args: argparse.Namespace) -> int:
     client = _client(args)
     body: dict[str, Any] = {
@@ -1285,6 +1385,42 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--endpoint-id", required=True)
     p.set_defaults(func=cmd_models_probe)
+    p = m_sub.add_parser(
+        "test-connection",
+        help="validate a provider/model/base URL and test catalog + chat",
+    )
+    common(p)
+    p.add_argument("--endpoint-id", default="")
+    p.add_argument("--provider", default="")
+    p.add_argument("--model-id", default="")
+    p.add_argument("--base-url", default="")
+    p.add_argument("--api-key-env", default="")
+    p.add_argument(
+        "--api-key-stdin",
+        action="store_true",
+        help="read a pasted key from stdin instead of a command argument or shell history",
+    )
+    p.add_argument("--timeout", type=float, default=10.0)
+    p.set_defaults(func=cmd_models_test_connection)
+    p = m_sub.add_parser("rotate-key", help="rotate/replace an endpoint key")
+    common(p)
+    p.add_argument("--endpoint-id", required=True)
+    p.add_argument("--api-key-env", default="")
+    p.add_argument("--api-key-ref", default="")
+    p.add_argument(
+        "--api-key-stdin",
+        action="store_true",
+        help="read a pasted key from stdin; it is stored as a 0600 secret file",
+    )
+    p.add_argument("--reason", default="cli key rotation")
+    p.add_argument("--idempotency-key", default="")
+    p.set_defaults(func=cmd_models_rotate_key)
+    p = m_sub.add_parser("delete-key", help="delete an endpoint key reference")
+    common(p)
+    p.add_argument("--endpoint-id", required=True)
+    p.add_argument("--reason", default="cli key delete")
+    p.add_argument("--idempotency-key", default="")
+    p.set_defaults(func=cmd_models_delete_key)
     p = m_sub.add_parser(
         "preflight", help="entitlement, chat, and latency preflight for one model"
     )

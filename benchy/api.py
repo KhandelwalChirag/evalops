@@ -163,8 +163,23 @@ class EndpointIn(Strict):
 
 
 class RotateKeyIn(Strict):
+    api_key: str = Field(default="", repr=False)
     api_key_env: str = ""
     api_key_ref: str = ""
+    reason: str = "rotate endpoint key"
+
+
+class ProviderTestIn(Strict):
+    """Test-connection inputs. ``api_key`` is a value for this probe only."""
+
+    endpoint_id: str = ""
+    provider: str = ""
+    model_id: str = ""
+    model_ref: str = ""
+    base_url: str = ""
+    api_key: str = Field(default="", repr=False)
+    api_key_env: str = ""
+    timeout_s: float = Field(10.0, ge=1.0, le=60.0)
 
 
 class ModelPreflightIn(Strict):
@@ -1297,10 +1312,18 @@ def create_app(
 
     @app.get(f"{API}/endpoints")
     def list_endpoints():
-        return {
-            "items": [e.to_dict() for e in ctx.store.list_endpoints()],
-            "next_cursor": None,
-        }
+        from benchy.secrets import describe_secret_ref
+
+        items = []
+        for endpoint in ctx.store.list_endpoints():
+            payload = endpoint.to_dict()
+            ref = endpoint.api_key_ref
+            payload["key_present"] = bool(ctx.settings.api_key_for(ref)) if ref else False
+            kind = str(describe_secret_ref(ref).get("kind") or "none")
+            payload["key_source"] = "env" if kind == "secret" else kind
+            payload["key_required"] = endpoint.provider != "benchy-fake"
+            items.append(payload)
+        return {"items": items, "next_cursor": None}
 
     @app.post(f"{API}/endpoints", status_code=201)
     def create_endpoint(body: EndpointIn, request: Request):
@@ -1309,7 +1332,7 @@ def create_app(
         pid = project_id_or_default(body.project_id)
 
         def action():
-            from benchy.secrets import validate_secret_ref
+            from benchy.secrets import describe_secret_ref, validate_secret_ref
 
             key_ref = validate_secret_ref(body.api_key_ref)
             if not key_ref and body.api_key_env:
@@ -1330,30 +1353,85 @@ def create_app(
                 pricing=body.pricing,
             )
             ctx.store.save_endpoint(endpoint)
-            return endpoint.to_dict()
+            payload = endpoint.to_dict()
+            payload["key_present"] = bool(ctx.settings.api_key_for(key_ref))
+            kind = str(describe_secret_ref(key_ref).get("kind") or "none")
+            payload["key_source"] = "env" if kind == "secret" else kind
+            payload["key_required"] = endpoint.provider != "benchy-fake"
+            return payload
 
         return idempotent(request, "endpoints", body.model_dump(), action, status_code=201)
 
     @app.post(f"{API}/endpoints/{{endpoint_id}}:rotate-key")
     def rotate_endpoint_key(endpoint_id: str, body: RotateKeyIn, request: Request):
-        from benchy.secrets import validate_secret_ref
+        """Rotate/replace a key without ever rendering the value back.
 
-        endpoint = ctx.store.get_endpoint(endpoint_id)
-        new_ref = validate_secret_ref(
-            body.api_key_ref or (f"env://{body.api_key_env}" if body.api_key_env else "")
+        A pasted ``api_key`` is written through the OSS-011 secret layer as an
+        atomic ``0600`` file; ``api_key_env``/``api_key_ref`` store a reference.
+        Repeating the same change is a no-op (``changed: false``), and an
+        ``Idempotency-Key`` replays the original response.
+        """
+
+        def action():
+            return ctx.provider_check().rotate_key(
+                endpoint_id,
+                api_key=body.api_key,
+                api_key_env=body.api_key_env,
+                api_key_ref=body.api_key_ref,
+                reason=body.reason,
+            )
+
+        return idempotent(
+            request,
+            f"endpoint-key-rotate:{endpoint_id}",
+            {
+                "api_key_env": body.api_key_env,
+                "api_key_ref": body.api_key_ref,
+                "reason": body.reason,
+                # Never use the pasted value as an idempotency fingerprint.
+                "pasted": bool(body.api_key),
+            },
+            action,
         )
-        if not new_ref:
-            raise ValidationError("api_key_env or api_key_ref is required")
-        payload = endpoint.to_dict()
-        payload["api_key_ref"] = new_ref
-        endpoint = type(endpoint).from_dict(payload)
-        ctx.store.save_endpoint(endpoint)
-        return {
-            "endpoint_id": endpoint.endpoint_id,
-            "api_key_ref": endpoint.api_key_ref,
-            "key_present": True,
-            "rotated_at": time.time(),
-        }
+
+    @app.get(f"{API}/endpoints/{{endpoint_id}}/key")
+    def get_endpoint_key(endpoint_id: str):
+        """Safe key status: presence, source kind, and reference only."""
+        return ctx.provider_check().key_status(endpoint_id)
+
+    @app.delete(f"{API}/endpoints/{{endpoint_id}}/key")
+    def delete_endpoint_key(
+        endpoint_id: str, request: Request, reason: str = Query("delete endpoint key")
+    ):
+        """Delete the key reference and any Benchy-managed ``0600`` file.
+
+        Idempotent: deleting an endpoint with no key returns
+        ``already_absent: true`` instead of failing.
+        """
+
+        def action():
+            return ctx.provider_check().delete_key(endpoint_id, reason=reason)
+
+        return idempotent(
+            request,
+            f"endpoint-key-delete:{endpoint_id}",
+            {"reason": reason},
+            action,
+        )
+
+    @app.post(f"{API}/models:test-connection")
+    def test_model_connection(body: ProviderTestIn):
+        """Shape validation + catalog + minimal chat; no persistence.
+
+        The pasted key (if any) is used in memory for this request only.  A
+        transient provider/base URL works without creating an endpoint.
+        """
+        return ctx.provider_check().test_connection(body.model_dump())
+
+    @app.post(f"{API}/setup/provider:test-connection")
+    def test_setup_provider_connection(body: ProviderTestIn):
+        """Guided-setup alias for ``POST /models:test-connection``."""
+        return ctx.provider_check().test_connection(body.model_dump())
 
     @app.post(f"{API}/models:probe")
     def probe_models(body: dict[str, Any]):

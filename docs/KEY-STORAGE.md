@@ -151,6 +151,30 @@ fighting a keyring. This is a real limitation, not a bug.
    to scrub from evidence. The gateway transcript records the placeholder, not
    the key.
 
+The UI/API can also rotate with a pasted value without touching the provider's
+environment first:
+
+```bash
+# The value is read from stdin, not from argv/shell history.
+printf '%s\n' "$NEW_KEY" | benchy models rotate-key \
+  --endpoint-id mep_... --api-key-stdin --json
+```
+
+That writes `$BENCHY_HOME/secrets/endpoints/<endpoint_id>.key` atomically with
+mode `0600` (directory `0700`) and stores
+`secret-file://secrets/endpoints/<endpoint_id>.key`. Repeating the same value
+is a no-op (`changed: false`). `DELETE /api/v1/endpoints/{id}/key` clears the
+reference and removes that managed file; an external `env://`,
+`secret://`, or `keyring://` source is left in place and the response says so.
+Every mutation appends a value-free line to
+`$BENCHY_HOME/audit/keys.jsonl`.
+
+Before saving a key, `POST /api/v1/setup/provider:test-connection` (alias
+`/models:test-connection`) validates the provider/model/base URL shape and
+probes the catalog plus one minimal chat completion. It returns a classified
+result (`unauthorized`, `forbidden`, `not_found`, `timeout`, `unreachable`,
+`model_not_listed`, ...) and never renders the key back.
+
 If you suspect a leak: rotate at the provider first, then in Benchy, then check
 the reverse-proxy log and `BENCHY_HOME/audit/auth.jsonl`.
 
@@ -164,6 +188,10 @@ the reverse-proxy log and `BENCHY_HOME/audit/auth.jsonl`.
   - raw keys and unknown schemes are rejected;
   - `keyring://` fails honestly when the package is absent;
   - resolved values never appear in API responses or JSON logs;
+- `tests/benchy/test_benchy_provider_check.py` — connection test classes
+  (401/403/404/timeout/unreachable/model_not_listed), rotate/delete idempotency,
+  the `0600` managed endpoint file, audit records, and a regression that scans
+  responses, SQLite, logs, and audit for the pasted value;
 - `tests/benchy/test_benchy_setup.py` — the wizard stores only a reference and
   a `0600` file;
 - `tests/benchy/test_benchy_evidence.py` — bundle verification scans for
@@ -173,6 +201,7 @@ Run them from the repository root:
 
 ```bash
 python -m pytest tests/benchy/test_benchy_security.py \
+  tests/benchy/test_benchy_provider_check.py \
   tests/benchy/test_benchy_setup.py tests/benchy/test_benchy_evidence.py -q
 ```
 

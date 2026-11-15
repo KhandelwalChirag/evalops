@@ -363,12 +363,17 @@ class SetupService:
         model_items: list[dict[str, Any]] = []
         models_by_provider: dict[str, list[dict[str, Any]]] = {}
         keys_by_provider: dict[str, bool] = {}
+        key_sources_by_provider: dict[str, str] = {}
         for endpoint in endpoints:
             endpoint_items.append(self._endpoint_public(endpoint))
+            endpoint_key_source = self._key_source(endpoint.api_key_ref)
             for model in endpoint.models:
                 item = self._model_public(endpoint, model)
                 model_items.append(item)
                 models_by_provider.setdefault(endpoint.provider, []).append(item)
+                key_sources_by_provider.setdefault(
+                    endpoint.provider, endpoint_key_source
+                )
                 if item["key_present"]:
                     keys_by_provider[endpoint.provider] = True
 
@@ -380,8 +385,14 @@ class SetupService:
         for provider_id in provider_ids:
             preset = PROVIDER_PRESETS.get(provider_id, {})
             env_name = preset.get("api_key_env", "")
-            key_present = bool(os.environ.get(env_name, "").strip()) if env_name else False
-            key_present = key_present or bool(keys_by_provider.get(provider_id))
+            env_value = bool(os.environ.get(env_name, "").strip()) if env_name else False
+            key_present = env_value or bool(keys_by_provider.get(provider_id))
+            key_source = "env" if env_value else (
+                key_sources_by_provider.get(provider_id, "none")
+            )
+            fixture_provider = provider_id == "benchy-fake"
+            if fixture_provider and key_source == "none":
+                key_source = "fixture"
             provider_models = models_by_provider.get(provider_id, [])
             providers.append(
                 {
@@ -391,6 +402,8 @@ class SetupService:
                     "api_key_env": env_name,
                     "api_key_present": key_present,
                     "key_present": key_present,
+                    "key_source": key_source,
+                    "key_required": not fixture_provider,
                     "configured": bool(provider_models),
                     "model_count": len(provider_models),
                     "models": provider_models,
@@ -1735,6 +1748,15 @@ class SetupService:
                 "base_url must start with http://, https://, or fake://",
                 fields={"base_url": "unsupported scheme"},
             )
+        from benchy.provider_check import validate_base_url, validate_model_id, validate_raw_key
+
+        try:
+            base_url = validate_base_url(base_url, provider=provider)
+            model_id = validate_model_id(model_id)
+            if api_key:
+                validate_raw_key(api_key)
+        except ValidationError as exc:
+            raise ValidationError(exc.detail, fields=exc.fields) from exc
 
         key_ref = ""
         if existing is not None and existing.provider == provider:
@@ -2049,12 +2071,15 @@ class SetupService:
     def _endpoint_public(self, endpoint: ModelEndpoint) -> dict[str, Any]:
         ref = endpoint.api_key_ref
         env_name = ref[len("env://") :] if ref.startswith("env://") else ""
+        key_present = bool(self.settings.api_key_for(ref))
         return {
             "endpoint_id": endpoint.endpoint_id,
             "provider": endpoint.provider,
             "label": endpoint.label,
             "base_url": endpoint.base_url,
-            "key_present": bool(self.settings.api_key_for(ref)),
+            "key_present": key_present,
+            "key_source": self._key_source(ref),
+            "key_required": endpoint.provider != "benchy-fake",
             "api_key_env": env_name,
             "models": [
                 {
@@ -2070,10 +2095,18 @@ class SetupService:
             ],
         }
 
+    @staticmethod
+    def _key_source(ref: str) -> str:
+        from benchy.secrets import describe_secret_ref
+
+        kind = str(describe_secret_ref(ref).get("kind") or "none")
+        return "env" if kind == "secret" else kind
+
     def _model_public(self, endpoint: ModelEndpoint, model: ModelInfo) -> dict[str, Any]:
         pricing = dict(endpoint.pricing)
         pricing.update(model.pricing or {})
         price_known, input_rate, output_rate, cost_status = resolve_pricing(pricing)
+        key_present = bool(self.settings.api_key_for(endpoint.api_key_ref))
         return {
             "ref": f"{endpoint.endpoint_id}::{model.model_id}",
             "endpoint_id": endpoint.endpoint_id,
@@ -2092,7 +2125,8 @@ class SetupService:
             "input_per_1m": input_rate,
             "output_per_1m": output_rate,
             "pricing_source": str(pricing.get("source", "unknown")),
-            "key_present": bool(self.settings.api_key_for(endpoint.api_key_ref)),
+            "key_present": key_present,
+            "key_source": self._key_source(endpoint.api_key_ref),
         }
 
     def _public_session(self, record: dict[str, Any]) -> dict[str, Any]:

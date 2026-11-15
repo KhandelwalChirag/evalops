@@ -187,6 +187,12 @@ or explicitly known-zero) are stored on the endpoint's `rate_limits`.
 Surface: `POST /api/v1/models:preflight`, `benchy models preflight`, and the
 run-start gate shared by the API, CLI, guided setup, and handoff.
 
+Before start, the guided setup uses `POST /api/v1/setup/provider:test-connection`
+(alias `/models:test-connection`): it validates the provider/model/base URL
+shape and probes the catalog plus one minimal chat completion (no latency
+measurement, no persistence). It returns a classified result with actionable
+copy and never renders the key back. See `docs/benchy/setup-api.md`.
+
 ---
 
 ## 3. Gateway
