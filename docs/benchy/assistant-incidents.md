@@ -1,6 +1,6 @@
 # Assistant incident copilot
 
-**Status:** implemented (T7)
+**Status:** implemented (T7 backend; OSS-003 UI, approval audit, trace viewer)
 **Base path:** `/api/v1/assistant`
 **Consumers:** the run detail UI (T3), CLI/SDK integrations, and operators
 
@@ -156,15 +156,54 @@ POST /api/v1/runs/{run_id}/actions
 {
   "type": "RESTART_TRIAL",
   "trial_id": "trial_...",
-  "reason": "approved incident inc_..."
+  "reason": "approved incident inc_...",
+  "actor": "operator@example.com",
+  "incident_id": "inc_..."
 }
 ```
+
+`actor` and `incident_id` are optional additive fields. When `incident_id` is
+present the action must match a stored recommendation from that incident
+(same type and, when specified, the same trial/task target); unknown or
+mismatched approvals are refused with `422`, and an incident from another run
+is `404`. The action row records the self-asserted approver as
+`actor.id`, and its payload records
+`source="incident_approval"` plus `approved_incident_id`. The local API has no
+login, so the name is an audit assertion, not an authenticated identity.
 
 The current human action route supports `RETRY_TRIAL`/`RESTART_TRIAL` and
 `QUARANTINE_TASK`; pause/resume/cancel are separate run routes. `REBUILD_ENV`,
 `RAISE_TIMEOUT`, `ESCALATE`, and `PROPOSE_RECIPE_PATCH` remain available to the
 deterministic Guardian/handoff repair policy (or human review of the proposal),
 not to an automatic copilot action. This keeps approval outside the model path.
+
+A rejection is recorded explicitly without executing anything:
+
+```http
+POST /api/v1/assistant/incidents/{incident_id}:reject
+{ "reason": "not the right repair", "actor": "operator@example.com" }
+```
+
+The response is `{decision: "REJECTED", proposal_only: true,
+executed_actions: []}` and an `assistant.incident.rejected` run event records
+the reviewer, reason, and timestamp.
+
+`GET /assistant/incidents/{incident_id}` returns the incident plus derived
+`approvals` (linked run actions, with `actor`, `action_id`, `status`, and
+`reason`) and `rejections` (review events). The incident row itself is never
+mutated: `proposal_only` stays `true` and `executed_actions` stays `[]`.
+
+### Trace
+
+```http
+GET /api/v1/assistant/incidents/{incident_id}/trace
+```
+
+Returns a read-only view of the stored trace artifact: the redacted prompt
+(character count and SHA-256), bounded context, agent steps/tool calls, budget
+limits and observed tokens/cost, the redacted assistant response, the stored
+diagnosis, and an explicit `redactions` list (`secret`, `truncated`,
+`sensitive_event`). The trace view has no execute route.
 
 ---
 
@@ -275,10 +314,15 @@ action.
 - `AgentRun` (`kind="assistant_incident"`): context/model/fallback steps,
   token/cost usage, trace hash.
 - Trace artifact: `assistant/{incident_id}/trace.json`, recorded as a run
-  artifact (`kind="assistant_incident"`).
+  artifact (`kind="assistant_incident"`). It now carries a `budget` snapshot
+  and an explicit `redactions` audit list.
 - Run event `assistant.incident`: incident id, status, mode, severity,
   confidence, recommended action types, `proposal_only=true`,
   `executed_actions=[]`.
+- Approval: the existing run action records the approver in `actor.id`, the
+  linked `incident_id`, and `source=incident_approval`.
+- Rejection: `assistant.incident.rejected` run event with the reviewer, reason,
+  and `executed_actions=[]`.
 
 The trace and incident are read-only audit records. Revising a diagnosis creates
 a new incident; it never edits the old one.
@@ -287,9 +331,13 @@ a new incident; it never edits the old one.
 
 - Diagnosis is synchronous. A CLI call can take up to the configured assistant
   budget; clients should use a request timeout of at least several minutes.
-- The copilot does not implement an approval endpoint. Approval and execution
+- The copilot does not implement an execution endpoint. Approval and execution
   stay on the existing run-action/handoff routes; recommended actions outside
-  those routes are advisory only.
+  those routes are advisory only. `approvals`/`rejections` are derived from the
+  action log and run events, not stored on the incident.
+- The local API has no login. The approver name is self-asserted and recorded
+  honestly; a token/OAuth deployment must supply an authenticated principal
+  before treating it as an identity.
 - The deterministic fallback uses the signals already recorded by Guardian,
   exclusions, and system health. It does not re-run the verifier or probe a
   model.

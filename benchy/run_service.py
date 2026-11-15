@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from benchy.artifacts import ArtifactStore
 from benchy.config import Settings
@@ -602,35 +602,62 @@ class RunService:
         self.finalize(run_id)
         return self.store.get_run(run_id)
 
-    def retry_trial(self, run_id: str, trial_id: str, *, reason: str) -> Run:
+    def retry_trial(
+        self,
+        run_id: str,
+        trial_id: str,
+        *,
+        reason: str,
+        actor_id: str = "local",
+        actor_type: str = "human",
+        payload: Optional[Mapping[str, Any]] = None,
+    ) -> Run:
         run = self.store.get_run(run_id)
         trial = self.store.get_trial(trial_id)
         if trial.run_id != run_id:
             raise NotFound("trial does not belong to this run")
         if run.status is RunStatus.CANCELLED:
             raise Conflict("a cancelled run cannot retry a trial; start a new run")
+        action_payload = dict(payload or {})
+        actor = {"type": actor_type or "human", "id": actor_id or "local"}
         action = Action.create(
             run_id=run_id,
             type=ActionType.RESTART_TRIAL,
-            actor="human",
-            actor_id="local",
+            actor=actor["type"],
+            actor_id=actor["id"],
             reason=reason,
             trial_id=trial_id,
             task_id=trial.task_id,
+            payload=action_payload,
         )
         action.status = ActionStatus.SUCCEEDED
         action.result = {"retried": True, "reason": reason}
         self.store.save_action(action)
-        self.store.append_event(run_id, "action.proposed", action.to_dict(), trial_id=trial_id)
+        self.store.append_event(
+            run_id, "action.proposed", action.to_dict(), trial_id=trial_id, actor=actor
+        )
         self.store.requeue_trial(trial_id, reason=reason)
         self.store.update_action(action.action_id, status=ActionStatus.SUCCEEDED, result=action.result)
-        self.store.append_event(run_id, "action.succeeded", action.to_dict(), trial_id=trial_id)
+        self.store.append_event(
+            run_id, "action.succeeded", action.to_dict(), trial_id=trial_id, actor=actor
+        )
         if run.status in {RunStatus.COMPLETED, RunStatus.PAUSED}:
             self.store.set_run_status(run_id, RunStatus.QUEUED)
-        self.store.append_event(run_id, "trial.requeued", {"reason": reason}, trial_id=trial_id)
+        self.store.append_event(
+            run_id, "trial.requeued", {"reason": reason}, trial_id=trial_id, actor=actor
+        )
         return self.store.get_run(run_id)
 
-    def quarantine_task(self, run_id: str, task_id: str, *, reason: str) -> Run:
+    def quarantine_task(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        reason: str,
+        actor_id: str = "local",
+        actor_type: str = "human",
+        payload: Optional[Mapping[str, Any]] = None,
+    ) -> Run:
         run = self.store.get_run(run_id)
         recovery = dict(run.recovery or {})
         quarantined = list(recovery.get("quarantined_tasks") or [])
@@ -638,19 +665,22 @@ class RunService:
             quarantined.append(task_id)
         recovery["quarantined_tasks"] = quarantined
         self.store.set_run_recovery(run_id, recovery)
+        action_payload = dict(payload or {})
+        actor = {"type": actor_type or "human", "id": actor_id or "local"}
         action = Action.create(
             run_id=run_id,
             type=ActionType.QUARANTINE_TASK,
-            actor="human",
-            actor_id="local",
+            actor=actor["type"],
+            actor_id=actor["id"],
             reason=reason,
             task_id=task_id,
+            payload=action_payload,
         )
         action.status = ActionStatus.SUCCEEDED
         action.result = {"quarantined": task_id}
         self.store.save_action(action)
         self.store.append_event(
-            run_id, "action.succeeded", action.to_dict(), actor={"type": "human", "id": "local"}
+            run_id, "action.succeeded", action.to_dict(), actor=actor
         )
         for trial in self.store.list_trials(run_id, task_id=task_id):
             if trial.state is TrialState.PENDING:

@@ -83,6 +83,8 @@ const state = {
   },
   compare: { left: "", right: "" },
   liveLog: "",
+  incidents: [],
+  incident: { current: null, tab: "diagnosis", trace: null, traceError: "" },
 };
 
 /* ------------------------------------------------------------------ */
@@ -195,6 +197,34 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) 
 
 function copy(text) {
   navigator.clipboard?.writeText(text).then(() => toast("Copied", "ok", 1400)).catch(() => toast("Copy failed", "error"));
+}
+
+/* Incident copilot surfaces. Approval still goes through the existing
+ * run-actions API; the browser never executes a repair itself. */
+const INCIDENT_EXECUTABLE_ACTIONS = new Set(["RESTART_TRIAL", "QUARANTINE_TASK"]);
+const ACTOR_STORAGE_KEY = "benchy:actor";
+const currentActor = () => {
+  try { return localStorage.getItem(ACTOR_STORAGE_KEY) || "local"; } catch { return "local"; }
+};
+const rememberActor = (name) => {
+  try { if (name) localStorage.setItem(ACTOR_STORAGE_KEY, name); } catch { /* private mode */ }
+};
+function domText(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.textContent = String(text ?? "");
+  return node;
+}
+function traceDetails(summary, text) {
+  const details = document.createElement("details");
+  details.className = "mt-12";
+  details.appendChild(domText("summary", "muted small", summary));
+  const pre = document.createElement("pre");
+  pre.className = "codeblock mt-8";
+  pre.style.maxHeight = "320px";
+  pre.textContent = String(text ?? "");
+  details.appendChild(pre);
+  return details;
 }
 
 /* ------------------------------------------------------------------ */
@@ -682,7 +712,10 @@ function issueRow(issue) {
   const href = issueHref(issue);
   const title = esc(issue.title || issue.message || issue.code || issue.kind || "Issue reported");
   const detail = issue.detail && issue.detail !== issue.title ? ` — ${esc(issue.detail)}` : "";
-  return `<div class="system-issue"><span class="badge ${esc(issue.severity || "info")}">${esc(issue.severity || "info")}</span><span>${href ? `<a class="link" href="${href}">${title}</a>` : title}${detail}</span></div>`;
+  const ask = issue?.run_id
+    ? ` <button type="button" class="link tiny" data-ask-issue-run="${esc(issue.run_id)}" data-ask-issue-trial="${esc(issue.trial_id || "")}" data-ask-issue-task="${esc(issue.task_id || "")}" data-ask-issue-focus="${esc(`issue ${issue.code || issue.kind || "reported"}: ${issue.title || issue.detail || ""}`)}">Ask assistant</button>`
+    : "";
+  return `<div class="system-issue"><span class="badge ${esc(issue.severity || "info")}">${esc(issue.severity || "info")}</span><span>${href ? `<a class="link" href="${href}">${title}</a>` : title}${detail}${ask}</span></div>`;
 }
 
 function capacityApplyButton(rec) {
@@ -726,6 +759,16 @@ function bindSystemPanel() {
     else button.disabled = false;
   }));
   $$("[data-apply-capacity]").forEach((button) => button.addEventListener("click", () => applyCapacity(button.dataset.applyCapacity)));
+  $$("[data-ask-issue-run]").forEach((button) => button.addEventListener("click", (event) => {
+    event.preventDefault();
+    askAssistant({
+      runId: button.dataset.askIssueRun,
+      trialId: button.dataset.askIssueTrial || "",
+      taskId: button.dataset.askIssueTask || "",
+      focus: button.dataset.askIssueFocus || "",
+    });
+  }));
+  bindAskAssistant();
 }
 
 function renderSystemPanel() {
@@ -971,6 +1014,7 @@ function renderRunShell(gen = state.generation) {
         ${run.status === "PAUSED" ? `<button class="btn btn-small" data-run-act="resume">Resume</button>` : ""}
         ${active ? `<button class="btn btn-small btn-danger" data-run-act="cancel">Cancel</button>` : ""}
         ${run.status === "COMPLETED" || run.status === "FAILED" || run.status === "CANCELLED" ? `<button class="btn btn-small" data-run-act="verify">Verify evidence</button>` : ""}
+        <button class="btn btn-small" data-ask-assistant>Ask assistant</button>
         <button class="btn btn-small" data-run-act="repair" title="Execute proposed/approved guardian repair actions">Repair</button>
         <a class="btn btn-small" href="#/runs/${encodeURIComponent(run.run_id)}/report">Report</a>
       </div>
@@ -997,7 +1041,7 @@ function renderRunShell(gen = state.generation) {
     <div class="card run-issues mt-12">
       <div class="flex between center wrap gap-8">
         <div><div class="kicker">Guardian & issues</div><div class="card-title">${issueCount ? `${issueCount} item(s) need attention` : "No issues recorded"}</div></div>
-        <div class="flex gap-6 wrap">${badge(issueCount ? "review" : "clear")}<span class="badge plain">${fmtNum((totals.prompt_tokens || 0) + (totals.completion_tokens || 0))} tokens</span>${issueSummary.guardianProposal ? '<span class="badge notice">guardian proposal</span>' : ""}</div>
+        <div class="flex gap-6 wrap">${badge(issueCount ? "review" : "clear")}<span class="badge plain">${fmtNum((totals.prompt_tokens || 0) + (totals.completion_tokens || 0))} tokens</span>${issueSummary.guardianProposal ? '<span class="badge notice">guardian proposal</span>' : ""}<button class="btn btn-small" data-ask-assistant>Ask assistant</button></div>
       </div>
       <div class="issue-list mt-8">
         ${issueSummary.issues.length || issueSummary.guardianMessages.length
@@ -1021,12 +1065,13 @@ function renderRunShell(gen = state.generation) {
     ${run.bundle && !run.bundle.verified ? `<div class="notice danger mt-16"><div><strong>Evidence verification failed.</strong> ${esc((run.bundle.errors || []).join("; "))}</div></div>` : ""}
 
     <div class="tabs" role="tablist">
-      ${[["overview", "Overview"], ["trials", "Trials"], ["timeline", "Timeline"], ["terminal", "Live terminal"], ["evidence", "Evidence"], ["checkpoints", "Checkpoints"], ["report", "Report"]].map(([id, label]) => `<button role="tab" class="${state.tab === id ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}
+      ${[["overview", "Overview"], ["trials", "Trials"], ["timeline", "Timeline"], ["terminal", "Live terminal"], ["evidence", "Evidence"], ["checkpoints", "Checkpoints"], ["assistant", "Assistant"], ["report", "Report"]].map(([id, label]) => `<button role="tab" class="${state.tab === id ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}
     </div>
     <div id="run-tab"></div>
   `;
   $$("[data-tab]").forEach((b) => b.addEventListener("click", () => { state.tab = b.dataset.tab; renderRunShell(); }));
   $$("[data-run-act]").forEach((b) => b.addEventListener("click", () => runAction(b.dataset.runAct)));
+  bindAskAssistant();
   if (active) startRunClock();
   else stopRunClock();
   bindSystemPanel();
@@ -1059,6 +1104,7 @@ function renderRunTab() {
   else if (state.tab === "terminal") host.innerHTML = viewTerminalLarge();
   else if (state.tab === "evidence") host.innerHTML = viewEvidence();
   else if (state.tab === "checkpoints") { host.innerHTML = viewCheckpoints(); loadRunCheckpoints(host); return; }
+  else if (state.tab === "assistant") { host.innerHTML = viewAssistantIncidents(); loadRunIncidents(host); bindAskAssistant(host); return; }
   else if (state.tab === "report") { host.innerHTML = `<div class="loading-line"><span class="spinner"></span> loading report</div>`; loadReport(host); return; }
   bindRunTab();
 }
@@ -1427,6 +1473,7 @@ async function openTrialDrawer(runId, trialId) {
       $$("[data-dtab]", drawer).forEach((b) => b.addEventListener("click", () => { if (!current()) return; tab = b.dataset.dtab; render(); }));
       $$("[data-copy]", drawer).forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy)));
       $$("[data-drawer-cp-preview]", drawer).forEach((b) => b.addEventListener("click", () => previewCheckpoint(runId, trialId)));
+      $("[data-drawer-ask]", drawer)?.addEventListener("click", () => askAssistant({ runId, trialId }));
       const retry = $("[data-retry-trial]", drawer);
       if (retry) retry.addEventListener("click", async () => {
         const pageGen = state.generation;
@@ -1484,6 +1531,8 @@ function drawerBody(t, tab) {
       <div class="card"><div class="kicker">State</div><div class="stat-value" style="font-size:18px">${esc(d.state)}</div><div class="muted small mt-8">${d.excluded ? "Excluded: " + esc(d.exclude_reason) : d.failure_class !== "NONE" ? "Failure class: " + esc(d.failure_class) : "No failure recorded"}</div>
         ${d.verdict ? `<div class="mt-12">${badge(d.verdict)} <span class="muted small">${esc(v.confidence || "")}</span></div>` : ""}
         ${["VERDICT", "DEAD"].includes(d.state) ? `<button class="btn btn-small mt-12" data-retry-trial>Retry trial</button>` : ""}
+        <button class="btn btn-small mt-8" data-drawer-ask>Ask assistant</button>
+        <div class="muted tiny mt-6">Diagnosis is proposal-only; approving a repair uses the run-actions API.</div>
       </div>
       <div class="card"><div class="kicker">Measurement</div>
         <div class="small mt-8"><div class="flex between"><span class="muted">Model</span><span class="mono">${esc(d.model_id)}</span></div>
@@ -1542,8 +1591,406 @@ async function loadTranscript(drawer, runId, trialId) {
 }
 
 /* ------------------------------------------------------------------ */
-/* onboarding wizard                                                  */
+/* assistant incident drawer                                          */
 /* ------------------------------------------------------------------ */
+function incidentPct(value) {
+  const n = Number(value ?? 0);
+  return `${Math.round(Math.max(0, Math.min(1, n)) * 100)}%`;
+}
+
+function incidentTarget(action) {
+  if (action.trial_id) return `trial ${short(action.trial_id, 18)}`;
+  if (action.task_id) return `task ${action.task_id}`;
+  return "run";
+}
+
+function incidentActionCard(action, index, incident) {
+  const executable = INCIDENT_EXECUTABLE_ACTIONS.has(String(action.type || "").toUpperCase());
+  const approvals = (incident.approvals || []).filter((item) => item.type === action.type);
+  return `<div class="card mb-8">
+    <div class="flex between center wrap gap-8">
+      <div><div class="flex center gap-6 wrap"><span class="badge notice">${esc(action.type || "ACTION")}</span><span class="badge plain">${incidentPct(action.confidence)}</span></div>
+      <div class="small mt-6">${esc(action.reason || "")}</div></div>
+      <div class="mono tiny muted">${esc(incidentTarget(action))}</div>
+    </div>
+    ${approvals.length ? approvals.map((item) => `<div class="notice ok mt-8"><div>Approved by <strong>${esc(item.actor?.id || "local")}</strong> · ${esc(item.status)} · ${esc(item.action_id)} · ${relTime(item.created_at)}<div class="muted tiny mt-4">Execution went through <code class="code">POST /runs/${esc(incident.run_id)}/actions</code>; this incident remains proposal-only.</div></div></div>`).join("") : ""}
+    ${executable
+      ? `<button class="btn btn-small btn-primary mt-10" data-incident-approve="${index}">Approve action</button>`
+      : `<div class="muted tiny mt-10">Advisory only — the existing run-actions API does not execute <code class="code">${esc(action.type)}</code>. Review it with the Guardian/proposal flow instead.</div>`}
+  </div>`;
+}
+
+function incidentDiagnosisView(incident) {
+  const d = incident.diagnosis || {};
+  const a = incident.assistant || {};
+  const fallback = incident.status === "FALLBACK";
+  return `
+    <div class="notice ${fallback ? "warn" : "info"}">
+      <div><strong>${fallback ? "Deterministic fallback" : "Assistant diagnosis"}</strong> — ${esc(incident.status)} · ${esc(incident.mode)}
+        <div class="mt-6">${fallback
+          ? "The live assistant was unavailable or its answer was not trustworthy, so this diagnosis was built from recorded Guardian, exclusion, and system-health signals. It is not a model diagnosis."
+          : "The configured assistant returned a grounded diagnosis at or above the confidence threshold."}</div>
+        ${incident.error ? `<div class="muted tiny mt-6">${esc(incident.error)}</div>` : ""}
+      </div>
+    </div>
+    <div class="grid cols-2 mt-16">
+      <div class="card"><div class="kicker">Summary</div><div class="card-title mt-6">${esc(d.summary || "—")}</div>
+        <div class="muted small mt-8">Severity ${badge(d.severity || "info")} · confidence <strong>${incidentPct(d.confidence)}</strong> · needs human ${d.needs_human ? "yes" : "no"}</div></div>
+      <div class="card"><div class="kicker">Assistant</div>
+        <div class="small mt-6"><div class="flex between gap-8"><span class="muted">selected</span><span class="mono tiny">${esc(a.label || a.kind || "deterministic")}</span></div>
+          <div class="flex between gap-8 mt-4"><span class="muted">used</span><span class="mono">${a.used ? "yes" : "no"}</span></div>
+          <div class="flex between gap-8 mt-4"><span class="muted">tokens</span><span class="mono">${fmtNum(a.prompt_tokens || 0)} / ${fmtNum(a.completion_tokens || 0)}</span></div>
+          <div class="flex between gap-8 mt-4"><span class="muted">cost</span><span class="mono">${fmtMoney(a.cost_usd || 0)}</span></div>
+          <div class="flex between gap-8 mt-4"><span class="muted">duration</span><span class="mono">${fmtDuration(a.duration_s)}</span></div>
+          <div class="flex between gap-8 mt-4"><span class="muted">agent run</span><span class="mono tiny">${esc(short(incident.agent_run_id, 22))}</span></div></div>
+        <button class="btn btn-small mt-10" data-incident-refresh>Diagnose again</button></div>
+    </div>
+    <div class="card mt-12"><div class="kicker">Likely cause</div><div class="small mt-6">${esc(d.likely_cause || "—")}</div></div>
+    <div class="card mt-12"><div class="kicker">Next checks</div>${(d.next_checks || []).length ? `<ol class="muted small mt-8" style="padding-left:18px;line-height:1.8">${d.next_checks.map((item) => `<li>${esc(item)}</li>`).join("")}</ol>` : `<div class="muted small mt-8">No next checks recorded.</div>`}</div>
+    ${(incident.filtered_actions || []).length ? `<div class="notice warn mt-12"><div><strong>${incident.filtered_actions.length} recommendation(s) were dropped.</strong> The copilot only recommends existing repair action types and ids from this run.<ul class="mt-6" style="padding-left:18px">${incident.filtered_actions.map((item) => `<li><code class="code">${esc(item.type || "unknown")}</code> — ${esc(item.reason || "")}</li>`).join("")}</ul></div></div>` : ""}`;
+}
+
+function incidentEvidenceView(incident) {
+  const d = incident.diagnosis || {};
+  const summary = incident.context_summary || {};
+  return `<div class="card"><div class="kicker">Evidence cited by the diagnosis</div>
+    ${(d.evidence || []).length ? `<ul class="small mt-8" style="padding-left:18px;line-height:1.8">${d.evidence.map((item) => `<li class="mono tiny">${esc(item)}</li>`).join("")}</ul>` : `<div class="muted small mt-8">No evidence was cited. This diagnosis cannot support a confident cause.</div>`}</div>
+    <div class="card mt-12"><div class="kicker">Bounded context summary</div>
+      <div class="small mt-8"><div class="flex between gap-8"><span class="muted">trials</span><span class="mono">${fmtNum(summary.trials || 0)}</span></div>
+        <div class="flex between gap-8 mt-4"><span class="muted">terminal / scored / excluded</span><span class="mono">${fmtNum(summary.terminal || 0)} / ${fmtNum(summary.scored || 0)} / ${fmtNum(summary.excluded || 0)}</span></div>
+        <div class="flex between gap-8 mt-4"><span class="muted">failure classes</span><span class="mono tiny">${esc(Object.keys(summary.failure_classes || {}).join(", ") || "none")}</span></div>
+        <div class="flex between gap-8 mt-4"><span class="muted">guardian codes</span><span class="mono tiny">${esc((summary.guardian_codes || []).join(", ") || "none")}</span></div>
+        <div class="flex between gap-8 mt-4"><span class="muted">issue codes</span><span class="mono tiny">${esc((summary.issue_codes || []).join(", ") || "none")}</span></div>
+        <div class="flex between gap-8 mt-4"><span class="muted">event kinds</span><span class="mono tiny">${esc((summary.event_kinds || []).join(", ") || "none")}</span></div></div>
+      <div class="muted tiny mt-8">Raw logs, transcripts, and model payloads are not part of incident evidence. The trace view lists every redaction.</div></div>`;
+}
+
+function incidentActionsView(incident) {
+  const actions = (incident.diagnosis || {}).recommended_actions || [];
+  const approvals = incident.approvals || [];
+  const rejections = incident.rejections || [];
+  return `<div class="notice info"><div><strong>Proposal only.</strong> Nothing on this page executes automatically. <em>Approve action</em> posts the existing run-actions API with the approver name recorded on the action. Recommendations the run-actions API does not support stay advisory.</div></div>
+    <div class="flex between center wrap gap-8 mt-16"><div><div class="kicker">Recommended actions</div><div class="card-sub">${actions.length ? `${actions.length} recommendation(s) from this incident` : "No repair recommendation"}</div></div>
+      <div class="flex gap-6 wrap">${approvals.length ? `<span class="badge pass">${approvals.length} approved</span>` : ""}${rejections.length ? `<span class="badge rejected">${rejections.length} rejected</span>` : ""}<button class="btn btn-small" data-incident-reject>Reject incident</button></div></div>
+    ${actions.length ? actions.map((action, index) => incidentActionCard(action, index, incident)).join("") : `<div class="empty"><h3>No recommended action</h3><p>The diagnosis did not recommend a repair. Use the next checks above.</p></div>`}
+    ${approvals.length ? `<div class="card mt-16"><div class="kicker">Approval audit</div>${approvals.map((item) => `<div class="flex between gap-8 mt-6"><span class="small"><strong>${esc(item.actor?.id || "local")}</strong> approved <span class="mono tiny">${esc(item.type)}</span> · ${esc(item.reason || "")}</span><span class="mono tiny muted">${dateTime(item.created_at)}</span></div>`).join("")}</div>` : ""}
+    ${rejections.length ? `<div class="card mt-12"><div class="kicker">Rejections</div>${rejections.map((item) => `<div class="flex between gap-8 mt-6"><span class="small"><strong>${esc(item.actor?.id || "local")}</strong> rejected · ${esc(item.reason || "")}</span><span class="mono tiny muted">${dateTime(item.created_at)}</span></div>`).join("")}</div>` : ""}`;
+}
+
+function renderIncidentTrace(host, trace) {
+  const wrap = document.createElement("div");
+  const banner = domText("div", "notice info", "Read-only incident trace. The prompt, bounded context, assistant response, and tool steps are shown after redaction. Nothing here can execute an action.");
+  wrap.appendChild(banner);
+
+  const budget = trace.budgets || {};
+  const limits = budget.limits || {};
+  const meta = document.createElement("div");
+  meta.className = "card mt-16";
+  meta.appendChild(domText("div", "kicker", "Budgets and usage"));
+  const rows = [
+    ["proposal only", trace.proposal_only ? "yes" : "no"],
+    ["prompt chars", `${fmtNum(budget.prompt_chars || 0)} / ${fmtNum(limits.max_output_chars || 0)} max output chars`],
+    ["context chars", fmtNum(budget.context_chars || 0)],
+    ["tokens", `${fmtNum(budget.prompt_tokens || 0)} prompt / ${fmtNum(budget.completion_tokens || 0)} completion (caps ${fmtNum(limits.max_prompt_tokens || 0)} / ${fmtNum(limits.max_completion_tokens || 0)})`],
+    ["wall clock", `${fmtNum(limits.timeout_s || 0)}s request · ${fmtNum(limits.max_wall_clock_s || 0)}s max`],
+    ["cost", fmtMoney(budget.cost_usd || 0)],
+    ["assistant status", `${budget.assistant_status || "—"}${budget.fallback ? " · deterministic fallback" : ""}`],
+    ["trace sha", trace.trace_sha || "—"],
+  ];
+  const metaList = document.createElement("div");
+  metaList.className = "small mt-8";
+  rows.forEach(([label, value]) => {
+    const row = document.createElement("div");
+    row.className = "flex between gap-8 mt-4";
+    row.appendChild(domText("span", "muted", label));
+    row.appendChild(domText("span", "mono tiny", value));
+    metaList.appendChild(row);
+  });
+  meta.appendChild(metaList);
+  wrap.appendChild(meta);
+
+  const prompt = trace.prompt || {};
+  const promptBlock = document.createElement("div");
+  promptBlock.className = "card mt-12";
+  promptBlock.appendChild(domText("div", "kicker", "Prompt"));
+  promptBlock.appendChild(domText("div", "muted tiny mt-4", `${fmtNum(prompt.chars || 0)} chars · sha256 ${prompt.sha256 || "—"}`));
+  promptBlock.appendChild(traceDetails("Show redacted prompt", prompt.text || ""));
+  wrap.appendChild(promptBlock);
+
+  const steps = trace.steps || [];
+  const stepBlock = document.createElement("div");
+  stepBlock.className = "mt-16";
+  stepBlock.appendChild(domText("div", "kicker", `Steps · tool calls and decisions (${steps.length})`));
+  if (!steps.length) {
+    stepBlock.appendChild(domText("div", "muted small mt-8", "No agent steps were recorded for this incident."));
+  }
+  steps.forEach((step) => {
+    const card = document.createElement("div");
+    card.className = "card mb-8";
+    const head = document.createElement("div");
+    head.className = "flex between center wrap gap-8";
+    head.appendChild(domText("span", "mono tiny", `#${step.index ?? "?"} ${step.kind || "step"} · ${step.name || ""}`));
+    const bits = document.createElement("span");
+    bits.className = "flex gap-6 wrap";
+    bits.appendChild(domText("span", `badge ${step.status === "ok" ? "pass" : step.status === "fallback" ? "notice" : "warn"}`, step.status || "unknown"));
+    bits.appendChild(domText("span", "mono tiny muted", `${fmtDuration(step.duration_s)} · ${fmtNum(step.prompt_tokens || 0)}+${fmtNum(step.completion_tokens || 0)} tok`));
+    head.appendChild(bits);
+    card.appendChild(head);
+    card.appendChild(traceDetails("input", JSON.stringify(step.input || {}, null, 2)));
+    card.appendChild(traceDetails("output", JSON.stringify(step.output || {}, null, 2)));
+    stepBlock.appendChild(card);
+  });
+  wrap.appendChild(stepBlock);
+
+  const contextBlock = document.createElement("div");
+  contextBlock.className = "card mt-12";
+  contextBlock.appendChild(domText("div", "kicker", "Bounded context"));
+  contextBlock.appendChild(domText("div", "muted tiny mt-4", "The exact redacted JSON supplied to the assistant."));
+  contextBlock.appendChild(traceDetails("Show context JSON", JSON.stringify(trace.context || {}, null, 2)));
+  wrap.appendChild(contextBlock);
+
+  const responseBlock = document.createElement("div");
+  responseBlock.className = "card mt-12";
+  responseBlock.appendChild(domText("div", "kicker", "Assistant response"));
+  responseBlock.appendChild(traceDetails("Show redacted response", JSON.stringify(trace.response || {}, null, 2)));
+  wrap.appendChild(responseBlock);
+
+  const redactions = trace.redactions || [];
+  const redactionBlock = document.createElement("div");
+  redactionBlock.className = "card mt-12";
+  redactionBlock.appendChild(domText("div", "kicker", `Redactions (${redactions.length})`));
+  if (!redactions.length) {
+    redactionBlock.appendChild(domText("div", "muted small mt-8", "No credential, truncation, or sensitive-event marker was found in this trace."));
+  } else {
+    redactions.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "flex between gap-8 mt-4";
+      row.appendChild(domText("span", "mono tiny", item.path || "trace"));
+      row.appendChild(domText("span", `badge ${item.kind === "secret" ? "fail" : "warn"}`, item.kind || "redacted"));
+      redactionBlock.appendChild(row);
+      if (item.detail) redactionBlock.appendChild(domText("div", "muted tiny", item.detail));
+    });
+  }
+  redactionBlock.appendChild(domText("div", "muted tiny mt-8", trace.fallback_reason ? `Fallback reason: ${trace.fallback_reason}` : "Assistant used: no fallback was needed."));
+  wrap.appendChild(redactionBlock);
+
+  host.replaceChildren(wrap);
+}
+
+async function loadIncidentTrace(drawer, incident, current) {
+  const host = $("#incident-trace-host", drawer);
+  if (!host) return;
+  host.replaceChildren(domText("div", "loading-line", "loading trace"));
+  try {
+    const trace = await api(`/assistant/incidents/${encodeURIComponent(incident.incident_id)}/trace`);
+    if (!current() || !host.isConnected) return;
+    state.incident.trace = trace;
+    renderIncidentTrace(host, trace);
+  } catch (err) {
+    if (!current() || !host.isConnected) return;
+    host.replaceChildren(domText("div", "notice danger", err.message || "Trace unavailable"));
+  }
+}
+
+async function approveIncidentAction(incident, action) {
+  const type = String(action.type || "").toUpperCase();
+  if (!INCIDENT_EXECUTABLE_ACTIONS.has(type)) {
+    toast(`${action.type} is advisory only; the run-actions API does not execute it`, "error", 7000);
+    return;
+  }
+  const target = incidentTarget(action);
+  const result = await modal({
+    title: `Approve ${type}`,
+    body: `<div><strong>${esc(type)}</strong> on ${esc(target)} for run <code class="code">${esc(incident.run_id)}</code>.</div>
+      <div class="mt-8">This posts the existing run-actions API and records the approver on the action audit. The incident itself stays proposal-only; nothing executes before this confirmation.</div>
+      <div class="muted small mt-8">${esc(action.reason || "")}</div>`,
+    confirm: "Approve action",
+    requireReason: true,
+    reasonLabel: "Approval reason (recorded)",
+    collect: true,
+    extra: `<div class="field"><label for="approval-actor">Approved by</label><input id="approval-actor" type="text" maxlength="120" autocomplete="off" value="${esc(currentActor())}" /><div class="hint">Recorded as the action actor in the audit log. The local API has no login; this name is self-asserted, not authenticated.</div></div>`,
+  });
+  if (!result) return;
+  const actor = String(result.values?.["approval-actor"] || "").trim();
+  if (!actor) { toast("An approver name is required", "error"); return; }
+  rememberActor(actor);
+  const body = { type, reason: result.reason, actor, incident_id: incident.incident_id };
+  if (action.trial_id) body.trial_id = action.trial_id;
+  if (action.task_id) body.task_id = action.task_id;
+  try {
+    await api(`/runs/${encodeURIComponent(incident.run_id)}/actions`, {
+      method: "POST", body, idempotencyKey: uid(),
+    });
+    toast(`${type} approved by ${actor}`, "ok", 7000);
+    return true;
+  } catch (err) {
+    toast(err.message, "error", 8000);
+    return false;
+  }
+}
+
+async function rejectIncident(incident) {
+  const result = await modal({
+    title: "Reject incident recommendation",
+    body: "<div>Record that this incident's recommendations were reviewed and rejected. No action is executed and the incident stays proposal-only.</div>",
+    confirm: "Reject incident",
+    danger: true,
+    requireReason: true,
+    reasonLabel: "Rejection reason (recorded)",
+    collect: true,
+    extra: `<div class="field"><label for="approval-actor">Rejected by</label><input id="approval-actor" type="text" maxlength="120" autocomplete="off" value="${esc(currentActor())}" /><div class="hint">Recorded on the run audit event. Nothing was executed.</div></div>`,
+  });
+  if (!result) return false;
+  const actor = String(result.values?.["approval-actor"] || "").trim();
+  if (!actor) { toast("A reviewer name is required", "error"); return false; }
+  rememberActor(actor);
+  try {
+    await api(`/assistant/incidents/${encodeURIComponent(incident.incident_id)}:reject`, {
+      method: "POST",
+      body: { reason: result.reason, actor },
+      idempotencyKey: uid(),
+    });
+    toast(`Incident rejected by ${actor}; no action executed`, "ok", 7000);
+    return true;
+  } catch (err) {
+    toast(err.message, "error", 8000);
+    return false;
+  }
+}
+
+async function askAssistant({ runId, trialId = "", taskId = "", focus = "", incidentId = "", initialTab = "diagnosis" }) {
+  const root = $("#drawer-root");
+  if (!root) return;
+  if (!runId) { toast("The assistant needs a run to diagnose", "error", 6000); return; }
+  state.incident.tab = initialTab;
+  state.incident.trace = null;
+  const drawerGen = ++state.drawerGeneration;
+  root.innerHTML = `<div class="scrim show"></div><div class="drawer" role="dialog" aria-modal="true"><div class="loading-line"><span class="spinner"></span> asking the incident assistant</div><div class="drawer-body"><div class="muted small">The configured assistant reads a bounded, redacted incident context. This can take up to its configured budget. It cannot execute an action or edit a task, verifier, score, or measurement.</div></div></div>`;
+  const drawer = $(".drawer", root);
+  if (!drawer) return;
+  requestAnimationFrame(() => { if (drawer.isConnected) drawer.classList.add("show"); });
+  $(".scrim", root)?.addEventListener("click", closeOverlay);
+  const current = () => drawerGen === state.drawerGeneration && drawer.isConnected;
+
+  let incident;
+  try {
+    if (incidentId) {
+      incident = await api(`/assistant/incidents/${encodeURIComponent(incidentId)}`);
+    } else {
+      const body = { run_id: runId };
+      if (trialId) body.trial_id = trialId;
+      if (taskId) body.task_id = taskId;
+      if (focus) body.focus = String(focus).slice(0, 1000);
+      incident = await api("/assistant/incidents", { method: "POST", body, idempotencyKey: uid() });
+    }
+  } catch (err) {
+    if (!current()) return;
+    drawer.innerHTML = `<div class="drawer-head"><div><div class="kicker">Assistant incident</div><h2>Diagnosis unavailable</h2></div><button class="drawer-close" data-close aria-label="Close">×</button></div><div class="drawer-body"><div class="notice danger">${esc(err.message || String(err))}</div><div class="muted small mt-12">No action was executed. Fix the API/assistant configuration and ask again.</div></div>`;
+    $$("[data-close]", drawer).forEach((b) => b.addEventListener("click", closeOverlay));
+    return;
+  }
+  if (!current()) return;
+  state.incident.current = incident;
+
+  const render = () => {
+    if (!current()) return;
+    const tabs = [["diagnosis", "Diagnosis"], ["evidence", "Evidence"], ["actions", `Actions${(incident.diagnosis?.recommended_actions || []).length ? ` (${incident.diagnosis.recommended_actions.length})` : ""}`], ["trace", "Trace"]];
+    const fallback = incident.status === "FALLBACK";
+    drawer.innerHTML = `
+      <div class="drawer-head">
+        <div><div class="kicker">Assistant incident</div><h2>${esc(incident.incident_id)}</h2>
+          <div class="flex gap-6 mt-8 wrap">${badge(incident.status)}<span class="badge plain">${esc(incident.mode)}</span><span class="badge notice">proposal only</span><span class="badge ${fallback ? "warn" : "pass"}">confidence ${incidentPct(incident.diagnosis?.confidence)}</span></div>
+          <div class="muted tiny mt-6">run ${esc(incident.run_id)}${incident.trial_id ? ` · trial ${esc(short(incident.trial_id, 20))}` : ""}${incident.task_id ? ` · task ${esc(incident.task_id)}` : ""} · ${relTime(incident.created_at)}</div>
+        </div>
+        <button class="drawer-close" data-close aria-label="Close">×</button>
+      </div>
+      <div class="drawer-tabs">${tabs.map(([id, label]) => `<button class="${state.incident.tab === id ? "active" : ""}" data-incident-tab="${id}">${label}</button>`).join("")}</div>
+      <div class="drawer-body">
+        <div class="notice info mb-16"><div><strong>Proposal only · no auto-execution.</strong> This diagnosis is stored audit evidence, not an executed repair. Approving a recommendation uses the existing run-actions API and records who approved it.</div></div>
+        <div id="incident-body">${state.incident.tab === "evidence" ? incidentEvidenceView(incident) : state.incident.tab === "actions" ? incidentActionsView(incident) : state.incident.tab === "trace" ? '<div id="incident-trace-host"><div class="loading-line"><span class="spinner"></span> loading trace</div></div>' : incidentDiagnosisView(incident)}</div>
+      </div>`;
+    $$("[data-close]", drawer).forEach((b) => b.addEventListener("click", closeOverlay));
+    $$("[data-incident-tab]", drawer).forEach((b) => b.addEventListener("click", () => {
+      if (!current()) return;
+      state.incident.tab = b.dataset.incidentTab;
+      render();
+    }));
+    $$("[data-incident-approve]", drawer).forEach((b) => b.addEventListener("click", async () => {
+      const action = (incident.diagnosis?.recommended_actions || [])[Number(b.dataset.incidentApprove)];
+      if (!action) return;
+      b.disabled = true;
+      const approved = await approveIncidentAction(incident, action);
+      if (!current()) return;
+      if (approved) {
+        try { incident = await api(`/assistant/incidents/${encodeURIComponent(incident.incident_id)}`); state.incident.current = incident; } catch { /* keep prior view */ }
+        render();
+        if (state.route === "run" || state.route === "trial") renderRunShell();
+      } else b.disabled = false;
+    }));
+    $("[data-incident-reject]", drawer)?.addEventListener("click", async () => {
+      const rejected = await rejectIncident(incident);
+      if (!current()) return;
+      if (rejected) {
+        try { incident = await api(`/assistant/incidents/${encodeURIComponent(incident.incident_id)}`); state.incident.current = incident; } catch { /* keep prior view */ }
+        render();
+      }
+    });
+    $("[data-incident-refresh]", drawer)?.addEventListener("click", () => {
+      if (current()) askAssistant({ runId: incident.run_id, trialId: incident.trial_id || "", taskId: incident.task_id || "", focus: incident.request?.focus || "" });
+    });
+    if (state.incident.tab === "trace") loadIncidentTrace(drawer, incident, current);
+  };
+  render();
+}
+
+/* ------------------------------------------------------------------ */
+/* run incident list + entry points                                   */
+/* ------------------------------------------------------------------ */
+function viewAssistantIncidents() {
+  return `<div class="flex between center mb-16 wrap gap-12">
+    <div><div class="kicker">Assistant incident copilot</div><div class="card-sub">Ask the configured assistant to diagnose this run from a bounded, redacted context. Every result is proposal-only; approval goes through the existing run-actions API and records the approver.</div></div>
+    <button class="btn btn-small btn-primary" data-ask-assistant>Ask assistant</button>
+  </div>
+  <div id="run-incidents-host"><div class="loading-line"><span class="spinner"></span> loading incidents</div></div>`;
+}
+
+async function loadRunIncidents(host) {
+  const incidentHost = host ? $("#run-incidents-host", host) : null;
+  if (!incidentHost) return;
+  const runId = state.run?.run_id;
+  if (!runId) return;
+  try {
+    const data = await api(`/assistant/incidents?run_id=${encodeURIComponent(runId)}&limit=50`);
+    if (!incidentHost.isConnected) return;
+    state.incidents = data.items || [];
+    incidentHost.innerHTML = state.incidents.length ? `<div class="grid cols-2">${state.incidents.map((item) => `<div class="card">
+      <div class="flex between center wrap gap-8"><div><div class="kicker">${esc(item.mode)}</div><div class="card-sub mono tiny">${esc(item.incident_id)}</div></div>
+        <div class="flex gap-6 wrap">${badge(item.status)}<span class="badge notice">proposal only</span></div></div>
+      <div class="small mt-8">${esc(item.diagnosis?.summary || "")}</div>
+      <div class="muted tiny mt-6">severity ${esc(item.diagnosis?.severity || "info")} · confidence ${incidentPct(item.diagnosis?.confidence)} · ${relTime(item.created_at)}${item.trial_id ? ` · trial ${esc(short(item.trial_id, 16))}` : ""}</div>
+      <div class="flex gap-6 mt-10 wrap"><button class="btn btn-small" data-incident-open="${esc(item.incident_id)}">Open diagnosis</button><button class="btn btn-small" data-incident-open="${esc(item.incident_id)}" data-incident-open-tab="trace">Trace</button><button class="btn btn-small" data-ask-assistant>Ask again</button></div>
+    </div>`).join("")}</div>` : `<div class="empty"><h3>No incident diagnosis yet</h3><p>Ask the assistant to diagnose this run. The result is a proposal that you review before any action is executed.</p><button class="btn btn-primary" data-ask-assistant>Ask assistant</button></div>`;
+    $$("[data-incident-open]", incidentHost).forEach((b) => b.addEventListener("click", () => {
+      askAssistant({ runId, incidentId: b.dataset.incidentOpen, initialTab: b.dataset.incidentOpenTab || "diagnosis" });
+    }));
+    $$("[data-ask-assistant]", incidentHost).forEach((b) => b.addEventListener("click", () => askAssistant({ runId })));
+  } catch (err) {
+    if (incidentHost.isConnected) incidentHost.innerHTML = `<div class="notice danger"><div>${esc(err.message)}</div></div>`;
+  }
+}
+
+function bindAskAssistant(root = document) {
+  $$("[data-ask-assistant]", root).forEach((b) => {
+    if (b.dataset.askBound) return;
+    b.dataset.askBound = "1";
+    b.addEventListener("click", () => {
+      const runId = b.dataset.askRun || state.run?.run_id || "";
+      const trialId = b.dataset.askTrial || "";
+      askAssistant({ runId, trialId });
+    });
+  });
+}
+
 function renderOnboard(gen = state.generation) {
   const w = state.wizard;
   const app = pageHost(gen);

@@ -485,3 +485,38 @@ Checkpoints, Report) remain below unchanged.
   `/api/v1/setup/options`, create and start a fixture session with `curl`, then
   open the dashboard at 390 px and 1440 px.
 
+### 14.8 Assistant incidents, approval, and trace
+
+The incident copilot is available without a terminal:
+
+- **Ask assistant** buttons appear on the run header, the run `Assistant` tab,
+  the Guardian & issues card, a trial drawer, and every system issue that is
+  linked to a run (`data-ask-assistant`, `data-drawer-ask`,
+  `data-ask-issue-run`). Asking posts `/api/v1/assistant/incidents` with the
+  run, optional trial/task, and the issue text as focus.
+- The incident drawer renders the diagnosis, severity, confidence, evidence,
+  next checks, filtered recommendations, and assistant metadata. A
+  `FALLBACK` result is labelled **Deterministic fallback** and states that the
+  live assistant was unavailable or its answer was untrustworthy; it is not
+  presented as a model diagnosis.
+- **Approve action** is enabled only for `RESTART_TRIAL` and
+  `QUARANTINE_TASK`, the recommendations the existing run-actions API executes.
+  The confirmation requires a reason and an approver name, then posts
+  `/api/v1/runs/{run_id}/actions` with `actor` and `incident_id`. Other
+  recommendation types are shown as advisory only.
+- `proposal_only` and “no auto-execution” are shown on every incident surface.
+  Approvals and rejections are rendered from the action/event audit and include
+  who approved or rejected and when.
+- The **Trace** tab loads
+  `/api/v1/assistant/incidents/{incident_id}/trace` and renders the redacted
+  prompt, bounded context, steps/tool calls, budgets (token/cost/wall-clock
+  limits), redacted response, and every redaction marker. It builds DOM nodes
+  with `textContent` via `domText`/`replaceChildren`; untrusted prompt and
+  context JSON is never assigned to `innerHTML`.
+- The run `Assistant` tab lists stored incidents with open/trace actions and an
+  honest empty state. No incident is executed automatically, and no fake
+  diagnosis is rendered when the API is unavailable.
+- `tests/benchy/test_benchy_incident_ui.py` covers the API flows (low-confidence
+  filtering, approve/reject, audit actor, proposal-only invariant, trace view)
+  and static DOM contracts for the controls and safe trace renderer.
+
