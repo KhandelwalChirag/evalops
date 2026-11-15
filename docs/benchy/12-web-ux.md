@@ -424,18 +424,22 @@ Five steps with Back/Next and a durable session:
 
 ### 14.4 Start behavior and reload
 
-- The API start is synchronous in this release. The wizard renders a
-  **Setting up** state with elapsed time and polls
-  `GET /setup/sessions/{id}` every 1.8 seconds while the start request is in
-  flight. Stage detail is not invented; the API's `phase`/`message` is shown.
+- The API start is asynchronous: `POST ...:start` returns `202` with a durable
+  setup job immediately. The wizard renders a **Setting up** state and polls
+  `GET /setup/sessions/{id}` every 1.5 seconds. The six stages
+  (resolving, cloning, gates, freeze, plan, queued) come from
+  `session.job.phase`; stage detail is not invented.
 - A created session immediately becomes `#/setup/<session_id>` via
-  `history.replaceState`, so reloading resumes the same durable session.
+  `history.replaceState`, so reloading resumes the same durable job/phase.
 - Polling catches the linked `run_id` and navigates to the live run page.
-- On failure, the UI shows the API problem detail and `fields`, plus the gate
-  checklist when present. A failed session can be retried; editing requires a
-  new session because the API has no draft-update endpoint.
-- Draft and failed sessions opened by URL show their summary, warnings, gates,
-  and a real Start/Retry button.
+- While the job is queued/running the page offers **Cancel setup**; a running
+  job reports `cancel_requested` until it stops at the next phase boundary.
+- On failure, the UI shows the session/job error detail and `fields`, plus the
+  gate checklist when present. A failed or cancelled session can be retried
+  with its saved inputs; editing requires a new session because the API has no
+  draft-update endpoint.
+- Draft, failed, and cancelled sessions opened by URL show their summary,
+  warnings, gates, job phase, and a real Start/Retry button.
 
 ### 14.5 Run page first screen
 
