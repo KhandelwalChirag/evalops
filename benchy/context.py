@@ -8,6 +8,7 @@ from typing import Optional
 
 from benchy import storage
 from benchy.artifacts import ArtifactStore
+from benchy.benchmark_jobs import BenchmarkJobService
 from benchy.benchmarks import ensure_builtins
 from benchy.checkpointing import CheckpointManager
 from benchy.config import Settings
@@ -40,6 +41,7 @@ class AppContext:
     project: Project
     checkpoints: CheckpointManager
     preflight: ModelPreflight
+    benchmark_jobs: BenchmarkJobService
     # Selected storage/artifact backends (safe to surface in /health once the
     # API route reads it; api.py is not owned by this branch).
     storage_backend: dict[str, str] = field(default_factory=dict)
@@ -93,6 +95,12 @@ class AppContext:
         )
         ensure_builtins(store, settings, project.project_id)
         checkpoints = CheckpointManager(store, artifacts)
+        benchmark_jobs = BenchmarkJobService(
+            settings=settings,
+            store=store,
+            groups=groups,
+            verifier=verifier,
+        )
         context = cls(
             settings=settings,
             store=store,
@@ -108,6 +116,7 @@ class AppContext:
             project=project,
             checkpoints=checkpoints,
             preflight=preflight,
+            benchmark_jobs=benchmark_jobs,
             storage_backend=backend,
         )
         if start_worker:
@@ -139,6 +148,10 @@ class AppContext:
             self._closed = True
         try:
             self.worker.stop()
+        except Exception:
+            pass
+        try:
+            self.benchmark_jobs.shutdown()
         except Exception:
             pass
         try:

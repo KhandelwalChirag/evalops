@@ -165,13 +165,21 @@ class ModelPreflightIn(Strict):
 
 class RegisterBenchmarkIn(Strict):
     name: str
-    source: str
-    license: str = "internal"
+    source: str = ""
+    # Empty means "derive from task.toml metadata" for Terminal-Bench and
+    # "internal" for a local suite. It is never a placeholder license.
+    license: str = ""
     verifier_mode: str = "patch"
     version: str = "1.0.0"
     terminal_bench: bool = False
     task_dirs: list[str] = Field(default_factory=list)
     description: str = ""
+    build_images: bool = True
+    # Async jobs are the UI default; the synchronous path remains for scripts.
+    async_job: bool = False
+    image_cache: Optional[Literal["reuse", "rebuild"]] = None
+    image_visibility: Optional[Literal["local", "private"]] = None
+    image_namespace: str = ""
 
 
 class HandoffIn(Strict):
@@ -395,6 +403,9 @@ def _benchmark_public(context: AppContext, bmv: Any) -> dict[str, Any]:
                 "metadata": {k: v for k, v in task.metadata.items() if not k.startswith("_")},
                 "fingerprint": task.fingerprint,
                 "health": health.get(task.task_id, {}).get("status", bmv.health),
+                "health_detail": health.get(task.task_id, {}).get("detail", ""),
+                "health_checks": health.get(task.task_id, {}).get("report", {}).get("checks", {}),
+                "health_checked_at": health.get(task.task_id, {}).get("checked_at"),
             }
             for task in bmv.tasks
         ],
@@ -941,10 +952,38 @@ def create_app(
         pid = ctx.project.project_id
 
         def action():
+            if body.async_job:
+                job = ctx.benchmark_jobs.start_registration(
+                    project_id=pid,
+                    name=body.name,
+                    source=body.source,
+                    license=body.license,
+                    version=body.version,
+                    terminal_bench=body.terminal_bench,
+                    task_dirs=body.task_dirs,
+                    build_images=body.build_images,
+                    image_cache=body.image_cache,
+                    image_visibility=body.image_visibility,
+                    image_namespace=body.image_namespace,
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content={"job": job, "job_id": job["job_id"]},
+                )
             if body.terminal_bench:
                 dirs = body.task_dirs or [body.source]
                 bmv = register_terminal_bench(
-                    ctx.store, pid, dirs, name=body.name, version=body.version
+                    ctx.store,
+                    pid,
+                    dirs,
+                    name=body.name,
+                    version=body.version,
+                    build_images=body.build_images,
+                    license=body.license,
+                    image_cache=body.image_cache or ctx.settings.image_cache_policy,
+                    image_visibility=body.image_visibility or ctx.settings.image_visibility,
+                    image_namespace=body.image_namespace or ctx.settings.image_namespace,
+                    image_build_timeout_s=ctx.settings.image_build_timeout_s,
                 )
             else:
                 bmv = register_local_suite(
@@ -952,16 +991,101 @@ def create_app(
                     pid,
                     body.source,
                     name=body.name,
-                    license=body.license,
+                    license=body.license or "internal",
                     verifier_mode=body.verifier_mode,
                     version=body.version,
                 )
             return _benchmark_public(ctx, bmv)
 
-        return idempotent(request, "benchmarks-register", body.model_dump(), action, status_code=201)
+        return idempotent(
+            request,
+            "benchmarks-register",
+            body.model_dump(),
+            action,
+            status_code=202 if body.async_job else 201,
+        )
+
+    @app.get(f"{API}/benchmarks/jobs")
+    def list_benchmark_jobs(
+        project_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = Query(50, ge=1, le=500),
+    ):
+        pid = project_id_or_default(project_id)
+        return {
+            "items": ctx.benchmark_jobs.list(pid, status=status, limit=limit),
+            "next_cursor": None,
+        }
+
+    @app.get(f"{API}/benchmarks/jobs/{{job_id}}")
+    def get_benchmark_job(job_id: str):
+        return ctx.benchmark_jobs.get(job_id)
+
+    @app.get(f"{API}/benchmarks/jobs/{{job_id}}/events")
+    def list_benchmark_job_events(
+        job_id: str,
+        after_seq: int = 0,
+        limit: int = Query(500, ge=1, le=2000),
+    ):
+        return ctx.benchmark_jobs.events(job_id, after_seq=after_seq, limit=limit)
+
+    @app.get(f"{API}/benchmarks/jobs/{{job_id}}/stream")
+    async def stream_benchmark_job(
+        job_id: str,
+        request: Request,
+        last_event_id: Optional[str] = Header(None, alias="Last-Event-ID"),
+        after: int = Query(0, alias="after"),
+    ):
+        ctx.store.get_benchmark_job(job_id)
+        start = int(last_event_id or after or 0)
+
+        async def event_generator():
+            seq = start
+            idle = 0.0
+            yield "retry: 1500\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                events = await asyncio.to_thread(
+                    ctx.store.list_events, job_id, after_seq=seq, limit=1000
+                )
+                if events:
+                    idle = 0.0
+                    for event in events:
+                        seq = event.seq
+                        payload = json.dumps(event.to_dict(), separators=(",", ":"))
+                        yield f"id: {event.seq}\nevent: {event.kind}\ndata: {payload}\n\n"
+                else:
+                    idle += 0.4
+                    if idle >= 15:
+                        idle = 0.0
+                        yield ": heartbeat\n\n"
+                    job = await asyncio.to_thread(ctx.store.get_benchmark_job, job_id)
+                    if job.get("status") in {"succeeded", "failed"}:
+                        last_seq = await asyncio.to_thread(ctx.store.event_seq, job_id)
+                        if seq >= last_seq:
+                            yield f"event: stream.end\ndata: {{\"seq\":{seq}}}\n\n"
+                            break
+                await asyncio.sleep(0.4)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     @app.post(f"{API}/benchmarks/{{benchmark_id}}/versions/{{version}}:health")
-    def benchmark_health(benchmark_id: str, version: str, request: Request, repeats: int = 3):
+    def benchmark_health(
+        benchmark_id: str,
+        version: str,
+        request: Request,
+        repeats: int = 3,
+        async_job: bool = Query(False, alias="async"),
+    ):
         from benchy.health import HealthService
 
         benchmark = ctx.store.get_benchmark(benchmark_id)
@@ -972,13 +1096,30 @@ def create_app(
         )
         if bmv is None:
             raise NotFound(f"benchmark version not found: {benchmark_id}@{version}")
+        bounded_repeats = max(1, min(10, repeats))
 
         def action():
+            if async_job:
+                job = ctx.benchmark_jobs.start_health(
+                    project_id=ctx.project.project_id,
+                    benchmark_version_id=bmv.benchmark_version_id,
+                    repeats=bounded_repeats,
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content={"job": job, "job_id": job["job_id"]},
+                )
             return HealthService(
                 settings=ctx.settings, store=ctx.store, groups=ctx.groups, verifier=ctx.verifier
-            ).check_benchmark(bmv, repeats=max(1, min(10, repeats)))
+            ).check_benchmark(bmv, repeats=bounded_repeats)
 
-        return idempotent(request, f"health:{bmv.benchmark_version_id}", {"repeats": repeats}, action)
+        return idempotent(
+            request,
+            f"health:{bmv.benchmark_version_id}",
+            {"repeats": bounded_repeats, "async": async_job},
+            action,
+            status_code=202 if async_job else 200,
+        )
 
     @app.get(f"{API}/benchmarks/{{benchmark_id}}/versions/{{version}}/health")
     def get_benchmark_health(benchmark_id: str, version: str):
@@ -990,10 +1131,16 @@ def create_app(
         )
         if bmv is None:
             raise NotFound(f"benchmark version not found: {benchmark_id}@{version}")
+        tasks = ctx.store.task_health(bmv.benchmark_version_id)
         return {
             "benchmark_version_id": bmv.benchmark_version_id,
             "health": bmv.health,
-            "tasks": ctx.store.task_health(bmv.benchmark_version_id),
+            "broken": [
+                task_id
+                for task_id, item in sorted(tasks.items())
+                if item.get("status") == "broken"
+            ],
+            "tasks": tasks,
         }
 
     # -- models / endpoints ---------------------------------------------
@@ -1769,6 +1916,9 @@ def create_app(
             "runs_dir": str(ctx.settings.runs_dir),
             "project_id": ctx.project.project_id,
             "demo_mode": ctx.settings.demo_mode,
+            "image_cache_policy": ctx.settings.image_cache_policy,
+            "image_visibility": ctx.settings.image_visibility,
+            "image_namespace": ctx.settings.image_namespace,
             "worker_running": ctx.worker.running,
             "http_security": http_security.to_dict(),
             "key_store": describe_keyring(),
