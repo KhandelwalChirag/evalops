@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -229,6 +230,223 @@ def test_missing_cli_fails_honestly():
     assert response.status == "unavailable"
     assert "not installed" in response.error.lower()
     assert "definitely-not-a-benchy-cli-xyz" in response.error
+
+
+def _write_cli(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_cli_version_pin_is_enforced_and_isolation_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-live-SHOULD-NOT-REACH-CLI-0123456789")
+    script = _write_cli(
+        tmp_path / "fake-opencode",
+        """
+import json, os, sys
+if "--version" in sys.argv:
+    print("2.3.0")
+    raise SystemExit(0)
+prompt = sys.stdin.read() if "-" in sys.argv else sys.argv[-1]
+payload = {
+    "manifest": {
+        "name": "pinned-cli",
+        "version": "1.2.3",
+        "install": {"kind": "none", "command": "", "workdir": "/workspace"},
+        "entrypoint": {"command_template": "run {instruction}", "workdir": "/workspace"},
+    },
+    "confidence": 0.8,
+    "echo": {
+        "home": os.environ.get("HOME"),
+        "xdg_config": os.environ.get("XDG_CONFIG_HOME"),
+        "xdg_data": os.environ.get("XDG_DATA_HOME"),
+        "has_host_key": "OPENROUTER_API_KEY" in os.environ,
+        "argv": sys.argv,
+    },
+}
+print(json.dumps(payload))
+""",
+    )
+    workdir = tmp_path / "attempt-0"
+    assistant = CliSetupAssistant(
+        kind="opencode",
+        command=f"{script} run --standalone {{prompt}}",
+        model="test/model",
+        pinned_version="2.3.0",
+        limits=AssistantLimits(timeout_s=20),
+    )
+    assert assistant.available() is True
+    info = assistant.describe()
+    assert info["version_status"] == "matched"
+    assert info["detected_version"] == "2.3.0"
+
+    response = assistant.propose(AssistantRequest(prompt="propose", workdir=str(workdir)))
+    assert response.ok, response.error
+    echo = response.parsed["echo"]
+    home = Path(echo["home"]).resolve()
+    assert home == (workdir / "home").resolve()
+    assert Path(echo["xdg_config"]).resolve() == (home / ".config").resolve()
+    assert Path(echo["xdg_data"]).resolve() == (home / ".local" / "share").resolve()
+    assert echo["has_host_key"] is False
+    assert "--model" in echo["argv"] and "test/model" in echo["argv"]
+    assert response.trace["version_status"] == "matched"
+    assert "sk-live-SHOULD-NOT-REACH-CLI" not in json.dumps(response.trace)
+
+
+def test_cli_version_mismatch_fails_closed(tmp_path):
+    script = _write_cli(
+        tmp_path / "fake-opencode",
+        """
+import sys
+if "--version" in sys.argv:
+    print("9.9.9")
+    raise SystemExit(0)
+print('{"manifest": {}}')
+""",
+    )
+    assistant = CliSetupAssistant(
+        kind="opencode",
+        command=f"{script} run {{prompt}}",
+        pinned_version="2.3.0",
+    )
+    assert assistant.available() is False
+    assert assistant.describe()["version_status"] == "mismatch"
+    response = assistant.propose(AssistantRequest(prompt="hello"))
+    assert response.status == "unavailable"
+    assert "does not match the pinned version" in response.error
+
+
+def test_cli_timeout_kills_the_process_group(tmp_path):
+    child_pid_file = tmp_path / "child.pid"
+    script = _write_cli(
+        tmp_path / "slow-cli",
+        f"""
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+open({str(child_pid_file)!r}, "w").write(str(child.pid))
+time.sleep(30)
+""",
+    )
+    assistant = CliSetupAssistant(
+        kind="claude-code",
+        command=f"{script} -p",
+        limits=AssistantLimits(timeout_s=1, max_wall_clock_s=10),
+    )
+    started = time.monotonic()
+    response = assistant.propose(AssistantRequest(prompt="hello", workdir=str(tmp_path / "a")))
+    elapsed = time.monotonic() - started
+    assert response.status == "budget_exhausted"
+    assert "wall-clock budget" in response.error
+    assert elapsed < 10
+    assert response.trace["status"] == "budget_exhausted"
+    child_pid = int(child_pid_file.read_text())
+    for _ in range(40):
+        if not _process_running(child_pid):
+            break
+        time.sleep(0.05)
+    else:  # pragma: no cover - only on a kill failure
+        raise AssertionError("child process survived the assistant timeout")
+
+
+def _process_running(pid: int) -> bool:
+    """True for a live (non-zombie) process; ignores the reparenting race."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    # The comm field may contain spaces; everything after the final ')' is
+    # state and the remaining fields.
+    tail = stat.rsplit(")", 1)[-1].strip().split()
+    return bool(tail) and tail[0] != "Z"
+
+
+def test_cli_cancel_stops_an_in_flight_run(tmp_path):
+    marker = tmp_path / "started"
+    script = _write_cli(
+        tmp_path / "hanging-cli",
+        f"""
+import time
+open({str(marker)!r}, "w").write("yes")
+time.sleep(30)
+""",
+    )
+    assistant = CliSetupAssistant(
+        kind="codex",
+        command=f"{script} exec -",
+        limits=AssistantLimits(timeout_s=30, max_wall_clock_s=60),
+    )
+    results = []
+    thread = threading.Thread(
+        target=lambda: results.append(
+            assistant.propose(AssistantRequest(prompt="hello", workdir=str(tmp_path / "a")))
+        ),
+        daemon=True,
+    )
+    thread.start()
+    for _ in range(100):
+        if marker.exists():
+            break
+        time.sleep(0.05)
+    assert marker.exists()
+    assistant.cancel()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert results and results[0].status == "budget_exhausted"
+    assert "cancelled" in results[0].error
+
+
+def test_opencode_default_uses_a_no_tool_agent_and_isolated_config(tmp_path):
+    assistant = CliSetupAssistant(kind="opencode", home=str(tmp_path / "dedicated-home"))
+    assert assistant._argv_template == [
+        "opencode",
+        "run",
+        "--agent",
+        "benchy-setup",
+        "--standalone",
+        "--auto",
+        "{prompt}",
+    ]
+    env = assistant._base_env(tmp_path / "home", tmp_path / "tmp")
+    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+    assert config["agent"]["benchy-setup"]["tools"] == {"*": False}
+    assert env["HOME"] == str(tmp_path / "home")
+    assert env["XDG_CONFIG_HOME"] == str(tmp_path / "home" / ".config")
+    assert "OPENROUTER_API_KEY" not in env
+    assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_assistant_limits_scale_the_total_wall_clock_to_the_attempt_timeout():
+    limits = AssistantLimits.from_options({"timeout_s": 240})
+    assert limits.timeout_s == 240
+    assert limits.max_wall_clock_s >= 300
+    default = AssistantLimits.from_options({})
+    assert default.timeout_s == 120
+    assert default.max_wall_clock_s == 180
+
+
+def test_cli_refuses_env_that_breaks_isolation_or_leaks_host_secret_values(tmp_path, monkeypatch):
+    script = _write_cli(tmp_path / "leaky-cli", """
+import sys
+sys.stderr.write("leaked sk-live-TRACE-LEAK-0123456789\\n")
+raise SystemExit(3)
+""")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-live-TRACE-LEAK-0123456789")
+    assistant = CliSetupAssistant(
+        kind="codex",
+        command=f"{script} exec -",
+        limits=AssistantLimits(timeout_s=20),
+    )
+    response = assistant.propose(AssistantRequest(prompt="hello", workdir=str(tmp_path / "a")))
+    assert response.status == "unavailable"
+    assert "sk-live-TRACE-LEAK" not in response.error
+    assert "sk-live-TRACE-LEAK" not in json.dumps(response.trace)
+    assert "<redacted>" in response.error
+
+    for env in ({"HOME": str(tmp_path)}, {"XDG_CONFIG_HOME": str(tmp_path)}, {"LD_PRELOAD": "/x"}):
+        with pytest.raises(ValueError):
+            CliSetupAssistant(kind="codex", extra_env=env)
+    with pytest.raises(ValueError):
+        CliSetupAssistant(kind="codex", extra_env={"BENCHY_NOTE": "sk-live-0123456789abcdef"})
 
 
 def test_prompt_and_output_budgets_are_enforced():
@@ -550,6 +768,52 @@ def test_no_assistant_keeps_deterministic_behavior(tmp_path):
     assert outcome.report["assistant"]["kind"] == "deterministic"
     assert outcome.report["assistant"]["used"] is False
     assert not any(step.kind == "assistant" for step in outcome.steps)
+
+
+def test_report_compares_assistant_proposal_with_deterministic_baseline(tmp_path):
+    inventory, source, baseline = _baseline(tmp_path)
+    changed = deepcopy(baseline["manifest"])
+    changed["capabilities"]["timeout_s"] = 123
+    fake = FakeAssistant([{"manifest": changed, "confidence": 0.8}])
+    agent = OnboardingAgent(
+        inventory=inventory,
+        source=source,
+        assistant=fake,
+        assistant_info=fake.describe(),
+        gate_runner=lambda manifest: _gate_outcome(True),
+    )
+    outcome = agent.run()
+
+    assert outcome.status is AgentRunStatus.SUCCEEDED
+    comparison = outcome.report["comparison"]
+    assert comparison["fallback_used"] is False
+    assert comparison["same_as_baseline"] is False
+    assert "capabilities.timeout_s" in comparison["changed_fields"]
+    assert comparison["assistant_confidence"] == pytest.approx(0.8)
+
+    # A baseline-identical assistant proposal reports equality honestly, and a
+    # fallback says it did not run the assistant.
+    identical = deepcopy(baseline["manifest"])
+    fake2 = FakeAssistant([{"manifest": identical, "confidence": 0.7}])
+    outcome2 = OnboardingAgent(
+        inventory=inventory,
+        source=source,
+        assistant=fake2,
+        assistant_info=fake2.describe(),
+        gate_runner=lambda manifest: _gate_outcome(True),
+    ).run()
+    assert outcome2.report["comparison"]["same_as_baseline"] is True
+
+    fallback = FakeAssistant([AssistantResponse(status="unavailable", error="CLI is not installed")])
+    outcome3 = OnboardingAgent(
+        inventory=inventory,
+        source=source,
+        assistant=fallback,
+        assistant_info=fallback.describe(),
+        gate_runner=lambda manifest: _gate_outcome(True),
+    ).run()
+    assert outcome3.report["comparison"]["fallback_used"] is True
+    assert outcome3.report["comparison"]["same_as_baseline"] is True
 
 
 def test_agent_assistant_token_budget_is_a_hard_stop(tmp_path):

@@ -695,8 +695,11 @@ def cmd_harness_scan(args: argparse.Namespace) -> int:
                     "command": args.assistant_command,
                     "model": args.assistant_model,
                     "base_url": args.assistant_base_url,
+                    "pinned_version": args.assistant_version,
+                    "home": args.assistant_home,
+                    "timeout_s": args.assistant_timeout or None,
                 }.items()
-                if value
+                if value not in (None, "")
             },
         )
         frozen = None
@@ -1198,6 +1201,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--assistant-command", default="", help="override the assistant CLI command")
     p.add_argument("--assistant-model", default="", help="builtin model id / CLI model hint")
     p.add_argument("--assistant-base-url", default="", help="builtin OpenAI-compatible base URL")
+    p.add_argument(
+        "--assistant-version",
+        default=os.environ.get("BENCHY_SETUP_ASSISTANT_VERSION", ""),
+        help="fail closed unless the CLI reports this version (e.g. 2.3.0)",
+    )
+    p.add_argument(
+        "--assistant-timeout",
+        type=int,
+        default=0,
+        help="per-attempt assistant wall clock in seconds (default 120)",
+    )
+    p.add_argument(
+        "--assistant-home",
+        default=os.environ.get("BENCHY_SETUP_ASSISTANT_HOME", ""),
+        help="pre-authenticated CLI config home (never the repo)",
+    )
     p.add_argument("--freeze", action="store_true", help="freeze if all gates pass")
     p.set_defaults(func=cmd_harness_scan)
 
