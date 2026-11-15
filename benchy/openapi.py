@@ -69,7 +69,10 @@ def main(argv: list[str] | None = None) -> int:
         "/api/v1/setup/options",
         "/api/v1/setup/sessions",
         "/api/v1/setup/sessions/{session_id}",
+        "/api/v1/setup/sessions/{session_id}/job",
         "/api/v1/setup/sessions/{session_id}:start",
+        "/api/v1/setup/sessions/{session_id}:retry",
+        "/api/v1/setup/sessions/{session_id}:cancel",
     }
     missing = required - set(paths)
     if missing:

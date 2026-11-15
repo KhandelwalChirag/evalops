@@ -167,6 +167,10 @@ export interface SetupStartIn {
   reason?: string;
 }
 
+export interface SetupCancelIn {
+  reason?: string;
+}
+
 export interface SettingsIn {
   max_workers?: number | null;
   sim_delay?: number | null;
@@ -434,7 +438,21 @@ export class BenchyClient {
   }
 
   startSetupSession(sessionId: string, body: SetupStartIn = {}, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {
+    // Returns 202 with the durable session + job; poll getSetupSession (or
+    // getSetupJob) for phases instead of holding the request open.
     return this.request("POST", `/setup/sessions/${encodeURIComponent(sessionId)}:start`, body, options);
+  }
+
+  retrySetupSession(sessionId: string, body: SetupStartIn = {}, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {
+    return this.request("POST", `/setup/sessions/${encodeURIComponent(sessionId)}:retry`, body, options);
+  }
+
+  cancelSetupSession(sessionId: string, body: SetupCancelIn = {}, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {
+    return this.request("POST", `/setup/sessions/${encodeURIComponent(sessionId)}:cancel`, body, options);
+  }
+
+  getSetupJob(sessionId: string): Promise<Record<string, JsonValue>> {
+    return this.request("GET", `/setup/sessions/${encodeURIComponent(sessionId)}/job`);
   }
 
   getSettings(): Promise<Record<string, JsonValue>> {
