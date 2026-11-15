@@ -5,6 +5,14 @@ All notable changes to this project are documented here.
 ## Unreleased
 
 ### Added
+- **Auto-concurrency for new runs** (`benchy/concurrency.py`): guided setup
+  uses the `/system/capacity` recommendation when concurrency is left blank and
+  records provenance (`recommended` / `explicit` / `default`) plus the reason in
+  the setup session, review payload, run spec, and `run.concurrency_resolved`
+  event. An explicit value and a planned/running run are never rewritten;
+  applying worker concurrency still requires an explicitly confirmed
+  `POST /system/capacity:apply`. Capacity probes are injectable so no-Docker,
+  low-memory, and one-CPU reviews are deterministic tests.
 - **Control-plane HTTP hardening** (`benchy/http_security.py`): per-client
   token-bucket rate limiting with `429`/`Retry-After`, trusted-proxy handling
   for `X-Forwarded-For`, CSRF origin checks plus a signed double-submit pair

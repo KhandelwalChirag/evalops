@@ -221,7 +221,12 @@ Query parameters (all optional):
    clamp to an explicit `requested` value when one is present;
 5. return `concurrency`, `reason`, `capped_by`, `slots`, and the per-task
    requirements. `capped_by` is one of `cpu`, `memory`, `containers`,
-   `safe_cap`, `requested`, or `insufficient_resources`.
+   `safe_cap`, `requested`, `insufficient_resources`, or `docker`.
+
+When Docker is the configured runtime and its daemon is unreachable, the
+recommendation is `0` with `capped_by="docker"` and a reason naming the
+unreachable daemon. Under a process/simulated runtime Docker reachability is
+irrelevant and does not reduce the recommendation.
 
 `per_task` source is `query` when an override was supplied, `run` when
 `run_id` supplied selected task resources, `active_trials` when resources came
@@ -234,6 +239,23 @@ The recommendation is **advisory for planning**. It does not mutate an
 immutable run spec, a saved plan, or `concurrency.max_trials`. Existing
 planner behavior is unchanged.
 
+### Auto-concurrency for a new run
+
+`benchy/concurrency.py` consumes this recommendation at plan/review time. A new
+run's concurrency carries one provenance value:
+
+| provenance | When | Behavior |
+|---|---|---|
+| `recommended` | the user did not set concurrency and a slot fits | the value equals `/system/capacity` |
+| `explicit` | the user set `concurrency` | never changed by a recommendation, even above/below it |
+| `default` | no slot fits (for example Docker is down) | a disclosed conservative fallback so review can continue |
+
+The setup review payload exposes `concurrency.concurrency`, `source`,
+`provenance`, `reason`, `recommended`, `recommendation_reason`, `blocked`, and
+`immutable`. The same fields are also written to the `run.concurrency_resolved`
+event and to the run spec. Once a run is planned or running, its concurrency is
+immutable; changing worker concurrency is a separate, confirmed action.
+
 ---
 
 ## `POST /system/capacity:apply`
@@ -244,14 +266,17 @@ never rewrites a running plan or an immutable run spec.
 Request body (all fields optional):
 
 ```json
-{ "max_workers": 4, "reason": "apply recommended local concurrency" }
+{ "max_workers": 4, "confirm": true, "reason": "apply recommended local concurrency" }
 ```
 
 `concurrency` is accepted as a dashboard-friendly alias for `max_workers`
 (`max_workers` wins if both are supplied). If both are omitted, the current
-capacity recommendation is used. The
-value is clamped to `1..64`; if capacity recommends `0`, the request is refused
-with a 422 problem response instead of silently oversubscribing.
+capacity recommendation is used **only when `confirm` is `true`**; otherwise the
+request is refused with a 422 problem response and a `confirm` field explaining
+the requirement. An explicit value is itself the confirmation and does not need
+the flag. The value is clamped to `1..64`; if capacity recommends `0` and no
+explicit value was supplied, the request is refused instead of silently
+oversubscribing.
 
 The endpoint accepts the same optional `run_id`, `per_task_cpus`, and
 `per_task_memory_mb` query parameters as `GET /system/capacity`, supports
@@ -264,6 +289,8 @@ The endpoint accepts the same optional `run_id`, `per_task_cpus`, and
   "previous_max_workers": 2,
   "max_workers": 4,
   "requested_max_workers": 4,
+  "applied_from": "explicit",
+  "confirmed": true,
   "reason": "apply recommended local concurrency",
   "applied_to": "settings.max_workers",
   "running_plans_unchanged": true,
@@ -295,8 +322,10 @@ return `422`; unknown projects return `404`. The existing opt-in
 - Guardian signals are only present after Guardian observation (finalization
   or mid-run Tier B emission); an in-flight run with no signals yet can still
   have exclusion/unknown-price issues from its trial rows.
-- The recommendation is not automatically injected into run creation. The
-  dashboard can show it and call `capacity:apply` to raise/lower the worker
-  limit; per-run `concurrency` remains an explicit user choice.
+- The recommendation is not injected into an existing run. New runs created
+  through guided setup use it when the user leaves concurrency blank; the
+  dashboard can also call `capacity:apply` (with `confirm`) to raise/lower the
+  worker limit. Per-run `concurrency` remains explicit once chosen, and a
+  planned or running run is never rewritten.
 - Issue scanning covers the most recent 100–500 runs (depending on `limit`),
   not the entire database history.

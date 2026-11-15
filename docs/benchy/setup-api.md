@@ -280,8 +280,24 @@ built-ins.
 | `docker_cli_present` | boolean | `docker` exists on PATH. |
 | `runtime` | string | Effective driver: `docker` or `process`. |
 | `isolated` | boolean | True when the effective driver is Docker. |
-| `suggested_concurrency` | integer | `min(max_containers, usable CPUs, max_workers)`, at least 1. |
+| `suggested_concurrency` | integer | `GET /system/capacity` recommendation, at least 1 (falls back to the conservative default when capacity recommends 0). |
 | `suggested_concurrency_reason` | string | Safe explanation for the UI. |
+| `recommendation` | object | Full `/system/capacity` recommendation (`concurrency`, `reason`, `capped_by`, `slots`, …). |
+| `concurrency` | object | Resolution for a new run: `concurrency`, `source`/`provenance`, `reason`, `recommended`, `blocked`. |
+
+### Auto-concurrency provenance
+
+`concurrency.source` (alias `provenance`) is one of:
+
+| Value | Meaning |
+|---|---|
+| `recommended` | the user left concurrency blank and the capacity recommendation is used |
+| `explicit` | the user set a value; it always wins and is never rewritten |
+| `default` | no recommendation fits (for example Docker is required but down); a disclosed conservative fallback |
+
+`blocked` is `true` when the recommendation was zero and the default was used.
+The reason always names the limiting resource (`cpu`, `memory`, `containers`,
+`safe_cap`, `requested`, `insufficient_resources`, or `docker`).
 
 ---
 
@@ -312,6 +328,7 @@ resource** (section 6). Unknown fields are rejected.
 | `verification_repeats` | integer | no | `2` | `1..10`. |
 | `max_usd` | number/null | no | `5.0` | `> 0` when supplied. |
 | `max_wall_clock_s` | integer/null | no | `3600` | `1..604800` when supplied. |
+| `concurrency` | integer/null | no | `null` (auto) | `1..64`; omitted/null uses the `/system/capacity` recommendation. An explicit value always wins. |
 | `auto_start` | boolean | no | `false` | When true, create and start in the same synchronous request; response is the started session. |
 
 Model resolution rules:
@@ -373,6 +390,7 @@ Common `422` fields:
 | `model_ref` cannot be resolved without overrides | `model_ref` |
 | Unknown provider / missing base URL / bad scheme | `provider` or `base_url` |
 | Malformed env name | `api_key_env` |
+| `concurrency` outside `1..64` | `concurrency` |
 | Bad URL/subdir/scope/assistant | `repo_url`, `subdir`, `scope`, `assistant_harness` |
 
 ---
@@ -380,6 +398,31 @@ Common `422` fields:
 ## 5. `GET /api/v1/setup/sessions/{session_id}`
 
 Returns the session resource. `404` if the id is unknown.
+
+---
+
+## 5a. `PATCH /api/v1/setup/sessions/{session_id}`
+
+Changes a **draft** session's concurrency at review time.
+
+```json
+{ "concurrency": 4 }
+```
+
+or, to use the current recommendation:
+
+```json
+{ "use_recommendation": true }
+```
+
+Response is the updated session resource. Rules:
+
+- an explicit `concurrency` becomes `source: "explicit"` and is never rewritten;
+- `use_recommendation` re-reads `/system/capacity` (`recommended`, or `default`
+  when no slot fits);
+- once the session has a run (planned/queued/running) the request returns `409`
+  `CONFLICT` and the run spec and plan are unchanged;
+- the worker setting (`max_workers`) is never touched.
 
 ---
 
@@ -432,6 +475,27 @@ Every create/start/get returns this shape. Fields are additive within v1.
   "trials_per_task": 1,
   "verification_repeats": 2,
   "budget": { "max_usd": 5.0, "max_wall_clock_s": 600 },
+  "concurrency": {
+    "concurrency": 4,
+    "max_trials": 4,
+    "max_per_node": 4,
+    "source": "recommended",
+    "provenance": "recommended",
+    "reason": "recommend 4 concurrent trial(s): 4 slot(s) by CPU ...",
+    "recommended": 4,
+    "recommendation_reason": "recommend 4 concurrent trial(s): ...",
+    "capped_by": "cpu",
+    "explicit": null,
+    "requested": null,
+    "default": 2,
+    "blocked": false,
+    "warnings": [],
+    "resolved_at": 1760000000.0,
+    "applied_to": "run.spec.concurrency",
+    "worker_concurrency_changed": false,
+    "immutable": false,
+    "run_id": null
+  },
   "model": {
     "model_ref": "fixture-model",
     "endpoint_id": "mep_...",
@@ -609,7 +673,10 @@ Start order (all existing services):
 4. If the manifest is rejected/unsupported, return `409 CONFLICT` with gate
    details and persist them on the session.
 5. Create the run with `RunService.create` (one arm per selected benchmark
-   version, one model), plan it, then start it.
+   version, one model), using the reviewed concurrency resolution, plan it, then
+   start it. The resolution is frozen into the sealed run spec, written to the
+   `run.concurrency_resolved` event, and marked `immutable: true` on the
+   session. Starting never changes `settings.max_workers`.
 6. Persist the run id and return immediately. The worker owns execution.
 
 Run metadata contains `setup_session_id`, `assistant_harness`,
