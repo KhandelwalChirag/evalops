@@ -595,7 +595,7 @@ Every create/start/get returns this shape. Fields are additive within v1.
       "benchmark_version_id": "bmkv_tb_lite_200",
       "benchmark_id": "bmk_terminal_bench_lite",
       "benchmark_name": "terminal-bench-lite",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "digest": "...",
       "verifier_mode": "artifact",
       "task_count": 2,

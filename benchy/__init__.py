@@ -6,7 +6,7 @@ onboarding, planning, a durable queue, Guardian recovery, the live API/web
 console, reports, and portable evidence bundles.
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 PRODUCT = "Benchy"
 KERNEL = "evalops"
 SCHEMA_VERSION = 1

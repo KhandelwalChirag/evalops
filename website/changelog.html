@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Changelog and roadmap — Benchy</title>
-  <meta name="description" content="What shipped in Benchy v2.0.0, v1.2.0, and the real-harness QA pass, plus the honest roadmap to a public OSS launch." />
+  <meta name="description" content="What shipped in Benchy v2.1.0 and v2.0.0, plus the honest roadmap and blocked publication steps to a public OSS launch." />
   <meta name="theme-color" content="#07090c" />
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="assets/styles.css" />
@@ -44,7 +44,7 @@
           are recorded as failures.
         </p>
         <div class="status-line">
-          <span class="badge info">Current: v2.0.0 + QA fixes</span>
+          <span class="badge info">Current: v2.1.0 (release prep)</span>
           <span class="badge ok"><span class="dot"></span>486 passed · 1 skipped</span>
           <span class="badge plain">Updated 13 Nov 2026</span>
         </div>
@@ -54,6 +54,29 @@
     <section class="section">
       <div class="wrap narrow">
         <div class="log">
+          <article class="log-entry" id="v2-1-0">
+            <div class="log-meta">
+              <span class="version">2.1.0</span>
+              <span class="badge info">Release prep</span>
+              <span class="mono tiny muted">16 Nov 2026</span>
+            </div>
+            <h2>Security baseline, async setup, and honest release gates</h2>
+            <p class="muted small">Locally built, installed, and gated. Artifacts are unsigned and unpublished; the tag and public release notes are blocked on the public repo/package-name decision.</p>
+            <h3>Added</h3>
+            <ul>
+              <li><strong>Security baseline</strong> — shared-token auth, CSRF/rate limits, secret references, a pinned/hashed lockfile audit, and a CI security job.</li>
+              <li><strong>Async guided setup</strong> — durable phases, reload-safe progress, cancel/retry/edit/duplicate/delete, and auto-concurrency with recorded provenance.</li>
+              <li><strong>Preflight</strong> — model entitlement/latency checks and full-vs-subset cost estimates before a run; unknown prices stay unknown.</li>
+              <li><strong>Assistant UX</strong> — proposal-only incident diagnosis/approval and isolated live setup-assistant runs with a deterministic fallback.</li>
+              <li><strong>Operations</strong> — retention/disk safety, recovery evidence with no silent exclusions, the real harness matrix, and Terminal-Bench task triage.</li>
+            </ul>
+            <h3>Still blocked</h3>
+            <ul>
+              <li>No real coding-agent PASS yet (blocked on model quality); fixture passes are not relabeled.</li>
+              <li>No <code>v2.1.0</code> tag, package publication, or public release-note host (OSS-008/OSS-009).</li>
+            </ul>
+          </article>
+
           <article class="log-entry" id="website">
             <div class="log-meta">
               <span class="version">website</span>

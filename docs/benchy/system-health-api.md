@@ -29,14 +29,14 @@ make the system unusable.
   "generated_at": 1800000000.0,
   "ok": true,
   "status": "pass",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "project_id": "proj_local",
   "checks": [
     {
       "id": "api",
       "status": "pass",
-      "detail": "Benchy 2.0.0 is serving the API",
-      "data": { "version": "2.0.0", "product": "benchy", "pid": 1234 }
+      "detail": "Benchy 2.1.0 is serving the API",
+      "data": { "version": "2.1.0", "product": "benchy", "pid": 1234 }
     }
   ],
   "summary": { "pass": 9, "warn": 0, "fail": 0 }
