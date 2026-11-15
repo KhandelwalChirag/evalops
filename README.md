@@ -265,6 +265,7 @@ report, or evidence bundle, and the bundle verifier scans for configured values.
 | Verifier repeatability | `verification.repeats`, confidence `n/m PASS`, `VERIFIER_UNSTABLE` | `test_benchy_execution.py`, `test_benchy_evidence.py` |
 | Cost truth | `price_known`, `unknown_price_calls`, token caps | `test_benchy_execution.py::test_unknown_price…` |
 | Bounded recovery | lease/fence, retry budget, typed actions, OOM test | `test_benchy_worker.py`, `test_benchy_e2e.py` |
+| No silent exclusions after recovery | lease expiry, worker restart, and node preempt write exclusion evidence, honour `retries.max_infra`, and record outcomes in `recovery_audit` | `test_benchy_recovery.py` |
 | No duplicate completed trials | terminal trial is the resume unit; deterministic ids | `test_benchy_worker.py` |
 | Evidence tamper detection | manifest digest + artifact hashes + root report hashes | `test_benchy_evidence.py` |
 | No secrets in sandbox/bundle | sanitized process env, gateway placeholder, bundle secret scan | `test_benchy_security.py`, `test_benchy_evidence.py` |
@@ -323,6 +324,10 @@ The original evalops engineering log and trust notes remain in
 [`docs/TRUST.md`](docs/TRUST.md), [`docs/LIMITS.md`](docs/LIMITS.md),
 [`docs/FINDINGS.md`](docs/FINDINGS.md), and
 [`docs/HARNESS-PORTABILITY.md`](docs/HARNESS-PORTABILITY.md).
+
+Operations: [`docs/RECOVERY.md`](docs/RECOVERY.md) is the runbook for worker
+crash/restart, lease expiry, node preemption, run recovery, and checking that a
+restart produced no silent exclusions.
 
 ## License
 

@@ -2,6 +2,37 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased — instance recovery and issue #24
+
+### Fixed
+- **CLI preemption of a live trial (issue #24).** `benchy nodes preempt` runs in
+  a separate process and could not reach the worker's live sandbox, yet it
+  requeued trials with a reason that claimed they had been checkpointed. It now
+  writes a durable `preempt_requests` row per affected trial, the worker that
+  owns the lease captures a real `MID_TRIAL` checkpoint on its next tick, and
+  the CLI waits (bounded, `--checkpoint-timeout`, default 10s) for an explicit
+  `DONE`/`FAILED`/`UNAVAILABLE` outcome. Requeue and exclusion reasons state
+  exactly whether a checkpoint was captured. Mid-trial resume is still not
+  implemented, so a preempted trial restarts clean either way.
+- **No silent exclusions on recovery.** Lease expiry, worker restart, and node
+  preemption now write exclusion evidence (`trial.excluded` + artifact hash)
+  for every trial driven to `DEAD`, honour the run's frozen
+  `retries.max_infra` budget, and expose per-trial outcomes in
+  `run.recovery.recovery_audit` and a `worker.recovered` rollup event.
+- **Fencing across attempts.** Fences are tracked per `(trial, attempt)`, so a
+  preempted attempt that is still unwinding can no longer write with the
+  requeued attempt's fence and corrupt its state.
+- **Recovery idempotency.** Startup checkpoint validation no longer re-emits
+  verdicts on every pass; a restarted worker reclaims only leases held by its
+  own identity and leaves other workers' live leases to TTL expiry.
+
+### Added
+- `docs/RECOVERY.md`: operator runbook for worker crash/restart, lease expiry,
+  CLI preemption, run recovery, and the no-silent-exclusion checks.
+- `tests/benchy/test_benchy_recovery.py`: deterministic worker-crash, lease
+  expiry, preemption (live and dead worker), exclusion-evidence, and idempotency
+  tests on the simulated runtime (no Docker).
+
 ## Benchy 2.0.0 — handoff evaluation, repair, checkpoints + Phase 2–4
 
 ### Added

@@ -59,7 +59,11 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
   task health and provenance matter.
 - **Mid-trial resume is not implemented.** Retries restart the trial from a
   clean environment (trial-level resume). The manifest records
-  `resume_mode: none`.
+  `resume_mode: none`. Preempting a live trial still captures a `MID_TRIAL`
+  checkpoint (the CLI asks the owning worker to snapshot through a durable
+  request), but the requeued trial restarts clean: the checkpoint is evidence
+  and a restorable workspace snapshot, not a continuation of the agent's
+  session. The requeue reason states whether a checkpoint was captured.
 - **Agent-authored verifiers are out of scope by policy**, not just
   unimplemented.
 
