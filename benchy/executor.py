@@ -78,7 +78,11 @@ from benchy.states import (
 )
 from benchy.store import Claim, Store
 from benchy.timeouts import TrialTimeout, resolve_trial_timeout
-from benchy.verification import VerificationOutcome, VerificationService
+from benchy.verification import (
+    VerificationOutcome,
+    VerificationService,
+    collect_task_artifacts,
+)
 
 
 class StaleWorker(RuntimeError):
@@ -1315,53 +1319,27 @@ class TrialExecutor:
         missing: list[str] = []
         patch = ""
         if mode == "artifact":
-            copy_paths = task.verification.get("copy_paths") or []
-            for declared in copy_paths:
-                try:
-                    copied = group.copy_out(str(declared), str(staging))
-                except Exception as exc:
-                    copied = []
-                    missing.append(f"{declared} ({exc})")
-                if not copied:
-                    missing.append(str(declared))
-                for relative in copied:
-                    path = staging / relative
-                    if not path.is_file():
-                        continue
-                    normalized = relative
-                    if normalized.startswith("workspace/"):
-                        normalized = normalized[len("workspace/") :]
-                    declared_rel = safe_relative(str(declared))
-                    if str(declared).startswith("/") and not str(declared).startswith("/workspace"):
-                        suffix = (
-                            normalized[len(declared_rel) :].lstrip("/")
-                            if normalized.startswith(declared_rel)
-                            else normalized
-                        )
-                        key = str(declared).rstrip("/") + (f"/{suffix}" if suffix else "")
-                    else:
-                        key = normalized
-                    try:
-                        text = path.read_text(encoding="utf-8")
-                    except UnicodeDecodeError:
-                        content: str | bytes = path.read_bytes()
-                    else:
-                        content = text
-                    artifacts_map[key] = content
-                    artifact = self.artifacts.put_run_bytes(
-                        self.store,
-                        trial.run_id,
-                        content.encode("utf-8") if isinstance(content, str) else content,
-                        f"trial/{trial.trial_id}/artifacts/{normalized}",
-                        kind="artifact",
-                        media_type="text/plain" if isinstance(content, str) else "application/octet-stream",
-                    )
-                    trial.evidence[f"artifact:{normalized}"] = artifact.sha256
-                    self._event(trial, "evidence.put", {
-                        "name": artifact.name,
-                        "sha256": artifact.sha256,
-                        "size": artifact.size,
-                    })
+            # One collector for health and scored runs: Harbor artifact
+            # mappings ({source, exclude}) must behave identically in both.
+            # The old inline loop stringified the mapping into a literal path
+            # and dropped every binary artifact from the scored trial.
+            artifacts_map, missing = collect_task_artifacts(group, task, staging)
+            for key, content in artifacts_map.items():
+                normalized = key.lstrip("/") or "artifact"
+                artifact = self.artifacts.put_run_bytes(
+                    self.store,
+                    trial.run_id,
+                    content.encode("utf-8") if isinstance(content, str) else content,
+                    f"trial/{trial.trial_id}/artifacts/{normalized}",
+                    kind="artifact",
+                    media_type="text/plain" if isinstance(content, str) else "application/octet-stream",
+                )
+                trial.evidence[f"artifact:{normalized}"] = artifact.sha256
+                self._event(trial, "evidence.put", {
+                    "name": artifact.name,
+                    "sha256": artifact.sha256,
+                    "size": artifact.size,
+                })
         else:
             try:
                 patch = group.diff()

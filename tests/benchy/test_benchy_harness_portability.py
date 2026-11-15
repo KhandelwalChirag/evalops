@@ -536,3 +536,33 @@ def test_docker_put_bytes_preserves_binary_and_sets_readable_mode(monkeypatch):
     assert chmod
     assert "0644" in " ".join(chmod[0])
     assert not sandbox._destroyed
+
+
+def test_docker_put_bytes_retries_as_root_when_image_user_cannot_mkdir(monkeypatch):
+    """Non-root task images still need harness-owned gold at absolute paths.
+
+    risk-scorer-replay runs as `USER nobody`; staging `/solution` failed with
+    "Permission denied" before the gold command could start. Parent creation
+    (and chmod) must fall back to root exactly once, then continue normally.
+    """
+    import evalops.exec.local_docker as local_docker
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, timeout=None, input_text=None):
+        calls.append(list(cmd))
+        joined = " ".join(cmd)
+        if "mkdir" in joined and "-u" not in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "Permission denied")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(local_docker, "_run", fake_run)
+    recipe = Recipe(recipe_id="r", base_image="python:3.11", workdir="/workspace")
+    sandbox = DockerSandbox("container", recipe, "benchy-test")
+    sandbox.put_bytes("/solution/cli.py", b"print('gold')\n")
+
+    mkdirs = [cmd for cmd in calls if "mkdir" in " ".join(cmd)]
+    assert len(mkdirs) == 2
+    assert mkdirs[1][:4] == ["docker", "exec", "-u", "0"]
+    chmods = [cmd for cmd in calls if "chmod" in " ".join(cmd)]
+    assert chmods and "0644" in " ".join(chmods[0])

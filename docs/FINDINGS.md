@@ -326,3 +326,64 @@ events and the report. See [`HARNESS-PORTABILITY.md`](HARNESS-PORTABILITY.md).
 **Lesson:** an evaluation platform's runtime belongs outside the thing being
 evaluated. Cache it, version it, and make its failure an infrastructure
 failure — not a reason to run a different experiment.
+
+## 18. A binary gold fixture is not optional
+
+**Symptom:** `layout-config-recreation2` failed health with `FileNotFoundError:
+'/solution/fixtures/target_render.png'`, even though the file exists in the
+task's `solution/` directory.
+
+**Cause:** the loader read gold files as UTF-8 and silently skipped anything
+that raised `UnicodeDecodeError` ("v0: text-only gold payloads"). The oracle's
+`target_render.png` is a PNG, so the gold sandbox was missing the reference the
+solution opens.
+
+**Fix:** binary solution files are stored base64-encoded in the secret store
+and decoded back to bytes when the gold sandbox is seeded. Text files remain
+strings. Regression tests cover the loader round-trip and the health seam.
+
+**Lesson:** "gold is text" is an assumption about task authors, not a fact
+about tasks. If a solution reads a file, the runner must deliver the file's
+bytes.
+
+## 19. A non-root task image cannot create `/solution`
+
+**Symptom:** `risk-scorer-replay` failed gold with `SandboxError: mkdir for
+/solution failed: mkdir: cannot create directory '/solution': Permission
+denied`.
+
+**Cause:** the task image ends with `USER nobody`, while the harness stages
+gold at the Harbor convention `/solution`. `docker exec` inherits the image
+user, so the parent directory could not be created.
+
+**Fix:** parent creation for harness-owned inputs retries once as root
+(`docker exec -u 0 mkdir -p`), and the chmod fallback does the same. Only the
+staging directory is created by root; the task's own user remains the default
+for the gold command. The fallback is covered by a unit test so a real image is
+not required to assert the contract.
+
+**Lesson:** "the harness owns provisioning" has to include the image's user
+boundary. A task that hardens its runtime must not accidentally block the
+oracle from starting.
+
+## 20. Harbor artifacts are a union, not a list of strings
+
+**Symptom:** `vpp-loss-divergence` failed with `docker cp` looking for
+`/workspace/{'source': '/usr/local/...', 'exclude': [...]}`. `payments-pipeline-fix`
+had a second, different problem: its artifact needs a Kafka service.
+
+**Cause:** the loader kept `task.toml`'s `artifacts` entries as raw Python
+objects and the collector called `str()` on each one. Harbor's mapping form
+(`{source, exclude}`, `{source, service}`) is not a path. The scored executor
+had a duplicate copy of the same stringification bug, so fixing only health
+would have left real runs broken.
+
+**Fix:** the loader normalises artifact mappings into explicit specs, records
+service-backed artifacts as `unsupported_features`, and both health and the
+scored executor use one collector. It preserves the declared source path,
+applies `exclude` globs relative to that source, and refuses service artifacts
+with a precise reason instead of inventing a path.
+
+**Lesson:** a format that exists in the upstream contract must be parsed once,
+in the loader, and shared by every consumer. Two copies of a collector is two
+chances to stringify a mapping.

@@ -1,0 +1,181 @@
+{
+  "benchmark": {
+    "benchmark_id": "bmk_0d250cc120b4",
+    "benchmark_version_id": "bmkv_2550c63a5402",
+    "digest": "d718e09a6c590fd0271e91468900d3c74080e5beac6d3b785d8503c3bf9ee370",
+    "health": "healthy",
+    "name": "terminal-bench-12-smoke",
+    "prior_provenance": {
+      "benchmark_version_id": "bmkv_3f95ce4ee42b",
+      "database": "/tmp/opencode/benchy-real-20261114/benchy.db",
+      "health_snapshot": "/tmp/opencode/bench.json",
+      "registration": "/tmp/opencode/benchy-real-20261114/benchmark-register.json"
+    },
+    "source": "https://github.com/harbor-framework/terminal-bench",
+    "source_commit": "ab712b716363de62ecc0f9e2efa5c8cd11ea47b6",
+    "tasks_path": "/tmp/opencode/benchy-qa/terminal-bench/tasks",
+    "verifier_mode": "artifact",
+    "version": "2026.11.15-oss-005"
+  },
+  "evidence": {
+    "layout-config-recreation2": "/tmp/opencode/oss-005/health-layout.json",
+    "pretrain-shard-corruption": "/tmp/opencode/oss-005/health-pretrain.json",
+    "risk-scorer-replay": "/tmp/opencode/oss-005/health-risk.json",
+    "session-window-debug": "/tmp/opencode/oss-005/health-session.json",
+    "vf2-speedup-networkx": "/tmp/opencode/oss-005/health-vf2.json",
+    "vpp-loss-divergence": "/tmp/opencode/oss-005/health-vpp.json"
+  },
+  "excluded": {
+    "reason": "multi-container compose services are unsupported",
+    "replacement": "session-window-debug",
+    "task_id": "payments-pipeline-fix"
+  },
+  "tasks": [
+    {
+      "fingerprint": "cee7fa9f74ab696705d5c4e89e3f8ca6345fae0931760f5d764b8098e28d664a",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/cargo-flight-dispatch",
+      "task_id": "cargo-flight-dispatch",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "55063922a9e8c6bae29f335069524b74c5755bc77b40a26f42951f8c6b64792c",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/embedding-drift-monitor",
+      "task_id": "embedding-drift-monitor",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "2e534fb23568da5331b7a0d973aebe537555660baba19444447a08c4346d491a",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/interleaved-vigenere",
+      "task_id": "interleaved-vigenere",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "9d4717ae4240e2efeb4010a25d44a5a5deef971058636258557a340faa2918c1",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/layout-config-recreation2",
+      "task_id": "layout-config-recreation2",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "9498659575427f8baef58274dce63c4cb92d46d6c74fbcd24e5fd3ea836a9e78",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/music-harmony",
+      "task_id": "music-harmony",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "2d7aae90146f61348589ef216cc0a45cb04a95772102149f6b4aa4c1aaa32166",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/photonic-waveguide-routing",
+      "task_id": "photonic-waveguide-routing",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "66c10764c2bbebacadf3cf42d4c3cd32ade31bc5c5fcc0f12a2f4be24cc5f393",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/pretrain-shard-corruption",
+      "task_id": "pretrain-shard-corruption",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "0a65582cbedb9bb822eb8b763561ddb325411fe5ff85e89b148f11d481e0f794",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/production-planning",
+      "task_id": "production-planning",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "47a8e0dc28f708ce95104f95eb3ea8fab24ecd0dc0ca6f08b86c20e6eb057ce2",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/risk-scorer-replay",
+      "task_id": "risk-scorer-replay",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "a89be66a8e95fba5e851ff0b5fadf041097a5ee17f7a1e8322f8c2dac91eded4",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/session-window-debug",
+      "task_id": "session-window-debug",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "36b04f88aad1d26429a78215c9fed7f18d3979c0a5bdebd6fdf30e8aaa4452cd",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/vf2-speedup-networkx",
+      "task_id": "vf2-speedup-networkx",
+      "verifier_mode": "artifact"
+    },
+    {
+      "fingerprint": "f5471bc76f31271a321c010c8413686cac6e30be1aa71d4796feacea83961d7a",
+      "gold_passes": "3/3 PASS: PASS, PASS, PASS",
+      "health": "healthy",
+      "health_detail": "all health gates passed",
+      "source_dir": "/tmp/opencode/benchy-qa/terminal-bench/tasks/vpp-loss-divergence",
+      "task_id": "vpp-loss-divergence",
+      "verifier_mode": "artifact"
+    }
+  ],
+  "triage": [
+    {
+      "action": "fixed loader (base64 gold bytes); health 3/3",
+      "classification": "binary artifact (gold)",
+      "evidence": "FileNotFoundError /solution/fixtures/target_render.png; loader skipped non-UTF8 gold",
+      "task_id": "layout-config-recreation2"
+    },
+    {
+      "action": "excluded and refused at registration; replaced by session-window-debug",
+      "classification": "unsupported feature (multi-container)",
+      "evidence": "artifacts include service=kafka; gold cannot resolve kafka:9092 without compose services",
+      "task_id": "payments-pipeline-fix"
+    },
+    {
+      "action": "re-ran; health 3/3",
+      "classification": "binary artifact (checkpoint/shards)",
+      "evidence": "oracle trains to val 6.4070 and writes binary checkpoint; stale health predates byte-preserving artifacts",
+      "task_id": "pretrain-shard-corruption"
+    },
+    {
+      "action": "fixed root fallback for harness-owned dirs; health 3/3",
+      "classification": "image (non-root user) / gold staging",
+      "evidence": "mkdir /solution Permission denied under USER nobody",
+      "task_id": "risk-scorer-replay"
+    },
+    {
+      "action": "re-ran on byte-preserving path; health 3/3",
+      "classification": "binary artifact (compiled extension)",
+      "evidence": "oracle builds _native*.so; stale health saw 60 RuntimeErrors",
+      "task_id": "vf2-speedup-networkx"
+    },
+    {
+      "action": "parsed {source,exclude} once in loader/shared collector; health 3/3",
+      "classification": "task contract (Harbor artifact mapping)",
+      "evidence": "copy path was /workspace/{'source':...,'exclude':...}",
+      "task_id": "vpp-loss-divergence"
+    }
+  ]
+}

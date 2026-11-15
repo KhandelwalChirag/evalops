@@ -46,8 +46,15 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 - **Free model tiers are rate-limited by the provider**, not by evalops. A
   429 mid-trial is classified as infrastructure, and evalops will not retry
   until green — add credit or choose a paid endpoint for a clean measurement.
-- **Artifact-mode gold payloads are text-only.** Binary solution files are
-  skipped by the loader.
+- **Artifact-mode gold payloads may be binary.** The loader stores binary gold
+  fixtures (for example a reference PNG an oracle opens) base64-encoded in the
+  secret store and materialises the exact bytes in the gold sandbox. Text and
+  binary artifacts are both preserved when they cross the verifier boundary.
+- **Harbor artifact mappings are supported; compose-service artifacts are not.**
+  `{ source = "...", exclude = [...] }` is honoured (source path preserved,
+  excludes applied). `{ source = "...", service = "..." }` needs a multi-container
+  runtime, is recorded as an unsupported feature, and is never stringified into
+  a path. Tasks that need it must be replaced or run outside Benchy.
 
 ## Verification
 

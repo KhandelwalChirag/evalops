@@ -18,6 +18,7 @@ weaker isolation mode.
 
 from __future__ import annotations
 
+import base64
 import re
 import tomllib
 from pathlib import Path
@@ -69,14 +70,22 @@ def _load_solution(task_dir: Path) -> dict[str, Any]:
     solution_dir = task_dir / "solution"
     if not solution_dir.exists():
         return {"gold_files": {}, "gold_command": ""}
-    files: dict[str, str] = {}
+    files: dict[str, Any] = {}
     for file in sorted(solution_dir.rglob("*")):
         if not file.is_file():
             continue
         try:
-            content = file.read_text(encoding="utf-8")
+            content: Any = file.read_text(encoding="utf-8")
         except UnicodeDecodeError:
-            continue  # v0: text-only gold payloads
+            # Gold fixtures are not always text: layout tasks ship reference
+            # PNGs that solve.py opens directly. Dropping them makes an
+            # otherwise valid oracle fail with FileNotFoundError. Keep the
+            # bytes in the secret store with an explicit encoding marker so
+            # health can materialise them exactly.
+            content = {
+                "encoding": "base64",
+                "data": base64.b64encode(file.read_bytes()).decode("ascii"),
+            }
         rel = file.relative_to(solution_dir).as_posix()
         # CRITICAL: gold must live OUTSIDE the task's workspace/artifact tree.
         # Terminal-Bench tasks often declare the whole workdir (e.g. "/app/") as
@@ -86,6 +95,28 @@ def _load_solution(task_dir: Path) -> dict[str, Any]:
         files[f"/solution/{rel}"] = content
     command = "bash /solution/solve.sh" if (solution_dir / "solve.sh").exists() else ""
     return {"gold_files": files, "gold_command": command}
+
+
+def _normalize_artifact_specs(raw: list[Any]) -> list[dict[str, Any]]:
+    """Normalise Harbor artifact declarations to one explicit shape.
+
+    Terminal-Bench allows either a path string or a mapping such as
+    ``{source = "...", exclude = [...]}``. A mapping with ``service`` names an
+    artifact collected from an auxiliary compose service; that requires the
+    multi-container runtime and is surfaced as unsupported rather than turned
+    into the string ``"{'source': ...}"`` and copied out of the agent.
+    """
+    specs: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, str):
+            specs.append({"source": item, "exclude": []})
+        elif isinstance(item, dict) and isinstance(item.get("source"), str):
+            spec = dict(item)
+            spec["exclude"] = list(item.get("exclude") or [])
+            specs.append(spec)
+        else:
+            raise ValueError(f"unsupported artifact declaration: {item!r}")
+    return specs
 
 
 def load_terminal_bench(task_dir: str | Path) -> tuple[Task, dict[str, Any]]:
@@ -134,6 +165,12 @@ def load_terminal_bench(task_dir: str | Path) -> tuple[Task, dict[str, Any]]:
     )[:16]
 
     copy_paths = list(data.get("artifacts") or [f"{workdir.rstrip('/')}/"])
+    artifact_specs = _normalize_artifact_specs(copy_paths)
+    unsupported = [
+        f"multi-container artifact service={spec['service']!r} ({spec['source']})"
+        for spec in artifact_specs
+        if spec.get("service")
+    ]
     verifier_timeout = int(verifier_meta.get("timeout_sec", 900))
     resources = {
         "cpus": env_meta.get("cpus"),
@@ -144,6 +181,7 @@ def load_terminal_bench(task_dir: str | Path) -> tuple[Task, dict[str, Any]]:
     verification = {
         "mode": "artifact",
         "copy_paths": copy_paths,
+        "artifact_specs": artifact_specs,
         "verify_command": "bash /tests/test.sh",
         "verdict_file": "/logs/verifier/reward.txt",
         "timeout_seconds": verifier_timeout,
@@ -178,6 +216,10 @@ def load_terminal_bench(task_dir: str | Path) -> tuple[Task, dict[str, Any]]:
         "environment_mode": verifier_meta.get("environment_mode", "unknown"),
         "schema_version": data.get("schema_version"),
     }
+    if unsupported:
+        # Only unsupported tasks carry this key, so supported task
+        # fingerprints/provenance do not change for an empty list.
+        metadata["unsupported_features"] = unsupported
 
     task = Task(
         task_id=task_id,

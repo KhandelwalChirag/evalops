@@ -68,6 +68,11 @@ If health fails, the task is excluded from the scored run with a reason.
 - A benchmark catalog entry without provenance cannot be used in a hosted
   public run.
 - Task content is never modified by Benchy.
+- Task-source commit, per-task health, exclusions, and replacements for the
+  `terminal-bench-12-smoke` subset are recorded in
+  [`../BENCHMARK-TRIAGE.md`](../BENCHMARK-TRIAGE.md). A task is only called
+  healthy after a real 3/3 gold run; unsupported features are excluded with a
+  reason, never relabeled.
 
 ### 1.6 Async registration and task health
 
