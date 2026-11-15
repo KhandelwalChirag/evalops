@@ -31,8 +31,16 @@ def test_guided_setup_routes_are_wired():
     assert 'api("/setup/options")' in js
     assert 'api("/setup/sessions"' in js
     assert ":start`" in js
+    assert ":retry" in js
+    assert ":cancel" in js
+    assert "data-setup-cancel" in js
     assert "/setup/sessions/${encodeURIComponent(sessionId)}" in js
     assert "history.replaceState" in js
+    # Setup phase is server truth, not client invention.
+    assert "SETUP_PHASE_ORDER" in js
+    assert "session.job.phase" in js
+    assert "Reloading this page resumes" in js
+    assert "Start returns immediately" in js
 
 
 def test_setup_keys_are_write_only_in_templates():

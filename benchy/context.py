@@ -119,6 +119,9 @@ class AppContext:
             benchmark_jobs=benchmark_jobs,
             storage_backend=backend,
         )
+        # The worker executes setup jobs through the lazy setup service; the
+        # indirection avoids a context ↔ setup import cycle.
+        context.worker.setup_runner = lambda job_id: context.setup().run_job(job_id)
         if start_worker:
             context.worker.start()
         return context

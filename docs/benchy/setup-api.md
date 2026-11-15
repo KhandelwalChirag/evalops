@@ -17,7 +17,10 @@ GET  /setup/options                    inspect what this machine can run
 POST /setup/sessions                   persist a replayable setup session
 GET  /setup/sessions                   list sessions (newest first)
 GET  /setup/sessions/{session_id}      reload a session, progress, tasks, links
-POST /setup/sessions/{session_id}:start resolve repo -> gates -> freeze -> run
+POST /setup/sessions/{session_id}:start  enqueue job -> worker resolves -> gates -> freeze -> plan -> queue
+POST /setup/sessions/{session_id}:retry  retry a failed/cancelled session with saved inputs
+POST /setup/sessions/{session_id}:cancel cancel a queued job or ask a running job to stop
+GET  /setup/sessions/{session_id}/job    lightweight job/phase poll
 ```
 
 A session has these lifecycle states:
@@ -25,22 +28,31 @@ A session has these lifecycle states:
 | `status` | Meaning |
 |---|---|
 | `draft` | Validated and stored; no run has been started. |
-| `starting` | Start is currently executing (synchronous request in flight). |
+| `starting` | A durable setup job is queued or running in the worker. |
 | `started` | A run id is linked. The run may still be queued/running/completed. |
-| `failed` | Start failed before a run was created. `error` and `gates` explain why. |
+| `failed` | Start failed before a run was created. `error`, `job.error`, and `gates` explain why. |
+| `cancelled` | The setup job was cancelled before a run was created. Retry with saved inputs. |
 
-`GET /setup/sessions/{id}` also exposes `progress.phase` derived from the linked
-run: `draft`, `starting`, `run_created`, `run_planned`, `queued`, `running`,
-`paused`, `completed`, `failed`, or `cancelled`.
+`GET /setup/sessions/{id}` exposes both the durable job (`job`) and
+`progress.phase`. While setup is running the phase comes from the job:
+`resolving`, `cloning`, `gates`, `freeze`, `plan`, then `queued`. After a run
+exists the phase follows the run: `run_created`, `run_planned`, `queued`,
+`running`, `paused`, `completed`, `failed`, or `cancelled`.
 
-### Synchronous start (MVP limitation)
+### Asynchronous start
 
-`POST ...:start` is synchronous. It may clone a repository, run all onboarding
-gates, create the run, plan it, and queue it before returning. It should become
-an async job in a later version; the durable session is designed for that
-transition (`status=starting`, stored source/harness ids, deterministic run
-idempotency key). Clients should use a request timeout of at least several
-minutes and poll `GET /setup/sessions/{id}` for progress.
+`POST ...:start` validates the session, inserts one durable `queued` setup job,
+and returns `202` immediately. The worker claims the job with a lease and runs
+the onboarding/planning work. A setup taking longer than five minutes never
+holds the HTTP request open, so no client timeout applies. Progress is read by
+polling `GET /setup/sessions/{id}` or `GET /setup/sessions/{id}/job`; the phase
+history (`job.phases[]`) is durable and survives an API restart.
+
+Job status values are `queued`, `running`, `succeeded`, `failed`, and
+`cancelled`. A worker restart requeues a job whose lease expired (up to
+`max_attempts`), and records `SETUP_JOB_LOST` with the attempt count when the
+retry budget is exhausted. `cancel_requested` is visible while a running job
+finishes its current blocking call; the job stops at the next phase boundary.
 
 ---
 
@@ -78,12 +90,14 @@ honestly reported as `false`.
   the same key returns the original response (including the original
   `session_id`).
 - `POST /setup/sessions/{id}:start` honours `Idempotency-Key` and is also
-  idempotent without it: a session can link at most one run. The internal run
-  idempotency key is `setup:<session_id>`.
-- Replaying a successful start returns the same `run_id`; it never creates a
-  second run.
-- A failed start (no run created) may be retried. A failed gate report is
-  re-run unless the harness is already gated/frozen.
+  idempotent without it: a session can have at most one active setup job and
+  link at most one run. The internal run idempotency key is `setup:<session_id>`.
+- Replaying a start while the job is queued/running returns `202` with the same
+  `job_id`; replaying after success returns the same `run_id`. It never creates
+  a second job or run.
+- A failed or cancelled start (no run created) may be retried with
+  `POST ...:retry` (or `:start`) using the session's saved inputs. A failed gate
+  report is re-run unless the harness is already gated/frozen.
 
 Errors use the existing RFC 7807-style problem response:
 
@@ -312,7 +326,7 @@ resource** (section 6). Unknown fields are rejected.
 | `verification_repeats` | integer | no | `2` | `1..10`. |
 | `max_usd` | number/null | no | `5.0` | `> 0` when supplied. |
 | `max_wall_clock_s` | integer/null | no | `3600` | `1..604800` when supplied. |
-| `auto_start` | boolean | no | `false` | When true, create and start in the same synchronous request; response is the started session. |
+| `auto_start` | boolean | no | `false` | When true, create and enqueue the durable setup job; response is the `starting` session + job (poll it). |
 
 Model resolution rules:
 
@@ -596,33 +610,77 @@ Optional body:
 { "reason": "guided setup" }
 ```
 
-`reason` is recorded on the run start action. The response is the **session
-resource** with `status: "started"`, `run_id`, `dashboard_url`
-(`/#/runs/<run_id>`), and the linked run/plan/harness/gates.
+Returns `202` with the **session resource** in `status: "starting"` and a
+durable `job` object. `reason` is recorded on the run start action.
 
-Start order (all existing services):
+Immediately after the call:
 
-1. Resolve the repository with `OnboardingService.resolve_source` (reusing a
-   prior durable source when its checkout still exists).
-2. Run onboarding scan/gates with `OnboardingService.start_scan`.
-3. Freeze a gated manifest with `OnboardingService.freeze`.
-4. If the manifest is rejected/unsupported, return `409 CONFLICT` with gate
-   details and persist them on the session.
-5. Create the run with `RunService.create` (one arm per selected benchmark
-   version, one model), plan it, then start it.
-6. Persist the run id and return immediately. The worker owns execution.
+```json
+{
+  "session_id": "setup_...",
+  "status": "starting",
+  "run_id": null,
+  "job": {
+    "job_id": "setup_...",
+    "status": "queued",
+    "phase": "queued",
+    "attempt": 0,
+    "max_attempts": 2,
+    "cancel_requested": false,
+    "phases": []
+  },
+  "progress": { "phase": "queued", "percent": 0, "message": "guided setup" }
+}
+```
+
+The worker advances the job through the existing services:
+
+1. `resolving` — `OnboardingService.resolve_source` (reusing a prior durable
+   source when its checkout still exists).
+2. `cloning` — only when a remote clone/checkout is actually needed.
+3. `gates` — onboarding scan and the nine required gates via `start_scan`.
+4. `freeze` — `OnboardingService.freeze` for a gated manifest.
+5. `plan` — `RunService.create` (one arm per selected benchmark version, one
+   model) then `RunService.plan`.
+6. `queued` — `RunService.start`; the session gets `run_id` and
+   `dashboard_url`, and the job becomes `succeeded`.
+
+A rejected/unsupported manifest or a validation/planner failure marks the job
+and session `failed` with the typed error, `fields`, and the failing phase. The
+API never returns that as an HTTP error from the asynchronous start; read it
+from `GET /setup/sessions/{id}` (`error`, `job.error`).
 
 Run metadata contains `setup_session_id`, `assistant_harness`,
 `benchmark_family`, `source_id`, and `scope` for correlation.
 
-Start errors:
+Start errors (validation at enqueue time):
 
 | Status | Code | Meaning |
 |---|---|---|
 | `404` | `NOT_FOUND` | Unknown session id. |
-| `409` | `CONFLICT` | Already starting, gates failed, freeze failed, or the run is in an illegal state. Gate failures include `fields`. |
-| `422` | `VALIDATION_FAILED` | Source/benchmark/model/task configuration is no longer valid. |
-| `422` | `HEALTH_BLOCKED` / `CAPACITY_IMPOSSIBLE` | The planner refused every selected task. Fields explain the next command. |
+| `409` | `CONFLICT` | The session already has a run (cancel the run instead) or no job can be enqueued. |
+
+Onboarding/gate/planning failures are durable session state (`status=failed`),
+not an HTTP error on the start call.
+
+### 8.1 `POST ...:retry`
+
+Retries a `failed` or `cancelled` session with its saved request/selection.
+Returns `202` with a new `queued` job. Idempotent: an active job or an existing
+run is returned unchanged (same `job_id` / `run_id`).
+
+### 8.2 `POST ...:cancel`
+
+Body: `{ "reason": "..." }`. A queued job becomes `cancelled` immediately and
+the session status is `cancelled`. A running job gets `cancel_requested: true`
+and stops at the next phase boundary (a blocking clone/gate process cannot be
+interrupted mid-call); the session stays `starting` until then. A session that
+already produced a run returns `409`; use the run cancel endpoint instead.
+
+### 8.3 `GET .../job`
+
+Returns `{session_id, status, progress, job}` for a lightweight poll. The full
+session resource is the resume target after a reload.
 
 ---
 
@@ -635,18 +693,24 @@ Start errors:
 | 3. Model/provider/key | `GET /setup/options` → `providers`, `models`, `provider_keys`; send `model_ref` plus provider/base URL/key overrides. |
 | 4. Harness | `GET /setup/options` → `assistant_harnesses`; missing CLIs are shown with their `selection_hint`. |
 | 5. Review | `POST /setup/sessions` with `auto_start:false`; render `progress`, `selected_tasks`, and `warnings`. |
-| 6. Start | `POST /setup/sessions/{id}:start`; then navigate to `dashboard_url` and stream `/api/v1/runs/{run_id}/stream`. |
-| Reload | `GET /setup/sessions` then `GET /setup/sessions/{id}`. |
+| 6. Start | `POST /setup/sessions/{id}:start` → `202`; poll `GET /setup/sessions/{id}` (or `/job`), then navigate to `dashboard_url` and stream `/api/v1/runs/{run_id}/stream`. |
+| Reload | `GET /setup/sessions` then `GET /setup/sessions/{id}`; a `starting` session with a job resumes polling from the server phase. |
+| Cancel | `POST /setup/sessions/{id}:cancel` while the job is queued/running. |
+| Retry | `POST /setup/sessions/{id}:retry` for a `failed`/`cancelled` session with saved inputs. |
 
-A client that wants one round trip may send `auto_start:true` on create and use
-the returned `run_id`/`dashboard_url`. The start remains synchronous.
+A client that wants one round trip may send `auto_start:true` on create; it
+receives the `starting` session + job and polls the same way.
 
 ---
 
 ## 10. Limitations (honest MVP scope)
 
-- Start is synchronous; a future version should enqueue it and let the session
-  state machine advance in the worker.
+- A `running` job is not interrupted inside a blocking git clone or gate
+  process. Cancellation is cooperative at phase boundaries; the API exposes
+  `cancel_requested` rather than pretending the work stopped immediately.
+- If the worker process dies mid-job, the durable job is requeued on the next
+  worker start while its attempt budget remains; after that it is `failed`
+  with `SETUP_JOB_LOST` and the attempt count.
 - Assistant CLIs are detected on the API host. The MVP records the selection and
   exposes `installed`; it does not synthesize Claude Code/Codex/OpenCode
   manifests or bypass onboarding. The repository harness discovered by gates
@@ -654,8 +718,6 @@ the returned `run_id`/`dashboard_url`. The start remains synchronous.
 - `GET /setup/options` does not probe provider `/models` endpoints and makes no
   network calls. Only configured endpoints are shown; use `POST /models:probe`
   separately if a live catalog is desired.
-- There is no pause/cancel/restart on a setup session. Use the run actions for
-  execution control; a failed session with no run can be started again.
 - Secret files are local-mode (`$BENCHY_HOME`). Cloud mode needs the existing
   keyring/KMS adapter seam; the API contract (`key_present`, env names) stays
   the same.

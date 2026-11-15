@@ -2158,6 +2158,17 @@ async function freezeHarness() {
 /* guided evaluation setup (#/setup)                                  */
 /* ------------------------------------------------------------------ */
 const SETUP_STEP_LABELS = ["Repository", "Benchmark", "Model", "Assistant", "Review"];
+// Server-owned setup job phases (benchy/setup.py SETUP_PHASES). The UI never
+// invents a phase: it renders session.job.phase from the API.
+const SETUP_PHASE_ORDER = ["resolving", "cloning", "gates", "freeze", "plan", "queued"];
+const SETUP_PHASE_LABELS = {
+  resolving: "Resolve repository and exact commit",
+  cloning: "Clone or check out the resolved commit",
+  gates: "Run onboarding gates",
+  freeze: "Freeze the gated harness",
+  plan: "Plan the run",
+  queued: "Queue the run for the worker",
+};
 
 function resetSetupState() {
   stopSetupPoll();
@@ -2321,7 +2332,7 @@ async function renderSetup(sessionId = "") {
     });
     return;
   }
-  if (s.sessionId && s.session?.status === "failed" && !s.starting) {
+  if (s.sessionId && ["failed", "cancelled"].includes(s.session?.status) && !s.starting) {
     await renderSetupSession(s.sessionId, gen);
     return;
   }
@@ -2351,6 +2362,7 @@ async function renderSetup(sessionId = "") {
   `;
   if (starting) {
     beginSetupPolling(s.sessionId, gen);
+    bindSetupCancel(s.sessionId);
     return;
   }
   bindSetupStep(step);
@@ -2544,27 +2556,67 @@ function setupReviewView() {
       <div class="field"><span class="kicker">Estimated trials</span><div class="estimate-box"><strong class="mono">${est.trials}</strong><span class="muted small">${est.tasks} task rows × ${Number(f.trialsPerTask || 1)} trial(s) × 1 model</span></div></div>
     </div>
     ${warnings.length ? `<div class="notice warn mt-4"><div>${warnings.map(esc).join("<br/>")}</div></div>` : ""}
-    <div class="notice info mt-12"><div><strong>Start is synchronous in this release.</strong> Cloning and onboarding gates can take minutes. This page polls the saved session and shows an honest setup state. Keep the tab open until the run is created.</div></div>
+    <div class="notice info mt-12"><div><strong>Start returns immediately.</strong> The API saves a durable setup job, answers <code class="code">202</code>, and the worker resolves, gates, freezes, plans, and queues the run. This page polls the saved session, so it can be closed or reloaded without losing the setup. A start that takes longer than five minutes does not time out the client.</div></div>
     ${setupActions(true, "start")}
   </div>`;
 }
 
 function setupStartingView() {
   const s = state.setup;
-  const progress = s.session?.progress || {};
-  const elapsed = s.startedAt ? Math.max(0, Math.round((Date.now() - s.startedAt) / 1000)) : 0;
+  const session = s.session || {};
+  const job = session.job || {};
+  const progress = session.progress || {};
+  const startedAtMs = job.started_at ? Number(job.started_at) * 1000 : s.startedAt;
+  const elapsed = startedAtMs ? Math.max(0, Math.round((Date.now() - startedAtMs) / 1000)) : 0;
   const percent = Number(progress.percent || 0);
-  const stageIndex = s.session ? 1 : 0;
+  const phase = String(job.phase || progress.phase || "");
+  const phaseIndex = SETUP_PHASE_ORDER.indexOf(phase);
+  const activeIndex = phaseIndex < 0 ? 0 : phaseIndex;
+  const jobStatus = String(job.status || progress.job_status || "");
+  const cancelRequested = Boolean(job.cancel_requested || progress.cancel_requested);
+  const active = jobStatus === "queued" || jobStatus === "running" || (!jobStatus && Boolean(s.sessionId));
+  const title = jobStatus === "queued"
+    ? "Setup queued for the worker"
+    : (SETUP_PHASE_LABELS[phase] ? SETUP_PHASE_LABELS[phase] : "Resolving the repository and starting the run");
   return `<div class="card setup-panel setup-starting" id="setup-panel" data-setup-starting>
-    <div class="flex between center wrap gap-8"><div><div class="kicker">Setting up</div><h2 id="setup-panel-title" tabindex="-1">${esc(s.creating ? "Saving the setup session" : "Resolving the repository and starting the run")}</h2></div><span class="spinner"></span></div>
-    <div class="card-sub mt-8">${esc(progress.message || (s.creating ? "Validating the selected inputs with the setup API." : "The start request is running through onboarding, gates, freeze, planning, and queue."))}</div>
+    <div class="flex between center wrap gap-8"><div><div class="kicker">Setting up · ${esc(jobStatus || "working")}</div><h2 id="setup-panel-title" tabindex="-1">${esc(s.creating ? "Saving the setup session" : title)}</h2></div><span class="spinner"></span></div>
+    <div class="card-sub mt-8">${esc(progress.message || (s.creating ? "Validating the selected inputs with the setup API." : "The durable setup job is running through onboarding, gates, freeze, planning, and queue."))}</div>
     <div class="confidence mt-16"><span class="small">${percent}%</span><div class="bar"><i style="width:${percent}%"></i></div><span class="small mono">${elapsed}s elapsed</span></div>
     <div class="setup-timeline mt-20">
-      ${["Validate and save the session", "Resolve repository and run onboarding gates", "Freeze the gated harness", "Create, plan, and queue the run"].map((label, index) => `<div class="setup-stage ${index === stageIndex ? "active" : index < stageIndex ? "done" : ""}"><span class="stage-dot"></span><span>${label}</span></div>`).join("")}
+      ${SETUP_PHASE_ORDER.map((name, index) => `<div class="setup-stage ${index === activeIndex ? "active" : index < activeIndex ? "done" : ""}"><span class="stage-dot"></span><span>${esc(SETUP_PHASE_LABELS[name])}</span></div>`).join("")}
     </div>
-    <div class="muted small mt-16">The API exposes <code class="code">starting</code> until a run exists; stage detail is not fabricated. Polling <code class="code">GET /setup/sessions/${esc(s.sessionId || "…")}</code> every 1.8s.</div>
-    ${s.sessionId ? `<div class="flex gap-8 mt-16 wrap"><a class="btn btn-small" href="#/runs">Leave and open runs</a><a class="btn btn-small btn-ghost" href="#/setup/${encodeURIComponent(s.sessionId)}">Session link</a></div>` : ""}
+    ${cancelRequested ? `<div class="notice warn mt-16"><div>Cancel requested. The job stops at the next phase boundary; a blocking clone or gate call cannot be interrupted mid-call.</div></div>` : ""}
+    <div class="muted small mt-16">Phase is server truth (<code class="code">session.job.phase</code>), not client state. Polling <code class="code">GET /setup/sessions/${esc(s.sessionId || "…")}</code> every 1.5s. Reloading this page resumes from the same job.</div>
+    <div class="flex gap-8 mt-16 wrap">
+      ${active && !cancelRequested && s.sessionId ? `<button type="button" class="btn btn-small btn-ghost" data-setup-cancel>Cancel setup</button>` : ""}
+      <a class="btn btn-small" href="#/runs">Leave and open runs</a>
+      ${s.sessionId ? `<a class="btn btn-small btn-ghost" href="#/setup/${encodeURIComponent(s.sessionId)}">Session link</a>` : ""}
+    </div>
   </div>`;
+}
+
+function bindSetupCancel(sessionId) {
+  if (!sessionId) return;
+  $("[data-setup-cancel]")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = "Cancelling…";
+    try {
+      const session = await api(`/setup/sessions/${encodeURIComponent(sessionId)}:cancel`, {
+        method: "POST",
+        body: { reason: "cancelled from the setup page" },
+      });
+      state.setup.session = session;
+      state.setup.startError = session.error?.detail || "";
+      state.setup.errorFields = session.error?.fields || {};
+      if (session.status !== "starting") state.setup.starting = false;
+      renderSetup(sessionId);
+    } catch (err) {
+      button.disabled = false;
+      button.textContent = "Cancel setup";
+      toast(err.message || String(err), "error");
+    }
+  });
 }
 
 function bindSetupStep(step) {
@@ -2813,8 +2865,9 @@ async function startSetup(gen) {
   await launchSetupSession(s.sessionId, gen);
 }
 
-async function launchSetupSession(sessionId, gen) {
+async function launchSetupSession(sessionId, gen, options = {}) {
   const s = state.setup;
+  const retry = Boolean(options.retry);
   if (!s.starting) {
     s.starting = true;
     s.startedAt = Date.now();
@@ -2823,29 +2876,42 @@ async function launchSetupSession(sessionId, gen) {
   }
   beginSetupPolling(sessionId, gen);
   try {
-    const started = await api(`/setup/sessions/${encodeURIComponent(sessionId)}:start`, {
+    const action = retry ? ":retry" : ":start";
+    const started = await api(`/setup/sessions/${encodeURIComponent(sessionId)}${action}`, {
       method: "POST",
-      body: { reason: "guided setup" },
+      body: { reason: retry ? "retry guided setup" : "guided setup" },
       idempotencyKey: uid(),
     });
     if (!isCurrent(gen)) {
       state.setup.session = started;
-      state.setup.starting = false;
+      state.setup.starting = started.status === "starting";
       return;
     }
     s.session = started;
     s.sessionId = started.session_id || sessionId;
-    s.starting = false;
-    s.creating = false;
-    stopSetupPoll();
+    s.startError = started.error?.detail || "";
+    s.errorFields = started.error?.fields || {};
     if (started.run_id) {
+      s.starting = false;
+      s.creating = false;
       s.finished = true;
+      stopSetupPoll();
       toast("Evaluation started", "ok", 5000);
       navigate(`runs/${encodeURIComponent(started.run_id)}`);
-    } else {
-      s.startError = "The setup session finished without a run id. Open the session to inspect its state.";
-      renderSetup(s.sessionId);
+      return;
     }
+    if (started.status === "failed" || started.status === "cancelled") {
+      s.starting = false;
+      s.creating = false;
+      stopSetupPoll();
+      renderSetup(sessionId);
+      return;
+    }
+    // 202: the durable job is queued/running. Polling owns the transition to
+    // a run (or a failure) from here; no long request is held open.
+    s.starting = true;
+    s.creating = false;
+    renderSetup(sessionId);
   } catch (err) {
     if (!isCurrent(gen)) return;
     s.starting = false;
@@ -2881,6 +2947,7 @@ function beginSetupPolling(sessionId, gen) {
       if (!s.sessionId || s.sessionId === sessionId) {
         s.sessionId = sessionId;
         s.session = session;
+        if (session.job?.started_at && !s.startedAt) s.startedAt = Number(session.job.started_at) * 1000;
       }
       if (session.run_id) {
         s.starting = false;
@@ -2891,9 +2958,20 @@ function beginSetupPolling(sessionId, gen) {
         navigate(`runs/${encodeURIComponent(session.run_id)}`);
         return;
       }
-      if (session.status === "failed" && !s.starting) {
+      if (session.status === "failed") {
+        s.starting = false;
+        s.creating = false;
         s.startError = session.error?.detail || s.startError || "Setup failed.";
         s.errorFields = session.error?.fields || s.errorFields || {};
+        stopSetupPoll();
+        if (state.route === "setup") renderSetup(sessionId);
+        return;
+      }
+      if (session.status === "cancelled") {
+        s.starting = false;
+        s.creating = false;
+        s.startError = session.error?.detail || "Setup was cancelled.";
+        s.errorFields = session.error?.fields || {};
         stopSetupPoll();
         if (state.route === "setup") renderSetup(sessionId);
         return;
@@ -2906,9 +2984,9 @@ function beginSetupPolling(sessionId, gen) {
         }
       }
     } catch { /* keep the last honest state; the next poll retries */ }
-    if (isCurrent(gen) && state.route === "setup") state.setup.poll = setTimeout(tick, 1800);
+    if (isCurrent(gen) && state.route === "setup") state.setup.poll = setTimeout(tick, 1500);
   };
-  state.setup.poll = setTimeout(tick, 700);
+  state.setup.poll = setTimeout(tick, 500);
 }
 
 async function renderSetupSession(sessionId, gen) {
@@ -2944,6 +3022,7 @@ async function renderSetupSession(sessionId, gen) {
   if (session.status === "starting" || s.starting) {
     app.innerHTML = setupSessionShell(session, setupStartingView());
     beginSetupPolling(sessionId, gen);
+    bindSetupCancel(sessionId);
     return;
   }
   app.innerHTML = setupSessionShell(session, setupSessionBody(session));
@@ -2952,7 +3031,9 @@ async function renderSetupSession(sessionId, gen) {
     s.startedAt = Date.now();
     s.startError = "";
     renderSetup(sessionId);
-    await launchSetupSession(sessionId, state.generation);
+    await launchSetupSession(sessionId, state.generation, {
+      retry: session.status === "failed" || session.status === "cancelled",
+    });
   });
   $("[data-setup-new]")?.addEventListener("click", (event) => {
     event.preventDefault();
@@ -2970,9 +3051,10 @@ function setupSessionShell(session, body) {
 
 function setupSessionBody(session) {
   const progress = session.progress || {};
+  const job = session.job || {};
   const model = session.model || {};
   const benchmarks = session.benchmarks || [];
-  const error = session.error;
+  const error = session.error || job.error;
   const gates = session.gates?.checks || [];
   return `<div class="setup-layout">
     <div class="setup-main">
@@ -2987,18 +3069,20 @@ function setupSessionBody(session) {
           <div class="flex between gap-8 mt-4"><span class="muted">model</span><span class="mono tiny">${esc(model.model_id || model.model_ref || "")} · ${esc(model.provider || "")}</span></div>
           <div class="flex between gap-8 mt-4"><span class="muted">key</span><span class="mono">${model.key_present ? "configured" : "not configured"}</span></div>
           <div class="flex between gap-8 mt-4"><span class="muted">assistant</span><span class="mono tiny">${esc(session.assistant_harness?.id || "")}${session.assistant_harness?.installed ? " · installed" : " · not installed"}</span></div>
+          ${job.job_id ? `<div class="flex between gap-8 mt-4"><span class="muted">setup job</span><span class="mono tiny">${esc(job.status || "")} · ${esc(job.phase || "")}${job.attempt ? ` · attempt ${Number(job.attempt)}/${Number(job.max_attempts || 1)}` : ""}</span></div>` : ""}
+          ${job.cancel_requested ? `<div class="flex between gap-8 mt-4"><span class="muted">cancel</span><span class="small">requested — stops at the next phase boundary</span></div>` : ""}
         </div>
         ${session.warnings?.length ? `<div class="notice warn mt-12"><div>${session.warnings.map(esc).join("<br/>")}</div></div>` : ""}
         ${error ? `<div class="notice danger mt-12" role="alert"><div><strong>${esc(error.title || "Setup failed")}</strong><div class="mt-4">${esc(error.detail || "")}</div>${Object.entries(error.fields || {}).map(([key, value]) => `<div class="flex between gap-8 mt-4"><span class="mono tiny">${esc(key)}</span><span class="small">${esc(String(value))}</span></div>`).join("")}</div></div>` : ""}
         ${gates.length ? `<div class="kicker mt-16">Onboarding gates</div><div class="gate-list mt-8">${gates.map((g) => `<div class="gate-row"><span class="gate-dot ${esc(g.status)}">${g.status === "pass" ? "✓" : g.status === "fail" ? "×" : "·"}</span><div><div class="gate-name">${esc(g.id || g.gate_id)}</div><div class="gate-detail">${esc(g.detail || "")}</div></div></div>`).join("")}</div>` : ""}
         <div class="wizard-actions mt-20">
-          ${session.status === "draft" || session.status === "failed" ? `<button type="button" class="btn btn-primary" data-setup-resume-start>${session.status === "failed" ? "Retry start" : "Start evaluation"} →</button>` : ""}
+          ${session.status === "draft" || session.status === "failed" || session.status === "cancelled" ? `<button type="button" class="btn btn-primary" data-setup-resume-start>${session.status === "draft" ? "Start evaluation" : "Retry start"} →</button>` : ""}
           ${session.run_id ? `<a class="btn btn-primary" href="#/runs/${encodeURIComponent(session.run_id)}">Open run →</a>` : ""}
           <a class="btn" href="#/setup" data-setup-new>New evaluation</a>
         </div>
       </div>
     </div>
-    <aside class="setup-aside"><div class="card"><div class="kicker">Durable session</div><div class="muted small mt-8">The setup session is stored by the API. Reloading this link re-reads the same session; starting it twice links at most one run.</div><div class="notice info mt-12"><div>${session.status === "failed" ? "A failed session with no run can be retried. Editing inputs requires a new session." : session.status === "draft" ? "This draft is validated and saved. Start it when ready." : "The run continues in the worker independently of this page."}</div></div></div></aside>
+    <aside class="setup-aside"><div class="card"><div class="kicker">Durable session</div><div class="muted small mt-8">The setup session and its job are stored by the API. Reloading this link re-reads the same phase; starting it twice links at most one run.</div><div class="notice info mt-12"><div>${session.status === "failed" ? "A failed session with no run can be retried with its saved inputs. Editing inputs requires a new session." : session.status === "cancelled" ? "This setup was cancelled before a run existed. Retry uses the saved inputs." : session.status === "draft" ? "This draft is validated and saved. Start it when ready." : session.status === "starting" ? "The setup job runs in the worker independently of this page; closing or reloading it does not cancel the job." : "The run continues in the worker independently of this page."}</div></div></div></aside>
   </div>`;
 }
 
