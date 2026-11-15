@@ -387,3 +387,102 @@ with a precise reason instead of inventing a path.
 **Lesson:** a format that exists in the upstream contract must be parsed once,
 in the loader, and shared by every consumer. Two copies of a collector is two
 chances to stringify a mapping.
+
+## 21. A run budget is not a request size
+
+**Symptom:** the first real 12-task run never reached a model. Every call
+returned HTTP 402 from OpenRouter (`requested up to 128000 tokens, but can only
+afford 3915`) and, on NVIDIA NIM, HTTP 400. The gateway transcript showed
+`max_tokens: 2000000` on a 983-token request.
+
+**Cause:** `benchy.gateway` treated the run-wide completion budget (2,000,000)
+as the per-call `max_tokens` whenever the client did not send one. Providers
+validate that number against the account's affordable output before running the
+model; asking for two million tokens is rejected before a single token is
+generated.
+
+**Fix:** `max_tokens` is now the smaller of the remaining run budget and a
+32,768-token per-call ceiling. A client-supplied lower value is preserved; a
+larger one is clamped. The ceiling is recorded in `gateway.started` and in the
+transcript, and regression tests pin all three cases
+(`tests/benchy/test_benchy_gateway.py`).
+
+**Lesson:** a platform's aggregate budget must never be delegated as a single
+provider request parameter. Clamp at the boundary where policy becomes
+protocol.
+
+## 22. A harness install must not upgrade the task's own packages
+
+**Symptom:** `embedding-drift-monitor`'s derived harness image failed to build
+with `ERROR: Cannot uninstall numpy 1.26.4, RECORD file not found. Hint: The
+package was installed by debian.` Other images would have installed the harness
+but silently replaced distro `numpy` with 2.x.
+
+**Cause:** mini-swe-agent's dependency tree (via litellm) pulls `numpy` and
+`pandas`. Installing it into the benchmark image's system Python either fails on
+Debian-managed files or succeeds by contaminating the environment the task is
+about to measure.
+
+**Fix:** the derived image installs the harness into `/opt/benchy-harness` with
+`--ignore-installed`, and a small launcher at `/usr/local/libexec/benchy-mini`
+inserts that prefix on `sys.path` and removes `PYTHONPATH` before `app()` runs.
+The agent's shell commands therefore see the task's original interpreter:
+system `numpy` stayed at 1.26.4 and `scipy` at 1.11.4 while `mini --help`
+succeeded. The install plan and portability test assert the prefix and launcher.
+
+**Lesson:** the harness runtime is an overlay, not a dependency upgrade. Shared
+system Python is part of the benchmark's environment contract.
+
+## 23. Free credits and model entitlement are different questions
+
+**Symptom:** the OpenRouter key listed every model and answered a tiny probe,
+but `/credits` reported `total_credits: 0`. The first real harness call failed
+with 402. NVIDIA NIM advertised 83 models; one probe returned 404
+`Function ... Not found for account`, and a second model hung past a 120 s
+timeout.
+
+**What worked:** OpenRouter free-tier models (50 requests/day) answered, and
+NVIDIA NIM `nvidia/nemotron-3-ultra-550b-a55b` and
+`nvidia/nemotron-3.5-lightning-30b-a3b` answered repeatedly. A probe with
+`max_tokens: 20` is not a budget check: the provider only validates the
+affordable output when the requested maximum is large.
+
+**Lesson:** probe with the request shape the harness will actually send, and
+check `/credits` separately from `/models`. An entitled model on a zero-credit
+account is not a usable endpoint.
+
+## 24. Declared task memory can exceed detected host memory
+
+**Symptom:** four of the twelve healthy tasks declare `memory_mb = 8192`
+(`layout-config-recreation2`, `pretrain-shard-corruption`,
+`vf2-speedup-networkx`, `vpp-loss-divergence`). `/proc/meminfo` reports 7,641
+MiB, the planner applies 15% headroom (6,495 MiB), and excluded all four before
+a container started — although each had already passed 3/3 gold health under
+the same 8,192 MiB cgroup on this node.
+
+**Fix:** `BENCHY_NODE_CPUS` / `BENCHY_NODE_MEMORY_MB` let the operator declare
+the enforced sandbox capacity explicitly. The values are used as declared and
+recorded in the plan; they do not change a task's own floor. The override is
+tested in `tests/benchy/test_benchy_planner.py`.
+
+**Lesson:** detection is a default, not a fact about the runtime. When the
+enforced cgroup limit is larger than MemTotal/0.85, an explicit declaration is
+more honest than relabeling the task or running it under-provisioned silently.
+
+## 25. Preflight overwrote the disk record it had just written
+
+**Symptom:** `test_run_service_records_disk_warning` failed with `KeyError:
+'disk'` even though `start()` had written a `warn` disk record. The full suite
+surfaced it during OSS-004; the run itself was unaffected.
+
+**Cause:** `start()` wrote `recovery["disk"]` and then called
+`_preflight_run(run)` with the `Run` object loaded *before* that write.
+`_preflight_run` merged `preflight` into the stale recovery document and saved
+it, silently dropping `disk`.
+
+**Fix:** `_preflight_run` re-reads the run and merges into the current recovery
+document. The existing retention test is the regression check; `62 passed` in
+the e2e/retention/gateway/planner/cost/portability slice after the fix.
+
+**Lesson:** a lifecycle step that writes two records must merge into current
+state, not into the snapshot it was called with.
