@@ -135,7 +135,7 @@ Status: `READY` · Depends: OSS-005, T5
   relabeling fixture results.
 
 ### OSS-005 — Triage the six broken benchmark tasks
-Status: `READY`
+Status: `DONE` · merge `ddcfc8e` · evidence: 6/6 classified; 5 fixed and 3/3 gold PASS, `payments-pipeline-fix` excluded as unsupported multi-container and replaced by `session-window-debug` (3/3 PASS); post-merge health/portability/jobs 45 passed + TB loader 8 passed. Triage in `docs/BENCHMARK-TRIAGE.md`, provenance `docs/benchmark-provenance/terminal-bench-12-smoke.json`.
 
 Current broken: `layout-config-recreation2`, `payments-pipeline-fix`,
 `pretrain-shard-corruption`, `risk-scorer-replay`, `vf2-speedup-networkx`,
