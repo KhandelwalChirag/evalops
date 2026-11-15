@@ -51,6 +51,15 @@ A new user can:
 - [x] Guided fixture E2E: repo → wizard → run → **2/2, 0 excluded**, verified bundle
 - [x] One-command local installer: `bash install.sh`
 
+### 2026-11-16 P0 execution pass
+
+Completed and verified on `master` (see per-ticket status lines for merge hashes and evidence):
+
+- **DONE:** OSS-001, OSS-002, OSS-003, OSS-005, OSS-006, OSS-007, OSS-010 (local prep), OSS-011, OSS-012, OSS-013, OSS-014, OSS-015, OSS-016, OSS-017, OSS-018, OSS-019, OSS-020.
+- **BLOCKED:** OSS-004 (no real PASS; free NIM model is the binding constraint, 0 infra exclusions), OSS-008/OSS-009 (launch decision: package name/domain/visibility).
+- **Final gates on `master`:** `pytest -q` **858 passed, 2 skipped**; Docker integration **8 passed**; launch gate **23 passed, 1 skipped** (no local Playwright); dependency lock gate **9 passed**.
+- **Remaining before public launch:** OSS-004 real PASS, OSS-008/009 decisions + publish/tag, signing decision.
+
 ### Current proof, not launch proof
 
 - Guided fixture E2E: **2/2, 0 excluded**, verified bundle, headless browser.
@@ -191,7 +200,7 @@ Status: `BLOCKED` on launch decision
 - Add launch status/known limitations to the site.
 
 ### OSS-010 — Release v2.1.0
-Status: `READY` · Depends: OSS-008/009
+Status: `DONE` for locally verifiable release prep; tag/publish `BLOCKED` on OSS-008/009 · merge `7bc6119` · evidence: version 2.1.0 across pyproject/package/OpenAPI/lock; wheel+sdist built, hashes in `docs/release/2.1.0/SHA256SUMS` (both `sha256sum -c` OK), CycloneDX SBOM, `docs/RELEASE-2.1.0.md`; clean-venv install from wheel and sdist verified (`benchy 2.1.0`, doctor ok). Final master gates: **858 passed, 2 skipped**; Docker **8 passed**; launch **23 passed, 1 skipped**. Not done: git tag, public release notes, publication, signing (blocked on OSS-008/009). No real agent PASS (OSS-004).
 
 - `pyproject` version bump and changelog.
 - CI green on the release commit, including Docker/nightly.
