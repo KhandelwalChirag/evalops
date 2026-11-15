@@ -122,8 +122,21 @@ export interface EndpointIn {
 }
 
 export interface RotateKeyIn {
+  api_key?: string;
   api_key_env?: string;
   api_key_ref?: string;
+  reason?: string;
+}
+
+export interface ProviderTestIn {
+  endpoint_id?: string;
+  provider?: string;
+  model_id?: string;
+  model_ref?: string;
+  base_url?: string;
+  api_key?: string;
+  api_key_env?: string;
+  timeout_s?: number;
 }
 
 export interface RegisterBenchmarkIn {
@@ -345,6 +358,41 @@ export class BenchyClient {
 
   probeModels(body: Record<string, JsonValue>): Promise<Record<string, JsonValue>> {
     return this.request("POST", "/models:probe", body);
+  }
+
+  testConnection(body: ProviderTestIn): Promise<Record<string, JsonValue>> {
+    return this.request("POST", "/models:test-connection", body);
+  }
+
+  endpointKeyStatus(endpointId: string): Promise<Record<string, JsonValue>> {
+    return this.request("GET", `/endpoints/${encodeURIComponent(endpointId)}/key`);
+  }
+
+  rotateEndpointKey(
+    endpointId: string,
+    body: RotateKeyIn,
+    options: RequestOptions = {},
+  ): Promise<Record<string, JsonValue>> {
+    return this.request(
+      "POST",
+      `/endpoints/${encodeURIComponent(endpointId)}:rotate-key`,
+      body,
+      options,
+    );
+  }
+
+  deleteEndpointKey(
+    endpointId: string,
+    reason = "delete endpoint key",
+    options: RequestOptions = {},
+  ): Promise<Record<string, JsonValue>> {
+    const query = `?reason=${encodeURIComponent(reason)}`;
+    return this.request(
+      "DELETE",
+      `/endpoints/${encodeURIComponent(endpointId)}/key${query}`,
+      undefined,
+      options,
+    );
   }
 
   preflightModel(

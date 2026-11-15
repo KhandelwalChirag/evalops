@@ -427,6 +427,39 @@ class ModelPreflight:
             self._persist(endpoint, model_info, result)
         return result
 
+    def probe_connection(
+        self,
+        model: ModelRef,
+        *,
+        api_key_override: Optional[str] = None,
+        task_count: int = 0,
+    ) -> PreflightResult:
+        """Quick "test connection" probe: catalog + minimal chat only.
+
+        This is deliberately not the run preflight: it does not measure
+        latency, does not persist metadata, and works for a transient endpoint
+        that has not been saved yet.  ``api_key_override`` lets the guided setup
+        test a pasted key in memory without writing it anywhere.  The returned
+        result uses the same failure classes as :meth:`probe`.
+        """
+        task_count = max(0, int(task_count or 0))
+        full_run = task_count >= FULL_RUN_TASK_COUNT
+        endpoint = self._endpoint_for(model)
+        model_info = self._model_info_for(endpoint, model.model_id)
+        pricing = self._merged_pricing(endpoint, model_info)
+        if model.provider == "benchy-fake" or model.base_url.startswith("fake://"):
+            return self._fixture_result(
+                model, pricing, task_count=task_count, full_run=full_run
+            )
+        return self._live_result(
+            model,
+            pricing,
+            task_count=task_count,
+            full_run=full_run,
+            measure_latency=False,
+            api_key_override=api_key_override,
+        )
+
     # -- resolution -------------------------------------------------------
 
     def _endpoint_for(self, model: ModelRef) -> Optional[ModelEndpoint]:
@@ -517,10 +550,16 @@ class ModelPreflight:
         *,
         task_count: int,
         full_run: bool,
+        measure_latency: bool = True,
+        api_key_override: Optional[str] = None,
     ) -> PreflightResult:
         checks: list[PreflightCheck] = []
         failures: list[tuple[str, str]] = []
-        api_key = self.settings.api_key_for(model.api_key_ref)
+        api_key = (
+            api_key_override
+            if api_key_override is not None
+            else self.settings.api_key_for(model.api_key_ref)
+        )
 
         base = (model.base_url or "").rstrip("/")
         if not base.startswith(("http://", "https://")):
@@ -754,7 +793,17 @@ class ModelPreflight:
             "min_tokens_per_second": self.min_tokens_per_second,
             "max_ttft_ms": self.max_ttft_ms,
         }
-        if not chat_ok:
+        if not measure_latency:
+            latency["reason"] = "connection_test"
+            checks.append(
+                PreflightCheck(
+                    "latency",
+                    "skipped",
+                    "connection test: latency is measured by the model preflight, not this check",
+                    metadata={"connection_test": True},
+                )
+            )
+        elif not chat_ok:
             checks.append(
                 PreflightCheck(
                     "latency",

@@ -138,6 +138,12 @@ class AppContext:
 
         return SetupService(self)
 
+    def provider_check(self):
+        """Lazily-built connection/key validation service (OSS-016)."""
+        from benchy.provider_check import ProviderCheckService
+
+        return ProviderCheckService(self)
+
     def assistant_ops(self):
         """Lazily-built incident copilot (proposal-only; no execution path)."""
         from benchy.assistant_ops import AssistantIncidentService

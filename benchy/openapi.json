@@ -4,6 +4,30 @@
       "ActionIn": {
         "additionalProperties": false,
         "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "incident_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Incident Id"
+          },
           "payload": {
             "additionalProperties": true,
             "title": "Payload",
@@ -285,6 +309,30 @@
         "title": "HandoffIn",
         "type": "object"
       },
+      "IncidentDecisionIn": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "reason": {
+            "default": "human review",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "title": "IncidentDecisionIn",
+        "type": "object"
+      },
       "IncidentIn": {
         "additionalProperties": false,
         "properties": {
@@ -486,6 +534,56 @@
         "title": "ProposalActionIn",
         "type": "object"
       },
+      "ProviderTestIn": {
+        "additionalProperties": false,
+        "description": "Test-connection inputs. ``api_key`` is a value for this probe only.",
+        "properties": {
+          "api_key": {
+            "default": "",
+            "title": "Api Key",
+            "type": "string"
+          },
+          "api_key_env": {
+            "default": "",
+            "title": "Api Key Env",
+            "type": "string"
+          },
+          "base_url": {
+            "default": "",
+            "title": "Base Url",
+            "type": "string"
+          },
+          "endpoint_id": {
+            "default": "",
+            "title": "Endpoint Id",
+            "type": "string"
+          },
+          "model_id": {
+            "default": "",
+            "title": "Model Id",
+            "type": "string"
+          },
+          "model_ref": {
+            "default": "",
+            "title": "Model Ref",
+            "type": "string"
+          },
+          "provider": {
+            "default": "",
+            "title": "Provider",
+            "type": "string"
+          },
+          "timeout_s": {
+            "default": 10.0,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Timeout S",
+            "type": "number"
+          }
+        },
+        "title": "ProviderTestIn",
+        "type": "object"
+      },
       "ReasonIn": {
         "additionalProperties": false,
         "properties": {
@@ -501,13 +599,58 @@
       "RegisterBenchmarkIn": {
         "additionalProperties": false,
         "properties": {
+          "async_job": {
+            "default": false,
+            "title": "Async Job",
+            "type": "boolean"
+          },
+          "build_images": {
+            "default": true,
+            "title": "Build Images",
+            "type": "boolean"
+          },
           "description": {
             "default": "",
             "title": "Description",
             "type": "string"
           },
+          "image_cache": {
+            "anyOf": [
+              {
+                "enum": [
+                  "reuse",
+                  "rebuild"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Cache"
+          },
+          "image_namespace": {
+            "default": "",
+            "title": "Image Namespace",
+            "type": "string"
+          },
+          "image_visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "local",
+                  "private"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Visibility"
+          },
           "license": {
-            "default": "internal",
+            "default": "",
             "title": "License",
             "type": "string"
           },
@@ -516,6 +659,7 @@
             "type": "string"
           },
           "source": {
+            "default": "",
             "title": "Source",
             "type": "string"
           },
@@ -543,8 +687,7 @@
           }
         },
         "required": [
-          "name",
-          "source"
+          "name"
         ],
         "title": "RegisterBenchmarkIn",
         "type": "object"
@@ -607,6 +750,11 @@
       "RotateKeyIn": {
         "additionalProperties": false,
         "properties": {
+          "api_key": {
+            "default": "",
+            "title": "Api Key",
+            "type": "string"
+          },
           "api_key_env": {
             "default": "",
             "title": "Api Key Env",
@@ -615,6 +763,11 @@
           "api_key_ref": {
             "default": "",
             "title": "Api Key Ref",
+            "type": "string"
+          },
+          "reason": {
+            "default": "rotate endpoint key",
+            "title": "Reason",
             "type": "string"
           }
         },
@@ -1432,6 +1585,90 @@
         "summary": "Get Assistant Incident"
       }
     },
+    "/api/v1/assistant/incidents/{incident_id}/trace": {
+      "get": {
+        "operationId": "get_assistant_incident_trace_api_v1_assistant_incidents__incident_id__trace_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "incident_id",
+            "required": true,
+            "schema": {
+              "title": "Incident Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Assistant Incident Trace"
+      }
+    },
+    "/api/v1/assistant/incidents/{incident_id}:reject": {
+      "post": {
+        "operationId": "reject_assistant_incident_api_v1_assistant_incidents__incident_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "incident_id",
+            "required": true,
+            "schema": {
+              "title": "Incident Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IncidentDecisionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Assistant Incident"
+      }
+    },
     "/api/v1/benchmarks": {
       "get": {
         "operationId": "list_benchmarks_api_v1_benchmarks_get",
@@ -1474,6 +1711,237 @@
           }
         },
         "summary": "List Benchmarks"
+      }
+    },
+    "/api/v1/benchmarks/jobs": {
+      "get": {
+        "operationId": "list_benchmark_jobs_api_v1_benchmarks_jobs_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Benchmark Jobs"
+      }
+    },
+    "/api/v1/benchmarks/jobs/{job_id}": {
+      "get": {
+        "operationId": "get_benchmark_job_api_v1_benchmarks_jobs__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Benchmark Job"
+      }
+    },
+    "/api/v1/benchmarks/jobs/{job_id}/events": {
+      "get": {
+        "operationId": "list_benchmark_job_events_api_v1_benchmarks_jobs__job_id__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_seq",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "title": "After Seq",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 500,
+              "maximum": 2000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Benchmark Job Events"
+      }
+    },
+    "/api/v1/benchmarks/jobs/{job_id}/stream": {
+      "get": {
+        "operationId": "stream_benchmark_job_api_v1_benchmarks_jobs__job_id__stream_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "title": "After",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stream Benchmark Job"
       }
     },
     "/api/v1/benchmarks/{benchmark_id}/versions/{version}": {
@@ -1598,6 +2066,16 @@
               "default": 3,
               "title": "Repeats",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "async",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Async",
+              "type": "boolean"
             }
           }
         ],
@@ -1764,8 +2242,93 @@
         "summary": "Create Endpoint"
       }
     },
+    "/api/v1/endpoints/{endpoint_id}/key": {
+      "delete": {
+        "description": "Delete the key reference and any Benchy-managed ``0600`` file.\n\nIdempotent: deleting an endpoint with no key returns\n``already_absent: true`` instead of failing.",
+        "operationId": "delete_endpoint_key_api_v1_endpoints__endpoint_id__key_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reason",
+            "required": false,
+            "schema": {
+              "default": "delete endpoint key",
+              "title": "Reason",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Endpoint Key"
+      },
+      "get": {
+        "description": "Safe key status: presence, source kind, and reference only.",
+        "operationId": "get_endpoint_key_api_v1_endpoints__endpoint_id__key_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Endpoint Key"
+      }
+    },
     "/api/v1/endpoints/{endpoint_id}:rotate-key": {
       "post": {
+        "description": "Rotate/replace a key without ever rendering the value back.\n\nA pasted ``api_key`` is written through the OSS-011 secret layer as an\natomic ``0600`` file; ``api_key_env``/``api_key_ref`` store a reference.\nRepeating the same change is a no-op (``changed: false``), and an\n``Idempotency-Key`` replays the original response.",
         "operationId": "rotate_endpoint_key_api_v1_endpoints__endpoint_id__rotate_key_post",
         "parameters": [
           {
@@ -2408,6 +2971,43 @@
           }
         },
         "summary": "Probe Models"
+      }
+    },
+    "/api/v1/models:test-connection": {
+      "post": {
+        "description": "Shape validation + catalog + minimal chat; no persistence.\n\nThe pasted key (if any) is used in memory for this request only.  A\ntransient provider/base URL works without creating an endpoint.",
+        "operationId": "test_model_connection_api_v1_models_test_connection_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderTestIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Model Connection"
       }
     },
     "/api/v1/projects": {
@@ -3869,6 +4469,43 @@
           }
         },
         "summary": "Setup Options"
+      }
+    },
+    "/api/v1/setup/provider:test-connection": {
+      "post": {
+        "description": "Guided-setup alias for ``POST /models:test-connection``.",
+        "operationId": "test_setup_provider_connection_api_v1_setup_provider_test_connection_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderTestIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Setup Provider Connection"
       }
     },
     "/api/v1/setup/sessions": {
