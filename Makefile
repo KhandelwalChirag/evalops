@@ -1,4 +1,6 @@
-.PHONY: install test demo up verify lint clean
+.PHONY: install test acceptance demo up verify lint clean \
+	launch-gate launch-gate-all test-docker test-e2e test-upgrade test-perf \
+	test-a11y test-install-matrix install-matrix
 
 PY := .venv/bin/python
 BENCHY := .venv/bin/benchy
@@ -26,6 +28,37 @@ verify:
 
 lint:
 	$(PY) -m compileall -q benchy
+
+# --- launch test gate (OSS-012) -------------------------------------------
+# Fast gates: no browser and no Docker daemon required.
+launch-gate:
+		$(PYTEST) tests/launch/test_install_matrix.py \
+		tests/launch/test_ci_contract.py \
+		tests/launch/test_upgrade_v2_state.py \
+		tests/launch/test_performance_smoke.py \
+		tests/launch/test_accessibility_smoke.py -q
+
+# Everything available on this host. Browser and Docker tests skip with a
+# printed reason when their prerequisite is missing.
+launch-gate-all: launch-gate test-docker test-e2e
+
+test-install-matrix install-matrix:
+	$(PY) scripts/launch/install_matrix.py --check --json
+
+test-docker:
+	$(PYTEST) tests/test_docker_integration.py -q
+
+test-e2e:
+	$(PYTEST) tests/launch/test_browser_e2e.py -q -rs
+
+test-upgrade:
+	$(PYTEST) tests/launch/test_upgrade_v2_state.py -q
+
+test-perf:
+	$(PYTEST) tests/launch/test_performance_smoke.py -q -s
+
+test-a11y:
+	$(PYTEST) tests/launch/test_accessibility_smoke.py -q
 
 clean:
 	rm -rf .pytest_cache **/__pycache__ runs site

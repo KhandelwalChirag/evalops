@@ -1,0 +1,251 @@
+"""Real browser E2E: guided setup -> run -> evidence (Playwright).
+
+The test is intentionally self-contained: it starts ``benchy up`` on a free
+port with a throwaway home and the deterministic fixture harness, then drives
+the actual SPA in Chromium. It skips with an explicit install hint when
+Playwright or a browser binary is unavailable; CI installs the ``e2e`` extra and
+``playwright install --with-deps chromium`` so this is a real gate there.
+
+Run locally:
+    .venv/bin/pip install -e ".[dev,e2e]"
+    .venv/bin/playwright install chromium
+    .venv/bin/pytest tests/launch/test_browser_e2e.py -q
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+playwright_api = pytest.importorskip(
+    "playwright.sync_api",
+    reason=(
+        "browser E2E needs Playwright: pip install -e '.[dev,e2e]' "
+        "&& playwright install chromium"
+    ),
+)
+from playwright.sync_api import Error as PlaywrightError  # noqa: E402
+from playwright.sync_api import expect, sync_playwright  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+SETUP_TIMEOUT_MS = 180_000
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for_health(base_url: str, timeout_s: float = 60.0) -> None:
+    deadline = time.time() + timeout_s
+    last: Exception | None = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/v1/health", timeout=2) as response:
+                if response.status == 200:
+                    return
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last = exc
+        time.sleep(0.25)
+    raise AssertionError(f"benchy up did not become healthy in {timeout_s}s: {last}")
+
+
+@pytest.fixture(scope="module")
+def live_server(tmp_path_factory):
+    home = tmp_path_factory.mktemp("browser-e2e-home")
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    log_path = home.parent / "benchy-up.log"
+    env = dict(os.environ)
+    env.update(
+        {
+            "BENCHY_HOME": str(home),
+            "BENCHY_RUNTIME": "simulated",
+            "BENCHY_SIM_DELAY": "0",
+            "BENCHY_WORKER_POLL_S": "0.02",
+            "BENCHY_AUTO_WORKER": "true",
+            "BENCHY_HOST": "127.0.0.1",
+            "BENCHY_PORT": str(port),
+            "BENCHY_PUBLIC_URL": base_url,
+        }
+    )
+    log = log_path.open("wb")
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "benchy",
+            "up",
+            "--home",
+            str(home),
+            "--port",
+            str(port),
+            "--host",
+            "127.0.0.1",
+            "--log-level",
+            "warning",
+        ],
+        cwd=ROOT,
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        try:
+            _wait_for_health(base_url)
+        except AssertionError:
+            raise AssertionError(
+                f"server did not start; log:\n{log_path.read_text(errors='replace')[-4000:]}"
+            )
+        yield {"base_url": base_url, "home": home, "log_path": log_path}
+    finally:
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=10)
+        log.close()
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_playwright() as playwright:
+        try:
+            instance = playwright.chromium.launch(headless=True)
+        except PlaywrightError as exc:
+            pytest.skip(
+                "Playwright is installed but Chromium is unavailable: "
+                f"run `playwright install chromium` ({exc})"
+            )
+        try:
+            yield instance
+        finally:
+            instance.close()
+
+
+@pytest.fixture
+def page(browser):
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    try:
+        yield page
+    finally:
+        context.close()
+
+
+def _advance(page, title: str) -> None:
+    page.locator("#setup-panel-title").wait_for(state="visible", timeout=SETUP_TIMEOUT_MS)
+    expect(page.locator("#setup-panel-title")).to_have_text(title, timeout=20_000)
+    page.locator("[data-setup-next]").click()
+
+
+def test_guided_setup_run_and_evidence_in_a_real_browser(live_server, page):
+    base = live_server["base_url"]
+    page_errors: list[str] = []
+    page.on("pageerror", lambda error: page_errors.append(str(error)))
+    page.goto(f"{base}/#/setup", wait_until="domcontentloaded")
+    page.locator("#setup-repo").wait_for(state="visible", timeout=30_000)
+
+    page.locator("#setup-repo").fill("fixture://demo-harness")
+    _advance(page, "Benchmark and scope")
+    _advance(page, "Model and provider")
+    _advance(page, "Assistant harness")
+    _advance(page, "Review and start")
+
+    # The review must name the fixture model and a concrete scope before start.
+    expect(page.locator(".review-grid")).to_contain_text("fixture-model")
+    page.locator("[data-setup-start]").click()
+
+    page.wait_for_url(re.compile(r"#/runs/run_[0-9a-f]+"), timeout=SETUP_TIMEOUT_MS)
+    run_id = page.url.rsplit("/", 1)[-1]
+    assert run_id.startswith("run_")
+
+    # The live run page reaches the terminal state and shows the verified bundle.
+    expect(page.locator(".run-id")).to_have_text(run_id, timeout=30_000)
+    expect(page.locator("body")).to_contain_text("COMPLETED", timeout=SETUP_TIMEOUT_MS)
+    expect(page.locator("body")).to_contain_text("2/2", timeout=30_000)
+    expect(page.locator("body")).to_contain_text("evidence verified", timeout=30_000)
+
+    # Evidence tab: the bundle paths, digest, and content-addressed artifacts
+    # come from the API, not from a static placeholder.
+    page.locator('[data-tab="evidence"]').click()
+    expect(page.locator("body")).to_contain_text("Bundle verified", timeout=30_000)
+    artifacts = page.locator(".evidence-grid .artifact")
+    expect(artifacts.first).to_be_visible(timeout=30_000)
+    assert artifacts.count() >= 4
+    hashes = page.locator(".evidence-grid .artifact .sha").all_inner_texts()
+    assert hashes and all(re.fullmatch(r"[0-9a-f]{64}", value.strip()) for value in hashes)
+
+    # Report tab: the generated report is rendered from the persisted run.
+    page.locator('[data-tab="report"]').click()
+    expect(page.locator("body")).to_contain_text("Final report", timeout=30_000)
+    expect(page.locator("body")).to_contain_text("Repeats per scored trial", timeout=30_000)
+
+    # Cross-check the same run through the API the duplicate of the UI would use.
+    report = page.request.get(f"{base}/api/v1/runs/{run_id}/report?format=json")
+    assert report.ok, report.text()
+    payload = report.json()
+    assert payload["denominator"]["passed"] == 2
+    assert payload["denominator"]["scored"] == 2
+    assert payload["verification"]["repeats_per_trial"] == 2
+    assert page_errors == [], page_errors
+
+
+def test_keyboard_focus_and_skip_link_in_a_real_browser(live_server, page):
+    page.goto(f"{live_server['base_url']}/#/runs", wait_until="domcontentloaded")
+    page.locator("h1").first.wait_for(state="visible", timeout=30_000)
+    page.keyboard.press("Tab")
+    focused = page.evaluate("() => ({tag: document.activeElement.tagName, cls: document.activeElement.className, text: document.activeElement.textContent.trim()})")
+    assert focused["tag"] == "A", focused
+    assert "skip-link" in focused["cls"], focused
+    assert "Skip to content" in focused["text"]
+    page.keyboard.press("Enter")
+    assert page.evaluate("() => document.activeElement.id") == "app"
+
+    # Escape closes the navigation disclosure and the mobile menu state.
+    page.locator("#nav-more summary").click()
+    assert page.evaluate("() => document.querySelector('#nav-more').open") is True
+    page.keyboard.press("Escape")
+    assert page.evaluate("() => document.querySelector('#nav-more').open") is False
+
+
+def test_reduced_motion_in_a_real_browser(live_server, browser):
+    context = browser.new_context(reduced_motion="reduce")
+    page = context.new_page()
+    try:
+        page.goto(f"{live_server['base_url']}/", wait_until="domcontentloaded")
+        page.locator("h1").first.wait_for(state="visible", timeout=30_000)
+        assert page.evaluate(
+            "() => matchMedia('(prefers-reduced-motion: reduce)').matches"
+        ) is True
+        duration = page.evaluate(
+            """() => {
+              const el = document.createElement('span');
+              el.className = 'spinner';
+              document.body.appendChild(el);
+              const value = getComputedStyle(el).animationDuration;
+              el.remove();
+              return value;
+            }"""
+        )
+        seconds = float(duration.rstrip("s")) if duration.endswith("s") else float(duration)
+        assert seconds <= 0.001, f"reduced motion left animation at {duration}"
+    finally:
+        context.close()
