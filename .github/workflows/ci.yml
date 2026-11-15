@@ -223,3 +223,61 @@ jobs:
         run: uv pip install -e ".[dev]"
       - name: Benchy demo (fake model, evidence verified)
         run: uv run benchy demo
+
+  # Nightly: real harness E2E matrix (OSS-006). Builds derived harness images
+  # for mini-swe-agent, Aider, and OpenCode, runs each through a real benchmark
+  # task, and independently verifies every evidence bundle. A skipped matrix is
+  # not green: --require-pass exits 2 when no real PASS was produced.
+  harness-matrix:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BENCHY_HOME: ${{ runner.temp }}/benchy-harness-matrix
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Create environment
+        run: uv venv --python 3.12
+      - name: Install project + dev dependencies
+        run: uv pip install -e ".[dev]"
+      - name: Assert Docker daemon
+        run: docker version
+      - name: Run real harness E2E matrix
+        run: >
+          uv run python scripts/harness_matrix.py run --json --require-pass
+          --home "$BENCHY_HOME"
+          --output "$RUNNER_TEMP/harness-matrix.json"
+      - name: Verify every evidence bundle with benchy verify
+        run: |
+          uv run python - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+
+          result = json.loads(
+              Path(os.environ["RUNNER_TEMP"], "harness-matrix.json").read_text()
+          )
+          bundles = [
+              (cell.get("bundle") or {}).get("path", "")
+              for cell in result.get("cells", [])
+          ]
+          bundles = [path for path in bundles if path]
+          assert bundles, "matrix produced no evidence bundles"
+          for path in bundles:
+              subprocess.run([sys.executable, "-m", "benchy", "verify", path], check=True)
+          print(f"verified {len(bundles)} evidence bundle(s)")
+          PY
+      - name: Upload matrix result and bundles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-matrix
+          path: |
+            ${{ runner.temp }}/harness-matrix.json
+            ${{ runner.temp }}/benchy-harness-matrix/runs/**/bundle/**
+          if-no-files-found: warn

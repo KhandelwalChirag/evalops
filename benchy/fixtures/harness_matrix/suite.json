@@ -1,0 +1,15 @@
+{
+  "name": "harness-matrix",
+  "version": "1.0.0",
+  "description": "One real artifact task per harness cell for the real harness E2E matrix.",
+  "requirements": {
+    "cpus": 1,
+    "memory_mb": 1024,
+    "network": false
+  },
+  "tasks": [
+    "mini-no-git.json",
+    "aider-git.json",
+    "opencode-node.json"
+  ]
+}

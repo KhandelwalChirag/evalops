@@ -1,6 +1,6 @@
 .PHONY: install test acceptance demo up verify lint clean audit audit-live security-test \
 	launch-gate launch-gate-all test-docker test-e2e test-upgrade test-perf \
-	test-a11y test-install-matrix install-matrix
+	test-a11y test-install-matrix install-matrix harness-matrix harness-matrix-plan
 
 PY := .venv/bin/python
 BENCHY := .venv/bin/benchy
@@ -57,6 +57,17 @@ test-install-matrix install-matrix:
 
 test-docker:
 	$(PYTEST) tests/test_docker_integration.py -q
+
+# Real harness E2E matrix (Docker + network required for the derived images).
+# Cells that cannot run print an explicit skip reason; --require-pass prevents
+# an all-skipped matrix from looking green.
+BENCHY_MATRIX_HOME ?= $(HOME)/.benchy/harness-matrix
+harness-matrix:
+	$(PY) scripts/harness_matrix.py run --json --require-pass \
+		--home "$(BENCHY_MATRIX_HOME)" --output "$(BENCHY_MATRIX_HOME)/matrix-result.json"
+
+harness-matrix-plan:
+	$(PY) scripts/harness_matrix.py plan --json --home "$(BENCHY_MATRIX_HOME)"
 
 test-e2e:
 	$(PYTEST) tests/launch/test_browser_e2e.py -q -rs

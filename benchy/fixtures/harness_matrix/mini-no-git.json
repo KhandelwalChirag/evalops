@@ -1,0 +1,36 @@
+{
+  "task_id": "matrix-mini-greeting",
+  "instruction": "Create a file named greeting.txt containing exactly: hello, benchy\nBENCHY_TASK_ID=write-greeting",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "files": {
+      "README.md": "# harness matrix\n\nThis is a minimal task image. It deliberately has no git.\n"
+    },
+    "network": false
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["/workspace/greeting.txt"],
+    "command": "sh verify.sh"
+  },
+  "resources": {
+    "cpus": 1.0,
+    "memory_mb": 512,
+    "disk_mb": 1024,
+    "gpus": 0
+  },
+  "metadata": {
+    "category": "filesystem",
+    "difficulty": "easy",
+    "tags": ["harness-matrix", "no-git"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.sh": "if [ ! -f greeting.txt ]; then echo FAIL missing greeting.txt; exit 1; fi\nif [ \"$(cat greeting.txt)\" != \"hello, benchy\" ]; then echo \"FAIL contents: $(cat greeting.txt)\"; exit 1; fi\necho PASS\n"
+    },
+    "gold_files": {
+      "greeting.txt": "hello, benchy\n"
+    }
+  }
+}

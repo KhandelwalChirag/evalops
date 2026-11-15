@@ -107,6 +107,17 @@ class FakeModel:
         has_tool_result = any(
             isinstance(m, dict) and m.get("role") == "tool" for m in messages
         )
+        is_mini = "mswea" in text.lower() or "mini-swe-agent" in text.lower()
+        called_tools: set[str] = set()
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    name = (call.get("function") or {}).get("name")
+                    if name:
+                        called_tools.add(str(name))
+        mini_loop = is_mini or ("bash" in called_tools and "write" not in called_tools)
         model = body.get("model") or "fixture-model"
         message: dict[str, Any]
         finish = "stop"
@@ -116,8 +127,33 @@ class FakeModel:
             # OpenCode (and other tool-calling agents): drive one real write
             # through the harness, then finish on the tool result.
             if has_tool_result:
-                message = {"role": "assistant", "content": "smoke complete"}
-                kind = "tool-result"
+                if mini_loop:
+                    # mini-swe-agent's default config is a bash-only tool loop.
+                    # It requires a tool call on every turn, including the turn
+                    # after a successful command. Give it the documented
+                    # completion command so the harness exits cleanly instead of
+                    # ending on a format error.
+                    message = {
+                        "role": "assistant",
+                        "content": "submitting the completed task",
+                        "tool_calls": [
+                            _tool_call(
+                                f"call_fake_{len(self.calls) + 1}",
+                                "bash",
+                                {
+                                    "command": (
+                                        "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+                                    ),
+                                    "description": "submit the completed task",
+                                },
+                            )
+                        ],
+                    }
+                    finish = "tool_calls"
+                    kind = "bash-tool-finish"
+                else:
+                    message = {"role": "assistant", "content": "smoke complete"}
+                    kind = "tool-result"
             elif "write" in tool_names:
                 message = {
                     "role": "assistant",
