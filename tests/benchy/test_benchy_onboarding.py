@@ -371,3 +371,38 @@ def test_fake_upstream_drives_aider_and_opencode_smoke_protocols():
     assert "```mswea_bash_command" in mini_content
     assert "response.txt" in mini_content
     assert model.calls[-1]["kind"] == "mini-swe-agent"
+
+    mini_tool = model.complete(
+        {
+            "model": "fixture-model",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "mini-swe-agent: use a ```mswea_bash_command``` or the bash tool.",
+                },
+                {"role": "user", "content": "Create response.txt\nBENCHY_TASK_ID=smoke-check"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_bash",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "content": "<returncode>0</returncode>"},
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "bash"}},
+                {"type": "function", "function": {"name": "write"}},
+            ],
+        }
+    )[0]
+    mini_call = mini_tool["choices"][0]["message"]["tool_calls"][0]["function"]
+    assert mini_call["name"] == "bash"
+    assert "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in __import__("json").loads(
+        mini_call["arguments"]
+    )["command"]
+    assert model.calls[-1]["kind"] == "bash-tool-finish"
