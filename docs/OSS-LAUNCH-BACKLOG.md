@@ -159,7 +159,7 @@ Status: `DONE` · merge `4e09290` · evidence: 3/3 real PASS (mini-swe-agent 2.4
 - Add a repeatable integration command and nightly CI job.
 
 ### OSS-007 — Live assistant setup on real repos
-Status: `READY` · Depends: T4
+Status: `DONE` · merge `b8c3a10` · evidence: post-merge setup-assistant/onboarding/setup/API/web/CLI 74 passed. Live OpenCode 2.3.0 on mini-swe-agent and Aider: 2/2 successes (2/4 including pre-hardening timeouts), all 9 gates pass, 0 repairs; Claude Code/Codex not installed, unavailable-state tested deterministically. Isolation/pinning/timeouts + `docs/benchy/assistant-setup.md`. · Depends: T4
 
 - Test OpenCode (installed) against 2 real OSS repos.
 - Test Claude Code and Codex adapters when installed.
