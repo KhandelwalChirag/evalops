@@ -166,6 +166,15 @@ tests/benchy/        acceptance suite
     untrusted repos in Docker mode (`BENCHY_RUNTIME=docker`).
 13. **Handoff, checkpoints, repair (v2).** The one-call `benchy handoff evaluate` path lives in `benchy/handoff.py` (CLI + `POST /api/v1/handoff/evaluate`). `benchy/checkpointing.py` captures the workspace as an `fsdiff/1` artifact with `env_digest`/`manifest_hash` validation and tree-hash-verified restore; the worker validates checkpoints on startup. Repair is bounded and audited; recipe patches stay proposal-only.
 14. **Providers, auth, and product seams (v2).** Nodes/autoscaling (`benchy/nodes.py`, `benchy/autoscaling.py`) and the Modal adapter (`evalops/exec/modal.py`) pass fake-transport conformance; live Modal needs credentials. Auth (`benchy/auth.py`), Postgres/S3 (`benchy/storage.py`), OTel (`benchy/observability.py`), and signing/SBOM (`benchy/signing.py`) are opt-in seams: local-open default preserved, disabled means no-op, missing infra/tools raise honestly. OpenAPI to TS client is `benchy/openapi.json` + `benchy/api_client.ts`.
+15. **Model preflight (OSS-015).** `benchy/preflight.py` probes the provider
+    catalog, a minimal chat completion, and a bounded streamed latency request;
+    entitlement failures are classified (401/403/404/timeout) instead of being
+    reported as model quality. `RunService.start` refuses a run with at least 12
+    selected tasks when a model cannot answer, while subset runs proceed with the
+    warning recorded in `run.recovery["preflight_warnings"]` and a
+    `run.preflight` event. The HTTP transport is injectable, so the acceptance
+    tests are deterministic and make no live model calls. Fixture models skip
+    the live latency probe and are reported as unmeasured, not as fast.
 
 ---
 
