@@ -67,6 +67,14 @@ class Settings:
     # exact-PyPI no-git fallback). Disclosed in the trial events.
     harness_image_prepare: bool = True
     harness_image_build_timeout_s: int = 1800
+    # --- Benchmark task images (safe local defaults) ---------------------
+    # `reuse` keeps a content-addressed local image; `rebuild` is an explicit
+    # no-cache rebuild. `local` leaves the tag unqualified; `private` adds a
+    # local namespace prefix. Nothing is ever pushed to a registry.
+    image_cache_policy: str = "reuse"
+    image_visibility: str = "local"
+    image_namespace: str = ""
+    image_build_timeout_s: int = 3600
     # --- Phase 2 egress + sandbox hardening (additive; defaults preserve v1) ---
     egress_allow_hosts: tuple[str, ...] = ()
     egress_dns: tuple[str, ...] = ()
@@ -134,6 +142,10 @@ class Settings:
             harness_image_build_timeout_s=int(
                 _env("BENCHY_HARNESS_IMAGE_BUILD_TIMEOUT_S", "1800")
             ),
+            image_cache_policy=_env("BENCHY_IMAGE_CACHE_POLICY", "reuse") or "reuse",
+            image_visibility=_env("BENCHY_IMAGE_VISIBILITY", "local") or "local",
+            image_namespace=_env("BENCHY_IMAGE_NAMESPACE", ""),
+            image_build_timeout_s=int(_env("BENCHY_IMAGE_BUILD_TIMEOUT_S", "3600")),
             egress_allow_hosts=tuple(
                 item.strip()
                 for item in _env("BENCHY_EGRESS_ALLOW", "").split(",")

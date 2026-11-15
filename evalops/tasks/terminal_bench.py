@@ -44,6 +44,27 @@ def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def _declared_license(data: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(license, field)`` declared by a Terminal-Bench task.
+
+    Upstream task metadata is not perfectly uniform: some suites put the
+    license under ``[metadata]``, some under ``[task]``, and a few use a
+    top-level key. Read all three without inventing a value. An undeclared
+    license stays explicit (``""``) so registration can record ``unknown``
+    rather than silently inheriting a permissive default.
+    """
+    metadata = data.get("metadata") or {}
+    task_meta = data.get("task") or {}
+    for field, value in (
+        ("metadata.license", metadata.get("license")),
+        ("task.license", task_meta.get("license")),
+        ("license", data.get("license")),
+    ):
+        if isinstance(value, str) and value.strip():
+            return value.strip(), field
+    return "", ""
+
+
 def _load_solution(task_dir: Path) -> dict[str, Any]:
     solution_dir = task_dir / "solution"
     if not solution_dir.exists():
@@ -143,9 +164,12 @@ def load_terminal_bench(task_dir: str | Path) -> tuple[Task, dict[str, Any]]:
         },
     }
 
+    license_name, license_field = _declared_license(data)
     metadata = {
         "source": "terminal-bench",
         "task_dir": str(directory),
+        "license": license_name,
+        "license_field": license_field,
         "category": data.get("metadata", {}).get("category"),
         "subcategory": data.get("metadata", {}).get("subcategory"),
         "tags": list(data.get("metadata", {}).get("tags", []) or []),

@@ -13,7 +13,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from benchy.config import Settings
 from benchy.domain import (
@@ -464,6 +464,8 @@ def register_local_suite(
     for API compatibility but cannot override what the tasks declare; mixed
     patch/artifact suites are rejected.
     """
+    if not str(path or "").strip():
+        raise ValueError("a local suite path is required")
     root = Path(path).expanduser().resolve()
     if not root.exists():
         raise FileNotFoundError(f"suite path does not exist: {root}")
@@ -531,6 +533,29 @@ def register_local_suite(
     return version_obj
 
 
+def _resolve_suite_license(
+    requested: str, task_licenses: dict[str, str]
+) -> tuple[str, str]:
+    """Resolve the suite license without inventing a value.
+
+    An explicit registration override wins. Otherwise the suite inherits the
+    license declared in each task's metadata; mixed licenses are disclosed as
+    ``multiple: ...`` rather than flattened to one task's value. An undeclared
+    license is ``unknown`` — never the old ``check-benchmark-license``
+    placeholder and never a permissive assumption.
+    """
+    if str(requested or "").strip():
+        return str(requested).strip(), "explicit"
+    declared = sorted({value for value in task_licenses.values() if value})
+    missing = any(not value for value in task_licenses.values())
+    if not declared:
+        return "unknown", "not declared"
+    if len(declared) == 1 and not missing:
+        return declared[0], "task.toml metadata"
+    disclosed = declared + (["unknown"] if missing else [])
+    return "multiple: " + ", ".join(disclosed), "task.toml metadata (mixed)"
+
+
 def register_terminal_bench(
     store: Store,
     project_id: str,
@@ -539,6 +564,13 @@ def register_terminal_bench(
     name: str = "terminal-bench-custom",
     version: str = "2.x",
     build_images: bool = True,
+    license: str = "",
+    image_cache: str = "reuse",
+    image_visibility: str = "local",
+    image_namespace: str = "",
+    image_build_timeout_s: int = 3600,
+    image_builder: Optional[Callable[..., str]] = None,
+    progress: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> BenchmarkVersion:
     """Register Terminal-Bench 2.x tasks through the v1 loader contract.
 
@@ -553,17 +585,50 @@ def register_terminal_bench(
     Images are content-addressed and built at registration by default so a
     registered task is runnable immediately; ``build_images=False`` keeps the
     build specs for the health/verification path (used by offline tests).
+
+    ``license`` is an optional explicit override. When empty, the suite
+    license is propagated from each task's ``task.toml`` metadata (and mixed or
+    missing values are disclosed honestly). ``image_cache`` is ``reuse``
+    (default) or ``rebuild``; ``image_visibility`` is ``local`` (default) or
+    ``private``, which only prefixes a local tag and never pushes. ``progress``
+    receives per-task build events for async job reporting.
     """
-    from benchy.verification import build_image
+    from benchy.verification import (
+        build_image,
+        image_reference,
+        validate_image_policy,
+    )
     from evalops.tasks.terminal_bench import load_terminal_bench
+
+    if not task_dirs:
+        raise ValueError("at least one Terminal-Bench task directory is required")
+    image_cache, image_visibility, image_namespace = validate_image_policy(
+        image_cache, image_visibility, image_namespace
+    )
+    builder = image_builder or build_image
+    total = len(task_dirs)
+
+    def _notify(payload: dict[str, Any]) -> None:
+        if progress is not None:
+            progress(payload)
 
     benchmark_id = f"bmk_{sha256_json({'name': name})[:12]}"
     tasks: list[TaskDef] = []
     secrets: dict[str, dict[str, Any]] = {}
-    for raw in task_dirs:
+    task_licenses: dict[str, str] = {}
+    for index, raw in enumerate(task_dirs):
         task_dir = Path(raw).expanduser().resolve()
         if not task_dir.exists():
             raise FileNotFoundError(f"task directory not found: {task_dir}")
+        _notify(
+            {
+                "phase": "load",
+                "current": index,
+                "total": total,
+                "task_id": task_dir.name,
+                "message": f"loading task {task_dir.name} ({index + 1}/{total})",
+            }
+        )
         # The v1 loader owns task.toml parsing, verifier layout validation,
         # content-addressed image tags, and gold placement. Do not re-invent
         # any of it here.
@@ -571,6 +636,8 @@ def register_terminal_bench(
         task_id = tb_task.task_id
         if task_id in secrets:
             raise ValueError(f"duplicate Terminal-Bench task id: {task_id}")
+        task_license = str(tb_task.metadata.get("license") or "").strip()
+        task_licenses[task_id] = task_license
         verification = dict(tb_task.verification)
         verification["mode"] = "artifact"
         verification["command"] = str(
@@ -583,24 +650,106 @@ def register_terminal_bench(
         )
         agent_spec = dict(verification.get("agent") or {})
         verifier_spec = dict(verification.get("verifier") or {})
-        agent_image = str(agent_spec.get("image_tag") or tb_task.base_image)
-        verifier_image = str(verifier_spec.get("image_tag") or "")
+        declared_agent_tag = str(agent_spec.get("image_tag") or "")
+        declared_verifier_tag = str(verifier_spec.get("image_tag") or "")
+        agent_image = (
+            image_reference(
+                declared_agent_tag,
+                visibility=image_visibility,
+                namespace=image_namespace,
+            )
+            if declared_agent_tag
+            else str(tb_task.base_image)
+        )
+        verifier_image = (
+            image_reference(
+                declared_verifier_tag,
+                visibility=image_visibility,
+                namespace=image_namespace,
+            )
+            if declared_verifier_tag
+            else ""
+        )
+        images_total = total * 2
+        images_done = index * 2
+        labels = {
+            "benchy.benchmark": name,
+            "benchy.task": task_id,
+            "benchy.visibility": image_visibility,
+            "benchy.cache": image_cache,
+        }
         try:
             if build_images:
-                agent_image = build_image(
-                    build_context=str(agent_spec["build_context"]),
-                    dockerfile=str(agent_spec["dockerfile"]),
-                    image_tag=agent_image,
-                )
-                verifier_image = build_image(
-                    build_context=str(verifier_spec["build_context"]),
-                    dockerfile=str(verifier_spec["dockerfile"]),
-                    image_tag=verifier_image,
-                )
+                for role, build_context, dockerfile, image_tag in (
+                    ("agent", agent_spec.get("build_context"), agent_spec.get("dockerfile"), agent_image),
+                    (
+                        "verifier",
+                        verifier_spec.get("build_context"),
+                        verifier_spec.get("dockerfile"),
+                        verifier_image,
+                    ),
+                ):
+                    _notify(
+                        {
+                            "phase": "build",
+                            "current": index,
+                            "total": total,
+                            "images_done": images_done,
+                            "images_total": images_total,
+                            "task_id": task_id,
+                            "image": role,
+                            "image_tag": image_tag,
+                            "cache": image_cache,
+                            "message": (
+                                f"{'rebuilding' if image_cache == 'rebuild' else 'building/reusing'} "
+                                f"{role} image for {task_id} ({index + 1}/{total})"
+                            ),
+                        }
+                    )
+                    built = builder(
+                        build_context=str(build_context),
+                        dockerfile=str(dockerfile),
+                        image_tag=image_tag,
+                        cache=image_cache,
+                        visibility=image_visibility,
+                        namespace=image_namespace,
+                        labels=labels,
+                        timeout=image_build_timeout_s,
+                    )
+                    if role == "agent":
+                        agent_image = built or image_tag
+                    else:
+                        verifier_image = built or image_tag
+                    images_done += 1
+                    _notify(
+                        {
+                            "phase": "build",
+                            "current": index,
+                            "total": total,
+                            "images_done": images_done,
+                            "images_total": images_total,
+                            "task_id": task_id,
+                            "image": role,
+                            "image_tag": built or image_tag,
+                            "cache": image_cache,
+                            "message": f"{role} image ready for {task_id}",
+                        }
+                    )
         except Exception as exc:  # noqa: BLE001 - fail registration, not a later run
             raise RuntimeError(
                 f"cannot materialize Terminal-Bench task {task_id}: {exc}"
             ) from exc
+
+        # Keep the verification recipes in sync with the actual (possibly
+        # namespace-qualified) image references. Health and the executor read
+        # build_spec() from here, not from the convenience copy below.
+        if "agent" in verification:
+            verification["agent"] = {**dict(verification.get("agent") or {}), "image_tag": agent_image}
+        if "verifier" in verification:
+            verification["verifier"] = {
+                **dict(verification.get("verifier") or {}),
+                "image_tag": verifier_image,
+            }
 
         env_meta = dict(tb_task.verification.get("agent") or {})
         resources_spec = dict(env_meta.get("resources") or {})
@@ -625,7 +774,12 @@ def register_terminal_bench(
                     "agent_dockerfile": agent_spec.get("dockerfile"),
                     "verifier_build_context": verifier_spec.get("build_context"),
                     "verifier_dockerfile": verifier_spec.get("dockerfile"),
+                    "cache": image_cache,
+                    "visibility": image_visibility,
+                    "namespace": image_namespace,
+                    "labels": dict(labels),
                 },
+                "license": task_license,
             }
         )
         task = TaskDef(
@@ -640,7 +794,7 @@ def register_terminal_bench(
                 "network": bool(tb_task.network),
                 "build_context": agent_spec.get("build_context"),
                 "dockerfile": agent_spec.get("dockerfile"),
-                "image_tag": agent_spec.get("image_tag"),
+                "image_tag": agent_image,
             },
             verification=verification,
             resources=resources,
@@ -657,6 +811,7 @@ def register_terminal_bench(
 
     if not tasks:
         raise ValueError("no terminal-bench tasks supplied")
+    suite_license, license_source = _resolve_suite_license(license, task_licenses)
     bmv_id = _version_id_for(benchmark_id, version, [(task, secrets[task.task_id]) for task in tasks])
     for task in tasks:
         task.benchmark_version_id = bmv_id
@@ -666,7 +821,7 @@ def register_terminal_bench(
         name=name,
         version=version,
         source="terminal-bench",
-        license="check-benchmark-license",
+        license=suite_license,
         description="Terminal-Bench task subset (artifact mode, separate verifier).",
     )
     store.save_benchmark(benchmark)
@@ -684,11 +839,29 @@ def register_terminal_bench(
         },
         provenance={
             "source": "terminal-bench",
-            "license": "check-benchmark-license",
+            "license": suite_license,
+            "license_source": license_source,
+            "task_licenses": dict(sorted(task_licenses.items())),
             "separate_verifier": True,
             "loader": "evalops.tasks.terminal_bench.load_terminal_bench",
+            "image_policy": {
+                "cache": image_cache,
+                "visibility": image_visibility,
+                "namespace": image_namespace,
+                "pushed": False,
+            },
         },
         health="unknown",
     )
     store.save_benchmark_version(version_obj, secrets)
+    _notify(
+        {
+            "phase": "persist",
+            "current": total,
+            "total": total,
+            "images_done": total * 2 if build_images else 0,
+            "images_total": total * 2 if build_images else 0,
+            "message": "benchmark version saved",
+        }
+    )
     return version_obj
