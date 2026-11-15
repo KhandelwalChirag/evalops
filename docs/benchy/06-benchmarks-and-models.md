@@ -165,11 +165,35 @@ Every model call made by an evaluated harness goes through a per-trial gateway.
 
 This is a non-negotiable requirement:
 
-1. If the price is unknown, the report says **cost unknown**, not `$0.00`.
-2. `unknown_price_calls` and token counts are always shown.
-3. Budget enforcement also works on **token caps**, independent of price.
-4. A price source is recorded: provider, manual, or user override.
-5. Changing a price table does not retroactively change a stored run.
+1. Every cost surface carries an explicit status: `KNOWN`, `KNOWN_FREE`, or
+   `UNKNOWN`.
+2. If the price is unknown, the report says **cost unknown**, not `$0.00`.
+   Unknown-price calls still count prompt/completion tokens.
+3. `KNOWN_FREE` is used only when the provider explicitly declares a zero price
+   (for example a free tier with `{"free": true}` or known zero rates). `$0.00`
+   is then the true cost, and the report says **known free**.
+4. `unknown_price_calls` and token counts are always shown.
+5. Budget enforcement also works on **token caps**, independent of price. When
+   any call is unpriced, the USD cap is reported as not enforceable; token caps
+   remain the hard limit.
+6. A price source is recorded: provider, manual, or user override.
+7. Changing a price table does not retroactively change a stored run.
+
+### Cost preflight
+
+Before a run starts, estimate full-benchmark vs task-subset cost without
+creating a container:
+
+```bash
+benchy run preflight --benchmark bmkv_... --model vendor/model \
+  --tasks write-greeting --trials 1 --json
+# or: POST /api/v1/runs:preflight
+```
+
+The result is labelled `is_estimate: true`, includes token and cost ranges,
+a confidence level (`high` / `medium` / `low`), and the token basis
+(`observed` trials where available, otherwise configured task hints). Unknown
+prices produce `cost_usd: null` and `cost_status: "UNKNOWN"`, never `$0.00`.
 
 ### Budget model
 

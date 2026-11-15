@@ -31,8 +31,10 @@ built around four non-negotiables:
 3. **A failure is a measurement only when it is reproducible.** Verifier repeats
    run on identical artifacts; disagreement becomes `VERIFIER_UNSTABLE` and is
    excluded, not scored.
-4. **Cost is a measurement.** Unknown price is shown as **unknown**, never
-   `$0.00` known. Token caps enforce a budget even without a price.
+4. **Cost is a measurement.** Every cost carries a status: `KNOWN`,
+   `KNOWN_FREE` (explicitly zero), or `UNKNOWN`. Unknown is shown as
+   **unknown**, never `$0.00` known. Token caps enforce a budget even without a
+   price, and `benchy run preflight` estimates full vs subset cost first.
 
 Agents propose. Deterministic gates, the scheduler, and typed recovery actions
 dispose.
@@ -263,7 +265,7 @@ report, or evidence bundle, and the bundle verifier scans for configured values.
 | Verifier isolation / gold restore | fresh verifier group; verifier files written after patch | `test_benchy_execution.py::test_verifier_isolation_restores_gold_after_patch` |
 | Denominator integrity | `Trial.excluded`, failure class, reason, evidence; report projection | `test_benchy_execution.py` flaky-verifier tests |
 | Verifier repeatability | `verification.repeats`, confidence `n/m PASS`, `VERIFIER_UNSTABLE` | `test_benchy_execution.py`, `test_benchy_evidence.py` |
-| Cost truth | `price_known`, `unknown_price_calls`, token caps | `test_benchy_execution.py::test_unknown_price…` |
+| Cost truth | `cost_status` (`KNOWN` / `KNOWN_FREE` / `UNKNOWN`), `unknown_price_calls`, token caps, preflight estimates | `test_benchy_cost.py` |
 | Bounded recovery | lease/fence, retry budget, typed actions, OOM test | `test_benchy_worker.py`, `test_benchy_e2e.py` |
 | No duplicate completed trials | terminal trial is the resume unit; deterministic ids | `test_benchy_worker.py` |
 | Evidence tamper detection | manifest digest + artifact hashes + root report hashes | `test_benchy_evidence.py` |

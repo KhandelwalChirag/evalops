@@ -184,7 +184,9 @@ Minimum attributes:
 - USD per trial
 - tokens per trial
 - cost per task
-- unknown-price spend
+- explicit cost status: `KNOWN`, `KNOWN_FREE`, or `UNKNOWN`
+- unknown-price spend (calls and their token counts)
+- budget caps and remaining prompt/completion tokens
 - agent (internal) spend vs evaluated agent spend
 
 ### Agent

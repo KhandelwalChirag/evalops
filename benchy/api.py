@@ -25,11 +25,18 @@ from benchy import __version__
 from benchy.benchmarks import register_local_suite, register_terminal_bench
 from benchy.config import Settings
 from benchy.context import AppContext
+from benchy.costing import (
+    CostStatus,
+    combine_statuses,
+    display_cost,
+    resolve_pricing,
+)
 from benchy.demo import ensure_demo_harness, start_demo_run
-from benchy.domain import Action, Run
+from benchy.domain import Action, Budget, ModelRef, Run
 from benchy.errors import BenchyError, Conflict, NotFound, ValidationError
 from benchy.hashing import canonical_json, sha256_json
 from benchy.ids import new_id
+from benchy.preflight import preflight
 from benchy.states import ActionStatus, ActionType, ManifestStatus, RunStatus, TrialState
 from benchy.store import Store
 from benchy.system_health import SystemHealthService
@@ -96,6 +103,15 @@ class RunIn(Strict):
 
 class ReasonIn(Strict):
     reason: str = "user action"
+
+
+class PreflightIn(Strict):
+    project_id: Optional[str] = None
+    benchmark_version_id: str
+    arms: list[ArmIn] = Field(default_factory=list)
+    task_ids: list[str] = Field(default_factory=list)
+    trials_per_task: int = 1
+    budget: dict[str, Any] = Field(default_factory=dict)
 
 
 class RetryTrialIn(Strict):
@@ -229,19 +245,62 @@ def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
     failed = sum(1 for t in trials if t.verdict and t.verdict.value == "FAIL" and not t.excluded)
     excluded = sum(1 for t in trials if t.excluded)
     data["trial_counts"] = counts
+    unknown_price_calls = sum(
+        int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0))
+        for t in trials
+    )
+    gateway_calls = sum(
+        int((t.verification or {}).get("gateway", {}).get("calls", 0)) for t in trials
+    )
+    called_trials = [
+        t
+        for t in trials
+        if int((t.verification or {}).get("gateway", {}).get("calls", 0)) > 0
+    ]
+    cost_status = (
+        combine_statuses([t.cost_status for t in called_trials])
+        if called_trials
+        else combine_statuses([arm.model.cost_status for arm in run.spec.arms])
+    )
+    if unknown_price_calls:
+        cost_status = CostStatus.UNKNOWN.value
+    observed_cost = round(sum(t.cost_usd for t in trials), 6)
+    prompt_tokens = sum(t.prompt_tokens for t in trials)
+    completion_tokens = sum(t.completion_tokens for t in trials)
+    budget = run.spec.budget
     data["totals"] = {
         "trials": len(trials),
         "passed": passed,
         "failed": failed,
         "excluded": excluded,
         "scored": passed + failed,
-        "cost_usd": round(sum(t.cost_usd for t in trials), 6),
-        "prompt_tokens": sum(t.prompt_tokens for t in trials),
-        "completion_tokens": sum(t.completion_tokens for t in trials),
-        "unknown_price_calls": sum(
-            int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0))
-            for t in trials
-        ),
+        "cost_usd": observed_cost,
+        "cost_status": cost_status,
+        "cost_display": display_cost(observed_cost, cost_status),
+        "usd_is_lower_bound": cost_status == CostStatus.UNKNOWN.value,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "calls": gateway_calls,
+        "unknown_price_calls": unknown_price_calls,
+        "budget": {
+            "max_usd": budget.max_usd,
+            "spent_usd": observed_cost,
+            "remaining_usd": (
+                round(max(0.0, float(budget.max_usd) - observed_cost), 6)
+                if budget.max_usd is not None
+                else None
+            ),
+            "usd_cap_enforceable": cost_status != CostStatus.UNKNOWN.value,
+            "max_prompt_tokens": budget.max_prompt_tokens,
+            "prompt_tokens": prompt_tokens,
+            "remaining_prompt_tokens": max(0, int(budget.max_prompt_tokens) - prompt_tokens),
+            "max_completion_tokens": budget.max_completion_tokens,
+            "completion_tokens": completion_tokens,
+            "remaining_completion_tokens": max(
+                0, int(budget.max_completion_tokens) - completion_tokens
+            ),
+            "token_caps_are_hard_limit": cost_status == CostStatus.UNKNOWN.value,
+        },
     }
     guardian_proposal = (run.recovery or {}).get("guardian_proposal")
     data["proposals"] = [guardian_proposal] if isinstance(guardian_proposal, dict) else []
@@ -537,6 +596,22 @@ def create_app(
     def stats():
         runs = ctx.store.list_runs(limit=1000)
         trials = [t for run in runs for t in ctx.store.list_trials(run.run_id)]
+        unknown_calls = sum(
+            int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0))
+            for t in trials
+        )
+        called = [
+            t
+            for t in trials
+            if int((t.verification or {}).get("gateway", {}).get("calls", 0)) > 0
+        ]
+        statuses = [t.cost_status for t in called]
+        for run in runs:
+            statuses.extend(arm.model.cost_status for arm in run.spec.arms)
+        cost_status = combine_statuses(statuses)
+        if unknown_calls:
+            cost_status = CostStatus.UNKNOWN.value
+        observed_cost = round(sum(t.cost_usd for t in trials), 6)
         return {
             "runs": len(runs),
             "active_runs": sum(
@@ -546,11 +621,10 @@ def create_app(
             "passed": sum(1 for t in trials if t.verdict and t.verdict.value == "PASS"),
             "failed": sum(1 for t in trials if t.verdict and t.verdict.value == "FAIL"),
             "excluded": sum(1 for t in trials if t.excluded),
-            "cost_usd": round(sum(t.cost_usd for t in trials), 6),
-            "unknown_price_calls": sum(
-                int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0))
-                for t in trials
-            ),
+            "cost_usd": observed_cost,
+            "cost_status": cost_status,
+            "cost_display": display_cost(observed_cost, cost_status),
+            "unknown_price_calls": unknown_calls,
         }
 
     # -- system observation (T6; additive, read-only except capacity:apply) --
@@ -874,6 +948,7 @@ def create_app(
             for model in endpoint.models:
                 pricing = dict(endpoint.pricing)
                 pricing.update(model.pricing or {})
+                known, input_rate, output_rate, cost_status = resolve_pricing(pricing)
                 items.append(
                     {
                         "endpoint_id": endpoint.endpoint_id,
@@ -888,8 +963,10 @@ def create_app(
                         "reasoning": model.reasoning,
                         "tags": model.tags,
                         "pricing": pricing,
-                        "price_known": bool(pricing.get("known", False))
-                        and pricing.get("input_per_1m") is not None,
+                        "price_known": known,
+                        "cost_status": cost_status,
+                        "input_per_1m": input_rate,
+                        "output_per_1m": output_rate,
                         "pricing_source": pricing.get("source", "unknown"),
                         "ref": f"{endpoint.endpoint_id}::{model.model_id}",
                     }
@@ -995,6 +1072,61 @@ def create_app(
             return _run_public(ctx, run)
 
         return idempotent(request, "runs", body.model_dump(), action, status_code=201)
+
+    @app.post(f"{API}/runs:preflight")
+    def preflight_run(body: PreflightIn):
+        pid = project_id_or_default(body.project_id)
+        bmv = ctx.store.get_benchmark_version(body.benchmark_version_id)
+        models: list[ModelRef] = []
+        seen: set[str] = set()
+        for raw in body.arms:
+            arm_bmv = str(raw.benchmark_version_id or bmv.benchmark_version_id)
+            if arm_bmv != bmv.benchmark_version_id:
+                raise ValidationError(
+                    "preflight arms must reference the requested benchmark version",
+                    fields={"arms": f"expected {bmv.benchmark_version_id}"},
+                )
+            model_ids = list(raw.model_ids) or ([raw.model_id] if raw.model_id else [])
+            if not model_ids:
+                raise ValidationError("preflight arm must name at least one model")
+            for ref in model_ids:
+                model = ctx.store.resolve_model(str(ref), pid)
+                key = f"{model.endpoint_id}::{model.model_id}"
+                if key not in seen:
+                    seen.add(key)
+                    models.append(model)
+        if not models:
+            raise ValidationError("preflight requires at least one model arm")
+        return preflight(
+            ctx.store,
+            benchmark_version=bmv,
+            models=models,
+            task_ids=body.task_ids,
+            trials_per_task=body.trials_per_task,
+            budget=Budget.from_dict(body.budget),
+        )
+
+    @app.get(f"{API}/runs/{{run_id}}/preflight")
+    def get_run_preflight(run_id: str):
+        run = ctx.store.get_run(run_id)
+        if not run.spec.arms:
+            raise ValidationError("run has no model arms")
+        bmv = ctx.store.get_benchmark_version(run.spec.arms[0].benchmark_version_id)
+        models: list[ModelRef] = []
+        seen: set[str] = set()
+        for arm in run.spec.arms:
+            key = f"{arm.model.endpoint_id}::{arm.model.model_id}"
+            if key not in seen:
+                seen.add(key)
+                models.append(arm.model)
+        return preflight(
+            ctx.store,
+            benchmark_version=bmv,
+            models=models,
+            task_ids=run.spec.task_ids,
+            trials_per_task=run.spec.trials_per_task,
+            budget=run.spec.budget,
+        )
 
     @app.post(f"{API}/runs/{{run_id}}:plan")
     def plan_run(run_id: str, request: Request):

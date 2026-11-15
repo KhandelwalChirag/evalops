@@ -23,6 +23,7 @@ from benchy import __version__
 from benchy.benchmarks import ensure_builtins, register_local_suite, register_terminal_bench
 from benchy.config import Settings
 from benchy.context import AppContext
+from benchy.costing import display_cost, normalize_status
 from benchy.demo import run_demo, wait_for_run
 from benchy.doctor import run_doctor
 from benchy.errors import BenchyError
@@ -390,8 +391,12 @@ def _wait_and_report(client: ApiClient, run_id: str, args: argparse.Namespace) -
         _print(payload, True)
     else:
         totals = run.get("totals", {})
+        display = totals.get("cost_display") or display_cost(
+            totals.get("cost_usd", 0.0),
+            totals.get("cost_status", "UNKNOWN"),
+        )
         print(f"\n{run['status']}  passed={totals.get('passed')} failed={totals.get('failed')} "
-              f"excluded={totals.get('excluded')} cost=${totals.get('cost_usd')}")
+              f"excluded={totals.get('excluded')} cost={display}")
         if report:
             print(client.get_text(f"/runs/{run_id}/report?format=md"))
         if verification is not None:
@@ -430,6 +435,82 @@ def cmd_run_watch(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_run_preflight(args: argparse.Namespace) -> int:
+    client = _client(args)
+    models = [item.strip() for item in args.model.split(",") if item.strip()]
+    tasks = [item.strip() for item in (args.tasks or "").split(",") if item.strip()]
+    body = {
+        "benchmark_version_id": args.benchmark,
+        "arms": [{"benchmark_version_id": args.benchmark, "model_ids": models}],
+        "task_ids": tasks,
+        "trials_per_task": args.trials,
+        "budget": {
+            "max_usd": args.max_usd,
+            "max_prompt_tokens": args.max_prompt_tokens,
+            "max_completion_tokens": args.max_completion_tokens,
+        },
+    }
+    data = client.post("/runs:preflight", body, key=f"preflight-{time.time_ns()}")
+    if args.json:
+        _print(data, True)
+        return EXIT_OK
+
+    def _scope(scope: dict[str, Any]) -> list[str]:
+        tokens = scope.get("tokens") or {}
+        models_text = ", ".join(item["model_id"] for item in scope.get("models") or [])
+        lines = [
+            f"{scope.get('scope', 'scope'):<8}{scope.get('task_count', 0)} tasks · "
+            f"{scope.get('trials', 0)} trials · {scope.get('calls', 0)} calls · {models_text}",
+        ]
+        status = normalize_status(scope.get("cost_status"))
+        if status == "UNKNOWN":
+            cost_text = "unknown"
+            unknown = [
+                item["model_id"]
+                for item in scope.get("models") or []
+                if normalize_status(item.get("cost_status")) == "UNKNOWN"
+            ]
+            cost_text += f" (unpriced: {', '.join(unknown) or 'model'})"
+        else:
+            cost_text = display_cost(scope.get("cost_usd"), status)
+            rng = scope.get("cost_range_usd")
+            if rng:
+                cost_text += f" (range ${float(rng['low']):.4f}–${float(rng['high']):.4f})"
+        lines.append(
+            f"        cost {cost_text} · tokens {tokens.get('prompt_tokens', 0)} prompt / "
+            f"{tokens.get('completion_tokens', 0)} completion"
+        )
+        budget = scope.get("budget") or {}
+        usd = (
+            "no USD cap"
+            if budget.get("max_usd") is None
+            else f"USD cap ${float(budget['max_usd']):.4f}"
+        )
+        cap_note = (
+            "not enforceable for unpriced calls; token caps are the hard limit"
+            if not budget.get("usd_cap_enforceable", True)
+            else budget.get("note", "")
+        )
+        lines.append(
+            f"        budget {usd} · prompt {budget.get('prompt_tokens', 0)}/"
+            f"{budget.get('max_prompt_tokens', 0)} · completion "
+            f"{budget.get('completion_tokens', 0)}/{budget.get('max_completion_tokens', 0)}"
+            + (f" · {cap_note}" if cap_note else "")
+        )
+        lines.append(f"        confidence {scope.get('confidence', 'low')} · basis {scope.get('basis_counts')}")
+        return lines
+
+    print("Cost preflight — estimate with ranges, not a quote")
+    print(f"benchmark {data.get('benchmark_version_id')} · confidence {data.get('confidence')}")
+    for scope in (data.get("full"), data.get("subset")):
+        if scope:
+            for line in _scope(scope):
+                print(line)
+    for note in data.get("notes") or []:
+        print(f"note    {note}")
+    return EXIT_OK
+
+
 def cmd_run_list(args: argparse.Namespace) -> int:
     client = _client(args)
     query = urllib.parse.urlencode(
@@ -441,10 +522,14 @@ def cmd_run_list(args: argparse.Namespace) -> int:
     else:
         for run in data["items"]:
             totals = run.get("totals", {})
+            display = totals.get("cost_display") or display_cost(
+                totals.get("cost_usd", 0.0),
+                totals.get("cost_status", "UNKNOWN"),
+            )
             print(
                 f"{run['run_id']}  {run['status']:<10}  "
                 f"{totals.get('passed', 0)}/{totals.get('scored', 0)}  "
-                f"excluded={totals.get('excluded', 0)}  ${totals.get('cost_usd', 0):.4f}  "
+                f"excluded={totals.get('excluded', 0)}  {display}  "
                 f"{run.get('harness', {}).get('name', '') if run.get('harness') else ''}"
             )
     return EXIT_OK
@@ -662,8 +747,11 @@ def cmd_models_list(args: argparse.Namespace) -> int:
         _print(data, True)
     else:
         for model in data["items"]:
-            price = "unknown" if not model["price_known"] else "known"
-            print(f"{model['ref']:<42}  {model['model_id']:<32}  price={price:<7} "
+            status = normalize_status(
+                model.get("cost_status"),
+                default="KNOWN" if model.get("price_known") else "UNKNOWN",
+            )
+            print(f"{model['ref']:<42}  {model['model_id']:<32}  cost={status:<10} "
                   f"{'tools' if model['tools'] else ''}  {model['pricing_source']}")
     return EXIT_OK
 
@@ -900,6 +988,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verify", action="store_true")
     p.add_argument("--timeout", type=float, default=900.0)
     p.set_defaults(func=cmd_run_start)
+
+    p = run_sub.add_parser("preflight", help="estimate full vs subset cost before starting")
+    common(p)
+    p.add_argument("--benchmark", required=True)
+    p.add_argument("--model", required=True, help="comma-separated model references")
+    p.add_argument("--tasks", default="", help="comma-separated subset task ids (default: full)")
+    p.add_argument("--trials", type=int, default=1)
+    p.add_argument("--max-usd", type=float, default=5.0)
+    p.add_argument("--max-prompt-tokens", type=int, default=2_000_000)
+    p.add_argument("--max-completion-tokens", type=int, default=200_000)
+    p.set_defaults(func=cmd_run_preflight)
 
     p = run_sub.add_parser("watch", help="watch a run")
     common(p)
