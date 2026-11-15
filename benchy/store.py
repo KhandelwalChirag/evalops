@@ -409,6 +409,39 @@ CREATE TABLE IF NOT EXISTS setup_sessions (
 CREATE INDEX IF NOT EXISTS idx_setup_sessions_project
   ON setup_sessions(project_id, created_at);
 
+-- Durable guided-setup jobs. A start request enqueues one row and returns;
+-- the worker claims it with a lease so onboarding survives a client disconnect
+-- or an API restart. At most one active job exists per session (partial unique
+-- index), which is what makes duplicate starts idempotent across processes.
+CREATE TABLE IF NOT EXISTS setup_jobs (
+  job_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  phase TEXT NOT NULL DEFAULT 'queued',
+  phase_detail TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  attempt INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 2,
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  cancel_reason TEXT NOT NULL DEFAULT '',
+  holder_id TEXT NOT NULL DEFAULT '',
+  lease_expires_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  started_at REAL,
+  finished_at REAL,
+  error_json TEXT NOT NULL DEFAULT '{}',
+  result_json TEXT NOT NULL DEFAULT '{}',
+  phases_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_setup_jobs_status
+  ON setup_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_setup_jobs_session
+  ON setup_jobs(session_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_setup_jobs_active
+  ON setup_jobs(session_id) WHERE status IN ('queued', 'running');
+
 CREATE TABLE IF NOT EXISTS nodes (
   node_id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -2606,6 +2639,406 @@ class Store:
         sql += " ORDER BY created_at DESC LIMIT ?"
         params.append(max(1, min(500, int(limit))))
         return [self._setup_session_row(row) for row in self._all(sql, params)]
+
+    # -- guided setup jobs ------------------------------------------------
+
+    @staticmethod
+    def _setup_job_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "job_id": row["job_id"],
+            "session_id": row["session_id"],
+            "project_id": row["project_id"],
+            "status": row["status"],
+            "phase": row["phase"],
+            "phase_detail": row["phase_detail"],
+            "reason": row["reason"],
+            "attempt": int(row["attempt"] or 0),
+            "max_attempts": int(row["max_attempts"] or 2),
+            "cancel_requested": bool(row["cancel_requested"]),
+            "cancel_reason": row["cancel_reason"],
+            "holder_id": row["holder_id"],
+            "lease_expires_at": row["lease_expires_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "error": json.loads(row["error_json"] or "{}"),
+            "result": json.loads(row["result_json"] or "{}"),
+            "phases": json.loads(row["phases_json"] or "[]"),
+        }
+
+    def save_setup_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO setup_jobs(job_id,session_id,project_id,status,"
+                "phase,phase_detail,reason,attempt,max_attempts,cancel_requested,cancel_reason,"
+                "holder_id,lease_expires_at,created_at,updated_at,started_at,finished_at,"
+                "error_json,result_json,phases_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    job["job_id"],
+                    job["session_id"],
+                    job["project_id"],
+                    job["status"],
+                    job.get("phase") or "queued",
+                    job.get("phase_detail") or "",
+                    job.get("reason") or "",
+                    int(job.get("attempt") or 0),
+                    int(job.get("max_attempts") or 2),
+                    1 if job.get("cancel_requested") else 0,
+                    job.get("cancel_reason") or "",
+                    job.get("holder_id") or "",
+                    job.get("lease_expires_at"),
+                    job["created_at"],
+                    job.get("updated_at") or now(),
+                    job.get("started_at"),
+                    job.get("finished_at"),
+                    canonical_json(job.get("error") or {}),
+                    canonical_json(job.get("result") or {}),
+                    canonical_json(job.get("phases") or []),
+                ),
+            )
+        self._notify()
+        return job
+
+    def create_setup_job(self, job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Insert a job unless the session already has an active one.
+
+        The partial unique index makes this atomic across API processes; the
+        second caller receives the existing job and ``created=False``.
+        """
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT * FROM setup_jobs WHERE session_id=? "
+                "AND status IN ('queued','running') ORDER BY created_at LIMIT 1",
+                (job["session_id"],),
+            ).fetchone()
+            if row is not None:
+                return self._setup_job_row(row), False
+            try:
+                c.execute(
+                    "INSERT INTO setup_jobs(job_id,session_id,project_id,status,phase,"
+                    "phase_detail,reason,attempt,max_attempts,cancel_requested,cancel_reason,"
+                    "holder_id,lease_expires_at,created_at,updated_at,started_at,"
+                    "finished_at,error_json,result_json,phases_json) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        job["job_id"],
+                        job["session_id"],
+                        job["project_id"],
+                        job.get("status") or "queued",
+                        job.get("phase") or "queued",
+                        job.get("phase_detail") or "",
+                        job.get("reason") or "",
+                        int(job.get("attempt") or 0),
+                        int(job.get("max_attempts") or 2),
+                        1 if job.get("cancel_requested") else 0,
+                        job.get("cancel_reason") or "",
+                        job.get("holder_id") or "",
+                        job.get("lease_expires_at"),
+                        job["created_at"],
+                        job.get("updated_at") or job["created_at"],
+                        job.get("started_at"),
+                        job.get("finished_at"),
+                        canonical_json(job.get("error") or {}),
+                        canonical_json(job.get("result") or {}),
+                        canonical_json(job.get("phases") or []),
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                row = c.execute(
+                    "SELECT * FROM setup_jobs WHERE session_id=? "
+                    "AND status IN ('queued','running') ORDER BY created_at LIMIT 1",
+                    (job["session_id"],),
+                ).fetchone()
+                if row is None:
+                    raise
+                return self._setup_job_row(row), False
+        self._notify()
+        return self.get_setup_job(job["job_id"]), True
+
+    def get_setup_job(self, job_id: str) -> dict[str, Any]:
+        row = self._one("SELECT * FROM setup_jobs WHERE job_id=?", (job_id,))
+        if row is None:
+            raise NotFound(f"setup job not found: {job_id}")
+        return self._setup_job_row(row)
+
+    def get_setup_job_for_session(
+        self, session_id: str, *, active_only: bool = False
+    ) -> Optional[dict[str, Any]]:
+        sql = "SELECT * FROM setup_jobs WHERE session_id=?"
+        if active_only:
+            sql += " AND status IN ('queued','running')"
+        sql += " ORDER BY created_at DESC LIMIT 1"
+        row = self._one(sql, (session_id,))
+        return self._setup_job_row(row) if row is not None else None
+
+    def list_setup_jobs(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM setup_jobs"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_id:
+            clauses.append("session_id=?")
+            params.append(session_id)
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(500, int(limit))))
+        return [self._setup_job_row(row) for row in self._all(sql, params)]
+
+    def claim_next_setup_job(
+        self, *, holder_id: str, ttl_s: int = 60
+    ) -> Optional[dict[str, Any]]:
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT * FROM setup_jobs WHERE status='queued' AND cancel_requested=0 "
+                "ORDER BY created_at, job_id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            job = self._setup_job_row(row)
+            ts = now()
+            attempt = job["attempt"] + 1
+            c.execute(
+                "UPDATE setup_jobs SET status='running', attempt=?, holder_id=?, "
+                "lease_expires_at=?, started_at=COALESCE(started_at, ?), updated_at=? "
+                "WHERE job_id=? AND status='queued'",
+                (attempt, holder_id, ts + ttl_s, ts, ts, job["job_id"]),
+            )
+        self._notify()
+        return self.get_setup_job(job["job_id"])
+
+    def heartbeat_setup_job(
+        self, job_id: str, *, holder_id: str, ttl_s: int = 60
+    ) -> bool:
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE setup_jobs SET lease_expires_at=?, updated_at=? "
+                "WHERE job_id=? AND status='running' AND holder_id=?",
+                (now() + ttl_s, now(), job_id, holder_id),
+            )
+            return cur.rowcount > 0
+
+    def set_setup_job_phase(
+        self,
+        job_id: str,
+        phase: str,
+        detail: str = "",
+        *,
+        holder_id: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Record a phase transition, appending durable history.
+
+        Returns ``None`` when the caller no longer owns a running job, so a
+        stale worker cannot overwrite a requeued or cancelled job.
+        """
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM setup_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"setup job not found: {job_id}")
+            job = self._setup_job_row(row)
+            if job["status"] != "running":
+                return None
+            if holder_id and job["holder_id"] != holder_id:
+                return None
+            ts = now()
+            history = list(job["phases"])
+            if not history or history[-1].get("phase") != phase:
+                history.append({"phase": phase, "at": ts, "detail": detail})
+            else:
+                history[-1] = {"phase": phase, "at": history[-1].get("at", ts), "detail": detail}
+            c.execute(
+                "UPDATE setup_jobs SET phase=?, phase_detail=?, phases_json=?, updated_at=? "
+                "WHERE job_id=?",
+                (phase, detail, canonical_json(history), ts, job_id),
+            )
+        self._notify()
+        return self.get_setup_job(job_id)
+
+    def finish_setup_job(
+        self,
+        job_id: str,
+        status: str,
+        *,
+        phase: str = "",
+        detail: str = "",
+        error: Optional[dict[str, Any]] = None,
+        result: Optional[dict[str, Any]] = None,
+        holder_id: str = "",
+    ) -> dict[str, Any]:
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM setup_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"setup job not found: {job_id}")
+            job = self._setup_job_row(row)
+            if holder_id and job["holder_id"] and job["holder_id"] != holder_id:
+                return job
+            ts = now()
+            history = list(job["phases"])
+            if phase and (not history or history[-1].get("phase") != phase):
+                history.append({"phase": phase, "at": ts, "detail": detail or status})
+            c.execute(
+                "UPDATE setup_jobs SET status=?, phase=?, phase_detail=?, phases_json=?, "
+                "finished_at=?, updated_at=?, error_json=?, result_json=?, "
+                "lease_expires_at=NULL WHERE job_id=?",
+                (
+                    status,
+                    phase or job["phase"],
+                    detail or job["phase_detail"],
+                    canonical_json(history),
+                    ts,
+                    ts,
+                    canonical_json(error or {}),
+                    canonical_json(result or {}),
+                    job_id,
+                ),
+            )
+        self._notify()
+        return self.get_setup_job(job_id)
+
+    def request_setup_cancel(
+        self, session_id: str, *, reason: str = "cancelled by user"
+    ) -> Optional[dict[str, Any]]:
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT * FROM setup_jobs WHERE session_id=? "
+                "AND status IN ('queued','running') ORDER BY created_at LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            job = self._setup_job_row(row)
+            ts = now()
+            history = list(job["phases"])
+            if job["status"] == "queued":
+                history.append({"phase": "cancelled", "at": ts, "detail": reason})
+                c.execute(
+                    "UPDATE setup_jobs SET status='cancelled', phase='cancelled', "
+                    "phase_detail=?, cancel_requested=1, cancel_reason=?, phases_json=?, "
+                    "finished_at=?, updated_at=?, error_json=? WHERE job_id=?",
+                    (
+                        reason,
+                        reason,
+                        canonical_json(history),
+                        ts,
+                        ts,
+                        canonical_json(
+                            {
+                                "code": "SETUP_CANCELLED",
+                                "title": "Setup cancelled",
+                                "status": 409,
+                                "detail": reason,
+                                "fields": {},
+                                "at": ts,
+                            }
+                        ),
+                        job["job_id"],
+                    ),
+                )
+            else:
+                c.execute(
+                    "UPDATE setup_jobs SET cancel_requested=1, cancel_reason=?, updated_at=? "
+                    "WHERE job_id=?",
+                    (reason, ts, job["job_id"]),
+                )
+        self._notify()
+        return self.get_setup_job(job["job_id"])
+
+    def recover_setup_jobs(self, *, holder_id: str = "") -> list[dict[str, Any]]:
+        """Requeue or fail jobs whose worker died; never run them twice."""
+        ts = now()
+        outcomes: list[dict[str, Any]] = []
+        holder_clause = " OR (holder_id!='' AND holder_id=?)" if holder_id else ""
+        params: list[Any] = [ts]
+        if holder_id:
+            params.append(holder_id)
+        with self._tx() as c:
+            rows = c.execute(
+                "SELECT * FROM setup_jobs WHERE status='running' AND "
+                "(lease_expires_at IS NULL OR lease_expires_at < ?" + holder_clause + ") "
+                "ORDER BY created_at",
+                tuple(params),
+            ).fetchall()
+            for row in rows:
+                job = self._setup_job_row(row)
+                history = list(job["phases"])
+                if job["attempt"] >= job["max_attempts"]:
+                    detail = (
+                        "the setup worker stopped before finishing; "
+                        f"retry budget exhausted after {job['attempt']} attempt(s)"
+                    )
+                    history.append({"phase": "failed", "at": ts, "detail": detail})
+                    c.execute(
+                        "UPDATE setup_jobs SET status='failed', phase='failed', "
+                        "phase_detail=?, phases_json=?, holder_id='', lease_expires_at=NULL, "
+                        "finished_at=?, updated_at=?, error_json=? WHERE job_id=?",
+                        (
+                            detail,
+                            canonical_json(history),
+                            ts,
+                            ts,
+                            canonical_json(
+                                {
+                                    "code": "SETUP_JOB_LOST",
+                                    "title": "Setup worker stopped",
+                                    "status": 500,
+                                    "detail": detail,
+                                    "fields": {},
+                                    "at": ts,
+                                }
+                            ),
+                            job["job_id"],
+                        ),
+                    )
+                    outcomes.append(
+                        {
+                            "job_id": job["job_id"],
+                            "session_id": job["session_id"],
+                            "outcome": "failed",
+                            "attempts": job["attempt"],
+                            "detail": detail,
+                        }
+                    )
+                else:
+                    history.append(
+                        {
+                            "phase": "queued",
+                            "at": ts,
+                            "detail": "requeued after the setup worker stopped",
+                        }
+                    )
+                    c.execute(
+                        "UPDATE setup_jobs SET status='queued', phase='queued', "
+                        "phase_detail=?, phases_json=?, holder_id='', lease_expires_at=NULL, "
+                        "updated_at=? WHERE job_id=?",
+                        (
+                            "requeued after the setup worker stopped",
+                            canonical_json(history),
+                            ts,
+                            job["job_id"],
+                        ),
+                    )
+                    outcomes.append(
+                        {
+                            "job_id": job["job_id"],
+                            "session_id": job["session_id"],
+                            "outcome": "requeued",
+                            "attempts": job["attempt"],
+                            "detail": "",
+                        }
+                    )
+        if outcomes:
+            self._notify()
+        return outcomes
 
     # -- node registry / placements ---------------------------------------
     # The scheduler owns placement; these tables make the NodeManager's

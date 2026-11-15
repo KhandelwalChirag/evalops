@@ -44,6 +44,42 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
 
 SCHEMA_VERSION = 1
 
+# Honest setup phases, in order. The worker appends a durable transition for
+# each one; the UI renders the server's phase, never a client-side guess.
+SETUP_PHASES: tuple[str, ...] = (
+    "resolving",
+    "cloning",
+    "gates",
+    "freeze",
+    "plan",
+    "queued",
+)
+SETUP_PHASE_PERCENT = {
+    "queued": 0,
+    "resolving": 5,
+    "cloning": 15,
+    "gates": 35,
+    "freeze": 75,
+    "plan": 85,
+    "started": 100,
+}
+SETUP_PHASE_MESSAGE = {
+    "resolving": "resolving the repository and exact commit",
+    "cloning": "cloning or checking out the resolved commit",
+    "gates": "scanning the repository and running required onboarding gates",
+    "freeze": "freezing the gated harness manifest",
+    "plan": "planning the run matrix, cost, and capacity",
+    "queued": "run queued for the worker",
+}
+
+
+class _SetupCancelled(Exception):
+    """The user cancelled the setup job; stop at a phase boundary."""
+
+
+class _SetupJobLost(Exception):
+    """This worker no longer owns the job (requeued or cancelled elsewhere)."""
+
 PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "nvidia-nim": {
         "label": "NVIDIA NIM",
@@ -402,129 +438,303 @@ class SetupService:
         reason: str = "guided setup",
         idempotency_key: str = "",
     ) -> dict[str, Any]:
-        """Resolve, onboard, plan, and start the linked run.
+        """Enqueue a durable setup job and return the session immediately.
 
-        Synchronous by design for the MVP. It may clone a repository and run
-        all onboarding gates before returning; callers should not assume a
-        short request. The durable session makes a retry or a later async
-        worker implementation safe.
+        The HTTP layer answers 202. Onboarding, gates, freeze, planning, and
+        queueing run in the worker; the session and job rows are the truth the
+        client polls, so a reload or an API restart resumes from the same
+        phase. A second start for an active or already-started session returns
+        the existing state without creating a second job or run.
         """
         with _START_LOCK:
             record = self.store.get_setup_session(session_id)
             if record["run_id"]:
                 return self._public_session(record)
-            if record["status"] == "starting":
-                raise Conflict("setup session is already starting")
-
-            record["status"] = "starting"
-            record["updated_at"] = now()
-            record["error"] = {}
-            if idempotency_key:
-                record["start_key"] = idempotency_key
-            self.store.save_setup_session(record)
-
-            try:
-                source = self._source_for(record)
-                record["source_id"] = source.source_id
-                record["updated_at"] = now()
-                self.store.save_setup_session(record)
-
-                harness, agent_run_id, gates = self._harness_for(record, source)
-                record["harness_manifest_id"] = harness.manifest_id
-                record["agent_run_id"] = agent_run_id
-                record["selection"]["gates"] = gates
-                record["updated_at"] = now()
-                self.store.save_setup_session(record)
-
-                if harness.status not in {ManifestStatus.GATED, ManifestStatus.FROZEN}:
-                    raise self._gate_conflict(harness)
-                if harness.status is ManifestStatus.GATED:
-                    harness = self.context.onboarding.freeze(harness.manifest_id)
-                    record["harness_manifest_id"] = harness.manifest_id
-                    record["selection"]["gates"] = gates
+            active = self.store.get_setup_job_for_session(session_id, active_only=True)
+            if active is not None:
+                if record["status"] != "starting":
+                    record["status"] = "starting"
                     record["updated_at"] = now()
                     self.store.save_setup_session(record)
-                if harness.status is not ManifestStatus.FROZEN:
-                    raise self._gate_conflict(harness)
+                return self._public_session(self.store.get_setup_session(session_id))
 
-                selection = record["selection"]
-                benchmark_ids = [
-                    str(item["benchmark_version_id"]) for item in selection["benchmarks"]
-                ]
-                if not benchmark_ids:
-                    raise ValidationError(
-                        "setup session has no selected benchmark versions",
-                        fields={"benchmark_version_ids": "empty"},
-                    )
-                model_ref = str((selection.get("model") or {}).get("ref") or "")
-                task_ids = list(selection.get("task_ids") or [])
-                if not task_ids:
-                    raise ValidationError(
-                        "setup session has no selected tasks",
-                        fields={"task_ids": "empty"},
-                    )
-                request = record["request"]
-                run = self.context.runs.create(
-                    project_id=record["project_id"],
-                    harness_manifest_id=harness.manifest_id,
-                    arms=[
-                        {"benchmark_version_id": benchmark_id, "model_ids": [model_ref]}
-                        for benchmark_id in benchmark_ids
-                    ],
-                    benchmark_version_id=benchmark_ids[0],
-                    task_ids=task_ids,
-                    trials_per_task=int(request.get("trials_per_task") or 1),
-                    budget=dict(selection.get("budget") or {}),
-                    concurrency=dict(selection.get("concurrency") or {}),
-                    verification={"repeats": int(request.get("verification_repeats") or 2)},
-                    metadata={
-                        "setup_session_id": session_id,
-                        "assistant_harness": request.get("assistant_harness"),
-                        "benchmark_family": request.get("benchmark_family"),
-                        "source_id": source.source_id,
-                        "scope": request.get("scope"),
-                    },
-                    idempotency_key=f"setup:{session_id}",
-                )
-                plan = self.context.runs.plan(run.run_id)
-                started = self.context.runs.start(run.run_id, reason=reason)
-                record["run_id"] = started.run_id
-                record["status"] = "started"
-                record["result"] = {
-                    "plan": plan.to_dict(),
-                    "run_status": started.status.value,
-                    "started_at": now(),
+            created = now()
+            job, is_new = self.store.create_setup_job(
+                {
+                    "job_id": new_id("setup"),
+                    "session_id": session_id,
+                    "project_id": record["project_id"],
+                    "status": "queued",
+                    "phase": "queued",
+                    "phase_detail": reason,
+                    "reason": reason,
+                    "max_attempts": 2,
+                    "created_at": created,
+                    "updated_at": created,
+                    "phases": [],
                 }
+            )
+            if is_new:
+                record = self.store.get_setup_session(session_id)
+                record["status"] = "starting"
                 record["error"] = {}
-                record["updated_at"] = now()
+                record["updated_at"] = created
+                if idempotency_key:
+                    record["start_key"] = idempotency_key
                 self.store.save_setup_session(record)
-                return self._public_session(record)
-            except BenchyError as exc:
-                record["status"] = "failed"
-                record["error"] = {
-                    "code": exc.code,
-                    "title": exc.title,
-                    "status": exc.status,
-                    "detail": exc.detail,
-                    "fields": dict(exc.fields),
-                    "at": now(),
-                }
-                record["updated_at"] = now()
-                self.store.save_setup_session(record)
-                raise
-            except Exception as exc:
-                record["status"] = "failed"
-                record["error"] = {
-                    "code": "SETUP_START_FAILED",
-                    "title": "Setup start failed",
-                    "status": 500,
-                    "detail": f"{type(exc).__name__}: {exc}",
-                    "fields": {},
-                    "at": now(),
-                }
-                record["updated_at"] = now()
-                self.store.save_setup_session(record)
-                raise
+            else:
+                # Another process won the insert race; make the session flag
+                # agree with the active job instead of leaving a stale draft.
+                record = self.store.get_setup_session(session_id)
+                if record["status"] != "starting":
+                    record["status"] = "starting"
+                    record["updated_at"] = now()
+                    self.store.save_setup_session(record)
+            return self._public_session(self.store.get_setup_session(session_id))
+
+    def retry_session(
+        self,
+        session_id: str,
+        *,
+        reason: str = "retry guided setup",
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        """Retry a failed/cancelled session with its saved inputs.
+
+        Idempotent: an active job or an existing run is returned unchanged.
+        """
+        return self.start_session(
+            session_id, reason=reason, idempotency_key=idempotency_key
+        )
+
+    def cancel_session(
+        self, session_id: str, *, reason: str = "cancelled by user"
+    ) -> dict[str, Any]:
+        """Cancel a queued setup immediately, or ask a running one to stop.
+
+        A running job stops at the next phase boundary; it cannot interrupt a
+        blocking git clone or gate process mid-call. The response says exactly
+        which of those happened.
+        """
+        with _START_LOCK:
+            record = self.store.get_setup_session(session_id)
+            if record["run_id"]:
+                raise Conflict(
+                    "setup already produced a run; cancel the run instead",
+                    fields={"run_id": record["run_id"]},
+                )
+            job = self.store.request_setup_cancel(session_id, reason=reason)
+            if job is None:
+                if record["status"] in {"failed", "cancelled"}:
+                    return self._public_session(record)
+                raise Conflict("setup session has no active setup job")
+            if job["status"] == "cancelled":
+                record["status"] = "cancelled"
+                record["error"] = dict(job.get("error") or {})
+            else:
+                # Still running: the phase view stays honest until the worker
+                # observes cancel_requested at the next boundary.
+                record["status"] = "starting"
+            record["updated_at"] = now()
+            self.store.save_setup_session(record)
+            return self._public_session(self.store.get_setup_session(session_id))
+
+    def run_job(self, job_id: str) -> dict[str, Any]:
+        """Execute one claimed setup job (called by the worker)."""
+        job = self.store.get_setup_job(job_id)
+        record = self.store.get_setup_session(job["session_id"])
+        if job["status"] != "running":
+            return self._public_session(record)
+        holder = job["holder_id"]
+        try:
+            return self._execute_job(job, record, holder)
+        except _SetupJobLost:
+            # The lease was reclaimed (worker restart) or the job was
+            # cancelled/queued by another process; never overwrite it.
+            return self._public_session(self.store.get_setup_session(job["session_id"]))
+        except _SetupCancelled as exc:
+            return self._finish_failed(job, record, exc, cancelled=True)
+        except BenchyError as exc:
+            return self._finish_failed(job, record, exc)
+        except Exception as exc:  # noqa: BLE001 - surface, never swallow
+            return self._finish_failed(job, record, exc)
+
+    def _execute_job(
+        self, job: dict[str, Any], record: dict[str, Any], holder: str
+    ) -> dict[str, Any]:
+        job_id = job["job_id"]
+        session_id = job["session_id"]
+        reason = str(job.get("reason") or "guided setup")
+
+        def advance(phase: str, detail: str) -> None:
+            nonlocal job
+            updated = self.store.set_setup_job_phase(
+                job_id, phase, detail, holder_id=holder
+            )
+            if updated is None:
+                raise _SetupJobLost()
+            job = updated
+            if job["cancel_requested"]:
+                raise _SetupCancelled(job.get("cancel_reason") or "cancelled by user")
+            record["updated_at"] = now()
+            self.store.save_setup_session(record)
+
+        advance("resolving", "resolving the repository and exact commit")
+        source = self._source_for(record, on_phase=advance)
+        record["source_id"] = source.source_id
+        record["updated_at"] = now()
+        self.store.save_setup_session(record)
+
+        advance("gates", "scanning the repository and running required onboarding gates")
+        harness, agent_run_id, gates = self._harness_for(record, source)
+        record["harness_manifest_id"] = harness.manifest_id
+        record["agent_run_id"] = agent_run_id
+        record["selection"]["gates"] = gates
+        record["updated_at"] = now()
+        self.store.save_setup_session(record)
+
+        if harness.status not in {ManifestStatus.GATED, ManifestStatus.FROZEN}:
+            raise self._gate_conflict(harness)
+        if harness.status is ManifestStatus.GATED:
+            advance("freeze", f"freezing manifest {harness.manifest_id}")
+            harness = self.context.onboarding.freeze(harness.manifest_id)
+            record["harness_manifest_id"] = harness.manifest_id
+            record["selection"]["gates"] = gates
+            record["updated_at"] = now()
+            self.store.save_setup_session(record)
+        if harness.status is not ManifestStatus.FROZEN:
+            raise self._gate_conflict(harness)
+        advance("freeze", f"manifest {harness.manifest_id} is frozen")
+
+        selection = record["selection"]
+        benchmark_ids = [
+            str(item["benchmark_version_id"]) for item in selection["benchmarks"]
+        ]
+        if not benchmark_ids:
+            raise ValidationError(
+                "setup session has no selected benchmark versions",
+                fields={"benchmark_version_ids": "empty"},
+            )
+        model_ref = str((selection.get("model") or {}).get("ref") or "")
+        task_ids = list(selection.get("task_ids") or [])
+        if not task_ids:
+            raise ValidationError(
+                "setup session has no selected tasks",
+                fields={"task_ids": "empty"},
+            )
+        request = record["request"]
+        advance("plan", "planning the run matrix, cost, and capacity")
+        run = self.context.runs.create(
+            project_id=record["project_id"],
+            harness_manifest_id=harness.manifest_id,
+            arms=[
+                {"benchmark_version_id": benchmark_id, "model_ids": [model_ref]}
+                for benchmark_id in benchmark_ids
+            ],
+            benchmark_version_id=benchmark_ids[0],
+            task_ids=task_ids,
+            trials_per_task=int(request.get("trials_per_task") or 1),
+            budget=dict(selection.get("budget") or {}),
+            concurrency=dict(selection.get("concurrency") or {}),
+            verification={"repeats": int(request.get("verification_repeats") or 2)},
+            metadata={
+                "setup_session_id": session_id,
+                "assistant_harness": request.get("assistant_harness"),
+                "benchmark_family": request.get("benchmark_family"),
+                "source_id": source.source_id,
+                "scope": request.get("scope"),
+            },
+            idempotency_key=f"setup:{session_id}",
+        )
+        plan = self.context.runs.plan(run.run_id)
+        self._check_cancel(job, holder)
+        started = self.context.runs.start(run.run_id, reason=reason)
+        self.store.set_setup_job_phase(
+            job_id,
+            "queued",
+            f"run {started.run_id} queued for the worker",
+            holder_id=holder,
+        )
+        record["run_id"] = started.run_id
+        record["status"] = "started"
+        record["result"] = {
+            "plan": plan.to_dict(),
+            "run_status": started.status.value,
+            "started_at": now(),
+        }
+        record["error"] = {}
+        record["updated_at"] = now()
+        self.store.save_setup_session(record)
+        self.store.finish_setup_job(
+            job_id,
+            "succeeded",
+            phase="queued",
+            detail=f"run {started.run_id} queued for the worker",
+            result={"run_id": started.run_id, "run_status": started.status.value},
+            holder_id=holder,
+        )
+        return self._public_session(self.store.get_setup_session(session_id))
+
+    def _check_cancel(self, job: dict[str, Any], holder: str) -> None:
+        fresh = self.store.get_setup_job(job["job_id"])
+        if fresh["status"] != "running" or fresh["holder_id"] != holder:
+            raise _SetupJobLost()
+        if fresh["cancel_requested"]:
+            raise _SetupCancelled(fresh.get("cancel_reason") or "cancelled by user")
+
+    def _finish_failed(
+        self,
+        job: dict[str, Any],
+        record: dict[str, Any],
+        exc: Exception,
+        *,
+        cancelled: bool = False,
+    ) -> dict[str, Any]:
+        job_id = job["job_id"]
+        session_id = job["session_id"]
+        if cancelled:
+            status = "cancelled"
+            error = {
+                "code": "SETUP_CANCELLED",
+                "title": "Setup cancelled",
+                "status": 409,
+                "detail": str(exc) or "cancelled by user",
+                "fields": {},
+                "at": now(),
+            }
+        elif isinstance(exc, BenchyError):
+            status = "failed"
+            error = {
+                "code": exc.code,
+                "title": exc.title,
+                "status": exc.status,
+                "detail": exc.detail,
+                "fields": dict(exc.fields),
+                "at": now(),
+            }
+        else:
+            status = "failed"
+            error = {
+                "code": "SETUP_START_FAILED",
+                "title": "Setup start failed",
+                "status": 500,
+                "detail": f"{type(exc).__name__}: {exc}",
+                "fields": {},
+                "at": now(),
+            }
+        self.store.finish_setup_job(
+            job_id,
+            status,
+            phase=status,
+            detail=error["detail"],
+            error=error,
+            holder_id=job.get("holder_id") or "",
+        )
+        record["status"] = status
+        record["error"] = error
+        record["updated_at"] = now()
+        self.store.save_setup_session(record)
+        return self._public_session(self.store.get_setup_session(session_id))
 
     # -- validation -------------------------------------------------------
 
@@ -860,7 +1070,7 @@ class SetupService:
 
     # -- start helpers ----------------------------------------------------
 
-    def _source_for(self, record: dict[str, Any]):
+    def _source_for(self, record: dict[str, Any], *, on_phase=None):
         source = None
         if record.get("source_id"):
             try:
@@ -870,15 +1080,21 @@ class SetupService:
             if source is not None and source.local_path:
                 if not Path(source.local_path).exists():
                     source = None
-        if source is None:
-            request = record["request"]
-            source = self.context.onboarding.resolve_source(
-                project_id=record["project_id"],
-                repo_url=request["repo_url"],
-                commit=request.get("commit", ""),
-                subdir=request.get("subdir", "."),
-            )
-        return source
+        if source is not None:
+            if on_phase is not None:
+                try:
+                    on_phase("resolving", f"using cached source {source.source_id}")
+                except Exception:
+                    pass
+            return source
+        request = record["request"]
+        return self.context.onboarding.resolve_source(
+            project_id=record["project_id"],
+            repo_url=request["repo_url"],
+            commit=request.get("commit", ""),
+            subdir=request.get("subdir", "."),
+            on_phase=on_phase,
+        )
 
     def _harness_for(self, record: dict[str, Any], source):
         harness = None
@@ -1079,6 +1295,8 @@ class SetupService:
                 run = None
         run_id = record.get("run_id") or None
         dashboard_url = f"/#/runs/{run_id}" if run_id else None
+        job = self.store.get_setup_job_for_session(record["session_id"])
+        job_public = self._job_public(job) if job is not None else None
         benchmark_version_ids = [
             str(item.get("benchmark_version_id"))
             for item in (selection.get("benchmarks") or [])
@@ -1152,7 +1370,8 @@ class SetupService:
                 "selection_hint": "",
             },
             "warnings": warnings,
-            "progress": self._progress(record, run),
+            "progress": self._progress(record, run, job),
+            "job": job_public,
             "linked": {
                 "source_id": record.get("source_id") or None,
                 "harness_manifest_id": record.get("harness_manifest_id") or None,
@@ -1206,12 +1425,37 @@ class SetupService:
             "harness_manifest_id": data["harness_manifest_id"],
             "agent_run_id": data["agent_run_id"],
             "progress": data["progress"],
+            "job": data["job"],
             "linked": data["linked"],
             "error": data["error"],
         }
 
+    def _job_public(self, job: dict[str, Any]) -> dict[str, Any]:
+        """Public job shape: durable phase, timestamps, and error detail."""
+        return {
+            "job_id": job["job_id"],
+            "session_id": job["session_id"],
+            "status": job["status"],
+            "phase": job["phase"],
+            "phase_detail": job["phase_detail"],
+            "attempt": job["attempt"],
+            "max_attempts": job["max_attempts"],
+            "cancel_requested": bool(job["cancel_requested"]),
+            "cancel_reason": job["cancel_reason"],
+            "created_at": job["created_at"],
+            "updated_at": job["updated_at"],
+            "started_at": job["started_at"],
+            "finished_at": job["finished_at"],
+            "error": job["error"] or None,
+            "result": dict(job["result"] or {}),
+            "phases": list(job["phases"] or []),
+        }
+
     def _progress(
-        self, record: dict[str, Any], run: Optional[dict[str, Any]]
+        self,
+        record: dict[str, Any],
+        run: Optional[dict[str, Any]],
+        job: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         request = record.get("request") or {}
         selection = record.get("selection") or {}
@@ -1253,6 +1497,9 @@ class SetupService:
 
         status = str(record.get("status") or "draft")
         error = record.get("error") or {}
+        job = job or {}
+        job_status = job.get("status")
+        cancel_requested = bool(job.get("cancel_requested"))
         if run is not None:
             run_status = str(run.get("status") or "")
             phase = {
@@ -1279,16 +1526,38 @@ class SetupService:
                 "failed": "run failed",
                 "cancelled": "run was cancelled",
             }.get(phase, "run started")
-        elif status == "starting":
-            phase = "starting"
+        elif job_status in {"queued", "running"}:
+            phase = str(job.get("phase") or "queued")
+            percent = SETUP_PHASE_PERCENT.get(phase, 0)
+            run_status = None
+            message = str(
+                job.get("phase_detail")
+                or SETUP_PHASE_MESSAGE.get(phase, "setup job is queued")
+            )
+            if cancel_requested:
+                message = (
+                    f"cancel requested; {message}. The job stops at the next "
+                    "phase boundary."
+                )
+        elif job_status == "cancelled" or status == "cancelled":
+            phase = "cancelled"
             percent = 0
             run_status = None
-            message = "resolving the repository and running onboarding gates"
-        elif status == "failed":
+            message = str(error.get("detail") or "setup was cancelled")
+        elif status == "failed" or job_status == "failed":
             phase = "failed"
             percent = 0
             run_status = None
-            message = str(error.get("detail") or "setup start failed")
+            message = str(
+                (job.get("error") or error).get("detail") or "setup start failed"
+            )
+        elif status == "starting":
+            # A start flag without a job row is a crash between the two writes;
+            # report it as a queued job rather than an invented phase.
+            phase = "queued"
+            percent = 0
+            run_status = None
+            message = "setup job is queued"
         else:
             phase = "draft"
             percent = 0
@@ -1300,6 +1569,8 @@ class SetupService:
             "percent": max(0, min(100, percent)),
             "message": message,
             "run_status": run_status,
+            "job_status": job_status,
+            "cancel_requested": cancel_requested,
             "trials_total": total_trials,
             "trials_finished": finished,
             "trial_counts": counts,

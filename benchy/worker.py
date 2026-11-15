@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from benchy.artifacts import ArtifactStore
 from benchy.config import Settings
@@ -63,6 +63,7 @@ class Worker:
         runs: RunService,
         holder_id: str = "worker_local_1",
         node_id: str = "node_local_1",
+        setup_runner: Optional[Callable[[str], Any]] = None,
     ):
         self.settings = settings
         self.store = store
@@ -71,13 +72,19 @@ class Worker:
         self.runs = runs
         self.holder_id = holder_id
         self.node_id = node_id
+        # A callable that executes one claimed setup job. Durable setup jobs are
+        # opt-in so a bare Worker (tests, embedded use) never grows a dependency
+        # on the setup service.
+        self.setup_runner = setup_runner
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._inflight: dict[str, threading.Thread] = {}
+        self._setup_inflight: dict[str, threading.Thread] = {}
         self._guard = threading.Lock()
         self._recovered = False
         self.cycles = 0
         self.executed = 0
+        self.setup_jobs_served = 0
         self._artifacts: Optional[ArtifactStore] = None
 
     def _artifact_store(self) -> ArtifactStore:
@@ -90,7 +97,7 @@ class Worker:
     def start(self) -> "Worker":
         if self._thread and self._thread.is_alive():
             return self
-        self.recover()
+        self.recover(fresh_process=True)
         self._thread = threading.Thread(target=self._loop, name="benchy-worker", daemon=True)
         self._thread.start()
         return self
@@ -103,6 +110,10 @@ class Worker:
             threads = list(self._inflight.values())
         for thread in threads:
             thread.join(timeout=30)
+        with self._guard:
+            setup_threads = list(self._setup_inflight.values())
+        for thread in setup_threads:
+            thread.join(timeout=5)
 
     @property
     def running(self) -> bool:
@@ -126,6 +137,7 @@ class Worker:
     def tick(self) -> int:
         self.cycles += 1
         self.service_preempt_requests()
+        self.service_setup_jobs()
         self.expire_leases()
         self.enforce_deadlines()
         started = 0
@@ -156,6 +168,126 @@ class Worker:
         finished = [trial_id for trial_id, thread in self._inflight.items() if not thread.is_alive()]
         for trial_id in finished:
             self._inflight.pop(trial_id, None)
+        done = [job_id for job_id, thread in self._setup_inflight.items() if not thread.is_alive()]
+        for job_id in done:
+            self._setup_inflight.pop(job_id, None)
+
+    # -- guided setup jobs -----------------------------------------------
+
+    def service_setup_jobs(self) -> int:
+        """Claim at most one durable setup job and run it in the background.
+
+        One at a time is deliberate: onboarding is clone + gates heavy and a
+        noisy-neighbour setup would distort the trial queue's capacity.
+        """
+        if self.setup_runner is None:
+            return 0
+        with self._guard:
+            self._reap_threads()
+            if self._setup_inflight:
+                return 0
+        ttl_s = max(5, int(self.settings.lease_ttl_s))
+        job = self.store.claim_next_setup_job(holder_id=self.holder_id, ttl_s=ttl_s)
+        if job is None:
+            return 0
+        self.store.append_event(
+            f"setup-{job['session_id']}",
+            "setup.job_claimed",
+            {
+                "job_id": job["job_id"],
+                "session_id": job["session_id"],
+                "attempt": job["attempt"],
+                "max_attempts": job["max_attempts"],
+            },
+            actor={"type": "system", "id": self.holder_id},
+        )
+        thread = threading.Thread(
+            target=self._run_setup_job,
+            args=(job,),
+            name=f"benchy-setup-{job['job_id']}",
+            daemon=True,
+        )
+        with self._guard:
+            self._setup_inflight[job["job_id"]] = thread
+        thread.start()
+        self.setup_jobs_served += 1
+        return 1
+
+    def _run_setup_job(self, job: dict[str, Any]) -> None:
+        job_id = job["job_id"]
+        session_id = job["session_id"]
+        ttl_s = max(5, int(self.settings.lease_ttl_s))
+        interval = max(
+            0.5,
+            min(float(self.settings.heartbeat_s or 1), max(2, ttl_s // 3)),
+        )
+        stop = threading.Event()
+
+        def beat() -> None:
+            while not stop.wait(interval):
+                try:
+                    if not self.store.heartbeat_setup_job(
+                        job_id, holder_id=self.holder_id, ttl_s=ttl_s
+                    ):
+                        return
+                except Exception:
+                    return
+
+        heartbeat = threading.Thread(
+            target=beat, name=f"benchy-setup-heartbeat-{job_id}", daemon=True
+        )
+        heartbeat.start()
+        try:
+            assert self.setup_runner is not None
+            self.setup_runner(job_id)
+        except Exception as exc:  # noqa: BLE001 - last-resort durability
+            error = {
+                "code": "SETUP_START_FAILED",
+                "title": "Setup start failed",
+                "status": 500,
+                "detail": f"{type(exc).__name__}: {exc}",
+                "fields": {},
+            }
+            try:
+                self.store.finish_setup_job(
+                    job_id,
+                    "failed",
+                    phase="failed",
+                    detail=error["detail"],
+                    error=error,
+                    holder_id=self.holder_id,
+                )
+                session = self.store.get_setup_session(session_id)
+                session["status"] = "failed"
+                session["error"] = {**error, "at": now()}
+                session["updated_at"] = now()
+                self.store.save_setup_session(session)
+            except Exception:
+                pass
+            try:
+                self.store.append_event(
+                    f"setup-{session_id}",
+                    "setup.job_error",
+                    {"job_id": job_id, "detail": error["detail"][:800]},
+                    actor={"type": "system", "id": self.holder_id},
+                )
+            except Exception:
+                pass
+        finally:
+            stop.set()
+            heartbeat.join(timeout=2)
+            try:
+                self.store.append_event(
+                    f"setup-{session_id}",
+                    "setup.job_finished",
+                    {
+                        "job_id": job_id,
+                        "status": self.store.get_setup_job(job_id)["status"],
+                    },
+                    actor={"type": "system", "id": self.holder_id},
+                )
+            except Exception:
+                pass
 
     def _run_claim(self, claim: Claim) -> None:
         trial_id = claim.trial.trial_id
@@ -226,7 +358,7 @@ class Worker:
 
     # -- recovery / reaping ----------------------------------------------
 
-    def recover(self) -> dict[str, Any]:
+    def recover(self, *, fresh_process: bool = False) -> dict[str, Any]:
         """Startup recovery: reclaim dead leases, audit every outcome, resume.
 
         Ordering and honesty are the contract:
@@ -250,6 +382,34 @@ class Worker:
             reason="worker restarted", holder_id=self.holder_id
         )
         stale_requests = self.store.expire_preempt_requests()
+        setup_outcomes = self.store.recover_setup_jobs(
+            holder_id=self.holder_id if fresh_process else ""
+        )
+        for item in setup_outcomes:
+            try:
+                session = self.store.get_setup_session(item["session_id"])
+                if item["outcome"] == "failed":
+                    session["status"] = "failed"
+                    session["error"] = {
+                        "code": "SETUP_JOB_LOST",
+                        "title": "Setup worker stopped",
+                        "status": 500,
+                        "detail": item["detail"],
+                        "fields": {},
+                        "at": now(),
+                    }
+                else:
+                    session["status"] = "starting"
+                session["updated_at"] = now()
+                self.store.save_setup_session(session)
+                self.store.append_event(
+                    f"setup-{item['session_id']}",
+                    f"setup.job_{item['outcome']}",
+                    item,
+                    actor={"type": "system", "id": self.holder_id},
+                )
+            except Exception:
+                pass
         outcomes: dict[str, list[dict[str, Any]]] = {}
         for item in expired:
             outcomes.setdefault(item["run_id"], []).append(
@@ -346,6 +506,7 @@ class Worker:
                     if item["outcome"] == "requeued"
                 ],
                 "stale_preempt_requests": len(stale_requests),
+                "setup_jobs": setup_outcomes,
                 "reason": "worker startup recovery: dead leases reclaimed, "
                           "every outcome audited",
             },
@@ -371,6 +532,8 @@ class Worker:
             "resumed_runs": resumed,
             "gc_removed": gc.get("removed", 0),
             "checkpoint_validations": checkpoint_results,
+            "stale_preempt_requests": len(stale_requests),
+            "setup_jobs": setup_outcomes,
             "recovery_audit": outcomes,
         }
         # Mark recovery complete only after it ran end to end; a crash inside
@@ -627,8 +790,8 @@ class Worker:
         while time.time() < deadline:
             started = self.tick()
             with self._guard:
-                inflight = len(self._inflight)
-                threads = list(self._inflight.values())
+                inflight = len(self._inflight) + len(self._setup_inflight)
+                threads = list(self._inflight.values()) + list(self._setup_inflight.values())
             if not started and not inflight:
                 # Allow a short grace period for retries to be requeued.
                 pending = [
@@ -637,7 +800,8 @@ class Worker:
                     for trial in self.store.list_trials(run.run_id)
                     if trial.state is TrialState.PENDING
                 ]
-                if not pending:
+                setup_pending = self.store.list_setup_jobs(status="queued", limit=1)
+                if not pending and not setup_pending:
                     break
             for thread in threads:
                 thread.join(timeout=0.5)

@@ -216,6 +216,10 @@ class SetupStartIn(Strict):
     reason: str = "guided setup"
 
 
+class SetupCancelIn(Strict):
+    reason: str = "cancelled by user"
+
+
 class ProposalActionIn(Strict):
     reason: str = "human review"
 
@@ -1729,10 +1733,15 @@ def create_app(
     def get_setup_session(session_id: str):
         return ctx.setup().get_session(session_id)
 
-    @app.post(f"{API}/setup/sessions/{{session_id}}:start")
+    @app.post(f"{API}/setup/sessions/{{session_id}}:start", status_code=202)
     def start_setup_session(
         session_id: str, request: Request, body: SetupStartIn | None = None
     ):
+        """Enqueue setup in the worker and return 202 immediately.
+
+        Onboarding can take minutes; the client polls the durable session/job
+        instead of holding a request open.
+        """
         reason = body.reason if body else "guided setup"
         payload = body.model_dump() if body else {}
         idempotency_key = request.headers.get("Idempotency-Key", "")
@@ -1749,7 +1758,50 @@ def create_app(
             f"setup-start:{session_id}",
             payload,
             action,
+            status_code=202,
         )
+
+    @app.post(f"{API}/setup/sessions/{{session_id}}:retry", status_code=202)
+    def retry_setup_session(
+        session_id: str, request: Request, body: SetupStartIn | None = None
+    ):
+        reason = body.reason if body else "retry guided setup"
+        payload = body.model_dump() if body else {}
+        idempotency_key = request.headers.get("Idempotency-Key", "")
+
+        def action():
+            return ctx.setup().retry_session(
+                session_id,
+                reason=reason,
+                idempotency_key=idempotency_key,
+            )
+
+        return idempotent(
+            request,
+            f"setup-retry:{session_id}",
+            payload,
+            action,
+            status_code=202,
+        )
+
+    @app.post(f"{API}/setup/sessions/{{session_id}}:cancel")
+    def cancel_setup_session(
+        session_id: str, body: SetupCancelIn | None = None
+    ):
+        return ctx.setup().cancel_session(
+            session_id, reason=(body.reason if body else "cancelled by user")
+        )
+
+    @app.get(f"{API}/setup/sessions/{{session_id}}/job")
+    def get_setup_job(session_id: str):
+        """Lightweight poll target: the durable job and its phase history."""
+        session = ctx.setup().get_session(session_id)
+        return {
+            "session_id": session["session_id"],
+            "status": session["status"],
+            "progress": session["progress"],
+            "job": session["job"],
+        }
 
     @app.get(f"{API}/settings")
     def get_settings():

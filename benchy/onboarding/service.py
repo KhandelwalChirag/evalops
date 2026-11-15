@@ -9,7 +9,7 @@ import subprocess
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from benchy.artifacts import ArtifactStore
 from benchy.config import Settings
@@ -48,12 +48,30 @@ class OnboardingService:
     # -- source -----------------------------------------------------------
 
     def resolve_source(
-        self, *, project_id: str, repo_url: str, commit: str = "", subdir: str = "."
+        self,
+        *,
+        project_id: str,
+        repo_url: str,
+        commit: str = "",
+        subdir: str = ".",
+        on_phase: Optional[Callable[[str, str], None]] = None,
     ) -> SourceRepo:
         self.store.get_project(project_id)
         repo_url = repo_url.strip()
         if not repo_url:
             raise ValidationError("repo_url is required", fields={"repo_url": "empty"})
+
+        def phase(name: str, detail: str) -> None:
+            # Progress is best-effort: a failing callback must never break a
+            # clone or silently change the resolved commit.
+            if on_phase is None:
+                return
+            try:
+                on_phase(name, detail)
+            except Exception:
+                pass
+
+        phase("resolving", f"resolving {repo_url} at {commit or 'HEAD'}")
         if repo_url.startswith("fixture://"):
             from benchy.benchmarks import fixture_source
 
@@ -85,9 +103,14 @@ class OnboardingService:
 
         if not re.match(r"^https://", repo_url):
             raise PolicyError("only HTTPS repository URLs or fixture/local paths are supported")
+        phase("resolving", f"resolving {repo_url} at {commit or 'HEAD'}")
         resolved = self._resolve_remote_commit(repo_url, commit)
         cache_key = sha256_json({"url": repo_url, "commit": resolved})[:20]
         destination = self.settings.repos_dir / cache_key
+        if destination.exists():
+            phase("cloning", f"checking out cached clone at {resolved}")
+        else:
+            phase("cloning", f"cloning {repo_url} at {resolved}")
         if not destination.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
             proc = subprocess.run(
