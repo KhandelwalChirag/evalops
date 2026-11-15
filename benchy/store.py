@@ -15,6 +15,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -434,6 +435,26 @@ CREATE TABLE IF NOT EXISTS node_placements (
 );
 CREATE INDEX IF NOT EXISTS idx_node_placements_node ON node_placements(node_id, status);
 CREATE INDEX IF NOT EXISTS idx_node_placements_run ON node_placements(run_id);
+
+-- Cross-process checkpoint handshake for node preemption (issue #24).
+-- A CLI process cannot reach the worker's live sandbox, so it asks the worker
+-- that owns the lease to capture the checkpoint and waits for an outcome.
+CREATE TABLE IF NOT EXISTS preempt_requests (
+  request_id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  trial_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  requested_by TEXT NOT NULL DEFAULT '',
+  checkpoint_id TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_preempt_requests_state
+  ON preempt_requests(state, node_id, created_at);
 """
 
 
@@ -1035,17 +1056,34 @@ class Store:
                 self._insert_trial(c, trial)
         self._notify()
 
-    def revoke_active_leases(self, *, reason: str = "worker restarted", max_infra_retries: int = 2) -> list[dict[str, Any]]:
+    def revoke_active_leases(
+        self,
+        *,
+        reason: str = "worker restarted",
+        max_infra_retries: int = 2,
+        holder_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Local-mode startup recovery: no other worker exists in this process.
 
-        Active leases belong to a dead controller and are reclaimed. In a
-        multi-worker deployment leases expire by TTL instead; this method is only
-        called by a single local worker on startup.
+        Active leases of a dead controller are reclaimed. ``holder_id`` scopes
+        reclamation to one worker identity (the restarted local worker uses the
+        same id); ``None`` reclaims every active lease and is reserved for
+        single-worker local mode and tests. In a multi-worker deployment leases
+        expire by TTL instead.
+
+        The per-run ``retries.max_infra`` budget decides whether a trial is
+        requeued or excluded, and the result says exactly which happened so the
+        caller can write exclusion evidence (no silent exclusion).
         """
         recovered: list[dict[str, Any]] = []
         ts = now()
         with self._tx() as c:
-            rows = c.execute("SELECT * FROM leases WHERE status='ACTIVE'").fetchall()
+            sql = "SELECT * FROM leases WHERE status='ACTIVE'"
+            params: tuple[Any, ...] = ()
+            if holder_id is not None:
+                sql += " AND holder_id=?"
+                params = (holder_id,)
+            rows = c.execute(sql, params).fetchall()
             for row in rows:
                 c.execute(
                     "UPDATE leases SET status='EXPIRED', heartbeat_at=? WHERE lease_id=?",
@@ -1057,14 +1095,22 @@ class Store:
                 if trial is None or trial["state"] in {"VERDICT", "DEAD"}:
                     continue
                 attempts = int(trial["attempts"] or 0)
-                retryable = attempts <= max_infra_retries
+                budget = self._max_infra_for_run(c, row["run_id"], max_infra_retries)
+                retryable = attempts <= budget
+                new_state = "PENDING" if retryable else "DEAD"
+                exclude_reason = (
+                    f"LEASE_LOST: {reason}; restarting from a clean environment"
+                    if retryable
+                    else f"LEASE_LOST: {reason}; retry budget exhausted "
+                         f"({attempts} attempt(s) > max_infra={budget})"
+                )
                 c.execute(
                     "UPDATE trials SET state=?, failure_class='LEASE_LOST', excluded=?, "
                     "exclude_reason=?, verdict=NULL, lease_fence=0, updated_at=? WHERE trial_id=?",
                     (
-                        "PENDING" if retryable else "DEAD",
+                        new_state,
                         0 if retryable else 1,
-                        f"LEASE_LOST: {reason}; restarting from a clean environment",
+                        exclude_reason,
                         ts,
                         row["trial_id"],
                     ),
@@ -1075,8 +1121,16 @@ class Store:
                     (reason, ts, row["trial_id"], row["attempt"]),
                 )
                 recovered.append(
-                    {"trial_id": row["trial_id"], "run_id": row["run_id"],
-                     "lease_id": row["lease_id"]}
+                    {
+                        "trial_id": row["trial_id"],
+                        "run_id": row["run_id"],
+                        "lease_id": row["lease_id"],
+                        "holder_id": row["holder_id"],
+                        "attempts": attempts,
+                        "retryable": retryable,
+                        "state": new_state,
+                        "exclude_reason": exclude_reason,
+                    }
                 )
         if recovered:
             self._notify()
@@ -1088,6 +1142,7 @@ class Store:
                         "reason": f"LEASE_LOST: {reason}",
                         "failure_class": "LEASE_LOST",
                         "lease_id": item["lease_id"],
+                        "retryable": item["retryable"],
                     },
                     trial_id=item["trial_id"],
                 )
@@ -1098,6 +1153,28 @@ class Store:
                     trial_id=item["trial_id"],
                 )
         return recovered
+
+    @staticmethod
+    def _max_infra_for_run(
+        conn: sqlite3.Connection, run_id: str, fallback: int
+    ) -> int:
+        """Read the frozen per-run infra retry budget (fallback for old rows)."""
+        row = conn.execute(
+            "SELECT spec_json FROM runs WHERE run_id=?", (run_id,)
+        ).fetchone()
+        if row is None:
+            return int(fallback)
+        try:
+            spec = json.loads(row["spec_json"] or "{}")
+            value = (spec.get("retries") or {}).get("max_infra")
+        except (ValueError, TypeError):
+            return int(fallback)
+        if value is None:
+            return int(fallback)
+        try:
+            return max(0, int(value))
+        except (ValueError, TypeError):
+            return int(fallback)
 
 
     def set_run_status(self, run_id: str, status: RunStatus | str, *, reason: str = "") -> None:
@@ -1500,15 +1577,22 @@ class Store:
                 if trial is None or trial["state"] in {"VERDICT", "DEAD"}:
                     continue
                 attempts = int(trial["attempts"] or 0)
-                retryable = attempts <= max_infra_retries
+                budget = self._max_infra_for_run(c, row["run_id"], max_infra_retries)
+                retryable = attempts <= budget
                 new_state = "PENDING" if retryable else "DEAD"
+                exclude_reason = (
+                    f"LEASE_LOST: worker heartbeat expired after {attempts} attempt(s)"
+                    if retryable
+                    else f"LEASE_LOST: worker heartbeat expired; retry budget exhausted "
+                         f"({attempts} attempt(s) > max_infra={budget})"
+                )
                 c.execute(
                     "UPDATE trials SET state=?, failure_class='LEASE_LOST', excluded=?, exclude_reason=?, "
                     "verdict=NULL, lease_fence=0, updated_at=? WHERE trial_id=?",
                     (
                         new_state,
                         0 if retryable else 1,
-                        f"LEASE_LOST: worker heartbeat expired after {attempts} attempt(s)",
+                        exclude_reason,
                         ts,
                         row["trial_id"],
                     ),
@@ -1526,7 +1610,10 @@ class Store:
                         "trial_id": row["trial_id"],
                         "run_id": row["run_id"],
                         "lease_id": row["lease_id"],
+                        "attempts": attempts,
                         "retryable": retryable,
+                        "state": new_state,
+                        "exclude_reason": exclude_reason,
                     }
                 )
         if expired:
@@ -1549,6 +1636,160 @@ class Store:
             "SELECT COUNT(*) AS n FROM leases WHERE run_id=? AND status='ACTIVE'", (run_id,)
         )
         return int(row["n"] or 0)
+
+    # -- preempt requests (cross-process checkpoint handshake) -------------
+
+    def create_preempt_request(
+        self,
+        *,
+        node_id: str,
+        trial_id: str,
+        run_id: str,
+        reason: str = "",
+        requested_by: str = "cli",
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Ask the worker that owns ``trial_id``'s lease to checkpoint it.
+
+        The request is durable so a CLI process can wait on it while a separate
+        worker process performs the capture. Expired requests are never acted
+        on; the caller gets ``EXPIRED`` back and must requeue without a
+        checkpoint, with the reason disclosed.
+        """
+        ts = now()
+        request_id = f"pcr_{uuid.uuid4().hex[:12]}"
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO preempt_requests(request_id,node_id,trial_id,run_id,reason,state,"
+                "requested_by,checkpoint_id,detail,created_at,updated_at,expires_at) "
+                "VALUES(?,?,?,?,?,'PENDING',?,'','',?,?,?)",
+                (
+                    request_id,
+                    node_id,
+                    trial_id,
+                    run_id,
+                    reason,
+                    requested_by,
+                    ts,
+                    ts,
+                    ts + max(0.1, float(timeout_s)),
+                ),
+            )
+        self._notify()
+        return self.get_preempt_request(request_id) or {}
+
+    def get_preempt_request(self, request_id: str) -> Optional[dict[str, Any]]:
+        row = self._one(
+            "SELECT * FROM preempt_requests WHERE request_id=?", (request_id,)
+        )
+        return self._preempt_row(row) if row is not None else None
+
+    def list_preempt_requests(
+        self,
+        *,
+        node_id: str | None = None,
+        state: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM preempt_requests WHERE 1=1"
+        params: list[Any] = []
+        if node_id is not None:
+            sql += " AND node_id=?"
+            params.append(node_id)
+        if state is not None:
+            sql += " AND state=?"
+            params.append(state)
+        sql += " ORDER BY created_at, request_id LIMIT ?"
+        params.append(int(limit))
+        return [self._preempt_row(row) for row in self._all(sql, params)]
+
+    @staticmethod
+    def _preempt_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "request_id": row["request_id"],
+            "node_id": row["node_id"],
+            "trial_id": row["trial_id"],
+            "run_id": row["run_id"],
+            "reason": row["reason"],
+            "state": row["state"],
+            "requested_by": row["requested_by"],
+            "checkpoint_id": row["checkpoint_id"],
+            "detail": row["detail"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    def claim_preempt_request(self, request_id: str) -> bool:
+        """Atomically take a PENDING request so only one worker captures it."""
+        ts = now()
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE preempt_requests SET state='RUNNING', updated_at=? "
+                "WHERE request_id=? AND state='PENDING' AND expires_at >= ?",
+                (ts, request_id, ts),
+            )
+            ok = cur.rowcount > 0
+        if ok:
+            self._notify()
+        return ok
+
+    def finish_preempt_request(
+        self,
+        request_id: str,
+        *,
+        state: str,
+        checkpoint_id: str = "",
+        detail: str = "",
+    ) -> bool:
+        if state not in {"DONE", "FAILED", "UNAVAILABLE", "EXPIRED"}:
+            raise ValueError(f"unknown preempt request state: {state}")
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE preempt_requests SET state=?, checkpoint_id=?, detail=?, updated_at=? "
+                "WHERE request_id=? AND state IN ('PENDING','RUNNING')",
+                (state, checkpoint_id, detail[:1000], now(), request_id),
+            )
+            ok = cur.rowcount > 0
+        if ok:
+            self._notify()
+        return ok
+
+    def expire_preempt_requests(self) -> list[str]:
+        """Mark requests nobody serviced before their deadline as EXPIRED."""
+        ts = now()
+        with self._tx() as c:
+            rows = c.execute(
+                "SELECT request_id FROM preempt_requests "
+                "WHERE state IN ('PENDING','RUNNING') AND expires_at < ?",
+                (ts,),
+            ).fetchall()
+            for row in rows:
+                c.execute(
+                    "UPDATE preempt_requests SET state='EXPIRED', detail=?, updated_at=? "
+                    "WHERE request_id=? AND state IN ('PENDING','RUNNING')",
+                    ("deadline passed before a worker serviced the request", ts, row["request_id"]),
+                )
+        if rows:
+            self._notify()
+        return [row["request_id"] for row in rows]
+
+    def wait_preempt_request(
+        self, request_id: str, *, timeout_s: float = 10.0, poll_s: float = 0.05
+    ) -> Optional[dict[str, Any]]:
+        """Block until the request reaches a terminal state or the deadline.
+
+        A timed-out request is marked ``EXPIRED`` by the caller (or the next
+        sweep), never silently treated as success.
+        """
+        deadline = time.time() + max(0.0, float(timeout_s))
+        request = self.get_preempt_request(request_id)
+        while request is not None and request["state"] in {"PENDING", "RUNNING"}:
+            if time.time() >= deadline:
+                break
+            time.sleep(min(max(0.01, poll_s), 0.25))
+            request = self.get_preempt_request(request_id)
+        return request
 
     # -- attempts ---------------------------------------------------------
 

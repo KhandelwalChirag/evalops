@@ -31,6 +31,9 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Protocol
 
+from benchy.recovery import record_exclusion, requeue_reason
+from benchy.states import FailureClass
+
 if TYPE_CHECKING:  # pragma: no cover
     from benchy.execution.factory import GroupManager
     from benchy.store import Store
@@ -320,18 +323,24 @@ class PreemptReport:
     node_id: str
     checkpointed: list[str] = field(default_factory=list)
     checkpoint_failures: list[str] = field(default_factory=list)
+    checkpoint_unavailable: list[str] = field(default_factory=list)
     requeued: list[str] = field(default_factory=list)
+    excluded: list[str] = field(default_factory=list)
     released_placements: int = 0
     reason: str = ""
+    checkpoint_mode: str = "none"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "node_id": self.node_id,
             "checkpointed": list(self.checkpointed),
             "checkpoint_failures": list(self.checkpoint_failures),
+            "checkpoint_unavailable": list(self.checkpoint_unavailable),
             "requeued": list(self.requeued),
+            "excluded": list(self.excluded),
             "released_placements": self.released_placements,
             "reason": self.reason,
+            "checkpoint_mode": self.checkpoint_mode,
         }
 
 
@@ -441,10 +450,12 @@ class LocalNodeManager:
     def __init__(self, *, groups: "GroupManager | None" = None,
                  store: "Store | None" = None,
                  auto_register_local: bool = True,
-                 checkpoint_fn: Callable[[str], bool] | None = None):
+                 checkpoint_fn: Callable[[str], bool] | None = None,
+                 artifacts: Any | None = None):
         self.groups_manager = groups
         self.store = store
         self.checkpoint_fn = checkpoint_fn
+        self.artifacts = artifacts
         self._lock = threading.RLock()
         self._nodes: dict[str, Node] = {}
         self._placements: dict[str, Placement] = {}
@@ -455,6 +466,17 @@ class LocalNodeManager:
             # First run on this home: seed the durable registry. A previously
             # drained local node is loaded above and its status is preserved.
             self.register(local_node())
+
+    def _artifact_store(self) -> Any | None:
+        """Artifact store for exclusion evidence; built from the store's home."""
+        if self.artifacts is None and self.store is not None:
+            try:
+                from benchy.artifacts import ArtifactStore
+
+                self.artifacts = ArtifactStore(self.store.settings)
+            except Exception:  # noqa: BLE001 - evidence is written when possible
+                return None
+        return self.artifacts
 
     # -- durable registry ----------------------------------------------------
 
@@ -802,17 +824,34 @@ class LocalNodeManager:
         store: "Store | None" = None,
         checkpoint_fn: Callable[[str], bool] | None = None,
         reason: str = "node preemption requested",
+        checkpoint_timeout_s: float = 10.0,
     ) -> PreemptReport:
         """Checkpoint every affected trial first, then requeue as NODE_LOST.
 
-        Ordering is the guarantee: checkpoint → release → requeue. A trial
-        whose checkpoint fails is still requeued (it restarts clean), but the
-        failure is recorded in the report and in a ``node.preempted`` event
-        rather than silently dropped.
+        Ordering is the guarantee: checkpoint → release → requeue. Three
+        checkpoint modes exist, and the report says which one ran:
+
+        - ``in_process``: a ``checkpoint_fn`` (worker-owned executor) captures
+          the live workspace;
+        - ``cooperative``: no in-process hook (the CLI is a separate process),
+          so a durable request in the store asks the worker that owns the lease
+          to capture the checkpoint; the CLI waits up to
+          ``checkpoint_timeout_s`` for a ``DONE``/``FAILED``/``UNAVAILABLE``
+          outcome;
+        - ``none``: no store and no hook — no checkpoint is possible.
+
+        A trial whose checkpoint is unavailable is still requeued (it restarts
+        clean), and the exact reason is recorded in the returned report, in a
+        ``node.preempt_checkpoint`` event, and in the trial's requeue/exclusion
+        reason. Nothing is silently dropped or silently "checkpointed".
         """
         store = store or self.store
         checkpoint_fn = checkpoint_fn or self.checkpoint_fn
         report = PreemptReport(node_id=node_id, reason=reason)
+        if checkpoint_fn is not None:
+            report.checkpoint_mode = "in_process"
+        elif store is not None:
+            report.checkpoint_mode = "cooperative"
         affected: list[str] = []
         with self._lock:
             for placement in self._placements.values():
@@ -838,26 +877,47 @@ class LocalNodeManager:
                 for lease in leases:
                     if lease.trial_id not in affected:
                         affected.append(lease.trial_id)
-            # 1) Checkpoint before preemption (where a live checkpoint hook is
-            # available; a CLI preempt still requeues cleanly without one).
-            for trial_id in affected:
-                if checkpoint_fn is None:
-                    continue
-                try:
-                    ok = checkpoint_fn(trial_id)
-                except Exception as exc:  # noqa: BLE001 - disclose, then requeue clean
-                    report.checkpoint_failures.append(f"{trial_id}: {type(exc).__name__}: {exc}")
-                    self._emit(_run_of(store, trial_id), "node.checkpoint_failed",
-                               {"node_id": node_id, "trial_id": trial_id,
-                                "reason": f"checkpoint before preempt failed: {exc}; "
-                                          "trial restarts clean",
-                                "failure_class": "NODE_LOST"},
-                               trial_id=trial_id, node_id=node_id)
-                else:
-                    if ok:
-                        report.checkpointed.append(trial_id)
+            # 1) Checkpoint before preemption.
+            checkpoint_ids: dict[str, str] = {}
+            if checkpoint_fn is not None:
+                for trial_id in affected:
+                    if store is not None:
+                        try:
+                            if store.get_trial(trial_id).state.value in {"VERDICT", "DEAD"}:
+                                continue
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        ok = checkpoint_fn(trial_id)
+                    except Exception as exc:  # noqa: BLE001 - disclose, requeue clean
+                        report.checkpoint_failures.append(
+                            f"{trial_id}: {type(exc).__name__}: {exc}"
+                        )
+                        self._emit(_run_of(store, trial_id), "node.checkpoint_failed",
+                                   {"node_id": node_id, "trial_id": trial_id,
+                                    "reason": f"checkpoint before preempt failed: {exc}; "
+                                              "trial restarts clean",
+                                    "failure_class": "NODE_LOST"},
+                                   trial_id=trial_id, node_id=node_id)
                     else:
-                        report.checkpoint_failures.append(trial_id)
+                        if ok:
+                            report.checkpointed.append(trial_id)
+                        else:
+                            report.checkpoint_failures.append(
+                                f"{trial_id}: checkpoint hook returned no checkpoint"
+                            )
+            elif store is not None and affected:
+                report = self._cooperative_checkpoints(
+                    store, node_id, affected, report,
+                    reason=reason, timeout_s=checkpoint_timeout_s,
+                )
+            for trial_id in report.checkpointed:
+                try:
+                    latest = store.latest_checkpoint(trial_id) if store else None
+                    if latest is not None and latest.kind in {"MID_TRIAL", "PREEMPT"}:
+                        checkpoint_ids[trial_id] = latest.checkpoint_id
+                except Exception:  # noqa: BLE001
+                    pass
             # 2) Release placements.
             for placement in self._placements.values():
                 if placement.node_id == node_id and placement.status == "RESERVED":
@@ -880,26 +940,74 @@ class LocalNodeManager:
                             store.release_lease(lease.lease_id, fence=lease.fence)
                         except Exception:  # noqa: BLE001
                             pass
-                    attempts = int(trial.attempts or 0)
-                    retryable = attempts <= 2
-                    # Drive the trial back to PENDING without illegal transitions:
-                    # expire-style update (mirrors store.expire_leases).
-                    _requeue_as_node_lost(store, trial_id, reason=reason, node_id=node_id)
-                    if retryable:
+                    run = store.get_run(trial.run_id)
+                    max_infra = int(run.spec.retries.max_infra)
+                    checkpointed = trial_id in report.checkpointed
+                    outcome = _requeue_as_node_lost(
+                        store,
+                        trial_id,
+                        reason=reason,
+                        node_id=node_id,
+                        checkpointed=checkpointed,
+                        checkpoint_id=checkpoint_ids.get(trial_id, ""),
+                        max_infra=max_infra,
+                    )
+                    if outcome["retryable"]:
                         report.requeued.append(trial_id)
                     else:
-                        report.requeued.append(trial_id)
-                    store.append_event(
-                        trial.run_id, "trial.requeued",
-                        {"reason": f"NODE_LOST: {reason} on node {node_id}",
-                         "failure_class": "NODE_LOST", "retryable": retryable,
-                         "checkpointed": trial_id in report.checkpointed},
-                        trial_id=trial_id, node_id=node_id,
-                    )
+                        report.excluded.append(trial_id)
+                        artifacts = self._artifact_store()
+                        if artifacts is not None:
+                            try:
+                                record_exclusion(
+                                    store,
+                                    artifacts,
+                                    trial_id=trial_id,
+                                    reason=outcome["exclude_reason"],
+                                    failure_class=FailureClass.NODE_LOST,
+                                    run_id=trial.run_id,
+                                    source="node_preempt",
+                                    extra={
+                                        "attempts": outcome["attempts"],
+                                        "node_id": node_id,
+                                        "checkpointed": checkpointed,
+                                    },
+                                )
+                            except Exception as exc:  # noqa: BLE001 - disclose only
+                                self._emit(
+                                    trial.run_id, "node.exclusion_evidence_failed",
+                                    {"trial_id": trial_id, "node_id": node_id,
+                                     "reason": f"{type(exc).__name__}: {exc}"[:500]},
+                                    trial_id=trial_id, node_id=node_id,
+                                )
+                        else:
+                            self._emit(
+                                trial.run_id, "node.exclusion_evidence_failed",
+                                {"trial_id": trial_id, "node_id": node_id,
+                                 "reason": "artifact store unavailable; exclusion "
+                                           "reason and event are recorded, evidence "
+                                           "blob is not"},
+                                trial_id=trial_id, node_id=node_id,
+                            )
+                    if outcome["retryable"]:
+                        store.append_event(
+                            trial.run_id,
+                            "trial.requeued",
+                            {"reason": outcome["exclude_reason"],
+                             "failure_class": "NODE_LOST",
+                             "retryable": True,
+                             "checkpointed": checkpointed,
+                             "checkpoint_id": checkpoint_ids.get(trial_id, "")},
+                            trial_id=trial_id, node_id=node_id,
+                        )
+                    # An excluded trial already got one trial.excluded event with
+                    # its evidence from record_exclusion; do not duplicate it.
                     store.append_event(
                         trial.run_id, "action.preempt",
-                        {"type": "REQUEUE", "node_id": node_id,
-                         "reason": f"preempted with {reason}; checkpoint before preempt",
+                        {"type": "REQUEUE" if outcome["retryable"] else "EXCLUDE",
+                         "node_id": node_id,
+                         "reason": f"preempted with {reason}; "
+                                   f"checkpoint {'captured' if checkpointed else 'not captured'}",
                          "failure_class": "NODE_LOST"},
                         trial_id=trial_id, node_id=node_id,
                     )
@@ -908,12 +1016,15 @@ class LocalNodeManager:
             _data = {"node_id": node_id, "reason": reason,
                      "checkpointed": list(report.checkpointed),
                      "checkpoint_failures": list(report.checkpoint_failures),
+                     "checkpoint_unavailable": list(report.checkpoint_unavailable),
+                     "checkpoint_mode": report.checkpoint_mode,
                      "requeued": list(report.requeued),
+                     "excluded": list(report.excluded),
                      "released_placements": report.released_placements,
                      "failure_class": "NODE_LOST"}
             _runs = set()
             if store is not None:
-                for _trial_id in report.requeued:
+                for _trial_id in report.requeued + report.excluded:
                     try:
                         _runs.add(store.get_trial(_trial_id).run_id)
                     except Exception:  # noqa: BLE001
@@ -927,6 +1038,112 @@ class LocalNodeManager:
                 self._persist_node(node)
         return report
 
+    def _cooperative_checkpoints(
+        self,
+        store: "Store",
+        node_id: str,
+        affected: list[str],
+        report: PreemptReport,
+        *,
+        reason: str,
+        timeout_s: float,
+    ) -> PreemptReport:
+        """Ask the worker that owns each live lease to checkpoint the trial.
+
+        This is the fix for issue #24: the CLI cannot reach a live sandbox in
+        another process, so the request is durable and the worker performs the
+        capture on its next tick. The wait is bounded; every unserved or
+        unavailable request becomes an explicit, user-visible failure instead
+        of an empty success.
+        """
+        requests: dict[str, dict[str, Any]] = {}
+        deadline = time.time() + max(0.0, float(timeout_s))
+        for trial_id in affected:
+            try:
+                trial = store.get_trial(trial_id)
+            except Exception:  # noqa: BLE001
+                report.checkpoint_unavailable.append(
+                    f"{trial_id}: trial is not readable from the store"
+                )
+                continue
+            if trial.state.value in {"VERDICT", "DEAD"}:
+                continue
+            try:
+                requests[trial_id] = store.create_preempt_request(
+                    node_id=node_id,
+                    trial_id=trial_id,
+                    run_id=trial.run_id,
+                    reason=reason,
+                    requested_by="cli_preempt",
+                    timeout_s=max(0.1, deadline - time.time()),
+                )
+            except Exception as exc:  # noqa: BLE001
+                report.checkpoint_unavailable.append(
+                    f"{trial_id}: could not record a checkpoint request "
+                    f"({type(exc).__name__}: {exc})"
+                )
+        for trial_id, request in requests.items():
+            remainder = max(0.0, deadline - time.time())
+            try:
+                done = store.wait_preempt_request(
+                    request["request_id"], timeout_s=remainder
+                ) or {}
+            except Exception as exc:  # noqa: BLE001
+                done = {"state": "EXPIRED", "detail": f"{type(exc).__name__}: {exc}"}
+            state = str(done.get("state") or "EXPIRED")
+            detail = str(done.get("detail") or "")
+            checkpoint_id = str(done.get("checkpoint_id") or "")
+            if state == "DONE" and checkpoint_id:
+                # Confirm the checkpoint really exists and belongs to this trial.
+                latest = None
+                try:
+                    latest = store.latest_checkpoint(trial_id)
+                except Exception:  # noqa: BLE001
+                    latest = None
+                if latest is not None and latest.checkpoint_id == checkpoint_id:
+                    report.checkpointed.append(trial_id)
+                    continue
+                state = "FAILED"
+                detail = "worker reported a checkpoint id the store does not hold"
+            if state in {"FAILED", "UNAVAILABLE"}:
+                report.checkpoint_failures.append(
+                    f"{trial_id}: {detail or state.lower()}"
+                )
+                # The worker already recorded this outcome for the request; the
+                # CLI only needs to add its own event when nobody answered.
+            else:
+                if state != "EXPIRED":
+                    try:
+                        store.finish_preempt_request(
+                            request["request_id"],
+                            state="EXPIRED",
+                            detail=(
+                                "preempt deadline passed before the worker "
+                                "reported a checkpoint outcome"
+                            ),
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                report.checkpoint_unavailable.append(
+                    f"{trial_id}: no live worker captured a checkpoint within "
+                    f"{timeout_s:g}s; the trial restarts from a clean environment"
+                )
+                self._emit(
+                    _run_of(store, trial_id),
+                    "node.preempt_checkpoint",
+                    {
+                        "request_id": request["request_id"],
+                        "node_id": node_id,
+                        "trial_id": trial_id,
+                        "outcome": "unavailable",
+                        "reason": detail
+                        or "no worker outcome before the preempt checkpoint deadline",
+                    },
+                    trial_id=trial_id,
+                    node_id=node_id,
+                )
+        return report
+
 
 def _run_of(store: Any, trial_id: str) -> str:
     if store is None:
@@ -937,17 +1154,43 @@ def _run_of(store: Any, trial_id: str) -> str:
         return "run_worker"
 
 
-def _requeue_as_node_lost(store: Any, trial_id: str, *, reason: str, node_id: str) -> None:
+def _requeue_as_node_lost(
+    store: Any,
+    trial_id: str,
+    *,
+    reason: str,
+    node_id: str,
+    checkpointed: bool,
+    checkpoint_id: str = "",
+    max_infra: int = 2,
+) -> dict[str, Any]:
     """Return a trial to PENDING with NODE_LOST (mirrors lease expiry).
 
     Active trial states cannot transition straight to PENDING through the
     validated state machine from every state, so this performs the same
     fenced write the lease-expiry path performs, with the NODE_LOST class.
+
+    The reason states exactly whether a checkpoint was captured. Mid-trial
+    resume is not implemented, so even a captured checkpoint leads to a clean
+    restart; the difference is evidence and auditability, not resumption.
     """
     trial = store.get_trial(trial_id)
     attempts = int(trial.attempts or 0)
-    retryable = attempts <= 2
+    retryable = attempts <= max(0, int(max_infra))
     new_state = "PENDING" if retryable else "DEAD"
+    exclude_reason = requeue_reason(
+        cause=FailureClass.NODE_LOST,
+        detail=reason,
+        node_id=node_id,
+        attempt=attempts,
+        checkpointed=checkpointed,
+        checkpoint_id=checkpoint_id,
+    )
+    if not retryable:
+        exclude_reason += (
+            f"; retry budget exhausted ({attempts} attempt(s) > "
+            f"max_infra={max(0, int(max_infra))})"
+        )
     # Bypass ensure_trial deliberately: this is the infra-requeue path, and the
     # failure class + reason are the evidence. Record it the same way expire
     # does so fencing stays consistent (lease_fence reset).
@@ -958,7 +1201,7 @@ def _requeue_as_node_lost(store: Any, trial_id: str, *, reason: str, node_id: st
             (
                 new_state,
                 0 if retryable else 1,
-                f"NODE_LOST: {reason} on node {node_id}; checkpointed before preemption",
+                exclude_reason,
                 time.time(),
                 trial_id,
             ),
@@ -968,3 +1211,9 @@ def _requeue_as_node_lost(store: Any, trial_id: str, *, reason: str, node_id: st
             "reason=?, finished_at=? WHERE trial_id=? AND state='RUNNING'",
             (reason, time.time(), trial_id),
         )
+    return {
+        "retryable": retryable,
+        "state": new_state,
+        "attempts": attempts,
+        "exclude_reason": exclude_reason,
+    }

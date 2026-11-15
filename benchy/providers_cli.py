@@ -159,14 +159,33 @@ def cmd_nodes_preempt(args: argparse.Namespace) -> int:
     with _manager() as manager:
         # Proceed even if the registry row is missing: active leases on the
         # node are the durable truth and must still be requeued as NODE_LOST.
-        report = manager.preempt(args.node, reason=args.reason or "preemption requested")
+        report = manager.preempt(
+            args.node,
+            reason=args.reason or "preemption requested",
+            checkpoint_timeout_s=float(
+                getattr(args, "checkpoint_timeout", 10.0) or 10.0
+            ),
+        )
     if args.json:
         _print(report.to_dict(), True)
     else:
         print(f"preempted {args.node}: requeued={len(report.requeued)} "
-              f"checkpointed={len(report.checkpointed)} failures={len(report.checkpoint_failures)}")
+              f"excluded={len(report.excluded)} "
+              f"checkpointed={len(report.checkpointed)} "
+              f"failures={len(report.checkpoint_failures)} "
+              f"unavailable={len(report.checkpoint_unavailable)} "
+              f"mode={report.checkpoint_mode}")
+        for trial_id in report.checkpointed:
+            print(f"  checkpointed {trial_id}")
+        for detail in report.checkpoint_failures + report.checkpoint_unavailable:
+            print(f"  no-checkpoint {detail}")
         for trial_id in report.requeued:
-            print(f"  NODE_LOST {trial_id}")
+            print(f"  NODE_LOST requeued {trial_id}")
+        for trial_id in report.excluded:
+            print(f"  NODE_LOST excluded {trial_id} (retry budget exhausted)")
+        if report.checkpoint_unavailable:
+            print("  note: mid-trial resume is not implemented; a requeued trial "
+                  "restarts from a clean environment even when a checkpoint exists")
     return 0
 
 
@@ -232,6 +251,7 @@ def register_providers_subcommands(providers_sub: Any) -> None:
     _add_common(p)
     p.add_argument("--node", required=True)
     p.add_argument("--reason", default="preemption requested")
+    p.add_argument("--checkpoint-timeout", type=float, default=10.0)
     p.set_defaults(func=cmd_nodes_preempt)
 
     p = providers_sub.add_parser("autoscale-status", help="show autoscaling state")
