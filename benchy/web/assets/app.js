@@ -61,6 +61,7 @@ const state = {
     form: blankSetupForm(),
     sessionId: "",
     session: null,
+    editMode: false,
     starting: false,
     creating: false,
     startError: "",
@@ -2177,6 +2178,7 @@ function resetSetupState() {
   state.setup = {
     step: 1, options, optionsAt, optionsError: "", optionsPromise: null,
     form: blankSetupForm(), sessionId: "", session: null,
+    editMode: false,
     starting: false, creating: false, startError: "", formError: "", errorFields: {},
     startedAt: 0, poll: null, pollSession: "", focusStep: false,
     resumeLoading: false, resumeError: "", finished: false,
@@ -2220,6 +2222,31 @@ function ensureSetupDefaults() {
     form.benchmarkIds = [first.benchmark_version_id];
     form.taskIds = (first.tasks || []).map((task) => task.task_id);
   }
+}
+
+function setupFormFromSession(session) {
+  const form = blankSetupForm();
+  const model = session?.model || {};
+  const budget = session?.budget || {};
+  form.repoUrl = session?.repo?.repo_url || "";
+  form.commit = session?.repo?.commit || "";
+  form.subdir = session?.repo?.subdir || ".";
+  form.benchmarkIds = [...(session?.benchmark_version_ids || [])];
+  form.scope = session?.scope || "full";
+  form.taskIds = [...(session?.requested_task_ids || [])];
+  form.provider = model.provider || "";
+  form.modelRef = model.model_ref || model.model_id || "";
+  form.modelMode = (state.setup.options?.models || []).some((item) => item.ref === form.modelRef) ? "configured" : "custom";
+  form.baseUrl = model.base_url || "";
+  form.apiKeyEnv = model.api_key_env || "";
+  form.useEnvKey = Boolean(model.api_key_env);
+  form.apiKey = "";
+  form.assistantHarness = session?.assistant_harness?.id || "builtin";
+  form.trialsPerTask = Number(session?.trials_per_task || 1);
+  form.verificationRepeats = Number(session?.verification_repeats || 2);
+  form.maxUsd = budget.max_usd ?? null;
+  form.maxWallClockS = budget.max_wall_clock_s ?? null;
+  return form;
 }
 
 function setupProvider() {
@@ -2332,15 +2359,16 @@ async function renderSetup(sessionId = "") {
     });
     return;
   }
-  if (s.sessionId && ["failed", "cancelled"].includes(s.session?.status) && !s.starting) {
+  if (s.sessionId && ["failed", "cancelled"].includes(s.session?.status) && !s.starting && !s.editMode) {
     await renderSetupSession(s.sessionId, gen);
     return;
   }
   const starting = s.starting || s.creating || s.session?.status === "starting";
+  const editing = Boolean(s.editMode && s.sessionId);
   const step = s.step;
   app.innerHTML = `
     <div class="page-head setup-page-head">
-      <div><div class="eyebrow">Guided evaluation</div><h1>Start an evaluation</h1><div class="sub">Repository → benchmark → model → assistant → review. Benchy resolves the exact commit, runs deterministic onboarding gates, freezes the harness, and starts a measured run.</div></div>
+      <div><div class="eyebrow">Guided evaluation</div><h1>${editing ? "Edit saved setup" : "Start an evaluation"}</h1><div class="sub">${editing ? "The same saved session is updated in place, revalidated, and audited. Its session id does not change." : "Repository → benchmark → model → assistant → review. Benchy resolves the exact commit, runs deterministic onboarding gates, freezes the harness, and starts a measured run."}</div></div>
       <div class="flex gap-8 wrap"><a class="btn" href="#/runs">Runs</a><a class="btn btn-ghost" href="#/onboard">Manual onboarding</a></div>
     </div>
     <div class="stepper setup-stepper" aria-label="Setup steps">
@@ -2408,8 +2436,9 @@ function setupAside() {
 function setupActions(back, nextLabel = "Continue") {
   return `<div class="wizard-actions">
     ${back ? `<button type="button" class="btn" data-setup-back>Back</button>` : `<a class="btn" href="#/">Cancel</a>`}
+    ${state.setup.editMode && nextLabel === "start" ? `<button type="button" class="btn" data-setup-save ${state.setup.starting ? "disabled" : ""}>Save draft</button>` : ""}
     ${nextLabel === "start"
-      ? `<button type="button" class="btn btn-primary" data-setup-start ${state.setup.starting ? "disabled" : ""}>Start evaluation →</button>`
+      ? `<button type="button" class="btn btn-primary" data-setup-start ${state.setup.starting ? "disabled" : ""}>${state.setup.editMode ? "Save & start" : "Start evaluation"} →</button>`
       : `<button type="button" class="btn btn-primary" data-setup-next>${esc(nextLabel)} →</button>`}
   </div>`;
 }
@@ -2604,7 +2633,7 @@ function bindSetupCancel(sessionId) {
     try {
       const session = await api(`/setup/sessions/${encodeURIComponent(sessionId)}:cancel`, {
         method: "POST",
-        body: { reason: "cancelled from the setup page" },
+        body: { reason: "cancelled from the setup page", actor: currentActor() },
       });
       state.setup.session = session;
       state.setup.startError = session.error?.detail || "";
@@ -2647,6 +2676,7 @@ function bindSetupStep(step) {
     renderSetup(s.sessionId);
   });
   $("[data-setup-start]")?.addEventListener("click", () => startSetup(state.generation));
+  $("[data-setup-save]")?.addEventListener("click", () => saveSetupEdit(state.generation, { startAfter: false }));
   $("#setup-provider")?.addEventListener("change", (event) => {
     captureSetupStep(3);
     s.formError = "";
@@ -2820,11 +2850,64 @@ function setupPayload() {
   return body;
 }
 
+async function saveSetupEdit(gen, { startAfter = false } = {}) {
+  const s = state.setup;
+  if (!s.sessionId || s.starting || s.creating) return false;
+  if (!captureSetupStep(s.step) || !validateSetupStep(s.step)) {
+    renderSetup(s.sessionId);
+    return false;
+  }
+  s.formError = "";
+  s.startError = "";
+  s.errorFields = {};
+  let saved;
+  try {
+    saved = await api(`/setup/sessions/${encodeURIComponent(s.sessionId)}`, {
+      method: "PATCH",
+      body: { ...setupPayload(), actor: currentActor() },
+      idempotencyKey: uid(),
+    });
+  } catch (err) {
+    if (!isCurrent(gen)) return false;
+    s.starting = false;
+    s.formError = err.message || String(err);
+    s.errorFields = err.payload?.fields || {};
+    renderSetup(s.sessionId);
+    return false;
+  }
+  if (!isCurrent(gen)) return false;
+  s.session = saved;
+  s.sessionId = saved.session_id || s.sessionId;
+  s.editMode = false;
+  s.form.apiKey = "";
+  s.startError = saved.error?.detail || "";
+  s.errorFields = saved.error?.fields || {};
+  if (!startAfter) {
+    s.starting = false;
+    s.creating = false;
+    toast("Draft saved", "ok", 4000);
+    renderSetup(s.sessionId);
+    return true;
+  }
+  s.starting = true;
+  s.startedAt = Date.now();
+  s.creating = false;
+  renderSetup(s.sessionId);
+  await launchSetupSession(s.sessionId, gen, {
+    retry: saved.status === "failed" || saved.status === "cancelled",
+  });
+  return true;
+}
+
 async function startSetup(gen) {
   const s = state.setup;
   if (s.starting || s.creating) return;
   if (!captureSetupStep(s.step) || !validateSetupStep(s.step)) {
     renderSetup(s.sessionId);
+    return;
+  }
+  if (s.editMode && s.sessionId) {
+    await saveSetupEdit(gen, { startAfter: true });
     return;
   }
   s.formError = "";
@@ -2879,7 +2962,7 @@ async function launchSetupSession(sessionId, gen, options = {}) {
     const action = retry ? ":retry" : ":start";
     const started = await api(`/setup/sessions/${encodeURIComponent(sessionId)}${action}`, {
       method: "POST",
-      body: { reason: retry ? "retry guided setup" : "guided setup" },
+      body: { reason: retry ? "retry guided setup" : "guided setup", actor: currentActor() },
       idempotencyKey: uid(),
     });
     if (!isCurrent(gen)) {
@@ -3035,6 +3118,67 @@ async function renderSetupSession(sessionId, gen) {
       retry: session.status === "failed" || session.status === "cancelled",
     });
   });
+  $("[data-setup-edit]")?.addEventListener("click", (event) => {
+    if (event.currentTarget.disabled) return;
+    s.form = setupFormFromSession(session);
+    s.editMode = true;
+    s.step = 1;
+    s.formError = "";
+    s.startError = "";
+    s.errorFields = {};
+    s.starting = false;
+    s.focusStep = true;
+    renderSetup(sessionId);
+  });
+  $("[data-setup-duplicate]")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const copy = await api(`/setup/sessions/${encodeURIComponent(sessionId)}:duplicate`, {
+        method: "POST",
+        body: { reason: "duplicated from the setup page", actor: currentActor() },
+        idempotencyKey: uid(),
+      });
+      s.session = copy;
+      s.sessionId = copy.session_id;
+      s.editMode = false;
+      s.form = setupFormFromSession(copy);
+      s.starting = false;
+      history.replaceState(null, "", `#/setup/${encodeURIComponent(copy.session_id)}`);
+      toast(`Duplicated to ${copy.session_id}`, "ok", 5000);
+      renderSetup(copy.session_id);
+    } catch (err) {
+      button.disabled = false;
+      toast(err.message || String(err), "error", 7000);
+    }
+  });
+  $("[data-setup-delete]")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    if (button.disabled) return;
+    const confirmed = await modal({
+      title: "Delete setup session",
+      body: `Delete <code class="code">${esc(sessionId)}</code>? This removes its setup jobs and the session-owned secret reference. The audit trail is kept. Runs are never deleted here, and this cannot be undone.`,
+      confirm: "Delete session",
+      danger: true,
+    });
+    if (!confirmed) return;
+    button.disabled = true;
+    try {
+      const result = await api(`/setup/sessions/${encodeURIComponent(sessionId)}?actor=${encodeURIComponent(currentActor())}`, {
+        method: "DELETE",
+      });
+      s.session = null;
+      s.sessionId = "";
+      s.editMode = false;
+      toast(result?.already_deleted ? "Setup session was already deleted" : "Setup session deleted", "ok", 5000);
+      if (location.hash && location.hash !== "#/setup") navigate("setup");
+      else { resetSetupState(); renderSetup(); }
+    } catch (err) {
+      button.disabled = false;
+      toast(err.message || String(err), "error", 7000);
+    }
+  });
   $("[data-setup-new]")?.addEventListener("click", (event) => {
     event.preventDefault();
     resetSetupState();
@@ -3075,15 +3219,45 @@ function setupSessionBody(session) {
         ${session.warnings?.length ? `<div class="notice warn mt-12"><div>${session.warnings.map(esc).join("<br/>")}</div></div>` : ""}
         ${error ? `<div class="notice danger mt-12" role="alert"><div><strong>${esc(error.title || "Setup failed")}</strong><div class="mt-4">${esc(error.detail || "")}</div>${Object.entries(error.fields || {}).map(([key, value]) => `<div class="flex between gap-8 mt-4"><span class="mono tiny">${esc(key)}</span><span class="small">${esc(String(value))}</span></div>`).join("")}</div></div>` : ""}
         ${gates.length ? `<div class="kicker mt-16">Onboarding gates</div><div class="gate-list mt-8">${gates.map((g) => `<div class="gate-row"><span class="gate-dot ${esc(g.status)}">${g.status === "pass" ? "✓" : g.status === "fail" ? "×" : "·"}</span><div><div class="gate-name">${esc(g.id || g.gate_id)}</div><div class="gate-detail">${esc(g.detail || "")}</div></div></div>`).join("")}</div>` : ""}
-        <div class="wizard-actions mt-20">
-          ${session.status === "draft" || session.status === "failed" || session.status === "cancelled" ? `<button type="button" class="btn btn-primary" data-setup-resume-start>${session.status === "draft" ? "Start evaluation" : "Retry start"} →</button>` : ""}
-          ${session.run_id ? `<a class="btn btn-primary" href="#/runs/${encodeURIComponent(session.run_id)}">Open run →</a>` : ""}
-          <a class="btn" href="#/setup" data-setup-new>New evaluation</a>
-        </div>
+        ${setupSessionActions(session)}
       </div>
     </div>
-    <aside class="setup-aside"><div class="card"><div class="kicker">Durable session</div><div class="muted small mt-8">The setup session and its job are stored by the API. Reloading this link re-reads the same phase; starting it twice links at most one run.</div><div class="notice info mt-12"><div>${session.status === "failed" ? "A failed session with no run can be retried with its saved inputs. Editing inputs requires a new session." : session.status === "cancelled" ? "This setup was cancelled before a run existed. Retry uses the saved inputs." : session.status === "draft" ? "This draft is validated and saved. Start it when ready." : session.status === "starting" ? "The setup job runs in the worker independently of this page; closing or reloading it does not cancel the job." : "The run continues in the worker independently of this page."}</div></div></div></aside>
+    <aside class="setup-aside"><div class="card"><div class="kicker">Durable session</div><div class="muted small mt-8">The setup session and its job are stored by the API. Reloading this link re-reads the same phase; starting it twice links at most one run. Editing a draft or failed session updates this same id and writes an audit event.</div><div class="notice info mt-12"><div>${session.status === "failed" ? "A failed session can be retried with its saved inputs, edited in place, duplicated, or deleted. Deletion is confirmed and cascades its jobs and session-owned secret reference." : session.status === "cancelled" ? "This setup was cancelled before a run existed. Retry uses the saved inputs; cancelled sessions are kept as history and are not deletable." : session.status === "draft" ? "This draft is validated and saved. It can be edited without a new session id, duplicated, started, or deleted." : session.status === "starting" ? "The setup job runs in the worker independently of this page; closing or reloading it does not cancel the job. Cancel is cooperative at the next phase boundary." : "The run continues in the worker independently of this page. Setup inputs are frozen once a run exists; duplicate the session to change them."}</div></div></aside>
   </div>`;
+}
+
+function setupActionAllowed(session, name, fallback) {
+  const entry = session?.actions?.[name];
+  if (entry && typeof entry.allowed === "boolean") return entry;
+  return { allowed: Boolean(fallback), reason: fallback ? "" : "This action is not available for the current session state." };
+}
+
+function setupSessionActions(session) {
+  const status = session?.status || "draft";
+  const canStart = setupActionAllowed(session, "start", !session?.run_id && ["draft", "failed", "cancelled"].includes(status));
+  const canRetry = setupActionAllowed(session, "retry", ["failed", "cancelled"].includes(status));
+  const canEdit = setupActionAllowed(session, "edit", ["draft", "failed"].includes(status) && !session?.run_id);
+  const canDelete = setupActionAllowed(session, "delete", ["draft", "failed"].includes(status) && !session?.run_id);
+  const canDuplicate = setupActionAllowed(session, "duplicate", true);
+  const startLabel = status === "failed" || status === "cancelled" ? "Retry start" : "Start evaluation";
+  const disabled = (entry) => entry.allowed ? "" : `disabled title="${esc(entry.reason)}"`;
+  const reasons = [
+    ["Edit", canEdit],
+    ["Delete", canDelete],
+    ["Retry", canRetry],
+    ["Start", canStart],
+  ].filter(([, entry]) => !entry.allowed).map(([label, entry]) => `<div><strong>${label} unavailable:</strong> ${esc(entry.reason)}</div>`);
+  return `<div class="wizard-actions mt-20">
+    ${canStart.allowed && !canRetry.allowed ? `<button type="button" class="btn btn-primary" data-setup-resume-start>${startLabel} →</button>` : ""}
+    ${canRetry.allowed ? `<button type="button" class="btn btn-primary" data-setup-resume-start>Retry start →</button>` : ""}
+    ${!canStart.allowed && !canRetry.allowed ? `<button type="button" class="btn btn-primary" data-setup-resume-start disabled title="${esc(canStart.reason || canRetry.reason)}">${startLabel} →</button>` : ""}
+    <button type="button" class="btn" data-setup-edit ${disabled(canEdit)}>Edit inputs</button>
+    <button type="button" class="btn" data-setup-duplicate ${disabled(canDuplicate)}>Duplicate</button>
+    <button type="button" class="btn btn-ghost" data-setup-delete ${disabled(canDelete)}>Delete session</button>
+    ${session?.run_id ? `<a class="btn btn-primary" href="#/runs/${encodeURIComponent(session.run_id)}">Open run →</a>` : ""}
+    <a class="btn" href="#/setup" data-setup-new>New evaluation</a>
+  </div>
+  ${reasons.length ? `<div class="notice info mt-12 muted small" data-setup-action-reasons>${reasons.join("")}</div>` : ""}`;
 }
 
 /* ------------------------------------------------------------------ */
