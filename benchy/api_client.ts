@@ -177,6 +177,7 @@ export interface SetupSessionIn {
   verification_repeats?: number;
   max_usd?: number | null;
   max_wall_clock_s?: number | null;
+  concurrency?: number | null;
   auto_start?: boolean;
 }
 
@@ -186,6 +187,11 @@ export interface SetupStartIn {
 
 export interface SetupCancelIn {
   reason?: string;
+}
+
+export interface SetupConcurrencyIn {
+  concurrency?: number | null;
+  use_recommendation?: boolean;
 }
 
 export interface SettingsIn {
@@ -477,6 +483,10 @@ export class BenchyClient {
 
   getSetupSession(sessionId: string): Promise<Record<string, JsonValue>> {
     return this.request("GET", `/setup/sessions/${encodeURIComponent(sessionId)}`);
+  }
+
+  updateSetupConcurrency(sessionId: string, body: SetupConcurrencyIn, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {
+    return this.request("PATCH", `/setup/sessions/${encodeURIComponent(sessionId)}`, body, options);
   }
 
   startSetupSession(sessionId: string, body: SetupStartIn = {}, options: RequestOptions = {}): Promise<Record<string, JsonValue>> {

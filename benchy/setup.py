@@ -24,13 +24,17 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from benchy.concurrency import (
+    CapacityEvaluation,
+    ConcurrencyResolution,
+    evaluate_capacity,
+    resolve_concurrency,
+)
 from benchy.costing import resolve_pricing
 from benchy.domain import Budget, ModelEndpoint, ModelInfo, ModelRef
 from benchy.errors import BenchyError, Conflict, NotFound, ValidationError
-from benchy.execution.factory import docker_available
 from benchy.hashing import now
 from benchy.ids import new_id
-from benchy.planner import local_capacity
 from benchy.states import (
     TERMINAL_RUN_STATES,
     TERMINAL_TRIAL_STATES,
@@ -185,10 +189,73 @@ def assistant_harness_options() -> list[dict[str, Any]]:
 
 
 class SetupService:
-    def __init__(self, context: "AppContext"):
+    def __init__(
+        self,
+        context: "AppContext",
+        *,
+        capacity_probe=None,
+        docker_probe=None,
+        runtime: str | None = None,
+    ):
         self.context = context
         self.store = context.store
         self.settings = context.settings
+        # Injectable probes keep no-Docker / low-memory / one-CPU review paths
+        # deterministic in tests. Production leaves them as None.
+        self._capacity_probe = capacity_probe
+        self._docker_probe = docker_probe
+        self._runtime = runtime
+
+    # -- capacity ---------------------------------------------------------
+
+    def _evaluate_capacity(
+        self, *, requested: int | None = None
+    ) -> CapacityEvaluation:
+        runtime = str(
+            self._runtime or self.context.groups.driver or self.settings.runtime or ""
+        )
+        return evaluate_capacity(
+            capacity_probe=self._capacity_probe,
+            docker_probe=self._docker_probe,
+            runtime=runtime,
+            requested=requested,
+        )
+
+    @staticmethod
+    def _explicit_concurrency(payload: dict[str, Any]) -> Optional[int]:
+        value = payload.get("concurrency")
+        if value is None or value == "":
+            return None
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(
+                "concurrency must be an integer",
+                fields={"concurrency": "invalid"},
+            ) from exc
+        if parsed < 1 or parsed > 64:
+            raise ValidationError(
+                "concurrency must be between 1 and 64",
+                fields={"concurrency": str(parsed)},
+            )
+        return parsed
+
+    @staticmethod
+    def _resolution_payload(
+        resolution: ConcurrencyResolution, *, resolved_at: float
+    ) -> dict[str, Any]:
+        data = resolution.to_dict()
+        data.update(
+            {
+                "resolved_at": resolved_at,
+                "immutable": False,
+                "immutable_reason": (
+                    "concurrency is fixed when the run is created; review can "
+                    "change it before start"
+                ),
+            }
+        )
+        return data
 
     # -- options ----------------------------------------------------------
 
@@ -273,30 +340,14 @@ class SetupService:
                 )
         benchmark_versions.sort(key=lambda item: (item["benchmark_name"], item["version"]))
 
-        capacity = local_capacity()
-        suggested = max(
-            1,
-            min(
-                int(capacity["max_containers"]),
-                int(capacity["cpus"]),
-                int(self.settings.max_workers or 1),
-            ),
-        )
-        docker_ok = bool(docker_available())
+        evaluation = self._evaluate_capacity()
+        resolution = resolve_concurrency(capacity=evaluation)
         capacity_payload = {
-            "cpus": capacity["cpus"],
-            "memory_mb": capacity["memory_mb"],
-            "max_containers": capacity["max_containers"],
-            "docker_reachable": docker_ok,
-            "docker_available": docker_ok,
-            "docker_cli_present": shutil.which("docker") is not None,
-            "runtime": self.context.groups.driver,
-            "isolated": self.context.groups.isolated,
-            "suggested_concurrency": suggested,
-            "suggested_concurrency_reason": (
-                "min(available containers, usable CPUs, max_workers); the planner "
-                "may reduce it further per task resources"
-            ),
+            **evaluation.facts.to_dict(),
+            "suggested_concurrency": resolution.concurrency,
+            "suggested_concurrency_reason": resolution.reason,
+            "recommendation": evaluation.recommendation.to_dict(),
+            "concurrency": resolution.to_dict(),
         }
 
         return {
@@ -341,15 +392,11 @@ class SetupService:
             if payload.get("max_wall_clock_s") is not None:
                 budget_body["max_wall_clock_s"] = int(payload["max_wall_clock_s"])
             budget = Budget.from_dict(budget_body).to_dict()
-            capacity = local_capacity()
-            suggested = max(
-                1,
-                min(
-                    int(capacity["max_containers"]),
-                    int(capacity["cpus"]),
-                    int(self.settings.max_workers or 1),
-                ),
+            explicit_concurrency = self._explicit_concurrency(payload)
+            resolution = resolve_concurrency(
+                explicit=explicit_concurrency, capacity=self._evaluate_capacity()
             )
+            concurrency_value = int(resolution.concurrency)
 
             request = {
                 "repo_url": repo["repo_url"],
@@ -371,6 +418,8 @@ class SetupService:
                 "max_usd": budget["max_usd"],
                 "max_wall_clock_s": budget["max_wall_clock_s"],
                 "auto_start": bool(payload.get("auto_start")),
+                "concurrency": explicit_concurrency,
+                "warnings": list(resolution.warnings),
             }
             selection = {
                 "benchmarks": [item for item, _ in benchmarks],
@@ -378,7 +427,13 @@ class SetupService:
                 "task_ids": task_ids,
                 "model": model,
                 "budget": budget,
-                "concurrency": {"max_trials": suggested, "max_per_node": suggested},
+                "concurrency": {
+                    "max_trials": concurrency_value,
+                    "max_per_node": concurrency_value,
+                },
+                "concurrency_resolution": self._resolution_payload(
+                    resolution, resolved_at=created
+                ),
                 "assistant_harness": assistant["id"],
                 "gates": None,
             }
@@ -428,6 +483,66 @@ class SetupService:
 
     def get_session(self, session_id: str) -> dict[str, Any]:
         return self._public_session(self.store.get_setup_session(session_id))
+
+    def update_concurrency(
+        self, session_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Change a draft session's concurrency; immutable once started.
+
+        ``use_recommendation`` resets the choice so the next review uses the
+        current ``/system/capacity`` recommendation. An explicit value always
+        wins and is never rewritten by a later recommendation. This method never
+        touches ``settings.max_workers``.
+        """
+        record = self.store.get_setup_session(session_id)
+        status = str(record.get("status") or "draft")
+        if record.get("run_id"):
+            raise Conflict(
+                "concurrency is immutable once the run is planned or running",
+                fields={
+                    "run_id": str(record.get("run_id")),
+                    "concurrency": str(
+                        ((record.get("selection") or {}).get("concurrency") or {}).get(
+                            "max_trials"
+                        )
+                    ),
+                },
+            )
+        if status != "draft":
+            raise Conflict(
+                f"setup session is {status}; concurrency can only change before start",
+                fields={"status": status},
+            )
+
+        if payload.get("use_recommendation"):
+            explicit = None
+        else:
+            explicit = self._explicit_concurrency(payload)
+            if explicit is None:
+                raise ValidationError(
+                    "pass concurrency or use_recommendation=true",
+                    fields={"concurrency": "empty"},
+                )
+        resolution = resolve_concurrency(
+            explicit=explicit, capacity=self._evaluate_capacity()
+        )
+        value = int(resolution.concurrency)
+        selection = dict(record.get("selection") or {})
+        selection["concurrency"] = {
+            "max_trials": value,
+            "max_per_node": value,
+        }
+        selection["concurrency_resolution"] = self._resolution_payload(
+            resolution, resolved_at=now()
+        )
+        record["selection"] = selection
+        request = dict(record.get("request") or {})
+        request["concurrency"] = explicit
+        request["warnings"] = list(resolution.warnings)
+        record["request"] = request
+        record["updated_at"] = now()
+        self.store.save_setup_session(record)
+        return self._public_session(record)
 
     # -- start ------------------------------------------------------------
 
@@ -647,6 +762,42 @@ class SetupService:
             idempotency_key=f"setup:{session_id}",
         )
         plan = self.context.runs.plan(run.run_id)
+        resolution = dict(selection.get("concurrency_resolution") or {})
+        applied_concurrency = {
+            **resolution,
+            "concurrency": int(run.spec.concurrency.max_trials),
+            "max_trials": int(run.spec.concurrency.max_trials),
+            "max_per_node": int(run.spec.concurrency.max_per_node),
+            "run_id": run.run_id,
+            "applied_at": now(),
+            "immutable": True,
+            "immutable_reason": (
+                "the run spec is sealed and the plan is frozen; concurrency "
+                "cannot change for a planned or running run"
+            ),
+        }
+        if not applied_concurrency.get("source"):
+            applied_concurrency["source"] = "explicit"
+            applied_concurrency["provenance"] = "explicit"
+            applied_concurrency["reason"] = (
+                "legacy setup session with an explicit concurrency choice"
+            )
+        selection["concurrency_resolution"] = applied_concurrency
+        record["updated_at"] = now()
+        self.store.save_setup_session(record)
+        self.store.append_event(
+            run.run_id,
+            "run.concurrency_resolved",
+            {
+                "source": applied_concurrency.get("source"),
+                "provenance": applied_concurrency.get("provenance"),
+                "max_trials": applied_concurrency["max_trials"],
+                "recommended": applied_concurrency.get("recommended"),
+                "reason": applied_concurrency.get("reason"),
+                "immutable": True,
+                "worker_concurrency_changed": False,
+            },
+        )
         self._check_cancel(job, holder)
         started = self.context.runs.start(run.run_id, reason=reason)
         self.store.set_setup_job_phase(
@@ -659,6 +810,7 @@ class SetupService:
         record["status"] = "started"
         record["result"] = {
             "plan": plan.to_dict(),
+            "concurrency": applied_concurrency,
             "run_status": started.status.value,
             "started_at": now(),
         }
@@ -1302,6 +1454,45 @@ class SetupService:
             for item in (selection.get("benchmarks") or [])
             if item.get("benchmark_version_id")
         ]
+        resolution = dict(selection.get("concurrency_resolution") or {})
+        concurrency_values = dict(selection.get("concurrency") or {})
+        max_trials = int(
+            concurrency_values.get("max_trials")
+            or resolution.get("concurrency")
+            or request.get("concurrency")
+            or 0
+        )
+        max_per_node = int(concurrency_values.get("max_per_node") or max_trials or 0)
+        if not resolution:
+            resolution = {
+                "source": "explicit" if max_trials else "default",
+                "provenance": "explicit" if max_trials else "default",
+                "reason": "concurrency was recorded before provenance tracking",
+                "recommended": None,
+                "recommendation_reason": "",
+                "capped_by": "",
+                "explicit": max_trials or None,
+                "requested": max_trials or None,
+                "default": max_trials or 0,
+                "blocked": False,
+                "warnings": [],
+                "capacity": {},
+            }
+        immutable = bool(run_id) or str(record.get("status")) in {"starting", "started"}
+        concurrency_payload = {
+            **resolution,
+            "concurrency": max_trials,
+            "max_trials": max_trials,
+            "max_per_node": max_per_node,
+            "run_id": run_id,
+            "immutable": immutable,
+            "applied_to": "run.spec.concurrency",
+            "worker_concurrency_changed": False,
+        }
+        if immutable:
+            concurrency_payload["immutable_reason"] = (
+                "the run is planned or running; its sealed spec keeps this value"
+            )
         warnings: list[str] = list(request.get("warnings") or [])
         if assistant and not assistant["builtin"] and not assistant["installed"]:
             warnings.append(
@@ -1358,6 +1549,7 @@ class SetupService:
                 "max_usd": request.get("max_usd"),
                 "max_wall_clock_s": request.get("max_wall_clock_s"),
             },
+            "concurrency": concurrency_payload,
             "model": model,
             "assistant_harness": assistant
             or {
@@ -1418,6 +1610,19 @@ class SetupService:
             },
             "trials_per_task": data["trials_per_task"],
             "verification_repeats": data["verification_repeats"],
+            "concurrency": {
+                key: data["concurrency"].get(key)
+                for key in (
+                    "max_trials",
+                    "max_per_node",
+                    "source",
+                    "provenance",
+                    "reason",
+                    "recommended",
+                    "explicit",
+                    "immutable",
+                )
+            },
             "run_id": data["run_id"],
             "dashboard_url": data["dashboard_url"],
             "started": data["started"],

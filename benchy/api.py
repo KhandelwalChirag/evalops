@@ -227,6 +227,8 @@ class SetupSessionIn(Strict):
     verification_repeats: int = Field(2, ge=1, le=10)
     max_usd: Optional[float] = Field(None, gt=0)
     max_wall_clock_s: Optional[int] = Field(None, ge=1, le=7 * 24 * 3600)
+    # Auto-concurrency: omit to use the /system/capacity recommendation.
+    concurrency: Optional[int] = Field(None, ge=1, le=64)
     auto_start: bool = False
 
 
@@ -236,6 +238,11 @@ class SetupStartIn(Strict):
 
 class SetupCancelIn(Strict):
     reason: str = "cancelled by user"
+
+
+class SetupConcurrencyIn(Strict):
+    concurrency: Optional[int] = Field(None, ge=1, le=64)
+    use_recommendation: bool = False
 
 
 class ProposalActionIn(Strict):
@@ -269,6 +276,8 @@ class CapacityApplyIn(Strict):
     max_workers: Optional[int] = Field(default=None, ge=1, le=64)
     # Dashboard-friendly alias for max_workers; max_workers wins if both are set.
     concurrency: Optional[int] = Field(default=None, ge=1, le=64)
+    # Applying a recommendation (no explicit value) requires confirmation.
+    confirm: bool = False
     reason: str = "apply recommended local concurrency"
 
 
@@ -815,11 +824,23 @@ def create_app(
                 if body.max_workers is not None
                 else body.concurrency
             )
+            if requested_value is None and not body.confirm:
+                raise ValidationError(
+                    "applying the recommended worker concurrency requires explicit confirmation",
+                    fields={
+                        "confirm": (
+                            "pass confirm=true to apply the recommendation, or set an "
+                            "explicit max_workers/concurrency value"
+                        ),
+                        "recommendation": snapshot["recommendation"]["reason"],
+                    },
+                )
             target = (
                 int(requested_value)
                 if requested_value is not None
                 else int(snapshot["recommendation"]["concurrency"])
             )
+            applied_from = "explicit" if requested_value is not None else "recommendation"
             if target < 1:
                 raise ValidationError(
                     "no local concurrency can be applied while capacity is exhausted",
@@ -843,6 +864,8 @@ def create_app(
                 "previous_max_workers": previous,
                 "max_workers": target,
                 "requested_max_workers": requested_value,
+                "applied_from": applied_from,
+                "confirmed": True,
                 "reason": body.reason,
                 "applied_to": "settings.max_workers",
                 "running_plans_unchanged": True,
@@ -2072,6 +2095,20 @@ def create_app(
     @app.get(f"{API}/setup/sessions/{{session_id}}")
     def get_setup_session(session_id: str):
         return ctx.setup().get_session(session_id)
+
+    @app.patch(f"{API}/setup/sessions/{{session_id}}")
+    def update_setup_session(
+        session_id: str, body: SetupConcurrencyIn, request: Request
+    ):
+        def action():
+            return ctx.setup().update_concurrency(session_id, body.model_dump())
+
+        return idempotent(
+            request,
+            f"setup-concurrency:{session_id}",
+            body.model_dump(),
+            action,
+        )
 
     @app.post(f"{API}/setup/sessions/{{session_id}}:start", status_code=202)
     def start_setup_session(

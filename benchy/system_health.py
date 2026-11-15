@@ -175,6 +175,53 @@ def recommend_concurrency(
     )
 
 
+def recommend_for_environment(
+    *,
+    cpu_available: float,
+    memory_available_mb: int,
+    container_available: int,
+    per_task_cpus: float = DEFAULT_TASK_CPUS,
+    per_task_memory_mb: int = DEFAULT_TASK_MEMORY_MB,
+    requested: int | None = None,
+    safe_cap: int = DEFAULT_MAX_CONCURRENCY,
+    docker_required: bool = False,
+    docker_reachable: bool = True,
+) -> ConcurrencyRecommendation:
+    """Capacity recommendation with the runtime environment folded in.
+
+    A Docker-only host whose daemon is unreachable cannot start any sandbox, so
+    its recommendation is honestly ``0`` with ``capped_by="docker"`` instead of
+    a container count that would fail at start. Under a process/simulated
+    runtime Docker reachability is irrelevant and the pure recommendation is
+    returned unchanged.
+    """
+    if docker_required and not docker_reachable:
+        task_cpus = max(0.01, float(per_task_cpus or DEFAULT_TASK_CPUS))
+        task_memory = max(1, int(per_task_memory_mb or DEFAULT_TASK_MEMORY_MB))
+        safe = max(1, min(DEFAULT_MAX_CONCURRENCY, int(safe_cap or DEFAULT_MAX_CONCURRENCY)))
+        return ConcurrencyRecommendation(
+            concurrency=0,
+            reason=(
+                "no concurrent trial fits: Docker is the configured runtime but "
+                "the daemon is not reachable; no sandbox can start"
+            ),
+            capped_by="docker",
+            safe_cap=safe,
+            requested=None if requested is None else max(1, int(requested)),
+            per_task={"cpus": task_cpus, "memory_mb": task_memory},
+            slots={"cpu": 0, "memory": 0, "containers": 0, "resource": 0},
+        )
+    return recommend_concurrency(
+        cpu_available=cpu_available,
+        memory_available_mb=memory_available_mb,
+        container_available=container_available,
+        per_task_cpus=per_task_cpus,
+        per_task_memory_mb=per_task_memory_mb,
+        requested=requested,
+        safe_cap=safe_cap,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Default probes (injectable for tests)
 # ---------------------------------------------------------------------------
@@ -1000,6 +1047,7 @@ class SystemHealthService:
         requirement_rows = (
             run_resources or [_trial_resources(row) for row in in_use] or []
         )
+        driver = str(getattr(self.groups, "driver", "") or self.settings.runtime)
         resource_source = "default"
         if per_task_cpus is not None or per_task_memory_mb is not None:
             req_cpus = float(per_task_cpus or DEFAULT_TASK_CPUS)
@@ -1013,7 +1061,7 @@ class SystemHealthService:
             req_cpus = DEFAULT_TASK_CPUS
             req_memory = DEFAULT_TASK_MEMORY_MB
 
-        recommendation = recommend_concurrency(
+        recommendation = recommend_for_environment(
             cpu_available=available_cpus,
             memory_available_mb=available_memory,
             container_available=available_containers,
@@ -1021,6 +1069,8 @@ class SystemHealthService:
             per_task_memory_mb=req_memory,
             requested=requested,
             safe_cap=max(1, min(DEFAULT_MAX_CONCURRENCY, total_containers or 1)),
+            docker_required=driver == "docker",
+            docker_reachable=bool(docker.get("reachable", False)),
         )
 
         samples = [
@@ -1038,7 +1088,7 @@ class SystemHealthService:
             "project_id": project,
             "run_id": run_id,
             "runtime": {
-                "driver": str(getattr(self.groups, "driver", "") or self.settings.runtime),
+                "driver": driver,
                 "isolated": bool(getattr(self.groups, "isolated", False)),
             },
             "host": host,
@@ -1510,4 +1560,5 @@ __all__ = [
     "default_docker_probe",
     "default_host_probe",
     "recommend_concurrency",
+    "recommend_for_environment",
 ]

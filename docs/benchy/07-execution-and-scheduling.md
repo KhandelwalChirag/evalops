@@ -169,6 +169,14 @@ Capacity rules:
 
 No cloud autoscaling. Concurrency is limited by host capacity and `max_workers`.
 
+For a **new run**, guided setup resolves a concurrency at plan/review time from
+`GET /system/capacity` when the user leaves concurrency blank. The reviewed
+value carries provenance (`recommended`, `explicit`, or `default`) and a reason
+naming the limiting resource. An explicit user value always wins. Once the run
+is planned or running its sealed spec is never rewritten; changing the worker
+limit is a separate `POST /system/capacity:apply` action that requires explicit
+confirmation (`confirm: true` when applying the recommendation).
+
 ### Remote mode
 
 Policy inputs:

@@ -4,6 +4,30 @@
       "ActionIn": {
         "additionalProperties": false,
         "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "incident_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Incident Id"
+          },
           "payload": {
             "additionalProperties": true,
             "title": "Payload",
@@ -98,6 +122,11 @@
               }
             ],
             "title": "Concurrency"
+          },
+          "confirm": {
+            "default": false,
+            "title": "Confirm",
+            "type": "boolean"
           },
           "max_workers": {
             "anyOf": [
@@ -283,6 +312,30 @@
           "repo_url"
         ],
         "title": "HandoffIn",
+        "type": "object"
+      },
+      "IncidentDecisionIn": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "reason": {
+            "default": "human review",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "title": "IncidentDecisionIn",
         "type": "object"
       },
       "IncidentIn": {
@@ -501,13 +554,58 @@
       "RegisterBenchmarkIn": {
         "additionalProperties": false,
         "properties": {
+          "async_job": {
+            "default": false,
+            "title": "Async Job",
+            "type": "boolean"
+          },
+          "build_images": {
+            "default": true,
+            "title": "Build Images",
+            "type": "boolean"
+          },
           "description": {
             "default": "",
             "title": "Description",
             "type": "string"
           },
+          "image_cache": {
+            "anyOf": [
+              {
+                "enum": [
+                  "reuse",
+                  "rebuild"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Cache"
+          },
+          "image_namespace": {
+            "default": "",
+            "title": "Image Namespace",
+            "type": "string"
+          },
+          "image_visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "local",
+                  "private"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Visibility"
+          },
           "license": {
-            "default": "internal",
+            "default": "",
             "title": "License",
             "type": "string"
           },
@@ -516,6 +614,7 @@
             "type": "string"
           },
           "source": {
+            "default": "",
             "title": "Source",
             "type": "string"
           },
@@ -543,8 +642,7 @@
           }
         },
         "required": [
-          "name",
-          "source"
+          "name"
         ],
         "title": "RegisterBenchmarkIn",
         "type": "object"
@@ -783,6 +881,31 @@
         "title": "SetupCancelIn",
         "type": "object"
       },
+      "SetupConcurrencyIn": {
+        "additionalProperties": false,
+        "properties": {
+          "concurrency": {
+            "anyOf": [
+              {
+                "maximum": 64.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Concurrency"
+          },
+          "use_recommendation": {
+            "default": false,
+            "title": "Use Recommendation",
+            "type": "boolean"
+          }
+        },
+        "title": "SetupConcurrencyIn",
+        "type": "object"
+      },
       "SetupSessionIn": {
         "additionalProperties": false,
         "properties": {
@@ -834,6 +957,19 @@
             "default": "",
             "title": "Commit",
             "type": "string"
+          },
+          "concurrency": {
+            "anyOf": [
+              {
+                "maximum": 64.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Concurrency"
           },
           "max_usd": {
             "anyOf": [
@@ -1432,6 +1568,90 @@
         "summary": "Get Assistant Incident"
       }
     },
+    "/api/v1/assistant/incidents/{incident_id}/trace": {
+      "get": {
+        "operationId": "get_assistant_incident_trace_api_v1_assistant_incidents__incident_id__trace_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "incident_id",
+            "required": true,
+            "schema": {
+              "title": "Incident Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Assistant Incident Trace"
+      }
+    },
+    "/api/v1/assistant/incidents/{incident_id}:reject": {
+      "post": {
+        "operationId": "reject_assistant_incident_api_v1_assistant_incidents__incident_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "incident_id",
+            "required": true,
+            "schema": {
+              "title": "Incident Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IncidentDecisionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Assistant Incident"
+      }
+    },
     "/api/v1/benchmarks": {
       "get": {
         "operationId": "list_benchmarks_api_v1_benchmarks_get",
@@ -1474,6 +1694,237 @@
           }
         },
         "summary": "List Benchmarks"
+      }
+    },
+    "/api/v1/benchmarks/jobs": {
+      "get": {
+        "operationId": "list_benchmark_jobs_api_v1_benchmarks_jobs_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Benchmark Jobs"
+      }
+    },
+    "/api/v1/benchmarks/jobs/{job_id}": {
+      "get": {
+        "operationId": "get_benchmark_job_api_v1_benchmarks_jobs__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Benchmark Job"
+      }
+    },
+    "/api/v1/benchmarks/jobs/{job_id}/events": {
+      "get": {
+        "operationId": "list_benchmark_job_events_api_v1_benchmarks_jobs__job_id__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_seq",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "title": "After Seq",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 500,
+              "maximum": 2000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Benchmark Job Events"
+      }
+    },
+    "/api/v1/benchmarks/jobs/{job_id}/stream": {
+      "get": {
+        "operationId": "stream_benchmark_job_api_v1_benchmarks_jobs__job_id__stream_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "title": "After",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stream Benchmark Job"
       }
     },
     "/api/v1/benchmarks/{benchmark_id}/versions/{version}": {
@@ -1598,6 +2049,16 @@
               "default": 3,
               "title": "Repeats",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "async",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Async",
+              "type": "boolean"
             }
           }
         ],
@@ -4012,6 +4473,51 @@
           }
         },
         "summary": "Get Setup Session"
+      },
+      "patch": {
+        "operationId": "update_setup_session_api_v1_setup_sessions__session_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupConcurrencyIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Setup Session"
       }
     },
     "/api/v1/setup/sessions/{session_id}/job": {
