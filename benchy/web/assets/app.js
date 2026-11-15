@@ -35,6 +35,7 @@ const state = {
   drawerGeneration: 0,
   runs: [],
   benchmarks: [],
+  benchmarkJob: null,
   models: [],
   harnesses: [],
   agents: [],
@@ -2937,22 +2938,138 @@ async function startPlannedRun() {
 /* ------------------------------------------------------------------ */
 /* benchmarks / models / harnesses / agents                          */
 /* ------------------------------------------------------------------ */
+function failedHealthChecks(checks) {
+  return Object.entries(checks || {}).filter(([, check]) => check && check.status !== "pass");
+}
+
+function benchmarkHealthDetail(task) {
+  const failed = failedHealthChecks(task.health_checks);
+  if (!task.health_detail && !failed.length) return "";
+  return `<div class="notice ${task.health === "broken" ? "danger" : "warn"} mt-8">
+    <div><strong>${esc(task.health || "unknown")}</strong>${task.health_detail ? ` · ${esc(task.health_detail)}` : ""}</div>
+    ${failed.length ? `<div class="muted tiny mt-4">failed gates: ${failed.map(([name, check]) => `<span class="mono">${esc(name)}</span>${check.detail ? ` — ${esc(String(check.detail).slice(0, 220))}` : ""}`).join("<br/>")}</div>` : ""}
+  </div>`;
+}
+
+function benchmarkJobPanel(job) {
+  if (!job) return "";
+  const progress = job.progress || {};
+  const percent = Math.max(0, Math.min(100, Number(progress.percent || 0)));
+  const terminal = job.status === "succeeded" || job.status === "failed";
+  const result = job.result || null;
+  const failed = result && result.tasks ? result.tasks.filter((task) => task.status === "broken") : [];
+  return `<div class="card mt-16" id="bench-job-panel">
+    <div class="flex between center wrap gap-8">
+      <div><div class="kicker">${esc(job.kind || "benchmark job")}</div><div class="card-title">${esc(job.job_id)} ${badge(job.status || "queued")}</div>
+        <div class="card-sub">phase ${esc(job.phase || "—")} · ${esc(job.message || "")}</div></div>
+      <div class="flex gap-6">${terminal ? "" : '<span class="spinner"></span>'}<button class="btn btn-small" data-job-clear>Dismiss</button></div>
+    </div>
+    <div class="mt-12" style="height:8px;background:var(--line);border-radius:999px;overflow:hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-label="Benchmark job progress"><div style="height:100%;width:${percent}%;background:var(--accent);transition:width 200ms"></div></div>
+    <div class="flex between muted tiny mt-4"><span>${Number(progress.current || 0)} / ${Number(progress.total || 0)} ${progress.images_total ? `images (${Number(progress.images_done || 0)}/${Number(progress.images_total || 0)})` : "steps"}</span><span class="mono">${percent}%</span></div>
+    ${job.error ? `<div class="notice danger mt-12"><div><strong>${esc(job.error.type || "failure")}</strong> during ${esc(job.error.phase || "unknown")}${job.error.task_id ? ` · task ${esc(job.error.task_id)}` : ""}</div><div class="muted small mt-4">${esc(job.error.message || "")}</div></div>` : ""}
+    ${result && result.license ? `<div class="notice info mt-12"><div>Registered <strong>${esc(result.benchmark?.name || result.benchmark_id)}</strong> · license ${esc(result.license)} · ${Number(result.task_count || 0)} task(s)</div></div>` : ""}
+    ${result && result.health ? `<div class="notice ${result.health === "healthy" ? "ok" : "danger"} mt-12"><div>Health <strong>${esc(result.health)}</strong>${failed.length ? ` · ${failed.length} broken task(s)` : ""}</div>${failed.length ? `<div class="muted tiny mt-4">${failed.map((task) => `${esc(task.task_id)}: ${esc(task.detail || "failed gates")}`).join("<br/>")}</div>` : ""}</div>` : ""}
+    ${result && result.tasks ? `<div class="table-wrap mt-12"><table><thead><tr><th>Task</th><th>Gate</th><th>Detail</th></tr></thead><tbody>${result.tasks.map((task) => `<tr><td><strong>${esc(task.task_id)}</strong></td><td>${badge(task.status || "unknown")}</td><td class="small">${esc(task.detail || "")}${failedHealthChecks(task.checks).length ? `<div class="muted tiny mt-4">failed: ${failedHealthChecks(task.checks).map(([name]) => esc(name)).join(", ")}</div>` : ""}</td></tr>`).join("")}</tbody></table></div>` : ""}
+  </div>`;
+}
+
+async function watchBenchmarkJob(jobId) {
+  while (true) {
+    let job;
+    try {
+      job = await api(`/benchmarks/jobs/${encodeURIComponent(jobId)}`);
+    } catch (err) {
+      toast(err.message, "error", 7000);
+      return;
+    }
+    state.benchmarkJob = job;
+    const panel = $("#bench-job-panel");
+    if (panel) panel.outerHTML = benchmarkJobPanel(job);
+    $("[data-job-clear]")?.addEventListener("click", () => { state.benchmarkJob = null; renderBenchmarks(); });
+    if (job.terminal) {
+      if (job.status === "succeeded") toast("Benchmark job complete", "ok");
+      else toast(job.error?.message || "Benchmark job failed", "error", 7000);
+      if (state.route === "benchmarks") await renderBenchmarks();
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+async function startBenchmarkJob(path, body, method = "POST") {
+  try {
+    const payload = await api(path, { method, body, idempotencyKey: uid() });
+    state.benchmarkJob = payload.job || payload;
+    if (state.route === "benchmarks") await renderBenchmarks();
+    watchBenchmarkJob(state.benchmarkJob.job_id);
+  } catch (err) { toast(err.message, "error", 7000); }
+}
+
+async function registerBenchmarkModal() {
+  const result = await modal({
+    title: "Register a benchmark",
+    body: "Registration runs as a background job. Terminal-Bench images are content-addressed; the default reuses a local image and never pushes.",
+    confirm: "Start registration",
+    collect: true,
+    extra: `<div class="form-row mt-12">
+        <div class="field"><label for="bench-kind">Source</label><select id="bench-kind"><option value="terminal-bench">Terminal-Bench task dirs</option><option value="local">Local suite</option></select></div>
+        <div class="field"><label for="bench-name">Name</label><input id="bench-name" placeholder="my-suite" /></div>
+      </div>
+      <div class="field"><label for="bench-source">Suite path (local) or single task dir</label><input id="bench-source" placeholder="/path/to/suite-or-task" /></div>
+      <div class="field"><label for="bench-dirs">Terminal-Bench task directories (one per line)</label><textarea id="bench-dirs" placeholder="/path/to/task-a&#10;/path/to/task-b"></textarea></div>
+      <div class="form-row"><div class="field"><label for="bench-version">Version</label><input id="bench-version" value="1.0.0" /></div><div class="field"><label for="bench-license">License override (blank = task metadata)</label><input id="bench-license" placeholder="MIT" /></div></div>
+      <div class="form-row"><div class="field"><label for="bench-cache">Image cache</label><select id="bench-cache"><option value="">server default (reuse)</option><option value="reuse">reuse local image</option><option value="rebuild">rebuild (no cache)</option></select></div><div class="field"><label for="bench-visibility">Image visibility</label><select id="bench-visibility"><option value="">server default (local)</option><option value="local">local tags</option><option value="private">private local namespace</option></select></div></div>
+      <div class="field"><label for="bench-namespace">Private namespace (optional)</label><input id="bench-namespace" placeholder="benchy-private" /></div>`,
+  });
+  if (!result) return;
+  const values = result.values || {};
+  const kind = values["bench-kind"] || "terminal-bench";
+  const dirs = String(values["bench-dirs"] || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const body = {
+    name: values["bench-name"] || "",
+    source: values["bench-source"] || "",
+    version: values["bench-version"] || "1.0.0",
+    license: values["bench-license"] || "",
+    terminal_bench: kind === "terminal-bench",
+    task_dirs: dirs,
+    build_images: true,
+    async_job: true,
+  };
+  if (values["bench-cache"]) body.image_cache = values["bench-cache"];
+  if (values["bench-visibility"]) body.image_visibility = values["bench-visibility"];
+  if (values["bench-namespace"]) body.image_namespace = values["bench-namespace"];
+  await startBenchmarkJob("/benchmarks:register", body);
+}
+
+async function runBenchmarkHealth(benchmarkId, version) {
+  await startBenchmarkJob(
+    `/benchmarks/${encodeURIComponent(benchmarkId)}/versions/${encodeURIComponent(version)}:health?async=true&repeats=3`,
+    {},
+  );
+}
+
 async function renderBenchmarks() {
   const gen = state.generation;
   const data = await api("/benchmarks");
   const app = pageHost(gen);
   if (!app) return;
   app.innerHTML = `
-    <div class="page-head"><div><div class="eyebrow">Catalog</div><h1>Benchmarks</h1><div class="sub">A benchmark is an immutable version, not a name. Runs cite the digest. Task ids are sorted for deterministic subsets.</div></div><a class="btn" href="#/new-run">Use in run</a></div>
+    <div class="page-head"><div><div class="eyebrow">Catalog</div><h1>Benchmarks</h1><div class="sub">A benchmark is an immutable version, not a name. Runs cite the digest. Registration and health run as jobs with real phases; broken tasks stay visible.</div></div><div class="flex gap-8 wrap"><button class="btn btn-primary" id="register-benchmark">Register benchmark</button><a class="btn" href="#/new-run">Use in run</a></div></div>
+    ${benchmarkJobPanel(state.benchmarkJob)}
     ${data.items.length ? `<div class="grid cols-2">${data.items.map((item) => {
       const b = item.benchmark, latest = item.latest, v = item.versions[0];
+      const broken = (latest?.tasks || []).filter((t) => t.health === "broken");
       return `<div class="card card-hover">
-        <div class="flex between center"><div><div class="kicker">${esc(b.license)}</div><div class="card-title">${esc(b.name)} <span class="faint">@${esc(v?.version || "")}</span></div><div class="card-sub">${esc(b.description || "")}</div></div>${badge(latest?.version?.health || "unknown")}</div>
-        <div class="flex gap-6 mt-12 wrap"><span class="badge plain">${esc(v?.verifier_mode || "")}</span><span class="badge plain">${v?.task_count || 0} tasks</span><span class="badge plain">${short(latest?.version?.digest, 12)}</span></div>
-        <div class="table-wrap mt-12"><table><thead><tr><th>Task</th><th>Mode</th><th>Health</th><th>Difficulty</th><th></th></tr></thead><tbody>${(latest?.tasks || []).map((t) => `<tr><td><strong>${esc(t.task_id)}</strong><div class="faint tiny">${esc(String(t.instruction || "").slice(0, 90))}</div></td><td class="mono tiny">${esc(t.verifier_mode)}</td><td>${badge(t.health || "unknown")}</td><td>${esc(t.metadata?.difficulty || "—")}</td><td class="right"><a class="btn btn-small" href="#/new-run?benchmark=${encodeURIComponent(latest.version.benchmark_version_id)}">Use</a></td></tr>`).join("")}</tbody></table></div>
-        <div class="muted tiny mt-8">source ${esc(b.source)} · version ${esc(v?.version || "")} · ${esc(v?.health || "unknown")}</div>
+        <div class="flex between center"><div><div class="kicker">license ${esc(b.license)}</div><div class="card-title">${esc(b.name)} <span class="faint">@${esc(v?.version || "")}</span></div><div class="card-sub">${esc(b.description || "")}</div></div>${badge(latest?.version?.health || "unknown")}</div>
+        <div class="flex gap-6 mt-12 wrap"><span class="badge plain">${esc(v?.verifier_mode || "")}</span><span class="badge plain">${v?.task_count || 0} tasks</span><span class="badge plain">${short(latest?.version?.digest, 12)}</span>${broken.length ? `<span class="badge fail">${broken.length} broken</span>` : ""}</div>
+        ${broken.length ? `<div class="notice danger mt-12"><div>${broken.length} task(s) failed health gates. They stay excluded from scored runs until fixed.</div></div>` : ""}
+        <div class="table-wrap mt-12"><table><thead><tr><th>Task</th><th>Mode</th><th>Health</th><th>Difficulty</th><th></th></tr></thead><tbody>${(latest?.tasks || []).map((t) => `<tr><td><strong>${esc(t.task_id)}</strong><div class="faint tiny">${esc(String(t.instruction || "").slice(0, 90))}</div>${t.health === "broken" ? benchmarkHealthDetail(t) : ""}</td><td class="mono tiny">${esc(t.verifier_mode)}</td><td>${badge(t.health || "unknown")}</td><td>${esc(t.metadata?.difficulty || "—")}</td><td class="right"><a class="btn btn-small" href="#/new-run?benchmark=${encodeURIComponent(latest.version.benchmark_version_id)}">Use</a></td></tr>`).join("")}</tbody></table></div>
+        <div class="flex between center gap-8 mt-12 wrap"><div class="muted tiny">source ${esc(b.source)} · version ${esc(v?.version || "")} · ${esc(v?.health || "unknown")}</div><button class="btn btn-small" data-health-benchmark="${esc(b.benchmark_id)}" data-health-version="${esc(v?.version || "")}">Run health gates</button></div>
       </div>`;
-    }).join("")}</div>` : `<div class="empty"><h3>No benchmarks registered</h3><p>Register a local suite or register a Terminal-Bench task directory.</p></div>`}`;
+    }).join("")}</div>` : `<div class="empty"><h3>No benchmarks registered</h3><p>Register a local suite or register Terminal-Bench task directories.</p></div>`}`;
+  $("#register-benchmark")?.addEventListener("click", registerBenchmarkModal);
+  $$("[data-health-benchmark]").forEach((button) => button.addEventListener("click", () => runBenchmarkHealth(button.dataset.healthBenchmark, button.dataset.healthVersion)));
+  $$("[data-job-clear]").forEach((button) => button.addEventListener("click", () => { state.benchmarkJob = null; renderBenchmarks(); }));
 }
 
 async function renderModels() {
