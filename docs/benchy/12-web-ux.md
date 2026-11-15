@@ -524,3 +524,25 @@ The incident copilot is available without a terminal:
   filtering, approve/reject, audit actor, proposal-only invariant, trace view)
   and static DOM contracts for the controls and safe trace renderer.
 
+### 14.9 Guided-flow capture
+
+The implemented flow was captured on 2026-11-16 from a live `benchy up` on a free
+loopback port with a throwaway `BENCHY_HOME`, using real Chromium via Playwright
+(Windows host driving the WSL server). The run is the deterministic fixture
+(`fixture://demo-harness`, `terminal-bench-lite`, `fixture-model`), not a real
+model result.
+
+| Asset | Shows |
+|---|---|
+| [`images/guided-setup-review.png`](images/guided-setup-review.png) | Step 5 review: repository, benchmark, model, assistant, task rows, budget, and the explicit concurrency provenance (`12 · recommended`). |
+| [`images/guided-setup-phases.png`](images/guided-setup-phases.png) | The asynchronous start: server-truth phase list, progress, elapsed time, polling note, and cancel/leave controls. |
+| [`images/guided-run.png`](images/guided-run.png) | A completed run: `2/2`, 0 excluded, 0 retries, spend, Guardian “no issues”, system health, and the tab strip. |
+| [`images/guided-evidence.png`](images/guided-evidence.png) | The Evidence tab: bundle verified banner, digest, and content-addressed artifact hashes. |
+| [`images/guided-setup-flow.gif`](images/guided-setup-flow.gif) | The same sequence as a short walkthrough. |
+
+The capture used `BENCHY_RUNTIME=simulated` and a fresh home so the fixture run
+finishes in seconds; the screenshots therefore show `runtime process` while the
+report/CLI verification path used Docker separately. Neither the images nor the
+run result are retouched, and the docs label the fixture status next to every
+image.
+

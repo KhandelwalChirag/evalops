@@ -5,6 +5,14 @@ All notable changes to this project are documented here.
 ## Unreleased
 
 ### Added
+- **Launch documentation set (OSS-019):** rewritten README quickstart for the
+  install → `benchy up` → guided setup → run → verified-evidence path;
+  `docs/QUICKSTART.md`, `docs/LIMITATIONS.md` (what this is not),
+  `docs/EXAMPLE-REPORT.md` with a committed real-model canary bundle,
+  `docs/DOCS-VERIFICATION.md` with the command → result record, and
+  `docs/LAUNCH-POST.md`. Real guided-flow screenshots/GIF captured from Chromium,
+  plus `tests/benchy/test_oss_docs_contract.py` to keep documented commands,
+  links, assets, and example bundles honest.
 - **Async benchmark registration and health** (`benchy/benchmark_jobs.py`):
   durable jobs with honest phases, per-task/per-image progress, failure detail,
   polling and SSE endpoints. Terminal-Bench license propagation now reads

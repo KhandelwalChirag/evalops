@@ -46,6 +46,20 @@ The release gate — browser E2E, Docker integration, install matrix,
 upgrade/migration, performance, and accessibility smoke — is documented in
 [`docs/LAUNCH-TEST-GATE.md`](../LAUNCH-TEST-GATE.md).
 
+Operator and launch docs live alongside this corpus:
+
+| Document | Answers |
+|---|---|
+| [`QUICKSTART.md`](../QUICKSTART.md) | How does a newcomer go from install to a verified bundle? |
+| [`LIMITATIONS.md`](../LIMITATIONS.md) | What is this not, and which live gaps remain? |
+| [`EXAMPLE-REPORT.md`](../EXAMPLE-REPORT.md) | What does a real report look like, and how is it verified? |
+| [`DOCS-VERIFICATION.md`](../DOCS-VERIFICATION.md) | Which documented commands were actually run, with what result? |
+| [`LAUNCH-POST.md`](../LAUNCH-POST.md) | What can be claimed publicly, with evidence? |
+| [`benchy/setup-api.md`](setup-api.md) | What is the guided setup/async job contract? |
+| [`benchy/assistant-incidents.md`](assistant-incidents.md) | How does proposal-only diagnosis and human approval work? |
+| [`RETENTION.md`](../RETENTION.md) | What does cleanup never delete? |
+| [`RECOVERY.md`](../RECOVERY.md) | What happens after a crash, lease expiry, or preemption? |
+
 ---
 
 ## The ten decisions that shape the build

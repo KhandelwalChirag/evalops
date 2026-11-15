@@ -116,23 +116,25 @@
           </p>
 
           <h2 id="install">Install</h2>
-          <p><strong>Requirements:</strong> Python 3.11+, <code>git</code>, and <code>uv</code> (recommended). Docker is optional for the fixture demo and recommended for isolated scored runs. No external database, hosted service, or API key is required for the acceptance demo.</p>
+          <p><strong>Requirements:</strong> Linux, WSL2, or macOS; Python 3.11+; <code>git</code>. Native Windows is not supported. Docker is recommended for isolated scored runs; without Docker, set <code>BENCHY_RUNTIME=process</code> explicitly to run the fixture demo. No external database, hosted service, or API key is required for the acceptance demo.</p>
           <div class="code">
             <button class="copy" type="button">Copy</button>
             <pre><code>git clone https://github.com/KhandelwalChirag/evalops.git
 cd evalops
 
-uv venv --python 3.12
-uv pip install -e ".[dev]"
+# one command: uv, then pipx, then a private virtualenv
+bash install.sh
 
 # verify the install
-uv run benchy --version</code></pre>
+benchy --version
+benchy doctor</code></pre>
           </div>
           <p>
-            If you prefer plain pip, create and activate a virtual environment and
-            run <code>pip install -e ".[dev]"</code>. The package installs the
-            <code>benchy</code> console command. <code>uv run</code> is used
-            throughout these docs so the local environment is always explicit.
+            The installer detects Linux/WSL/macOS and never starts a long-running
+            server. A developer install is also supported:
+            <code>uv venv --python 3.12 &amp;&amp; uv pip install -e ".[dev]"</code>,
+            then activate the environment (or prefix commands with <code>uv run</code>). The package installs the
+            <code>benchy</code> console command either way.
           </p>
           <div class="callout warn">
             <strong>Docker check.</strong> Run <code>docker info</code>. If Docker
@@ -143,28 +145,38 @@ uv run benchy --version</code></pre>
 
           <h2 id="quickstart">Quickstart</h2>
           <p>
-            The acceptance demo runs the same path as the product: fixture repo →
-            scan → nine gates → frozen manifest → two tasks → planted OOM recovery
-            → verifier repeats → report → portable evidence → verification. It
-            exits 0 only if the bundle verifies.
+            The web console is the primary path: a five-step guided setup
+            (repository → benchmark → model → assistant → review) starts a durable
+            asynchronous setup job. The page follows server phases
+            (<code>resolving → cloning → gates → freeze → plan → queued → run</code>),
+            survives a reload, and offers cancel/retry without holding an HTTP
+            request open.
           </p>
           <div class="code">
             <button class="copy" type="button">Copy</button>
-            <pre><code># 1. full acceptance demo (Docker used when available)
-uv run benchy demo
+            <pre><code># 1. first-run check and start the API, worker, and web console
+benchy doctor
+benchy up --open
 
-# 2. first-run check and start the API, worker, and web console
-uv run benchy doctor
-uv run benchy up
+# open http://127.0.0.1:8787/ and press "Start evaluation"
+# choose fixture://demo-harness for the built-in 2-task demo
 
-# open http://127.0.0.1:8787/ and press "Run the 2-task demo"</code></pre>
+# 2. optional: the deterministic acceptance demo, no browser needed
+benchy demo</code></pre>
           </div>
           <p>
             <code>benchy up</code> initializes local state and built-in fixtures if
-            needed; <code>benchy init</code> is available if you want to initialize
-            without starting the server. State lives under <code>~/.benchy</code>
-            by default. Override it with <code>--home</code> or
-            <code>BENCHY_HOME</code>.
+            needed; <code>benchy init</code> initializes without starting the
+            server. State lives under <code>~/.benchy</code> by default. Override it
+            with <code>--home</code> or <code>BENCHY_HOME</code>; override the port
+            with <code>--port</code> or <code>BENCHY_PORT</code>.
+          </p>
+          <p>
+            Concurrency is recommended from live capacity or set explicitly. The
+            review always reports the provenance (<code>recommended</code>,
+            <code>explicit</code>, or <code>default</code>) and the limiting
+            resource; it never silently changes the worker's
+            <code>max_workers</code>.
           </p>
           <h3>Expected demo output</h3>
           <div class="code term">
@@ -178,7 +190,11 @@ Bundle: verified (18 artifacts)</code></pre>
           <p>
             The exact run id, hashes, and timings differ. The structure and the
             guarantees do not. To inspect the same run without installing, open
-            the <a href="../demo.html">verified demo</a>.
+            the <a href="../demo.html">verified demo</a>. The guided-flow
+            screenshots are in the repository at
+            <code>docs/benchy/images/</code>; the full newcomer path and known
+            boundaries are in <code>docs/QUICKSTART.md</code> and
+            <code>docs/LIMITATIONS.md</code>.
           </p>
 
           <h2 id="first-run">First-run checklist</h2>
@@ -186,14 +202,14 @@ Bundle: verified (18 artifacts)</code></pre>
             <table class="data-table">
               <thead><tr><th>Check</th><th>How</th><th>Expected</th></tr></thead>
               <tbody>
-                <tr><td>Python and CLI</td><td><code>uv run benchy --version</code></td><td>Prints the installed version.</td></tr>
-                <tr><td>Prerequisites</td><td><code>uv run benchy doctor</code></td><td>Structured pass/warn/fail for Python, Docker, the dashboard port, <code>BENCHY_HOME</code>, and model setup; exits 1 on a required failure.</td></tr>
+                <tr><td>Python and CLI</td><td><code>benchy --version</code></td><td>Prints the installed version.</td></tr>
+                <tr><td>Prerequisites</td><td><code>benchy doctor</code></td><td>Structured pass/warn/fail for Python, Docker, the dashboard port, <code>BENCHY_HOME</code>, and model setup; exits 1 on a required failure.</td></tr>
                 <tr><td>Docker reachable</td><td><code>docker info</code></td><td>Server version printed; otherwise set <code>BENCHY_RUNTIME=process</code> explicitly for a non-isolated run.</td></tr>
-                <tr><td>Local state</td><td><code>uv run benchy init</code></td><td>Creates <code>BENCHY_HOME</code>, SQLite state, and built-in fixtures.</td></tr>
-                <tr><td>Acceptance demo</td><td><code>uv run benchy demo</code></td><td>COMPLETED, 2/2, bundle verified, exit 0.</td></tr>
-                <tr><td>Web console</td><td><code>uv run benchy up</code></td><td><code>http://127.0.0.1:8787/</code> loads; runtime pill reports Docker or process.</td></tr>
-                <tr><td>Harness</td><td><code>uv run benchy harness list</code></td><td>At least one frozen manifest before starting a real run.</td></tr>
-                <tr><td>Benchmark</td><td><code>uv run benchy benchmarks list</code></td><td>Built-ins present; registered suite has a version digest.</td></tr>
+                <tr><td>Local state</td><td><code>benchy init</code></td><td>Creates <code>BENCHY_HOME</code>, SQLite state, and built-in fixtures.</td></tr>
+                <tr><td>Acceptance demo</td><td><code>benchy demo</code></td><td>COMPLETED, 2/2, bundle verified, exit 0.</td></tr>
+                <tr><td>Web console</td><td><code>benchy up</code></td><td><code>http://127.0.0.1:8787/</code> loads; runtime pill reports Docker or process.</td></tr>
+                <tr><td>Harness</td><td><code>benchy harness list</code></td><td>At least one frozen manifest before starting a real run.</td></tr>
+                <tr><td>Benchmark</td><td><code>benchy benchmarks list</code></td><td>Built-ins present; registered suite has a version digest.</td></tr>
               </tbody>
             </table>
           </div>
@@ -208,17 +224,17 @@ Bundle: verified (18 artifacts)</code></pre>
           <div class="code">
             <button class="copy" type="button">Copy</button>
             <pre><code># commit is strongly recommended: a branch name is not a reproducible input
-uv run benchy harness scan \
+benchy harness scan \
   --repo https://github.com/org/agent \
   --commit &lt;40-hex-sha&gt; \
   --family aider
 
 # review the proposal and gate report
-uv run benchy harness list
-uv run benchy harness show &lt;harness-id&gt;
+benchy harness list
+benchy harness show &lt;harness-id&gt;
 
 # freeze only after every required gate passes
-uv run benchy harness freeze &lt;harness-id&gt;</code></pre>
+benchy harness freeze &lt;harness-id&gt;</code></pre>
           </div>
           <p>
             Add <code>--freeze</code> to <code>harness scan</code> to freeze
@@ -267,20 +283,20 @@ uv run benchy harness freeze &lt;harness-id&gt;</code></pre>
             <button class="copy" type="button">Copy</button>
             <pre><code># local suite: a directory with suite.json, a suite.json file,
 # or a directory of per-task JSON files
-uv run benchy benchmarks register \
+benchy benchmarks register \
   --name my-suite \
   --source ./benchmarks/my-suite \
   --license internal \
   --version 1.0.0
 
 # Terminal-Bench task directory
-uv run benchy benchmarks register \
+benchy benchmarks register \
   --name terminal-bench \
   --source /path/to/terminal-bench/tasks \
   --terminal-bench \
   --license Apache-2.0
 
-uv run benchy benchmarks list</code></pre>
+benchy benchmarks list</code></pre>
           </div>
           <p>
             The verifier mode is derived from the tasks, so the
@@ -298,7 +314,7 @@ uv run benchy benchmarks list</code></pre>
           </p>
           <div class="code">
             <button class="copy" type="button">Copy</button>
-            <pre><code>uv run benchy benchmarks health \
+            <pre><code>benchy benchmarks health \
   --benchmark-id &lt;benchmark-id&gt; \
   --version &lt;version&gt; \
   --repeats 3</code></pre>
@@ -312,7 +328,7 @@ uv run benchy benchmarks list</code></pre>
           </p>
           <div class="code">
             <button class="copy" type="button">Copy</button>
-            <pre><code>uv run benchy run start \
+            <pre><code>benchy run start \
   --harness &lt;harness-id&gt; \
   --benchmark &lt;benchmark-version-id&gt; \
   --tasks task-a,task-b \
@@ -323,7 +339,7 @@ uv run benchy benchmarks list</code></pre>
   --max-usd 5 \
   --wait
 
-uv run benchy run watch &lt;run-id&gt;</code></pre>
+benchy run watch &lt;run-id&gt;</code></pre>
           </div>
           <p>
             <code>--model</code> accepts a raw model id, an endpoint id, or a
@@ -380,7 +396,7 @@ uv run benchy run watch &lt;run-id&gt;</code></pre>
           </p>
           <div class="code">
             <button class="copy" type="button">Copy</button>
-            <pre><code>uv run benchy handoff evaluate \
+            <pre><code>benchy handoff evaluate \
   --repo https://github.com/org/agent \
   --commit &lt;40-hex-sha&gt; \
   --family aider \
