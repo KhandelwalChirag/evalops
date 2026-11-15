@@ -17,10 +17,14 @@ GET  /setup/options                    inspect what this machine can run
 POST /setup/sessions                   persist a replayable setup session
 GET  /setup/sessions                   list sessions (newest first)
 GET  /setup/sessions/{session_id}      reload a session, progress, tasks, links
+PATCH /setup/sessions/{session_id}      edit a draft/failed session in place
+POST /setup/sessions/{session_id}:duplicate  copy saved inputs into a new draft
 POST /setup/sessions/{session_id}:start  enqueue job -> worker resolves -> gates -> freeze -> plan -> queue
 POST /setup/sessions/{session_id}:retry  retry a failed/cancelled session with saved inputs
 POST /setup/sessions/{session_id}:cancel cancel a queued job or ask a running job to stop
 GET  /setup/sessions/{session_id}/job    lightweight job/phase poll
+GET  /setup/sessions/{session_id}/events durable audit trail for the session
+DELETE /setup/sessions/{session_id}      delete a draft/failed session (idempotent)
 ```
 
 A session has these lifecycle states:
@@ -38,6 +42,34 @@ A session has these lifecycle states:
 `resolving`, `cloning`, `gates`, `freeze`, `plan`, then `queued`. After a run
 exists the phase follows the run: `run_created`, `run_planned`, `queued`,
 `running`, `paused`, `completed`, `failed`, or `cancelled`.
+
+### Legal lifecycle transitions
+
+The API enforces the following state machine. Illegal calls return `409`
+`CONFLICT` with a typed `fields.status` (or `fields.run_id` when a run exists).
+The server also returns the same decision as `actions` on every session, so a
+stale UI can disable a control with the server's reason.
+
+| Operation | Allowed from | Result |
+|---|---|---|
+| `PATCH .../{id}` | `draft`, `failed` (no run, no active job) | Same session id, revalidated, `status=draft`, `error=null`; failure history stays on the job. |
+| `POST ...:duplicate` | any session | New `draft` session with copied inputs; no jobs, run links, source/harness links, result/error, or plaintext secret. |
+| `DELETE .../{id}` | `draft`, `failed` (no run, no active job) | Session and its jobs removed; repeat DELETE is `200` with `already_deleted=true`. |
+| `POST ...:start` | `draft`, `failed`, `cancelled` | Enqueue one job; `starting`. Replays are idempotent while active or after a run. |
+| `POST ...:retry` | `failed`, `cancelled` | New job using saved inputs; `starting`. Replays while active or after a run are idempotent. |
+| `POST ...:cancel` | `starting` with a queued/running job | Immediate `cancelled` for queued, cooperative `cancel_requested` for running. |
+
+A `started` session (a run exists) is never destructively edited, deleted, or
+cancelled through the setup API; use the run API instead. A `cancelled` session
+is retained as history and can only be retried or duplicated. `starting`
+sessions can only be cancelled (or replayed with `:start`/`:retry`).
+
+Every mutation appends a durable audit event with an actor under the session's
+event stream (`setup.session.created`, `edited`, `duplicated`, `started`,
+`retried`, `cancelled`, `cancel_requested`, `completed`, `failed`, `deleted`).
+Read it with `GET /setup/sessions/{id}/events`. Worker transitions use
+`actor.type=system` with the worker holder id; user calls use `actor.type=user`
+and the supplied `actor` (default `local`).
 
 ### Asynchronous start
 
@@ -490,6 +522,23 @@ Every create/start/get returns this shape. Fields are additive within v1.
       "unknown_price_calls": 0
     }
   },
+  "job": {
+    "job_id": "setup_...",
+    "status": "succeeded",
+    "phase": "queued",
+    "attempt": 1,
+    "max_attempts": 2,
+    "cancel_requested": false,
+    "phases": []
+  },
+  "actions": {
+    "edit": { "allowed": false, "reason": "setup already produced a run; create a new session to change inputs" },
+    "duplicate": { "allowed": true, "reason": "" },
+    "delete": { "allowed": false, "reason": "setup already produced a run; delete the run instead" },
+    "retry": { "allowed": false, "reason": "retry is available only for a failed or cancelled start" },
+    "start": { "allowed": false, "reason": "the session already has a run or an active setup job" },
+    "cancel": { "allowed": false, "reason": "the setup already produced a run; cancel the run instead" }
+  },
   "linked": {
     "source_id": "src_...",
     "harness_manifest_id": "harn_...",
@@ -538,6 +587,10 @@ Notes:
 - `run` is the same object as `GET /api/v1/runs/{id}` (abbreviated above) and is
   `null` before start. Use the run id for live SSE (`/api/v1/runs/{id}/stream`).
 - `source`, `harness`, `gates`, and `run` are `null` until resolved.
+- `actions` is the server's lifecycle decision for this exact state; the UI
+  renders each control's `allowed` flag and shows `reason` when disabled. The
+  API enforces the same rules, so a stale page cannot perform an illegal
+  transition.
 - On failure before a run, `status` is `failed`, `run_id` is `null`, `error`
   contains `{code,title,status,detail,fields,at}`, and the last gate report (if
   any) is still present in `gates`. Rejected/unsupported gate checks are also
@@ -682,6 +735,95 @@ already produced a run returns `409`; use the run cancel endpoint instead.
 Returns `{session_id, status, progress, job}` for a lightweight poll. The full
 session resource is the resume target after a reload.
 
+### 8.4 `PATCH .../sessions/{session_id}`
+
+Edits a `draft` or `failed` session without creating a new id. Every field is
+optional and omitted fields keep their saved value. The merged body is
+validated with the same rules as `POST /setup/sessions`; a validation failure
+returns `422` and changes nothing.
+
+```json
+{ "trials_per_task": 2, "max_usd": 8.0, "actor": "alice" }
+```
+
+- `session_id`, `created_at`, project, and the legal state are preserved.
+- `status` becomes `draft` and `error` is cleared; previous job rows remain as
+  history.
+- A changed model keeps an existing stored key reference only when the
+  provider/base URL are unchanged and no new key was supplied. The raw key is
+  never accepted back from a read.
+- `Idempotency-Key` is honoured. The audit event records `changed_fields`,
+  `status_before`, `status_after`, and the actor.
+
+### 8.5 `POST .../sessions/{session_id}:duplicate`
+
+Creates a new `draft` session from saved inputs. Body is optional:
+`{ "reason": "...", "actor": "..." }`.
+
+- Copied: repository/commit/subdir, benchmark versions, scope and task ids,
+  model selection, budgets, assistant, and trial/verification controls.
+- Not copied: jobs, job phases, run id/dashboard links, source/harness/agent
+  links, results, errors, and audit history.
+- Secrets are never copied in plaintext. An `api_key_env` name is copied (it is
+  not a value); a stored key file is shared by reference through the resolved
+  endpoint, never re-materialized into the new session record. Reference-counted
+  deletion keeps it alive until the last endpoint/session that names it is gone.
+- Returns `201` with the new session. `Idempotency-Key` is honoured.
+
+### 8.6 `DELETE .../sessions/{session_id}`
+
+Deletes a `draft` or `failed` session with no run and no active job. Query:
+`actor` (optional, default `local`).
+
+```json
+{
+  "session_id": "setup_...",
+  "deleted": true,
+  "already_deleted": false,
+  "deleted_at": 1760000000.0,
+  "previous_status": "failed",
+  "jobs_deleted": 1,
+  "endpoint_deleted": true,
+  "secret_deleted": true,
+  "audit_event_id": "evt_..."
+}
+```
+
+- Cascade: setup job rows for the session are removed, then the session row.
+- A session-owned endpoint is removed only when no other session references it.
+- A session-scoped secret file is removed only when no endpoint or other
+  session references that exact `secret-file://` path. Shared provider keys,
+  registered endpoints, sources, harnesses, and audit events are never touched.
+- Idempotent: repeating the DELETE returns `200` with
+  `already_deleted=true` and the original `deleted_at`; an id that was never
+  created returns `404`. A tombstone is retained for that answer.
+- A `started` or `cancelled` session returns `409`; runs are deleted through the
+  run API.
+
+### 8.7 `GET .../sessions/{session_id}/events`
+
+Returns the durable audit trail, oldest first:
+
+```json
+{
+  "session_id": "setup_...",
+  "items": [
+    {
+      "seq": 1,
+      "event_id": "evt_...",
+      "ts": 1760000000.0,
+      "kind": "setup.session.edited",
+      "actor": { "type": "user", "id": "alice" },
+      "data": { "changed_fields": ["trials_per_task"], "status_before": "draft", "status_after": "draft" }
+    }
+  ],
+  "next_seq": 1
+}
+```
+
+Query `limit` defaults to `200` (`1..1000`). The endpoint returns `404` once the
+session is deleted; the underlying events remain durable for auditors.
+
 ---
 
 ## 9. T3 wizard mapping
@@ -695,6 +837,9 @@ session resource is the resume target after a reload.
 | 5. Review | `POST /setup/sessions` with `auto_start:false`; render `progress`, `selected_tasks`, and `warnings`. |
 | 6. Start | `POST /setup/sessions/{id}:start` → `202`; poll `GET /setup/sessions/{id}` (or `/job`), then navigate to `dashboard_url` and stream `/api/v1/runs/{run_id}/stream`. |
 | Reload | `GET /setup/sessions` then `GET /setup/sessions/{id}`; a `starting` session with a job resumes polling from the server phase. |
+| Edit | `PATCH /setup/sessions/{id}` for a `draft`/`failed` session; the wizard reuses the same id and starts from the saved inputs. |
+| Duplicate | `POST /setup/sessions/{id}:duplicate`; the copy is a `draft` with no jobs or run links. |
+| Delete | `DELETE /setup/sessions/{id}` after confirmation for a `draft`/`failed` session; `actions.delete.reason` explains disabled states. |
 | Cancel | `POST /setup/sessions/{id}:cancel` while the job is queued/running. |
 | Retry | `POST /setup/sessions/{id}:retry` for a `failed`/`cancelled` session with saved inputs. |
 
