@@ -22,7 +22,7 @@ import re
 import shutil
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 from benchy.costing import resolve_pricing
 from benchy.domain import Budget, ModelEndpoint, ModelInfo, ModelRef
@@ -119,7 +119,12 @@ def _dedupe(values: list[str]) -> list[str]:
 
 
 def assistant_harness_options() -> list[dict[str, Any]]:
-    """Probe host PATH honestly for the selectable assistant harnesses."""
+    """Probe host PATH honestly for the selectable assistant harnesses.
+
+    ``available`` is the safe UX signal: when a selected CLI is unavailable the
+    setup flow records the selection and onboarding falls back to the
+    deterministic scanner. It never pretends the CLI ran.
+    """
     items: list[dict[str, Any]] = []
     for spec in ASSISTANT_HARNESSES:
         path = ""
@@ -134,6 +139,7 @@ def assistant_harness_options() -> list[dict[str, Any]]:
             installed = True
         else:
             installed = bool(path)
+        availability = _assistant_availability_fields(spec, installed=installed)
         items.append(
             {
                 "id": spec["id"],
@@ -143,9 +149,81 @@ def assistant_harness_options() -> list[dict[str, Any]]:
                 "path": path or None,
                 "builtin": bool(spec["builtin"]),
                 "selection_hint": spec["selection_hint"],
+                **availability,
             }
         )
     return items
+
+
+def _assistant_availability_fields(
+    spec: Mapping[str, Any], *, installed: bool
+) -> dict[str, Any]:
+    if spec.get("builtin"):
+        return {
+            "available": True,
+            "status": "builtin",
+            "unavailable_reason": "",
+            "fallback": "repository harness",
+            "fallback_note": (
+                "No host CLI is required; onboarding discovers and installs the "
+                "repository harness inside the sandbox."
+            ),
+        }
+    if installed:
+        return {
+            "available": True,
+            "status": "available",
+            "unavailable_reason": "",
+            "fallback": "",
+            "fallback_note": "",
+        }
+    label = str(spec.get("label") or spec.get("id") or "assistant")
+    executable = (spec.get("executables") or ("",))[0]
+    return {
+        "available": False,
+        "status": "unavailable",
+        "unavailable_reason": (
+            f"{label} CLI is not installed on the API host"
+            + (f" ({executable!r})" if executable else "")
+        ),
+        "fallback": "deterministic scanner",
+        "fallback_note": (
+            "Benchy records the selection and uses the deterministic scanner. "
+            "No assistant command runs and no capabilities are claimed."
+        ),
+    }
+
+
+def _public_availability(
+    assistant: Optional[Mapping[str, Any]], assistant_id: str
+) -> dict[str, Any]:
+    if assistant:
+        return {
+            "id": assistant["id"],
+            "label": assistant["label"],
+            "available": bool(assistant["available"]),
+            "installed": bool(assistant["installed"]),
+            "status": assistant["status"],
+            "reason": assistant["unavailable_reason"],
+            "fallback": assistant["fallback"],
+            "fallback_note": assistant["fallback_note"],
+            "executable": assistant["executable"],
+            "path": assistant["path"],
+            "builtin": assistant["builtin"],
+        }
+    return {
+        "id": assistant_id,
+        "label": assistant_id,
+        "available": False,
+        "installed": False,
+        "status": "unknown",
+        "reason": "assistant harness metadata is unavailable",
+        "fallback": "deterministic scanner",
+        "fallback_note": "Benchy will use the deterministic scanner.",
+        "executable": "",
+        "path": None,
+        "builtin": False,
+    }
 
 
 class SetupService:
@@ -1038,6 +1116,9 @@ class SetupService:
             ),
             None,
         )
+        assistant_availability = _public_availability(
+            assistant, str(request.get("assistant_harness", "builtin"))
+        )
         source = None
         if record.get("source_id"):
             try:
@@ -1087,8 +1168,9 @@ class SetupService:
         warnings: list[str] = list(request.get("warnings") or [])
         if assistant and not assistant["builtin"] and not assistant["installed"]:
             warnings.append(
-                f"assistant harness {assistant['id']!r} is not installed on this host; "
-                "onboarding will still discover and install the repository harness in the sandbox"
+                f"{assistant['label']} is not installed on this host; onboarding "
+                "will record the selection and use the deterministic scanner "
+                "(no assistant command runs)."
             )
         if request.get("api_key_env") and request.get("api_key_provided"):
             warnings.append(
@@ -1151,6 +1233,7 @@ class SetupService:
                 "builtin": request.get("assistant_harness") == "builtin",
                 "selection_hint": "",
             },
+            "assistant_availability": assistant_availability,
             "warnings": warnings,
             "progress": self._progress(record, run),
             "linked": {
@@ -1186,6 +1269,7 @@ class SetupService:
             "benchmark_version_ids": data["benchmark_version_ids"],
             "scope": data["scope"],
             "assistant_harness": data["assistant_harness"],
+            "assistant_availability": data["assistant_availability"],
             "model": {
                 key: data["model"].get(key)
                 for key in (

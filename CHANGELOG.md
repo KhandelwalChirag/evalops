@@ -5,6 +5,14 @@ All notable changes to this project are documented here.
 ## Unreleased
 
 ### Added
+- **Live setup-assistant hardening** (OSS-007): per-run `HOME`/`TMPDIR`/`XDG_*`
+  isolation for Claude Code, Codex, and OpenCode; an optional CLI version pin
+  (`--assistant-version`); process-group timeout and cancellation; OpenCode's
+  no-tool `benchy-setup` agent plus `--standalone`; host-secret scrubbing in
+  traces; assistant-vs-baseline comparison and gate-repair counts in reports;
+  and an explicit server/UI “assistant unavailable — deterministic fallback”
+  state. Live OpenCode 2.3.0 runs against mini-swe-agent and Aider are recorded
+  in `docs/benchy/assistant-setup.md`.
 - **Control-plane HTTP hardening** (`benchy/http_security.py`): per-client
   token-bucket rate limiting with `429`/`Retry-After`, trusted-proxy handling
   for `X-Forwarded-For`, CSRF origin checks plus a signed double-submit pair

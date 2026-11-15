@@ -1826,7 +1826,7 @@ function setupWarnings() {
   if (provider && provider.id !== "benchy-fake" && !provider.key_present && !model?.key_present && !form.apiKey && !(form.useEnvKey && form.apiKeyEnv)) {
     warnings.push("No API key is configured for this provider. If the endpoint requires auth, add a key or an environment variable name.");
   }
-  if (assistant && !assistant.installed) warnings.push(`${assistant.label} is not installed on this host. Onboarding still discovers and installs the repository harness inside the sandbox.`);
+  if (assistant && (assistant.available === false || !(assistant.available ?? assistant.installed))) warnings.push(`${assistant.unavailable_reason || assistant.label + " is not installed on this host."} Onboarding will record the selection and use the deterministic scanner.`);
   setupSelectedVersions().forEach((version) => {
     if (version.health && version.health !== "healthy") warnings.push(`${version.benchmark_name} @${version.version} is marked ${version.health}; the planner may exclude tasks with evidence.`);
   });
@@ -2048,20 +2048,26 @@ function setupModelView() {
 function setupAssistantView() {
   const f = state.setup.form;
   const assistants = state.setup.options?.assistant_harnesses || [];
+  const selected = assistants.find((a) => a.id === f.assistantHarness);
+  const selectedAvailable = selected ? (selected.available ?? selected.installed) : false;
+  const selectedReason = selected?.unavailable_reason || selected?.selection_hint || "Not installed on the API host.";
   return `<div class="card setup-panel" id="setup-panel">
     <div class="kicker">Step 4 of 5</div>
     <h2 id="setup-panel-title" tabindex="-1">Assistant harness</h2>
     <div class="card-sub mb-16">The assistant explores the repository and helps set up the environment. The repository harness discovered by onboarding remains the executable under measurement.</div>
     <div class="choice-list">
-      ${assistants.map((a) => `<label class="choice-card ${f.assistantHarness === a.id ? "selected" : ""}">
+      ${assistants.map((a) => {
+        const available = a.available ?? a.installed;
+        return `<label class="choice-card ${f.assistantHarness === a.id ? "selected" : ""}">
         <input type="radio" name="setup-assistant" value="${esc(a.id)}" ${f.assistantHarness === a.id ? "checked" : ""} />
         <span class="choice-body">
-          <span class="flex between center gap-8 wrap"><span class="choice-title">${esc(a.label)}${a.builtin ? ' <span class="badge plain">built-in</span>' : ""}</span>${badge(a.installed ? "installed" : "not found")}</span>
-          <span class="choice-meta">${a.installed ? `Detected on the API host${a.path ? ` · ${esc(a.path)}` : ""}` : esc(a.selection_hint || "Not installed on the API host.")}</span>
+          <span class="flex between center gap-8 wrap"><span class="choice-title">${esc(a.label)}${a.builtin ? ' <span class="badge plain">built-in</span>' : ""}</span>${badge(available ? (a.status === "builtin" ? "built-in" : "available") : "unavailable")}</span>
+          <span class="choice-meta">${available ? `Detected on the API host${a.path ? ` · ${esc(a.path)}` : ""}` : esc(a.unavailable_reason || a.selection_hint || "Not installed on the API host.")}</span>
         </span>
-      </label>`).join("")}
+      </label>`;
+      }).join("")}
     </div>
-    ${assistants.find((a) => a.id === f.assistantHarness && !a.installed) ? `<div class="notice warn mt-12"><div><strong>This CLI is not installed on the API host.</strong> The API accepts the selection and records it. Onboarding still discovers and installs the repository harness inside the sandbox; it does not synthesize an assistant manifest in this release.</div></div>` : ""}
+    ${selected && !selectedAvailable ? `<div class="notice warn mt-12" role="status"><div><strong>Assistant unavailable — deterministic fallback.</strong> ${esc(selectedReason)} Benchy records the selection and uses the deterministic scanner, then runs the same nine gates. No assistant command runs and no model capability is claimed.${selected.fallback ? ` <span class="mono small">fallback: ${esc(selected.fallback)}</span>` : ""}</div></div>` : ""}
     <div class="notice info mt-12"><div><strong>What the assistant does:</strong> it reads the repository, proposes install/entrypoint/headless details, and helps diagnose the environment. It cannot edit tests, the verifier, or gold outputs. Nine deterministic gates decide whether a manifest can freeze.</div></div>
     ${setupActions(true)}
   </div>`;
@@ -2082,7 +2088,7 @@ function setupReviewView() {
     <div class="review-grid">
       <div class="review-block"><div class="kicker">Repository</div><div class="mono small break">${esc(f.repoUrl)}</div><div class="muted tiny mt-4">${f.commit ? `commit ${esc(f.commit)}` : "HEAD"} · subdir ${esc(f.subdir || ".")} · ${esc(f.benchmarkFamily)}</div></div>
       <div class="review-block"><div class="kicker">Model</div><div class="small">${esc(model?.model_label || f.modelRef)}</div><div class="muted tiny mt-4">${esc(provider?.label || f.provider)} · ${esc(model?.model_id || f.modelRef)} · ${f.useEnvKey ? `env ${esc(f.apiKeyEnv || "not set")}` : provider?.id === "benchy-fake" ? "no key required" : "key " + (provider?.key_present || model?.key_present ? "configured" : f.apiKey ? "provided (write-only)" : "not configured")}</div><div class="muted tiny mt-4">${costStatusOf(model?.cost_status ?? (model?.price_known ? "KNOWN" : "UNKNOWN")) === "UNKNOWN" ? "price unknown — cost will be disclosed as unknown if observed" : costStatusOf(model?.cost_status ?? "KNOWN") === "KNOWN_FREE" ? "known free — $0.00 is the true price" : "price known"}</div></div>
-      <div class="review-block"><div class="kicker">Assistant</div><div class="small">${esc(assistant?.label || f.assistantHarness)}</div><div class="muted tiny mt-4">${assistant?.installed ? "installed on API host" : "not installed — recorded selection"}</div></div>
+      <div class="review-block"><div class="kicker">Assistant</div><div class="small">${esc(assistant?.label || f.assistantHarness)}</div><div class="muted tiny mt-4">${assistant && (assistant.available ?? assistant.installed) ? (assistant.status === "builtin" ? "built-in · repository harness" : "available on API host") : `unavailable · deterministic scanner fallback`}</div></div>
       <div class="review-block"><div class="kicker">Scope</div><div class="small">${f.scope === "full" ? "Full benchmark" : `${(f.taskIds || []).length} selected task id(s)`}</div><div class="muted tiny mt-4">${versions.length} version(s) · ${est.tasks} task row(s) · ${est.trials} trial(s)</div></div>
     </div>
     <div class="table-wrap mt-16"><table><thead><tr><th>Benchmark version</th><th>Tasks</th><th>Verifier</th><th>Health</th></tr></thead><tbody>${versions.map((v) => `<tr><td><strong>${esc(v.benchmark_name)}</strong> <span class="faint">@${esc(v.version)}</span></td><td class="mono">${v.task_count}</td><td class="mono tiny">${esc(v.verifier_mode)}</td><td>${badge(v.health || "unknown")}</td></tr>`).join("")}</tbody></table></div>
@@ -2114,6 +2120,7 @@ function setupStartingView() {
     <div class="setup-timeline mt-20">
       ${["Validate and save the session", "Resolve repository and run onboarding gates", "Freeze the gated harness", "Create, plan, and queue the run"].map((label, index) => `<div class="setup-stage ${index === stageIndex ? "active" : index < stageIndex ? "done" : ""}"><span class="stage-dot"></span><span>${label}</span></div>`).join("")}
     </div>
+    ${s.session?.assistant_availability && s.session.assistant_availability.available === false ? `<div class="notice warn mt-12" role="status"><div><strong>Assistant unavailable — using the deterministic scanner.</strong> ${esc(s.session.assistant_availability.reason || "")} ${esc(s.session.assistant_availability.fallback_note || "")}</div></div>` : ""}
     <div class="muted small mt-16">The API exposes <code class="code">starting</code> until a run exists; stage detail is not fabricated. Polling <code class="code">GET /setup/sessions/${esc(s.sessionId || "…")}</code> every 1.8s.</div>
     ${s.sessionId ? `<div class="flex gap-8 mt-16 wrap"><a class="btn btn-small" href="#/runs">Leave and open runs</a><a class="btn btn-small btn-ghost" href="#/setup/${encodeURIComponent(s.sessionId)}">Session link</a></div>` : ""}
   </div>`;

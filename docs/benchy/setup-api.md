@@ -121,7 +121,12 @@ providers is performed.
       "executable": "claude",
       "path": null,
       "builtin": false,
-      "selection_hint": "Install Claude Code and put `claude` on PATH."
+      "selection_hint": "Install Claude Code and put `claude` on PATH.",
+      "available": false,
+      "status": "unavailable",
+      "unavailable_reason": "Claude Code CLI is not installed on the API host ('claude')",
+      "fallback": "deterministic scanner",
+      "fallback_note": "Benchy records the selection and uses the deterministic scanner. No assistant command runs and no capabilities are claimed."
     },
     {
       "id": "builtin",
@@ -130,7 +135,12 @@ providers is performed.
       "executable": "benchy",
       "path": null,
       "builtin": true,
-      "selection_hint": "Use the harness discovered by onboarding..."
+      "selection_hint": "Use the harness discovered by onboarding...",
+      "available": true,
+      "status": "builtin",
+      "unavailable_reason": "",
+      "fallback": "repository harness",
+      "fallback_note": "No host CLI is required; onboarding discovers and installs the repository harness inside the sandbox."
     }
   ],
   "providers": [
@@ -180,6 +190,11 @@ Always contains `claude-code`, `codex`, `opencode`, and the `builtin` fallback.
 | `id` | string | `claude-code`, `codex`, `opencode`, or `builtin`. |
 | `label` | string | UI label. |
 | `installed` | boolean | `shutil.which` found one of the CLI names on the API host. `builtin` is always `true`. |
+| `available` | boolean | Safe UX signal. Same as `installed` for CLIs; `true` for `builtin`. |
+| `status` | string | `available`, `unavailable`, `builtin`, or `unknown`. |
+| `unavailable_reason` | string | Empty when available; otherwise the honest install/fallback reason. |
+| `fallback` | string | `deterministic scanner` for an unavailable CLI; `repository harness` for builtin. |
+| `fallback_note` | string | UI copy explaining that no assistant command runs and no capability is claimed. |
 | `executable` | string | Primary executable name (`claude`, `codex`, `opencode`, `benchy`). |
 | `path` | string/null | Resolved executable path, or `null` when absent. |
 | `builtin` | boolean | True only for `builtin`. |
@@ -188,7 +203,9 @@ Always contains `claude-code`, `codex`, `opencode`, and the `builtin` fallback.
 `installed` is host detection, not a promise that a repository harness can run.
 Onboarding still installs the repository's discovered harness inside the
 sandbox. The wizard may render missing CLIs as unavailable but the API accepts
-the selection and records it.
+the selection and records it. When an unavailable CLI is selected, onboarding
+records the selection and uses the deterministic scanner; it never claims the
+CLI ran. `assistant_availability` on the session carries the same safe state.
 
 ### 3.2 `providers[]` and `provider_keys`
 
@@ -454,6 +471,19 @@ Every create/start/get returns this shape. Fields are additive within v1.
     "path": null,
     "builtin": true,
     "selection_hint": "..."
+  },
+  "assistant_availability": {
+    "id": "builtin",
+    "label": "Benchy built-in harness",
+    "available": true,
+    "installed": true,
+    "status": "builtin",
+    "reason": "",
+    "fallback": "repository harness",
+    "fallback_note": "No host CLI is required; onboarding discovers and installs the repository harness inside the sandbox.",
+    "executable": "benchy",
+    "path": null,
+    "builtin": true
   },
   "warnings": [],
   "progress": {
