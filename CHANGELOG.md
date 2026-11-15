@@ -40,6 +40,16 @@ All notable changes to this project are documented here.
   `benchy.harness-image=true` labels for strict ownership checks.
 
 ### Fixed
+- **Terminal-Bench task triage (OSS-005).** The loader now preserves binary
+  gold fixtures (layout-config-recreation2), stages harness-owned gold in
+  non-root task images via a root fallback (risk-scorer-replay), and parses
+  Harbor artifact mappings `{source, exclude}` once in the loader for both
+  health and scored runs (vpp-loss-divergence). Service-backed artifacts are
+  refused at registration with the multi-container reason
+  (payments-pipeline-fix) instead of producing a literal dict path. Binary
+  artifact preservation was re-verified on pretrain-shard-corruption and
+  vf2-speedup-networkx. The 12-task provenance now replaces the unsupported
+  task with session-window-debug.
 - **CLI preemption of a live trial (issue #24).** `benchy nodes preempt` runs in
   a separate process and could not reach the worker's live sandbox, yet it
   requeued trials with a reason that claimed they had been checkpointed. It now
