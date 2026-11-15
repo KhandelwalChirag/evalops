@@ -149,7 +149,7 @@ For each:
 - record the outcome in the benchmark provenance.
 
 ### OSS-006 — Real harness E2E matrix
-Status: `READY` · Depends: T5
+Status: `DONE` · merge `4e09290` · evidence: 3/3 real PASS (mini-swe-agent 2.4.6 no-git, Aider 0.86.2, OpenCode 1.19.5), all bundles re-verified independently (`0ff8d634…`, `65011a3c…`, `1a209267…`); harness-matrix/portability/onboarding 50 passed. `scripts/harness_matrix.py`, `docs/HARNESS-MATRIX.md`, nightly CI job. · Depends: T5
 
 - mini-swe-agent on a minimal image without git (derived image path).
 - Aider source/tag install and headless run.
