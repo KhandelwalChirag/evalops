@@ -20,6 +20,7 @@ shape and response parser through ``AssistantRequest``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -804,6 +805,134 @@ def deterministic_diagnosis(context: Mapping[str, Any], *, reason: str = "") -> 
 
 
 # ---------------------------------------------------------------------------
+# Trace audit view
+# ---------------------------------------------------------------------------
+
+_OMITTED_ITEMS_RE = re.compile(r"^<\d+ item\(s\) omitted>$")
+_REDACTED_SENTINEL = "<redacted>"
+
+
+def redaction_summary(
+    value: Any,
+    *,
+    path: str = "trace",
+    out: Optional[list[dict[str, str]]] = None,
+    limit: int = 200,
+    depth: int = 0,
+) -> list[dict[str, str]]:
+    """List every path where a value was redacted, truncated, or omitted.
+
+    The incident trace stores already-redacted data. This function does not
+    re-redact; it only makes the existing scrubbing auditable so the trace
+    viewer can state *what* was withheld instead of silently showing less.
+    """
+    entries = out if out is not None else []
+    if len(entries) >= limit or depth > 14:
+        return entries
+    if isinstance(value, Mapping):
+        if value.get("omitted") and len(value) == 1:
+            entries.append(
+                {"path": path, "kind": "sensitive_event", "detail": _text(value.get("omitted"), 200)}
+            )
+            return entries
+        for key, item in value.items():
+            entries.extend(
+                redaction_summary(
+                    item,
+                    path=f"{path}.{key}",
+                    out=entries,
+                    limit=limit,
+                    depth=depth + 1,
+                )
+            )
+            if len(entries) >= limit:
+                break
+        return entries
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            entries.extend(
+                redaction_summary(
+                    item,
+                    path=f"{path}[{index}]",
+                    out=entries,
+                    limit=limit,
+                    depth=depth + 1,
+                )
+            )
+            if len(entries) >= limit:
+                break
+        return entries
+    if isinstance(value, str):
+        if value == _REDACTED_SENTINEL or _REDACTED_SENTINEL in value:
+            entries.append({"path": path, "kind": "secret", "detail": "credential redacted"})
+        elif value == "<truncated>" or _OMITTED_ITEMS_RE.match(value):
+            entries.append({"path": path, "kind": "truncated", "detail": _text(value, 120)})
+    return entries
+
+
+def _prompt_sha(prompt: str) -> str:
+    return hashlib.sha256((prompt or "").encode("utf-8")).hexdigest()
+
+
+def incident_trace_view(
+    incident: AssistantIncident,
+    trace: Mapping[str, Any],
+    *,
+    steps: Optional[list[Mapping[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Build the read-only trace view rendered by the incident trace viewer.
+
+    Everything here is already redacted and bounded by the trace writer. The
+    view exposes prompt, steps (tool calls/decisions), budgets, response, and
+    the explicit redaction list. It never exposes a way to execute an action.
+    """
+    prompt = str(trace.get("prompt") or "")
+    assistant = dict(trace.get("assistant") or {})
+    limits = dict(assistant.get("limits") or {})
+    response = dict(trace.get("response") or {})
+    step_items = [dict(item) for item in (steps or [])]
+    return {
+        "incident_id": incident.incident_id,
+        "run_id": incident.run_id,
+        "trial_id": incident.trial_id or "",
+        "task_id": incident.task_id or "",
+        "agent_run_id": incident.agent_run_id,
+        "trace_sha": incident.trace_sha,
+        "schema_version": trace.get("schema_version", 1),
+        "proposal_only": True,
+        "executed_actions": [],
+        "generated_at": (trace.get("context") or {}).get("generated_at"),
+        "prompt": {
+            "sha256": _prompt_sha(prompt),
+            "chars": len(prompt),
+            "text": prompt,
+        },
+        "steps": step_items,
+        "tool_calls": [
+            item
+            for item in step_items
+            if str(item.get("kind") or "") in {"tool", "model", "decision"}
+        ],
+        "budgets": {
+            "limits": limits,
+            "prompt_chars": len(prompt),
+            "context_chars": len(canonical_json(trace.get("context") or {})),
+            "prompt_tokens": int(response.get("prompt_tokens") or 0),
+            "completion_tokens": int(response.get("completion_tokens") or 0),
+            "cost_usd": round(float(response.get("cost_usd") or 0.0), 6),
+            "assistant_status": str(assistant.get("status") or "not_called"),
+            "fallback": incident.mode != "assistant",
+        },
+        "context": dict(trace.get("context") or {}),
+        "response": response,
+        "diagnosis": dict(trace.get("diagnosis") or {}),
+        "filtered_actions": [dict(item) for item in trace.get("filtered_actions") or []],
+        "fallback_reason": str(trace.get("fallback_reason") or ""),
+        "redactions": [dict(item) for item in trace.get("redactions") or []],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
 
@@ -877,6 +1006,7 @@ class AssistantIncidentService:
             options.setdefault("max_output_chars", self.limits.max_output_chars)
             options.setdefault("max_prompt_tokens", self.limits.max_prompt_tokens)
             options.setdefault("max_completion_tokens", self.limits.max_completion_tokens)
+        limits_info = AssistantLimits.from_options(options).to_dict()
 
         if assistant is not None:
             selection: Any = assistant
@@ -906,6 +1036,9 @@ class AssistantIncidentService:
                     f"assistant selection failed: {type(exc).__name__}: {exc}"
                 ),
             }
+
+        assistant_info = dict(assistant_info)
+        assistant_info.setdefault("limits", limits_info)
 
         if setup_assistant is None or not assistant_info.get("available", True):
             reason = str(
@@ -1698,6 +1831,15 @@ class AssistantIncidentService:
             "proposal_only": True,
             "executed_actions": [],
         }
+        trace["budget"] = {
+            "limits": dict(assistant_payload.get("limits") or {}),
+            "context_chars": len(canonical_json(context)),
+            "prompt_chars": len(prompt),
+            "prompt_tokens": int(response.prompt_tokens) if response else 0,
+            "completion_tokens": int(response.completion_tokens) if response else 0,
+            "cost_usd": round(float(response.cost_usd), 6) if response else 0.0,
+        }
+        trace["redactions"] = redaction_summary(trace)
         artifact = self.context.artifacts.put_json(
             trace, f"assistant/{incident_id}/trace.json"
         )
@@ -1810,7 +1952,9 @@ __all__ = [
     "MIN_ASSISTANT_CONFIDENCE",
     "SYSTEM_PROMPT",
     "deterministic_diagnosis",
+    "incident_trace_view",
     "normalize_incident_diagnosis",
     "parse_incident_payload",
     "redact_incident_value",
+    "redaction_summary",
 ]

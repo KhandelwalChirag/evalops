@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
 from benchy import __version__
+from benchy.assistant_ops import incident_trace_view
 from benchy.benchmarks import register_local_suite, register_terminal_bench
 from benchy.config import Settings
 from benchy.context import AppContext
@@ -45,6 +46,7 @@ from benchy.http_security import (
     security_headers,
 )
 from benchy.ids import new_id
+from benchy.onboarding.assistant import redact_secrets
 from benchy.preflight import preflight
 from benchy.states import ActionStatus, ActionType, ManifestStatus, RunStatus, TrialState
 from benchy.store import Store
@@ -138,6 +140,14 @@ class ActionIn(Strict):
     task_id: Optional[str] = None
     reason: str
     payload: dict[str, Any] = Field(default_factory=dict)
+    # Local-first identity: the API has no login, so the approver name is
+    # asserted by the caller and recorded verbatim (redacted and bounded) in
+    # the action actor. It is never used for authorization.
+    actor: Optional[str] = Field(default=None, max_length=120)
+    # Optional link to the assistant incident whose recommendation this action
+    # approves. It is recorded on the action for audit and validated against
+    # the run; the incident itself is never mutated.
+    incident_id: Optional[str] = Field(default=None, max_length=100)
 
 
 class EndpointIn(Strict):
@@ -220,6 +230,11 @@ class ProposalActionIn(Strict):
     reason: str = "human review"
 
 
+class IncidentDecisionIn(Strict):
+    reason: str = "human review"
+    actor: Optional[str] = Field(default=None, max_length=120)
+
+
 class IncidentIn(Strict):
     run_id: str = Field(min_length=1, max_length=200)
     trial_id: Optional[str] = Field(default=None, max_length=200)
@@ -248,6 +263,46 @@ class CapacityApplyIn(Strict):
 # ---------------------------------------------------------------------------
 # Serialization
 # ---------------------------------------------------------------------------
+
+
+def _clean_actor(value: Optional[str]) -> str:
+    """Normalize a self-asserted local approver name for audit storage."""
+    text = " ".join(redact_secrets(str(value or "")).split())
+    return text[:120] or "local"
+
+
+def _recommended_action(
+    incident: Any,
+    action_type: str,
+    trial_id: Optional[str],
+    task_id: Optional[str],
+) -> dict[str, Any]:
+    """Return the incident recommendation an approval is allowed to execute.
+
+    Approving an incident is not a free-form run action: the action type and
+    target must match a stored recommendation. Unknown types and mismatched
+    targets are refused instead of being silently executed.
+    """
+    recommended = [
+        dict(item)
+        for item in ((incident.diagnosis or {}).get("recommended_actions") or [])
+        if isinstance(item, dict)
+    ]
+    normalized = "RESTART_TRIAL" if action_type == "RETRY_TRIAL" else action_type
+    for item in recommended:
+        item_type = str(item.get("type") or "").upper()
+        item_type = "RESTART_TRIAL" if item_type == "RETRY_TRIAL" else item_type
+        if item_type != normalized:
+            continue
+        if trial_id and item.get("trial_id") and item["trial_id"] != trial_id:
+            continue
+        if task_id and item.get("task_id") and item["task_id"] != task_id:
+            continue
+        return item
+    raise ValidationError(
+        f"action {action_type} is not recommended by incident {incident.incident_id}",
+        fields={"incident_id": incident.incident_id, "type": action_type},
+    )
 
 
 def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
@@ -1516,6 +1571,31 @@ def create_app(
     @app.post(f"{API}/runs/{{run_id}}/actions")
     def run_action(run_id: str, body: ActionIn, request: Request):
         action_type = body.type.upper()
+        if action_type == "RETRY_TRIAL":
+            action_type = "RESTART_TRIAL"
+        actor_id = _clean_actor(body.actor)
+        incident = None
+        recommendation: dict[str, Any] = {}
+        if body.incident_id:
+            incident = ctx.store.get_assistant_incident(body.incident_id)
+            if incident.run_id != run_id:
+                raise NotFound("incident does not belong to this run")
+            recommendation = _recommended_action(
+                incident, action_type, body.trial_id, body.task_id
+            )
+        trial_id = body.trial_id or recommendation.get("trial_id")
+        task_id = body.task_id or recommendation.get("task_id")
+        audit_payload = dict(body.payload)
+        audit_payload.update(
+            {
+                "source": "incident_approval" if incident else "run_actions",
+                "approved_incident_id": incident.incident_id if incident else "",
+            }
+        )
+        before_action_ids = {
+            recorded.action_id
+            for recorded in ctx.store.list_actions(run_id)
+        } if action_type in {"RESTART_TRIAL", "QUARANTINE_TASK"} else set()
 
         def action():
             if action_type == "PAUSE":
@@ -1524,17 +1604,38 @@ def create_app(
                 ctx.runs.resume(run_id, reason=body.reason)
             elif action_type == "CANCEL":
                 ctx.runs.cancel(run_id, reason=body.reason)
-            elif action_type in {"RETRY_TRIAL", "RESTART_TRIAL"}:
-                if not body.trial_id:
+            elif action_type == "RESTART_TRIAL":
+                if not trial_id:
                     raise ValidationError("trial_id is required for a trial retry")
-                ctx.runs.retry_trial(run_id, body.trial_id, reason=body.reason)
+                ctx.runs.retry_trial(
+                    run_id,
+                    trial_id,
+                    reason=body.reason,
+                    actor_id=actor_id,
+                    payload=audit_payload,
+                )
             elif action_type == "QUARANTINE_TASK":
-                if not body.task_id:
+                if not task_id:
                     raise ValidationError("task_id is required for a quarantine")
-                ctx.runs.quarantine_task(run_id, body.task_id, reason=body.reason)
+                ctx.runs.quarantine_task(
+                    run_id,
+                    task_id,
+                    reason=body.reason,
+                    actor_id=actor_id,
+                    payload=audit_payload,
+                )
             else:
                 raise ValidationError(f"unsupported human action: {body.type}")
-            return _run_public(ctx, ctx.store.get_run(run_id))
+            payload = _run_public(ctx, ctx.store.get_run(run_id))
+            if action_type in {"RESTART_TRIAL", "QUARANTINE_TASK"}:
+                recorded = [
+                    action
+                    for action in ctx.store.list_actions(run_id)
+                    if action.action_id not in before_action_ids
+                ]
+                if recorded:
+                    payload["last_action"] = recorded[-1].to_dict()
+            return payload
 
         return idempotent(request, f"action:{run_id}", body.model_dump(), action)
 
@@ -1600,7 +1701,99 @@ def create_app(
 
     @app.get(f"{API}/assistant/incidents/{{incident_id}}")
     def get_assistant_incident(incident_id: str):
-        return ctx.store.get_assistant_incident(incident_id).to_dict()
+        incident = ctx.store.get_assistant_incident(incident_id)
+        payload = incident.to_dict()
+        approvals = []
+        for recorded in ctx.store.list_actions(incident.run_id):
+            data = recorded.payload or {}
+            if data.get("approved_incident_id") != incident.incident_id:
+                continue
+            approvals.append(
+                {
+                    "action_id": recorded.action_id,
+                    "type": recorded.type.value,
+                    "status": recorded.status.value,
+                    "actor": dict(recorded.actor),
+                    "reason": recorded.reason,
+                    "trial_id": recorded.trial_id,
+                    "task_id": recorded.task_id,
+                    "created_at": recorded.created_at,
+                }
+            )
+        rejections = []
+        for event in ctx.store.list_events(
+            incident.run_id, kind="assistant.incident.rejected", limit=100_000
+        ):
+            data = dict(event.data or {})
+            if data.get("incident_id") != incident.incident_id:
+                continue
+            rejections.append(
+                {
+                    "event_id": event.event_id,
+                    "actor": dict(event.actor or {}),
+                    "reason": str(data.get("reason") or ""),
+                    "created_at": event.ts,
+                }
+            )
+        payload["approvals"] = approvals
+        payload["rejections"] = rejections
+        payload["proposal_only"] = True
+        payload["executed_actions"] = []
+        return payload
+
+    @app.post(f"{API}/assistant/incidents/{{incident_id}}:reject")
+    def reject_assistant_incident(
+        incident_id: str, body: IncidentDecisionIn, request: Request
+    ):
+        actor_id = _clean_actor(body.actor)
+
+        def action():
+            incident = ctx.store.get_assistant_incident(incident_id)
+            actor = {"type": "human", "id": actor_id}
+            ctx.store.append_event(
+                incident.run_id,
+                "assistant.incident.rejected",
+                {
+                    "incident_id": incident.incident_id,
+                    "reason": body.reason,
+                    "proposal_only": True,
+                    "executed_actions": [],
+                },
+                actor=actor,
+            )
+            return {
+                "incident_id": incident.incident_id,
+                "run_id": incident.run_id,
+                "decision": "REJECTED",
+                "actor": actor,
+                "reason": body.reason,
+                "proposal_only": True,
+                "executed_actions": [],
+            }
+
+        return idempotent(
+            request,
+            f"assistant-incident-reject:{incident_id}",
+            body.model_dump(),
+            action,
+        )
+
+    @app.get(f"{API}/assistant/incidents/{{incident_id}}/trace")
+    def get_assistant_incident_trace(incident_id: str):
+        incident = ctx.store.get_assistant_incident(incident_id)
+        if not incident.trace_sha or not ctx.artifacts.has(incident.trace_sha):
+            raise NotFound("no trace artifact recorded for this incident")
+        trace = json.loads(ctx.artifacts.get_text(incident.trace_sha) or "{}")
+        steps = []
+        if incident.agent_run_id:
+            try:
+                steps = [
+                    step.to_dict()
+                    for step in ctx.store.get_agent_run(incident.agent_run_id).steps
+                ]
+            except BenchyError:
+                steps = []
+        return incident_trace_view(incident, trace, steps=steps)
 
     # -- agents ----------------------------------------------------------
 
