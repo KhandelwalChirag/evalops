@@ -144,7 +144,7 @@ class TrialExecutor:
         self.verifier = verifier
         self.fake_model = fake_model
         self.checkpoints = CheckpointManager(store, artifacts)
-        self._fences: dict[str, int] = {}
+        self._fences: dict[Any, int] = {}
         self._trace_ids: dict[str, str] = {}
         self._active_groups: dict[str, Any] = {}
         self._active_claims: dict[str, Claim] = {}
@@ -161,6 +161,10 @@ class TrialExecutor:
         if run.status is RunStatus.CANCELLED:
             self._finish_cancelled(claim, "run was cancelled")
             return self.store.get_trial(trial.trial_id)
+        # Fence per (trial, attempt): a preempted attempt unwinds while the
+        # requeued attempt runs. A trial-id-only fence would let the stale
+        # attempt write with the new attempt's fence.
+        self._fences[(trial.trial_id, int(trial.attempts or 0))] = lease.fence
         self._fences[trial.trial_id] = lease.fence
         started = time.time()
         attrs = benchy_attributes(
@@ -222,10 +226,19 @@ class TrialExecutor:
         ``False`` when the trial has no live sandbox in this process, in which
         case the caller must still requeue it clean and disclose the failure.
         """
+        return self.checkpoint_trial_detail(trial_id)[0]
+
+    def checkpoint_trial_detail(self, trial_id: str) -> tuple[bool, str, str]:
+        """Checkpoint a live trial and describe the outcome.
+
+        Returns ``(ok, checkpoint_id, reason)``. ``reason`` is empty on success
+        and an explicit, user-visible explanation otherwise. This is the hook a
+        worker exposes to a cross-process preempt request (issue #24).
+        """
         group = self._active_groups.get(trial_id)
         claim = self._active_claims.get(trial_id)
         if group is None or claim is None:
-            return False
+            return False, "", "trial has no live sandbox in this worker process"
         trial = self.store.get_trial(trial_id)
         checkpoint = self._capture_checkpoint(
             claim,
@@ -234,7 +247,17 @@ class TrialExecutor:
             phase="MID_TRIAL",
             resume_mode="checkpoint_only",
         )
-        return checkpoint is not None
+        if checkpoint is None:
+            return (
+                False,
+                "",
+                "checkpoint capture failed; see the checkpoint.capture_failed event",
+            )
+        return True, checkpoint.checkpoint_id, ""
+
+    def live_trials(self) -> set[str]:
+        """Trial ids with an active sandbox in this executor process."""
+        return set(self._active_groups) & set(self._active_claims)
 
     def _manifest(self, run: Run) -> HarnessRecord:
         return self.store.get_harness(run.spec.harness_manifest_id)
@@ -573,8 +596,14 @@ class TrialExecutor:
         finally:
             if gateway is not None:
                 gateway.stop()
-            self._active_groups.pop(trial.trial_id, None)
-            self._active_claims.pop(trial.trial_id, None)
+            # A preempted trial can be re-claimed by a second attempt while the
+            # fenced-out first attempt is still unwinding. Only clear the live
+            # registration when it still belongs to this attempt; otherwise the
+            # new attempt would lose its checkpoint hook.
+            if self._active_groups.get(trial.trial_id) is agent_group:
+                self._active_groups.pop(trial.trial_id, None)
+            if self._active_claims.get(trial.trial_id) is claim:
+                self._active_claims.pop(trial.trial_id, None)
             if agent_group is not None:
                 self._safe_destroy(claim, agent_group)
 
@@ -1094,7 +1123,7 @@ class TrialExecutor:
             self.store.set_trial_state(
                 trial.trial_id,
                 current.state,
-                fence=self._fences.get(trial.trial_id),
+                fence=self._fence_for(trial.trial_id, trial.attempts),
                 prompt_tokens=prompt,
                 completion_tokens=completion,
                 cost_usd=round(cost, 6),
@@ -1715,7 +1744,7 @@ class TrialExecutor:
         # by updating via _lease_fence. It is attached in _execute's claim.
         trial.state = state
         trial.updated_at = time.time()
-        fence_value = self._fence_for(trial.trial_id)
+        fence_value = self._fence_for(trial.trial_id, trial.attempts)
         ok = self.store.set_trial_state(
             trial.trial_id,
             state,
@@ -1744,7 +1773,11 @@ class TrialExecutor:
             actor={"type": "system", "id": "executor"},
         )
 
-    def _fence_for(self, trial_id: str) -> Optional[int]:
+    def _fence_for(self, trial_id: str, attempt: int | None = None) -> Optional[int]:
+        if attempt is not None:
+            known = self._fences.get((trial_id, int(attempt)))
+            if known is not None:
+                return known
         known = self._fences.get(trial_id)
         if known is not None:
             return known

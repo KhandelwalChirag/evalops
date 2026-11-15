@@ -30,7 +30,11 @@
 - Real v1 mini-swe-agent run (`final-real-mini-swe`): **scored FAIL 0/1**, 0 exclusions, 913.6s, bundle verified, cost `unknown` (30 unknown-price calls), `harness_commit: mini-swe-agent==2.4.6`.
 - Real Benchy Aider run on `session-window-debug`: **scored FAIL 0/1**, 1 real model call, 0 exclusions, bundle verified.
 - Oracle Terminal-Bench run: **PASS 12.7s**.
-- All original QA issues (#1–#23) are closed. **#24** remains open: CLI node preempt cannot checkpoint a live trial from a separate process.
+- All original QA issues (#1–#24) are closed. **#24** is fixed: CLI node preempt
+  asks the owning worker to checkpoint through a durable request
+  (`benchy nodes preempt --checkpoint-timeout`), and reports an explicit
+  `unavailable` outcome when no live worker can capture one. See
+  [`docs/RECOVERY.md`](docs/RECOVERY.md).
 
 > The real runs prove the pipeline works, but every real agent run is currently a FAIL. The next product proof is a **real agent PASS** on a healthy, easier task with a stronger model.
 
@@ -284,7 +288,11 @@ PYTHONPATH=$PWD /mnt/c/Users/hkhan/evalops/.venv/bin/python -m benchy ...
 - `benchy run report --format md/html` and `run start --wait --json` are fixed.
 - Docker checkpoints now capture real `fsdiff` workspace payloads (including task `/app` workdirs).
 - `site/` is legacy evalops content — do not present it as the Benchy website.
-- Issue #24 is the only known residual: CLI preempt from a separate process can requeue but cannot checkpoint a live trial.
+- Issue #24 is fixed: CLI preempt from a separate process captures a `MID_TRIAL`
+  checkpoint through the worker when one is alive, and otherwise requeues with
+  an explicit "no checkpoint captured" reason. Mid-trial resume is still not
+  implemented, so a preempted trial always restarts clean — see
+  [`docs/RECOVERY.md`](docs/RECOVERY.md).
 
 ---
 

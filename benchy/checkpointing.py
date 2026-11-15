@@ -259,8 +259,21 @@ class CheckpointManager:
         return out
 
     def validate_run_checkpoints(self, run_id: str) -> list[ValidationResult]:
-        """Validate each trial's latest checkpoint against its trial digests."""
+        """Validate each trial's latest checkpoint against its trial digests.
+
+        Idempotent across worker restarts: a checkpoint verdict already emitted
+        by a previous startup pass is not appended again.
+        """
         results: list[ValidationResult] = []
+        reported: set[tuple[str, str]] = set()
+        try:
+            for kind in ("checkpoint.accepted", "checkpoint.rejected"):
+                for event in self.store.list_events(run_id, kind=kind, limit=1000):
+                    data = event.data or {}
+                    if data.get("source") == "worker_startup" and data.get("checkpoint_id"):
+                        reported.add((kind, str(data["checkpoint_id"])))
+        except Exception:
+            reported = set()
         trials = self.store.list_trials(run_id)
         for trial in trials:
             checkpoint = self.store.latest_checkpoint(trial.trial_id)
@@ -271,6 +284,8 @@ class CheckpointManager:
             )
             results.append(result)
             kind = "checkpoint.accepted" if result.ok else "checkpoint.rejected"
+            if (kind, checkpoint.checkpoint_id) in reported:
+                continue
             self.store.append_event(
                 run_id,
                 kind,

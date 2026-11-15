@@ -68,6 +68,7 @@ def run_factory(context: AppContext, frozen_harness: HarnessRecord, builtins):
         budget: dict | None = None,
         verification: dict | None = None,
         concurrency: dict | None = None,
+        retries: dict | None = None,
         start: bool = True,
     ):
         bmv = builtins[benchmark]
@@ -87,6 +88,7 @@ def run_factory(context: AppContext, frozen_harness: HarnessRecord, builtins):
             budget=budget or {"max_usd": 5.0, "max_prompt_tokens": 500_000},
             concurrency=concurrency or {"max_trials": 2, "max_per_node": 2},
             verification=verification or {"repeats": 2},
+            retries=retries or {},
             metadata=metadata or {},
         )
         context.runs.plan(run.run_id)

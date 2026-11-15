@@ -272,6 +272,7 @@ honestly when it is unavailable. See [`docs/KEY-STORAGE.md`](docs/KEY-STORAGE.md
 | Verifier repeatability | `verification.repeats`, confidence `n/m PASS`, `VERIFIER_UNSTABLE` | `test_benchy_execution.py`, `test_benchy_evidence.py` |
 | Cost truth | `cost_status` (`KNOWN` / `KNOWN_FREE` / `UNKNOWN`), `unknown_price_calls`, token caps, preflight estimates | `test_benchy_cost.py` |
 | Bounded recovery | lease/fence, retry budget, typed actions, OOM test | `test_benchy_worker.py`, `test_benchy_e2e.py` |
+| No silent exclusions after recovery | lease expiry, worker restart, and node preempt write exclusion evidence, honour `retries.max_infra`, and record outcomes in `recovery_audit` | `test_benchy_recovery.py` |
 | No duplicate completed trials | terminal trial is the resume unit; deterministic ids | `test_benchy_worker.py` |
 | Evidence tamper detection | manifest digest + artifact hashes + root report hashes | `test_benchy_evidence.py` |
 | No secrets in sandbox/bundle | sanitized process env, gateway placeholder, bundle secret scan | `test_benchy_security.py`, `test_benchy_evidence.py` |
@@ -362,6 +363,10 @@ The original evalops engineering log and trust notes remain in
 runbooks: [`SECURITY.md`](SECURITY.md),
 [`docs/TLS-REVERSE-PROXY.md`](docs/TLS-REVERSE-PROXY.md), and
 [`docs/KEY-STORAGE.md`](docs/KEY-STORAGE.md).
+
+Operations: [`docs/RECOVERY.md`](docs/RECOVERY.md) is the runbook for worker
+crash/restart, lease expiry, node preemption, run recovery, and checking that a
+restart produced no silent exclusions.
 
 ## License
 

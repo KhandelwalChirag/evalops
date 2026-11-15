@@ -1337,6 +1337,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = nd_sub.add_parser("preempt", help="checkpoint + preempt a node")
     p.add_argument("node")
     p.add_argument("--reason", default="preemption requested")
+    p.add_argument(
+        "--checkpoint-timeout",
+        type=float,
+        default=10.0,
+        help="seconds to wait for the live worker to capture a checkpoint",
+    )
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=lambda args: _providers_nodes_preempt(args))
 
