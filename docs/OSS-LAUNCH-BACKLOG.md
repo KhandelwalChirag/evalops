@@ -249,7 +249,7 @@ Status: `DONE` · merge `a3d85c5` · evidence: preflight 19 + post-merge preflig
 - Never start a 12-task run on a model that cannot answer.
 
 ### OSS-016 — Provider/key validation UX
-Status: `READY` · Depends: OSS-001
+Status: `DONE` · merge `d524ff9` · evidence: provider 40 + post-merge provider/CLI/security/setup/async/web/API 105 passed; OpenAPI 82 paths. Test-connection endpoint, rotate/replace/delete via `secret-file://`, classified 401/403/404/timeout, no secret echo; UI + CLI controls. · Depends: OSS-001
 
 - “Test connection” before start.
 - Support pasted key, env var, and existing endpoint.
