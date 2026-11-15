@@ -5,6 +5,14 @@ All notable changes to this project are documented here.
 ## Unreleased
 
 ### Added
+- **Async benchmark registration and health** (`benchy/benchmark_jobs.py`):
+  durable jobs with honest phases, per-task/per-image progress, failure detail,
+  polling and SSE endpoints. Terminal-Bench license propagation now reads
+  `task.toml` metadata instead of the `check-benchmark-license` placeholder;
+  mixed/undeclared licenses are disclosed. The benchmarks UI runs registration
+  and health as jobs and renders per-task failed gates. Task images support
+  `reuse`/`rebuild` cache policies and `local`/`private` tag namespaces,
+  defaulting to local reuse with no registry push.
 - **Control-plane HTTP hardening** (`benchy/http_security.py`): per-client
   token-bucket rate limiting with `429`/`Retry-After`, trusted-proxy handling
   for `X-Forwarded-For`, CSRF origin checks plus a signed double-submit pair
