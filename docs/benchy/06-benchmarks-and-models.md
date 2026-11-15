@@ -134,6 +134,28 @@ Do not guess. Ask the provider catalog when possible. Record:
 
 Non-chat models (embeddings, guards, parsers) are filtered from agent selection.
 
+### 2.5 Model preflight (entitlement + latency)
+
+A model that cannot answer must never consume a full measurement. Before a run
+is queued, `benchy/preflight.py` probes the configured endpoint:
+
+1. `GET /models` must list the model (401/403 are entitlement refusals; a
+   provider without a catalog returns 404 and the chat probe continues);
+2. a minimal `POST /chat/completions` must return a usable choice;
+3. a bounded long request (`max_tokens=128`, ~4k-char prompt, streamed when
+   available) measures TTFT and tokens/second, with a non-stream retry and a
+   disclosed upper-bound TTFT when the provider cannot stream.
+
+The verdict is `pass`, `warn`, or `fail`, with a stable `failure_class`
+(`unauthorized`, `forbidden`, `not_found`, `timeout`, `model_not_listed`, ...).
+A run with at least 12 selected tasks is full and is refused on `fail`; a
+subset proceeds with a recorded warning. Below-band latency warns but does not
+refuse. The latest probe and pricing/free-tier metadata (only when configured
+or explicitly known-zero) are stored on the endpoint's `rate_limits`.
+
+Surface: `POST /api/v1/models:preflight`, `benchy models preflight`, and the
+run-start gate shared by the API, CLI, guided setup, and handoff.
+
 ---
 
 ## 3. Gateway

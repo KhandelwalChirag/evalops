@@ -157,6 +157,12 @@ class RotateKeyIn(Strict):
     api_key_ref: str = ""
 
 
+class ModelPreflightIn(Strict):
+    model_ref: str = Field(min_length=1, max_length=500)
+    task_count: int = Field(0, ge=0, le=100_000)
+    full_run: Optional[bool] = None
+
+
 class RegisterBenchmarkIn(Strict):
     name: str
     source: str
@@ -1104,6 +1110,18 @@ def create_app(
             return {"endpoint_id": endpoint_id, "ok": True, "models": models}
         except Exception as exc:  # noqa: BLE001
             return {"endpoint_id": endpoint_id, "ok": False, "error": str(exc)[:500]}
+
+    @app.post(f"{API}/models:preflight")
+    def preflight_model(body: ModelPreflightIn):
+        """Entitlement + latency preflight for one model (no run required)."""
+        pid = project_id_or_default(None)
+        result = ctx.preflight.probe(
+            body.model_ref,
+            project_id=pid,
+            task_count=body.task_count,
+            full_run=body.full_run,
+        )
+        return result.to_dict()
 
     # -- runs ------------------------------------------------------------
 

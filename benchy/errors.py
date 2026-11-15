@@ -74,6 +74,14 @@ class HealthBlocked(BenchyError):
     title = "No healthy tasks"
 
 
+class PreflightFailed(BenchyError):
+    """The selected model cannot answer; a full run must not start."""
+
+    status = 422
+    code = "MODEL_PREFLIGHT_FAILED"
+    title = "Model preflight failed"
+
+
 class CheckpointRejected(BenchyError):
     status = 409
     code = "CHECKPOINT_REJECTED"

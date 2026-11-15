@@ -307,3 +307,71 @@ def test_cli_run_report_formats_and_out(api_server, context, run_factory, tmp_pa
     assert main(["run", "report", "--url", api_server, run.run_id, "--format", "json", "--out", str(json_path)]) == 0
     assert json.loads(json_path.read_text())["denominator"]["scored"] == 1
     assert capsys.readouterr().out.strip() == str(json_path)
+
+
+def test_cli_models_preflight_pass_and_unknown_model(api_server, capsys):
+    assert main(
+        [
+            "models", "preflight", "--url", api_server,
+            "fixture-model", "--tasks", "12", "--json",
+        ]
+    ) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["verdict"] == "pass"
+    assert payload["full_run"] is True
+    assert payload["entitlement"]["fixture"] is True
+
+    # An unresolvable model is an API 404, i.e. a usage/infra error for the CLI.
+    assert main(["models", "preflight", "--url", api_server, "does-not-exist"]) == 2
+    assert "model not found" in capsys.readouterr().err
+
+
+def test_cli_models_preflight_exit_code_reflects_a_broken_model(context, capsys):
+    from benchy.domain import ModelEndpoint, ModelInfo
+    from benchy.model_preflight import ModelPreflight, TransportResponse
+
+    endpoint = ModelEndpoint(
+        endpoint_id="mep_cli_blocked",
+        project_id=context.project.project_id,
+        provider="openai-compatible",
+        base_url="https://provider.test/v1",
+        api_key_ref="",
+        label="cli blocked",
+        models=[ModelInfo(model_id="vendor/blocked", label="blocked")],
+    )
+    context.store.save_endpoint(endpoint)
+
+    def handler(call):
+        if call["method"] == "GET":
+            return TransportResponse(
+                status=200,
+                body=json.dumps(
+                    {"data": [{"id": "vendor/blocked", "object": "model"}]}
+                ).encode(),
+                first_byte_s=0.01,
+                elapsed_s=0.02,
+            )
+        return TransportResponse(
+            status=403, body=b'{"error":{"message":"denied"}}', first_byte_s=0.01,
+            elapsed_s=0.02,
+        )
+
+    class _Transport:
+        def request(self, *args, **kwargs):
+            call = {"method": args[0], "url": args[1], "body": kwargs.get("body")}
+            return handler(call)
+
+    context.preflight = ModelPreflight(
+        context.settings, context.store, transport=_Transport()
+    )
+    with _serve_api(context) as url:
+        code = main(
+            [
+                "models", "preflight", "--url", url,
+                "vendor/blocked", "--tasks", "12", "--json",
+            ]
+        )
+    assert code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["verdict"] == "fail"
+    assert payload["failure_class"] == "forbidden"

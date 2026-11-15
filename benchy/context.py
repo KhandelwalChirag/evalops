@@ -15,6 +15,7 @@ from benchy.domain import Project
 from benchy.execution.factory import GroupManager
 from benchy.fake_model import FakeModel
 from benchy.onboarding.service import OnboardingService
+from benchy.model_preflight import ModelPreflight
 from benchy.report import EvidenceService
 from benchy.run_service import RunService
 from benchy.store import Store
@@ -38,6 +39,7 @@ class AppContext:
     onboarding: OnboardingService
     project: Project
     checkpoints: CheckpointManager
+    preflight: ModelPreflight
     # Selected storage/artifact backends (safe to surface in /health once the
     # API route reads it; api.py is not owned by this branch).
     storage_backend: dict[str, str] = field(default_factory=dict)
@@ -64,7 +66,8 @@ class AppContext:
         groups = GroupManager(settings, store, runtime=runtime or settings.runtime)
         verifier = VerificationService(settings, store, groups)
         evidence = EvidenceService(settings, store, artifacts)
-        runs = RunService(settings, store, artifacts, groups, evidence)
+        preflight = ModelPreflight(settings, store)
+        runs = RunService(settings, store, artifacts, groups, evidence, preflight)
         executor = TrialExecutor(
             settings=settings,
             store=store,
@@ -104,6 +107,7 @@ class AppContext:
             onboarding=onboarding,
             project=project,
             checkpoints=checkpoints,
+            preflight=preflight,
             storage_backend=backend,
         )
         if start_worker:

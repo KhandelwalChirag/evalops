@@ -26,7 +26,7 @@ from benchy.domain import (
     Trial,
     VerificationPolicy,
 )
-from benchy.errors import Conflict, HealthBlocked, NotFound, ValidationError
+from benchy.errors import Conflict, HealthBlocked, NotFound, PreflightFailed, ValidationError
 from benchy.execution.factory import GroupManager
 from benchy.hashing import now, sha256_json
 from benchy.ids import deterministic_id, new_id
@@ -37,6 +37,7 @@ from benchy.observability import (
     get_tracer,
 )
 from benchy.planner import Planner, local_capacity
+from benchy.model_preflight import FULL_RUN_TASK_COUNT, ModelPreflight, PreflightResult
 from benchy.report import (
     EvidenceService,
     build_summary,
@@ -63,12 +64,14 @@ class RunService:
         artifacts: ArtifactStore,
         groups: GroupManager,
         evidence: Optional[EvidenceService] = None,
+        preflight: Optional[ModelPreflight] = None,
     ):
         self.settings = settings
         self.store = store
         self.artifacts = artifacts
         self.groups = groups
         self.evidence = evidence or EvidenceService(settings, store, artifacts)
+        self.preflight = preflight or ModelPreflight(settings, store)
         self._finalize_locks: dict[str, threading.RLock] = {}
         self._lock_guard = threading.Lock()
 
@@ -319,6 +322,94 @@ class RunService:
         )
         return planned.plan
 
+    def _preflight_run(self, run: Run) -> list[PreflightResult]:
+        """Probe every distinct model before the trial matrix is frozen.
+
+        A full run (``FULL_RUN_TASK_COUNT`` or more selected tasks) is refused
+        when a model cannot answer. A subset run proceeds and records the
+        warning: a broken model is useful diagnostic evidence on a small run,
+        but would waste a full measurement.
+        """
+        task_count = len(set(run.spec.task_ids))
+        scope = str((run.spec.metadata or {}).get("scope") or "").lower()
+        full_run = task_count >= FULL_RUN_TASK_COUNT and scope != "subset"
+        results: list[PreflightResult] = []
+        seen: set[tuple[str, str]] = set()
+        for arm in run.spec.arms:
+            key = (arm.model.endpoint_id, arm.model.model_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                result = self.preflight.probe(
+                    arm.model, task_count=task_count, full_run=full_run
+                )
+            except Exception as exc:  # noqa: BLE001 - a probe bug must not be a pass
+                # Resolution/config errors are honest failures: do not start on
+                # a model we could not even probe.
+                result = PreflightResult(
+                    model=arm.model.to_dict(),
+                    verdict="fail",
+                    reason=f"preflight could not run: {type(exc).__name__}: {exc}",
+                    failure_class="config_error",
+                    task_count=task_count,
+                    full_run=full_run,
+                )
+            results.append(result)
+
+        failures = [result for result in results if result.verdict == "fail"]
+        warnings = [
+            f"{result.model.get('ref') or result.model.get('model_id')}: {result.reason}"
+            for result in results
+            if result.verdict == "warn"
+        ]
+        recovery = dict(run.recovery or {})
+        recovery["preflight"] = [result.to_dict() for result in results]
+        recovery["preflight_warnings"] = warnings
+        recovery["preflight_required"] = full_run
+        self.store.set_run_recovery(run.run_id, recovery)
+        self.store.append_event(
+            run.run_id,
+            "run.preflight",
+            {
+                "task_count": task_count,
+                "full_run": full_run,
+                "verdicts": [
+                    {
+                        "model_ref": result.model.get("ref", ""),
+                        "verdict": result.verdict,
+                        "failure_class": result.failure_class,
+                        "reason": result.reason,
+                    }
+                    for result in results
+                ],
+                "warnings": warnings,
+            },
+        )
+        if failures and full_run:
+            first = failures[0]
+            detail = (
+                f"model preflight failed for {first.model.get('ref') or first.model.get('model_id')}: "
+                f"{first.reason}. A full run ({task_count} tasks, at least "
+                f"{FULL_RUN_TASK_COUNT}) is not started on a model that cannot answer. "
+                "Fix the entitlement/key/model id, or run a smaller subset to diagnose."
+            )
+            raise PreflightFailed(
+                detail,
+                fields={
+                    "model_ref": str(first.model.get("ref") or ""),
+                    "verdict": first.verdict,
+                    "failure_class": first.failure_class or "unknown",
+                    "reason": first.reason,
+                    "task_count": str(task_count),
+                    "remediation": (
+                        "check provider/model/base_url/key, or use a subset run "
+                        f"(fewer than {FULL_RUN_TASK_COUNT} tasks)"
+                    ),
+                },
+            )
+        return results
+
     def start(self, run_id: str, *, reason: str = "user requested start") -> Run:
         run = self.store.get_run(run_id)
         if run.status is RunStatus.QUEUED or run.status is RunStatus.RUNNING:
@@ -352,6 +443,7 @@ class RunService:
             )
         if disk.level == "warn":
             self.store.append_event(run_id, "run.disk_warning", disk.to_dict())
+        self._preflight_run(run)
         runnable = {
             (item["benchmark_version_id"], item["task_id"])
             for item in plan.resolved_tasks
