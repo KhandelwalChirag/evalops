@@ -200,7 +200,7 @@ Status: `READY` · Depends: OSS-008/009
 - Verify install from the release artifact (not the working tree).
 
 ### OSS-011 — Security baseline
-Status: `READY`
+Status: `DONE` · merge `334eeb3` · evidence: security slice 80 passed pre-merge; post-merge security/egress/API/setup/web 73 passed; Docker verifier network-none 1 passed; offline lockfile audit ok. CI `security` job; `SECURITY.md`, `docs/TLS-REVERSE-PROXY.md`, `docs/KEY-STORAGE.md`. Gaps: live pip-audit, single shared token, per-process rate limit state.
 
 - Dependency audit and pinned lockfile.
 - Auth/rate-limit/CSRF tests; TLS/reverse-proxy runbook.
