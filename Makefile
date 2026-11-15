@@ -1,6 +1,7 @@
 .PHONY: install test acceptance demo up verify lint clean audit audit-live security-test \
 	launch-gate launch-gate-all test-docker test-e2e test-upgrade test-perf \
-	test-a11y test-install-matrix install-matrix harness-matrix harness-matrix-plan
+	test-a11y test-install-matrix install-matrix harness-matrix harness-matrix-plan \
+	release-build
 
 PY := .venv/bin/python
 BENCHY := .venv/bin/benchy
@@ -80,6 +81,11 @@ test-perf:
 
 test-a11y:
 	$(PYTEST) tests/launch/test_accessibility_smoke.py -q
+
+# Build wheel/sdist, checksums, and the offline SBOM, then install the wheel in
+# a throwaway virtualenv. Never tags, signs, uploads, or publishes.
+release-build:
+	PYTHON=$(PY) bash scripts/release/build_release.sh
 
 clean:
 	rm -rf .pytest_cache **/__pycache__ runs site
