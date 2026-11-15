@@ -153,6 +153,8 @@ runtime dependency; the source is [`benchy/web`](benchy/web). It includes:
 benchy up [--open]                 # API + worker + web; prints the dashboard URL
 benchy dashboard [--open] [--json] # print/open the live dashboard URL
 benchy doctor [--json]             # first-run prerequisite checks
+benchy clean --dry-run [--json]    # inspect retention; never deletes
+benchy clean --yes                 # remove stale runs/artifacts/images/containers
 benchy demo                       # full acceptance demo
 benchy init                       # initialise local state and built-ins
 benchy verify BUNDLE              # verify offline, without the API or DB
@@ -316,8 +318,10 @@ The complete product corpus is in [`docs/benchy/`](docs/benchy/README.md), start
 with the [product brief](docs/benchy/00-product-brief.md) and
 [MVP acceptance](docs/benchy/16-mvp-acceptance.md). The implementation map and
 honest deviations are in
-[20-implementation.md](docs/benchy/20-implementation.md). For a session handoff
-and prioritized next steps, see [`HANDOFF.md`](HANDOFF.md).
+[20-implementation.md](docs/benchy/20-implementation.md). Retention rules, disk
+thresholds, and the exact list of what `benchy clean` never deletes are in
+[`docs/RETENTION.md`](docs/RETENTION.md). For a session handoff and prioritized
+next steps, see [`HANDOFF.md`](HANDOFF.md).
 
 The original evalops engineering log and trust notes remain in
 [`docs/TRUST.md`](docs/TRUST.md), [`docs/LIMITS.md`](docs/LIMITS.md),

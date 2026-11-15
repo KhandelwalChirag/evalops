@@ -80,6 +80,13 @@ These are the boundaries of v1.0. They are deliberate, not surprises.
 - Cost accounting depends on the editable price table in
   `gateway/pricing.py`; unknown models are *flagged*, never silently priced at
   zero.
+- **Retention is local-filesystem and Docker-only.** `benchy clean` sweeps the
+  local artifact store and `benchy-harness-*` images / `benchy-*` containers.
+  The opt-in S3 artifact adapter and remote providers are not swept. See
+  [`RETENTION.md`](RETENTION.md) for the full never-delete contract.
+- **Disk thresholds are advisory until the hard stop.** A run under the warn
+  threshold continues and records `recovery.disk`; only the error threshold
+  refuses to start. `BENCHY_DISK_WARN_GB` / `BENCHY_DISK_ERROR_GB` override.
 
 ## Security posture
 
