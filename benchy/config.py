@@ -71,6 +71,19 @@ class Settings:
     egress_allow_hosts: tuple[str, ...] = ()
     egress_dns: tuple[str, ...] = ()
     egress_rate_per_min: int = 120
+    # --- OSS-011 control-plane security baseline (additive) ---
+    # The local API is loopback-only by default. When it is put behind a
+    # reverse proxy, a shared token is required and these limits make a
+    # brute-force or runaway client bounded. The defaults are generous for a
+    # single-user local console; set BENCHY_API_RATE_PER_MIN to tighten.
+    api_rate_limit_enabled: bool = True
+    api_rate_per_min: int = 600
+    api_rate_burst: int = 120
+    # Never trust X-Forwarded-For unless a reverse proxy is actually in front
+    # of the API and strips the header from clients (see docs/TLS-REVERSE-PROXY.md).
+    trust_proxy_headers: bool = False
+    allowed_origins: tuple[str, ...] = ()
+    keyring_service: str = "benchy"
     sandbox_read_only_root: bool = False
     sandbox_user: str = ""
     sandbox_seccomp: str = ""
@@ -126,6 +139,16 @@ class Settings:
                 item.strip() for item in _env("BENCHY_EGRESS_DNS", "").split(",") if item.strip()
             ),
             egress_rate_per_min=int(_env("BENCHY_EGRESS_RATE_PER_MIN", "120")),
+            api_rate_limit_enabled=_bool_env("BENCHY_API_RATE_LIMIT_ENABLED", True),
+            api_rate_per_min=int(_env("BENCHY_API_RATE_PER_MIN", "600")),
+            api_rate_burst=int(_env("BENCHY_API_RATE_BURST", "120")),
+            trust_proxy_headers=_bool_env("BENCHY_TRUST_PROXY_HEADERS", False),
+            allowed_origins=tuple(
+                item.strip().rstrip("/")
+                for item in _env("BENCHY_ALLOWED_ORIGINS", "").split(",")
+                if item.strip()
+            ),
+            keyring_service=_env("BENCHY_KEYRING_SERVICE", "benchy") or "benchy",
             sandbox_read_only_root=_bool_env("BENCHY_SANDBOX_READ_ONLY_ROOT", False),
             sandbox_user=_env("BENCHY_SANDBOX_USER", ""),
             sandbox_seccomp=_env("BENCHY_SANDBOX_SECCOMP", ""),
@@ -159,31 +182,27 @@ class Settings:
         return self.run_dir(run_id) / "bundle"
 
     def api_key_for(self, ref: str) -> str:
-        """Resolve a ``secret://`` or ``env://NAME`` reference at use time.
+        """Resolve a ``secret://``, ``env://``, ``secret-file://`` or ``keyring://`` reference.
 
         Only the reference is stored in contracts; the value never touches the
-        database, an event, a report, or a bundle.
+        database, an event, a report, or a bundle.  Resolution errors return an
+        empty string here so a *missing* credential is surfaced as "not
+        configured" rather than crashing a report render; callers that require
+        a key should use :func:`benchy.secrets.resolve_secret_ref` (strict) and
+        surface :class:`benchy.errors.SecretError`.
         """
-        if not ref:
+        from benchy.errors import SecretError
+        from benchy.secrets import resolve_secret_ref
+
+        try:
+            return resolve_secret_ref(
+                ref,
+                home=self.home,
+                environ={**os.environ, "BENCHY_KEYRING_SERVICE": self.keyring_service},
+                keyring_service_name=self.keyring_service,
+            )
+        except SecretError:
             return ""
-        if ref.startswith("env://"):
-            return os.environ.get(ref[len("env://") :], "")
-        if ref.startswith("secret://"):
-            name = ref.rsplit("/", 1)[-1]
-            # Local mode: secrets are named environment variables. A keyring or
-            # KMS adapter replaces this in cloud mode without changing contracts.
-            return os.environ.get(name) or os.environ.get(name.upper(), "")
-        if ref.startswith("secret-file://"):
-            # Local setup-wizard keys live in a 0600 file under BENCHY_HOME.
-            # Only the reference is persisted; the value is read at use time.
-            relative = ref[len("secret-file://") :].lstrip("/")
-            path = (self.home / relative).resolve()
-            try:
-                if self.home.resolve() not in path.parents:
-                    return ""
-                if not path.is_file():
-                    return ""
-                return path.read_text(encoding="utf-8").strip()
-            except OSError:
-                return ""
-        return ""
+        except Exception:
+            # A broken OS keyring must never leak or crash a report.
+            return ""

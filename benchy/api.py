@@ -29,6 +29,15 @@ from benchy.demo import ensure_demo_harness, start_demo_run
 from benchy.domain import Action, Run
 from benchy.errors import BenchyError, Conflict, NotFound, ValidationError
 from benchy.hashing import canonical_json, sha256_json
+from benchy.http_security import (
+    HttpSecurityConfig,
+    RequestRateLimiter,
+    check_csrf,
+    client_key,
+    is_rate_limit_exempt,
+    rate_limited_error,
+    security_headers,
+)
 from benchy.ids import new_id
 from benchy.states import ActionStatus, ActionType, ManifestStatus, RunStatus, TrialState
 from benchy.store import Store
@@ -391,9 +400,64 @@ def create_app(
     )
     app.state.context = ctx
     app.state.system_health = system
+    http_security = HttpSecurityConfig.from_settings(settings)
+    rate_limiter = RequestRateLimiter(
+        http_security.rate_limit_per_min, http_security.rate_limit_burst
+    )
+    app.state.http_security = http_security
+    app.state.rate_limiter = rate_limiter
+
+    def problem_response(request: Request, exc: BenchyError, **headers: str) -> JSONResponse:
+        payload = {
+            "type": f"https://benchy.dev/errors/{exc.code.lower()}",
+            "title": exc.title,
+            "status": exc.status,
+            "detail": exc.detail,
+            "instance": request.url.path,
+            "code": exc.code,
+            "fields": exc.fields,
+        }
+        return JSONResponse(
+            status_code=exc.status,
+            media_type="application/problem+json",
+            content=payload,
+            headers=headers or None,
+        )
 
     @app.middleware("http")
     async def request_headers(request: Request, call_next):
+        path = request.url.path or "/"
+        # Per-client rate limit (fail closed before auth work is done). Health
+        # checks and static assets are exempt; an untrusted reverse proxy
+        # header is ignored unless BENCHY_TRUST_PROXY_HEADERS is set.
+        if (
+            http_security.rate_limit_enabled
+            and path.startswith(API)
+            and not is_rate_limit_exempt(path)
+        ):
+            peer = getattr(getattr(request, "client", None), "host", "") or ""
+            key = client_key(
+                dict(request.headers),
+                peer,
+                trust_proxy_headers=http_security.trust_proxy_headers,
+            )
+            allowed, retry_after = rate_limiter.acquire(key)
+            if not allowed:
+                exc = rate_limited_error(retry_after)
+                return problem_response(
+                    request, exc, **{"Retry-After": str(int(retry_after))}
+                )
+        # CSRF: cross-site unsafe requests and cookie-authenticated mutations
+        # need the signed double-submit pair. Header-token API clients are not
+        # cookie-authenticated and are unaffected.
+        try:
+            check_csrf(
+                method=request.method,
+                headers=dict(request.headers),
+                config=http_security,
+            )
+        except BenchyError as exc:
+            return problem_response(request, exc)
         # Opt-in auth (BENCHY_AUTH_TOKEN): local-open default means no
         # enforcement unless the operator configured a token. Exempt paths
         # (health/docs) never require a token.
@@ -407,26 +471,14 @@ def create_app(
             from benchy.errors import BenchyError as _BE
 
             if isinstance(exc, _BE):
-                return JSONResponse(
-                    status_code=exc.status,
-                    media_type="application/problem+json",
-                    content={
-                        "type": f"https://benchy.dev/errors/{exc.code.lower()}",
-                        "title": exc.title,
-                        "status": exc.status,
-                        "detail": exc.detail,
-                        "instance": request.url.path,
-                        "code": exc.code,
-                        "fields": exc.fields,
-                    },
-                )
+                return problem_response(request, exc)
             raise
         response = await call_next(request)
         response.headers.setdefault(
             "X-Request-Id", request.headers.get("X-Request-Id") or new_id("evt")
         )
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        for name, value in security_headers(html=not path.startswith(API)).items():
+            response.headers.setdefault(name, value)
         return response
 
     @app.exception_handler(BenchyError)
@@ -880,7 +932,7 @@ def create_app(
                         "provider": endpoint.provider,
                         "label": endpoint.label,
                         "base_url": endpoint.base_url,
-                        "key_present": bool(endpoint.api_key_ref),
+                        "key_present": bool(ctx.settings.api_key_for(endpoint.api_key_ref)),
                         "model_id": model.model_id,
                         "model_label": model.label,
                         "context_length": model.context_length,
@@ -910,9 +962,11 @@ def create_app(
         pid = project_id_or_default(body.project_id)
 
         def action():
-            key_ref = body.api_key_ref
+            from benchy.secrets import validate_secret_ref
+
+            key_ref = validate_secret_ref(body.api_key_ref)
             if not key_ref and body.api_key_env:
-                key_ref = f"env://{body.api_key_env}"
+                key_ref = validate_secret_ref(f"env://{body.api_key_env}")
             models = [ModelInfo.from_dict(m) for m in body.models]
             if not models and body.model_id:
                 models = [ModelInfo(model_id=body.model_id, label=body.model_id)]
@@ -935,8 +989,12 @@ def create_app(
 
     @app.post(f"{API}/endpoints/{{endpoint_id}}:rotate-key")
     def rotate_endpoint_key(endpoint_id: str, body: RotateKeyIn, request: Request):
+        from benchy.secrets import validate_secret_ref
+
         endpoint = ctx.store.get_endpoint(endpoint_id)
-        new_ref = body.api_key_ref or (f"env://{body.api_key_env}" if body.api_key_env else "")
+        new_ref = validate_secret_ref(
+            body.api_key_ref or (f"env://{body.api_key_env}" if body.api_key_env else "")
+        )
         if not new_ref:
             raise ValidationError("api_key_env or api_key_ref is required")
         payload = endpoint.to_dict()
@@ -1544,6 +1602,10 @@ def create_app(
 
     @app.get(f"{API}/settings")
     def get_settings():
+        from benchy.observability import ObservabilityConfig
+        from benchy.secrets import describe_keyring
+
+        telemetry = ObservabilityConfig.from_env()
         return {
             "runtime": ctx.groups.driver,
             "runtime_setting": ctx.settings.runtime,
@@ -1557,6 +1619,13 @@ def create_app(
             "project_id": ctx.project.project_id,
             "demo_mode": ctx.settings.demo_mode,
             "worker_running": ctx.worker.running,
+            "http_security": http_security.to_dict(),
+            "key_store": describe_keyring(),
+            "telemetry": {
+                "enabled": telemetry.enabled,
+                "exporter": telemetry.exporter if telemetry.enabled else "none",
+                "note": "Telemetry and OTel export are off unless BENCHY_OTEL_ENABLED=1.",
+            },
         }
 
     @app.post(f"{API}/settings")
