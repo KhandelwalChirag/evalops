@@ -72,6 +72,23 @@ SETUP_PHASE_MESSAGE = {
     "queued": "run queued for the worker",
 }
 
+# Legal lifecycle transitions for OSS-002. A session is only editable or
+# deletable while it is a draft or a failed start (no run was created). A run
+# is never destructively edited or deleted through the setup API; cancel the
+# run instead. A cancelled session is retained as history and can only be
+# retried.
+EDITABLE_STATUSES = frozenset({"draft", "failed"})
+DELETABLE_STATUSES = frozenset({"draft", "failed"})
+RETRYABLE_STATUSES = frozenset({"failed", "cancelled"})
+STARTABLE_STATUSES = frozenset({"draft", "failed", "cancelled"})
+MODEL_INPUT_FIELDS: tuple[str, ...] = (
+    "model_ref",
+    "provider",
+    "base_url",
+    "api_key",
+    "api_key_env",
+)
+
 
 class _SetupCancelled(Exception):
     """The user cancelled the setup job; stop at a phase boundary."""
@@ -316,89 +333,29 @@ class SetupService:
 
     # -- create / read ----------------------------------------------------
 
-    def create_session(self, payload: dict[str, Any], *, project_id: str) -> dict[str, Any]:
+    def create_session(
+        self,
+        payload: dict[str, Any],
+        *,
+        project_id: str,
+        actor: str = "local",
+        event_kind: str = "setup.session.created",
+        event_detail: str = "setup session created",
+        event_data: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
         self.store.get_project(project_id)
         session_id = new_id("setup")
         created = now()
 
-        repo = self._validate_repo(payload)
-        benchmarks, selected_tasks = self._select_benchmarks(payload, project_id)
-        assistant = self._validate_assistant(str(payload.get("assistant_harness") or "builtin"))
-
         created_secrets: list[Path] = []
         try:
-            model = self._resolve_model(
+            record = self._compose_record(
                 payload,
                 project_id=project_id,
                 session_id=session_id,
+                created_at=created,
                 created_secrets=created_secrets,
             )
-            selected_version_ids = [item["benchmark_version_id"] for item, _ in benchmarks]
-            task_ids = _dedupe([row["task_id"] for row in selected_tasks])
-            budget_body: dict[str, Any] = {}
-            if payload.get("max_usd") is not None:
-                budget_body["max_usd"] = float(payload["max_usd"])
-            if payload.get("max_wall_clock_s") is not None:
-                budget_body["max_wall_clock_s"] = int(payload["max_wall_clock_s"])
-            budget = Budget.from_dict(budget_body).to_dict()
-            capacity = local_capacity()
-            suggested = max(
-                1,
-                min(
-                    int(capacity["max_containers"]),
-                    int(capacity["cpus"]),
-                    int(self.settings.max_workers or 1),
-                ),
-            )
-
-            request = {
-                "repo_url": repo["repo_url"],
-                "commit": repo["commit"],
-                "subdir": repo["subdir"],
-                "benchmark_version_ids": selected_version_ids,
-                "scope": repo["scope"],
-                "task_ids": list(repo["requested_task_ids"]),
-                "model_ref": str(payload.get("model_ref") or ""),
-                "provider": str(payload.get("provider") or model["provider"]),
-                "base_url": str(payload.get("base_url") or model["base_url"]),
-                "api_key_env": str(payload.get("api_key_env") or ""),
-                "api_key_provided": bool(payload.get("api_key")),
-                "api_key_stored": bool(payload.get("api_key") and not payload.get("api_key_env")),
-                "assistant_harness": assistant["id"],
-                "benchmark_family": str(payload.get("benchmark_family") or "terminal-bench"),
-                "trials_per_task": int(payload.get("trials_per_task") or 1),
-                "verification_repeats": int(payload.get("verification_repeats") or 2),
-                "max_usd": budget["max_usd"],
-                "max_wall_clock_s": budget["max_wall_clock_s"],
-                "auto_start": bool(payload.get("auto_start")),
-            }
-            selection = {
-                "benchmarks": [item for item, _ in benchmarks],
-                "selected_tasks": selected_tasks,
-                "task_ids": task_ids,
-                "model": model,
-                "budget": budget,
-                "concurrency": {"max_trials": suggested, "max_per_node": suggested},
-                "assistant_harness": assistant["id"],
-                "gates": None,
-            }
-            record = {
-                "schema_version": SCHEMA_VERSION,
-                "session_id": session_id,
-                "project_id": project_id,
-                "status": "draft",
-                "created_at": created,
-                "updated_at": created,
-                "request": request,
-                "selection": selection,
-                "result": {},
-                "error": {},
-                "source_id": "",
-                "harness_manifest_id": "",
-                "agent_run_id": "",
-                "run_id": "",
-                "start_key": "",
-            }
             self.store.save_setup_session(record)
         except Exception:
             for path in created_secrets:
@@ -408,9 +365,172 @@ class SetupService:
                     pass
             raise
 
-        if request["auto_start"]:
-            return self.start_session(session_id, reason="guided setup auto_start")
+        self._audit_session(
+            record,
+            event_kind,
+            actor=actor,
+            detail=event_detail,
+            data={
+                "status": record["status"],
+                "repo_url": record["request"]["repo_url"],
+                "benchmark_version_ids": list(
+                    record["request"]["benchmark_version_ids"]
+                ),
+                "scope": record["request"]["scope"],
+                **(event_data or {}),
+            },
+        )
+        if record["request"]["auto_start"]:
+            return self.start_session(
+                session_id, reason="guided setup auto_start", actor=actor
+            )
         return self.get_session(session_id)
+
+    def _compose_record(
+        self,
+        payload: dict[str, Any],
+        *,
+        project_id: str,
+        session_id: str,
+        created_at: float,
+        created_secrets: list[Path],
+        repo: Optional[dict[str, Any]] = None,
+        benchmarks: Optional[list[tuple[dict[str, Any], list[dict[str, Any]]]]] = None,
+        selected_tasks: Optional[list[dict[str, Any]]] = None,
+        assistant: Optional[dict[str, Any]] = None,
+        model: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Validate inputs and build a session record.
+
+        Shared by create, edit, and duplicate so every path enforces the same
+        repository/benchmark/task/model rules. Callers persist the result.
+        """
+        if repo is None:
+            repo = self._validate_repo(payload)
+        if benchmarks is None or selected_tasks is None:
+            benchmarks, selected_tasks = self._select_benchmarks(payload, project_id)
+        if assistant is None:
+            assistant = self._validate_assistant(
+                str(payload.get("assistant_harness") or "builtin")
+            )
+        overrides = bool(
+            payload.get("provider")
+            or payload.get("base_url")
+            or payload.get("api_key")
+            or payload.get("api_key_env")
+        )
+        if model is None:
+            model = self._resolve_model(
+                payload,
+                project_id=project_id,
+                session_id=session_id,
+                created_secrets=created_secrets,
+            )
+        model = dict(model)
+        # Ownership is not exposed publicly; it tells edit/delete whether the
+        # endpoint row was created for this session and may be swept.
+        model["owned"] = bool(model.get("owned", overrides))
+
+        selected_version_ids = [item["benchmark_version_id"] for item, _ in benchmarks]
+        task_ids = _dedupe([row["task_id"] for row in selected_tasks])
+        budget_body: dict[str, Any] = {}
+        if payload.get("max_usd") is not None:
+            budget_body["max_usd"] = float(payload["max_usd"])
+        if payload.get("max_wall_clock_s") is not None:
+            budget_body["max_wall_clock_s"] = int(payload["max_wall_clock_s"])
+        budget = Budget.from_dict(budget_body).to_dict()
+        capacity = local_capacity()
+        suggested = max(
+            1,
+            min(
+                int(capacity["max_containers"]),
+                int(capacity["cpus"]),
+                int(self.settings.max_workers or 1),
+            ),
+        )
+
+        request = {
+            "repo_url": repo["repo_url"],
+            "commit": repo["commit"],
+            "subdir": repo["subdir"],
+            "benchmark_version_ids": selected_version_ids,
+            "scope": repo["scope"],
+            "task_ids": list(repo["requested_task_ids"]),
+            "model_ref": str(payload.get("model_ref") or ""),
+            "provider": str(payload.get("provider") or model["provider"]),
+            "base_url": str(payload.get("base_url") or model["base_url"]),
+            "api_key_env": str(payload.get("api_key_env") or ""),
+            "model_overrides": overrides,
+            "api_key_provided": bool(payload.get("api_key")),
+            "api_key_stored": bool(
+                payload.get("api_key") and not payload.get("api_key_env")
+            ),
+            "assistant_harness": assistant["id"],
+            "benchmark_family": str(
+                payload.get("benchmark_family") or "terminal-bench"
+            ),
+            "trials_per_task": int(payload.get("trials_per_task") or 1),
+            "verification_repeats": int(payload.get("verification_repeats") or 2),
+            "max_usd": budget["max_usd"],
+            "max_wall_clock_s": budget["max_wall_clock_s"],
+            "auto_start": bool(payload.get("auto_start")),
+        }
+        selection = {
+            "benchmarks": [item for item, _ in benchmarks],
+            "selected_tasks": selected_tasks,
+            "task_ids": task_ids,
+            "model": model,
+            "budget": budget,
+            "concurrency": {"max_trials": suggested, "max_per_node": suggested},
+            "assistant_harness": assistant["id"],
+            "gates": None,
+        }
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "session_id": session_id,
+            "project_id": project_id,
+            "status": "draft",
+            "created_at": created_at,
+            "updated_at": created_at,
+            "request": request,
+            "selection": selection,
+            "result": {},
+            "error": {},
+            "source_id": "",
+            "harness_manifest_id": "",
+            "agent_run_id": "",
+            "run_id": "",
+            "start_key": "",
+        }
+
+    def _request_payload(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Reconstruct a create payload from saved inputs (no secret value)."""
+        request = dict(record.get("request") or {})
+        selection = dict(record.get("selection") or {})
+        version_ids = [
+            str(item.get("benchmark_version_id"))
+            for item in (selection.get("benchmarks") or [])
+            if item.get("benchmark_version_id")
+        ] or list(request.get("benchmark_version_ids") or [])
+        return {
+            "repo_url": request.get("repo_url", ""),
+            "commit": request.get("commit", ""),
+            "subdir": request.get("subdir", "."),
+            "benchmark_version_ids": version_ids,
+            "scope": request.get("scope", "full"),
+            "task_ids": list(request.get("task_ids") or []),
+            "model_ref": request.get("model_ref", ""),
+            "provider": request.get("provider", ""),
+            "base_url": request.get("base_url", ""),
+            "api_key_env": request.get("api_key_env", ""),
+            "assistant_harness": request.get("assistant_harness", "builtin"),
+            "benchmark_family": request.get("benchmark_family", "terminal-bench"),
+            "trials_per_task": request.get("trials_per_task", 1),
+            "verification_repeats": request.get("verification_repeats", 2),
+            "max_usd": request.get("max_usd"),
+            "max_wall_clock_s": request.get("max_wall_clock_s"),
+            "auto_start": False,
+        }
 
     def list_sessions(
         self,
@@ -429,6 +549,316 @@ class SetupService:
     def get_session(self, session_id: str) -> dict[str, Any]:
         return self._public_session(self.store.get_setup_session(session_id))
 
+    def session_events(self, session_id: str, *, limit: int = 200) -> dict[str, Any]:
+        """Durable audit trail for one setup session, oldest first."""
+        self.store.get_setup_session(session_id)
+        events = self.store.list_events(
+            f"setup-{session_id}", limit=max(1, min(1000, int(limit)))
+        )
+        items = [event.to_dict() for event in events]
+        return {
+            "session_id": session_id,
+            "items": items,
+            "next_seq": (items[-1]["seq"] if items else 0),
+        }
+
+    # -- edit / duplicate / delete ---------------------------------------
+
+    def edit_session(
+        self,
+        session_id: str,
+        patch: dict[str, Any],
+        *,
+        actor: str = "local",
+    ) -> dict[str, Any]:
+        """Edit saved inputs in place without creating a new session id.
+
+        Only a draft or a failed start (no run) is editable. The updated inputs
+        are revalidated with the same rules as create, the failure is cleared,
+        and a durable audit event records the actor and changed fields.
+        """
+        with _START_LOCK:
+            record = self.store.get_setup_session(session_id)
+            if record["run_id"]:
+                raise Conflict(
+                    "setup already produced a run; create a new session instead of editing it",
+                    fields={"run_id": record["run_id"]},
+                )
+            if record["status"] not in EDITABLE_STATUSES:
+                raise Conflict(
+                    f"setup session is {record['status']}; only draft or failed sessions are editable",
+                    fields={"status": record["status"]},
+                )
+            if self.store.get_setup_job_for_session(session_id, active_only=True):
+                raise Conflict("setup session has an active setup job; cancel it before editing")
+
+            before_status = record["status"]
+            old_request = dict(record.get("request") or {})
+            old_model = dict((record.get("selection") or {}).get("model") or {})
+            patch = {
+                key: value
+                for key, value in patch.items()
+                if key not in {"project_id", "auto_start"}
+            }
+            changed = sorted(patch.keys())
+            merged = self._request_payload(record)
+            merged.update(patch)
+            if patch.get("scope") == "full" and "task_ids" not in patch:
+                # A full run has no task subset; clearing the old subset avoids a
+                # surprising validation error when only the scope changes.
+                merged["task_ids"] = []
+            merged["auto_start"] = False
+            model_changed = any(field in patch for field in MODEL_INPUT_FIELDS)
+
+            repo = self._validate_repo(merged)
+            benchmarks, selected_tasks = self._select_benchmarks(
+                merged, record["project_id"]
+            )
+            assistant = self._validate_assistant(
+                str(merged.get("assistant_harness") or "builtin")
+            )
+
+            created_secrets: list[Path] = []
+            try:
+                model: Optional[dict[str, Any]] = None
+                if not model_changed:
+                    model = old_model
+                else:
+                    model = self._resolve_model(
+                        merged,
+                        project_id=record["project_id"],
+                        session_id=session_id,
+                        created_secrets=created_secrets,
+                    )
+                    model = self._preserve_model_key(
+                        model,
+                        old_model,
+                        project_id=record["project_id"],
+                        patch=patch,
+                        api_key_env=str(merged.get("api_key_env") or ""),
+                    )
+                updated = self._compose_record(
+                    merged,
+                    project_id=record["project_id"],
+                    session_id=session_id,
+                    created_at=record["created_at"],
+                    created_secrets=created_secrets,
+                    repo=repo,
+                    benchmarks=benchmarks,
+                    selected_tasks=selected_tasks,
+                    assistant=assistant,
+                    model=model,
+                )
+                if not model_changed:
+                    # A reused model keeps its ownership flag and flags even
+                    # though the merged payload always carries provider/url.
+                    updated["selection"]["model"]["owned"] = bool(
+                        old_model.get("owned", old_request.get("model_overrides"))
+                    )
+                    updated["request"]["model_overrides"] = bool(
+                        old_request.get("model_overrides")
+                    )
+                if "api_key" not in patch:
+                    updated["request"]["api_key_provided"] = bool(
+                        old_request.get("api_key_provided")
+                    )
+                    updated["request"]["api_key_stored"] = bool(
+                        old_request.get("api_key_stored")
+                    ) and not updated["request"]["api_key_env"]
+                updated["updated_at"] = now()
+                self.store.save_setup_session(updated)
+            except Exception:
+                for path in created_secrets:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                raise
+
+            swept = self._sweep_owned_endpoint(
+                record,
+                keep_endpoint_id=str(
+                    (updated.get("selection") or {}).get("model", {}).get("endpoint_id")
+                    or ""
+                ),
+            )
+            self._audit_session(
+                updated,
+                "setup.session.edited",
+                actor=actor,
+                detail="setup session inputs edited in place",
+                data={
+                    "changed_fields": changed,
+                    "status_before": before_status,
+                    "status_after": updated["status"],
+                    **swept,
+                },
+            )
+            return self._public_session(self.store.get_setup_session(session_id))
+
+    def duplicate_session(
+        self,
+        session_id: str,
+        *,
+        actor: str = "local",
+        reason: str = "duplicate setup session",
+    ) -> dict[str, Any]:
+        """Create a fresh draft copy of a session's inputs.
+
+        Jobs, run links, resolved source/harness artifacts, failures, and the
+        raw secret value are never copied. An environment-variable key name is
+        copied because it is not a secret; a stored key file is shared by
+        reference through the resolved endpoint, never re-materialized.
+        """
+        with _START_LOCK:
+            source = self.store.get_setup_session(session_id)
+            payload = self._request_payload(source)
+            request = dict(source.get("request") or {})
+            if not request.get("model_overrides"):
+                # The saved request always carries the resolved provider/base
+                # URL. Dropping them replays the original "no override" form
+                # instead of creating an unnecessary endpoint.
+                payload.pop("provider", None)
+                payload.pop("base_url", None)
+            payload["auto_start"] = False
+            created = self.create_session(
+                payload,
+                project_id=source["project_id"],
+                actor=actor,
+                event_kind="setup.session.duplicated",
+                event_detail=reason,
+                event_data={"source_session_id": session_id},
+            )
+            new_session_id = created["session_id"]
+            record = self.store.get_setup_session(new_session_id)
+            source_model = dict((source.get("selection") or {}).get("model") or {})
+            source_endpoint = str(source_model.get("endpoint_id") or "")
+            if source_endpoint:
+                # Reuse the source's resolved endpoint/key reference instead of
+                # creating a second endpoint. The value is never re-materialized
+                # or returned; deletion is reference-counted.
+                new_model = dict((record.get("selection") or {}).get("model") or {})
+                new_endpoint = str(new_model.get("endpoint_id") or "")
+                if (
+                    new_endpoint
+                    and new_endpoint != source_endpoint
+                    and new_model.get("owned")
+                    and not self.store.setup_sessions_using_endpoint(
+                        new_endpoint, exclude_session=new_session_id
+                    )
+                ):
+                    self.store.delete_endpoint(new_endpoint)
+                shared = dict(source_model)
+                shared["owned"] = bool(source_model.get("owned"))
+                shared["key_present"] = bool(
+                    self.settings.api_key_for(str(shared.get("api_key_ref") or ""))
+                )
+                record["selection"]["model"] = shared
+                record["request"]["model_ref"] = str(
+                    (source.get("request") or {}).get("model_ref") or ""
+                )
+                record["request"]["model_overrides"] = bool(
+                    (source.get("request") or {}).get("model_overrides")
+                )
+            warnings: list[str] = []
+            if source.get("run_id"):
+                warnings.append(
+                    "the duplicated session has no run; starting it creates a new measured run"
+                )
+            if warnings:
+                record["request"]["warnings"] = warnings
+            if source_endpoint or warnings:
+                record["updated_at"] = now()
+                self.store.save_setup_session(record)
+                created = self.get_session(new_session_id)
+            return created
+
+    def delete_session(
+        self, session_id: str, *, actor: str = "local"
+    ) -> dict[str, Any]:
+        """Delete a draft/failed session and everything owned by it.
+
+        Idempotent: a second DELETE returns the same tombstone instead of a
+        404. Only jobs, a session-owned endpoint, and this session's own secret
+        file are removed; shared endpoints/secrets, sources, harnesses, and
+        audit events are retained.
+        """
+        with _START_LOCK:
+            tombstone = self.store.get_setup_session_deletion(session_id)
+            try:
+                record = self.store.get_setup_session(session_id)
+            except NotFound:
+                if tombstone is None:
+                    raise
+                return {
+                    "session_id": session_id,
+                    "deleted": True,
+                    "already_deleted": True,
+                    "deleted_at": tombstone["deleted_at"],
+                    "jobs_deleted": 0,
+                    "endpoint_deleted": False,
+                    "secret_deleted": False,
+                    "audit_event_id": "",
+                }
+
+            if record["run_id"]:
+                raise Conflict(
+                    "setup already produced a run; delete the run instead of the setup session",
+                    fields={"run_id": record["run_id"]},
+                )
+            if record["status"] not in DELETABLE_STATUSES:
+                raise Conflict(
+                    f"setup session is {record['status']}; only draft or failed sessions are deletable",
+                    fields={"status": record["status"]},
+                )
+            if self.store.get_setup_job_for_session(session_id, active_only=True):
+                raise Conflict("setup session has an active setup job; cancel it first")
+
+            model = dict((record.get("selection") or {}).get("model") or {})
+            endpoint_id = str(model.get("endpoint_id") or "")
+            key_ref = str(model.get("api_key_ref") or "")
+            owned = bool(model.get("owned", (record.get("request") or {}).get("model_overrides")))
+
+            jobs_deleted = self.store.delete_setup_jobs(session_id)
+            endpoint_deleted = False
+            if owned and endpoint_id:
+                if not self.store.setup_sessions_using_endpoint(
+                    endpoint_id, exclude_session=session_id
+                ):
+                    endpoint_deleted = self.store.delete_endpoint(endpoint_id)
+            self.store.delete_setup_session(session_id)
+            secret_deleted = self._delete_secret_if_unreferenced(session_id, key_ref)
+            deleted_at = now()
+            self.store.record_setup_session_deletion(
+                session_id,
+                project_id=record["project_id"],
+                actor={"type": "user", "id": actor},
+                deleted_at=deleted_at,
+            )
+            event = self._audit_session(
+                record,
+                "setup.session.deleted",
+                actor=actor,
+                detail="setup session deleted",
+                data={
+                    "previous_status": record["status"],
+                    "jobs_deleted": jobs_deleted,
+                    "endpoint_deleted": endpoint_deleted,
+                    "secret_deleted": secret_deleted,
+                },
+            )
+            return {
+                "session_id": session_id,
+                "deleted": True,
+                "already_deleted": False,
+                "deleted_at": deleted_at,
+                "previous_status": record["status"],
+                "jobs_deleted": jobs_deleted,
+                "endpoint_deleted": endpoint_deleted,
+                "secret_deleted": secret_deleted,
+                "audit_event_id": event.event_id,
+            }
+
     # -- start ------------------------------------------------------------
 
     def start_session(
@@ -437,6 +867,8 @@ class SetupService:
         *,
         reason: str = "guided setup",
         idempotency_key: str = "",
+        actor: str = "local",
+        event_kind: str = "setup.session.started",
     ) -> dict[str, Any]:
         """Enqueue a durable setup job and return the session immediately.
 
@@ -457,6 +889,11 @@ class SetupService:
                     record["updated_at"] = now()
                     self.store.save_setup_session(record)
                 return self._public_session(self.store.get_setup_session(session_id))
+            if record["status"] not in STARTABLE_STATUSES:
+                raise Conflict(
+                    f"setup session is {record['status']}; it cannot be started",
+                    fields={"status": record["status"]},
+                )
 
             created = now()
             job, is_new = self.store.create_setup_job(
@@ -482,6 +919,18 @@ class SetupService:
                 if idempotency_key:
                     record["start_key"] = idempotency_key
                 self.store.save_setup_session(record)
+                self._audit_session(
+                    record,
+                    event_kind,
+                    actor=actor,
+                    detail=reason,
+                    data={
+                        "job_id": job["job_id"],
+                        "attempt": job["attempt"],
+                        "max_attempts": job["max_attempts"],
+                        "reason": reason,
+                    },
+                )
             else:
                 # Another process won the insert race; make the session flag
                 # agree with the active job instead of leaving a stale draft.
@@ -498,17 +947,44 @@ class SetupService:
         *,
         reason: str = "retry guided setup",
         idempotency_key: str = "",
+        actor: str = "local",
     ) -> dict[str, Any]:
         """Retry a failed/cancelled session with its saved inputs.
 
         Idempotent: an active job or an existing run is returned unchanged.
+        A draft is started with ``:start``; retrying it is a conflict because
+        retry means replaying a start that already failed or was cancelled.
         """
-        return self.start_session(
-            session_id, reason=reason, idempotency_key=idempotency_key
-        )
+        with _START_LOCK:
+            record = self.store.get_setup_session(session_id)
+            active = self.store.get_setup_job_for_session(session_id, active_only=True)
+            if record["run_id"] or active is not None:
+                return self.start_session(
+                    session_id,
+                    reason=reason,
+                    idempotency_key=idempotency_key,
+                    actor=actor,
+                    event_kind="setup.session.retried",
+                )
+            if record["status"] not in RETRYABLE_STATUSES:
+                raise Conflict(
+                    f"setup session is {record['status']}; only failed or cancelled sessions can be retried",
+                    fields={"status": record["status"]},
+                )
+            return self.start_session(
+                session_id,
+                reason=reason,
+                idempotency_key=idempotency_key,
+                actor=actor,
+                event_kind="setup.session.retried",
+            )
 
     def cancel_session(
-        self, session_id: str, *, reason: str = "cancelled by user"
+        self,
+        session_id: str,
+        *,
+        reason: str = "cancelled by user",
+        actor: str = "local",
     ) -> dict[str, Any]:
         """Cancel a queued setup immediately, or ask a running one to stop.
 
@@ -527,8 +1003,12 @@ class SetupService:
             if job is None:
                 if record["status"] in {"failed", "cancelled"}:
                     return self._public_session(record)
-                raise Conflict("setup session has no active setup job")
-            if job["status"] == "cancelled":
+                raise Conflict(
+                    f"setup session is {record['status']} and has no active setup job",
+                    fields={"status": record["status"]},
+                )
+            immediate = job["status"] == "cancelled"
+            if immediate:
                 record["status"] = "cancelled"
                 record["error"] = dict(job.get("error") or {})
             else:
@@ -537,6 +1017,18 @@ class SetupService:
                 record["status"] = "starting"
             record["updated_at"] = now()
             self.store.save_setup_session(record)
+            self._audit_session(
+                record,
+                "setup.session.cancelled" if immediate else "setup.session.cancel_requested",
+                actor=actor,
+                detail=reason,
+                data={
+                    "job_id": job["job_id"],
+                    "immediate": immediate,
+                    "job_status": job["status"],
+                    "reason": reason,
+                },
+            )
             return self._public_session(self.store.get_setup_session(session_id))
 
     def run_job(self, job_id: str) -> dict[str, Any]:
@@ -673,6 +1165,14 @@ class SetupService:
             result={"run_id": started.run_id, "run_status": started.status.value},
             holder_id=holder,
         )
+        self._audit_session(
+            record,
+            "setup.session.completed",
+            actor=holder or "setup-worker",
+            actor_type="system",
+            detail=f"run {started.run_id} queued for the worker",
+            data={"job_id": job_id, "run_id": started.run_id, "phase": "queued"},
+        )
         return self._public_session(self.store.get_setup_session(session_id))
 
     def _check_cancel(self, job: dict[str, Any], holder: str) -> None:
@@ -734,6 +1234,19 @@ class SetupService:
         record["error"] = error
         record["updated_at"] = now()
         self.store.save_setup_session(record)
+        self._audit_session(
+            record,
+            "setup.session.cancelled" if cancelled else "setup.session.failed",
+            actor=job.get("holder_id") or "setup-worker",
+            actor_type="system",
+            detail=error["detail"],
+            data={
+                "job_id": job_id,
+                "code": error["code"],
+                "phase": status,
+                "fields": dict(error.get("fields") or {}),
+            },
+        )
         return self._public_session(self.store.get_setup_session(session_id))
 
     # -- validation -------------------------------------------------------
@@ -1152,6 +1665,136 @@ class SetupService:
             detail = f"harness is {harness.status.value}: {reason}"
         return Conflict(detail, fields=fields)
 
+    # -- lifecycle helpers ------------------------------------------------
+
+    def _audit_session(
+        self,
+        record: dict[str, Any],
+        kind: str,
+        *,
+        actor: str = "local",
+        actor_type: str = "user",
+        detail: str = "",
+        data: Optional[dict[str, Any]] = None,
+    ) -> Any:
+        """Append one durable audit event under the session's event stream.
+
+        The setup session shares the existing event store/JSONL mirror used by
+        the worker (``setup-<session_id>``). It is not a run, so retention
+        never treats the stream as run evidence.
+        """
+        payload = {
+            "session_id": record["session_id"],
+            "project_id": record["project_id"],
+            "detail": detail,
+            **dict(data or {}),
+        }
+        return self.store.append_event(
+            f"setup-{record['session_id']}",
+            kind,
+            payload,
+            actor={"type": actor_type or "user", "id": actor or "local"},
+        )
+
+    def _preserve_model_key(
+        self,
+        model: dict[str, Any],
+        old_model: dict[str, Any],
+        *,
+        project_id: str,
+        patch: dict[str, Any],
+        api_key_env: str,
+    ) -> dict[str, Any]:
+        """Carry a stored key reference onto a changed model selection.
+
+        Editing a model id must not silently drop a key the session already
+        owns (or a shared provider secret). Only reuse it when the provider and
+        base URL are unchanged and the user did not supply a new key or env
+        name; credentials are never copied into the session record.
+        """
+        ref = str(old_model.get("api_key_ref") or "")
+        if not ref:
+            return model
+        if "api_key" in patch or "api_key_env" in patch:
+            return model
+        if str(model.get("endpoint_id") or "") == str(old_model.get("endpoint_id") or ""):
+            return model
+        if str(model.get("provider") or "") != str(old_model.get("provider") or ""):
+            return model
+        if str(model.get("base_url") or "") != str(old_model.get("base_url") or ""):
+            return model
+        try:
+            endpoint = self.store.get_endpoint(str(model["endpoint_id"]))
+        except NotFound:
+            return model
+        if endpoint.api_key_ref == ref:
+            return model
+        endpoint.api_key_ref = ref
+        self.store.save_endpoint(endpoint)
+        refreshed = self.store.resolve_model(str(model["ref"]), project_id)
+        return self._selection_model(
+            refreshed,
+            request_model_ref=str(model.get("request_model_ref") or ""),
+            api_key_env=api_key_env,
+        )
+
+    def _sweep_owned_endpoint(
+        self, record: dict[str, Any], *, keep_endpoint_id: str = ""
+    ) -> dict[str, bool]:
+        """Remove a session-owned endpoint replaced by an edit, when unshared."""
+        request = dict(record.get("request") or {})
+        model = dict((record.get("selection") or {}).get("model") or {})
+        endpoint_id = str(model.get("endpoint_id") or "")
+        key_ref = str(model.get("api_key_ref") or "")
+        owned = bool(model.get("owned", request.get("model_overrides")))
+        endpoint_deleted = False
+        if (
+            owned
+            and endpoint_id
+            and endpoint_id != keep_endpoint_id
+            and not self.store.setup_sessions_using_endpoint(
+                endpoint_id, exclude_session=record["session_id"]
+            )
+        ):
+            endpoint_deleted = self.store.delete_endpoint(endpoint_id)
+        secret_deleted = self._delete_secret_if_unreferenced(
+            record["session_id"], key_ref
+        )
+        return {
+            "endpoint_deleted": endpoint_deleted,
+            "secret_deleted": secret_deleted,
+        }
+
+    def _delete_secret_if_unreferenced(self, session_id: str, key_ref: str) -> bool:
+        """Remove a session-scoped secret file only when nothing else uses it.
+
+        Files under ``secrets/setup/*.key`` are written for one owning session,
+        but a duplicate may reference the same path through its resolved
+        endpoint instead of copying the value. The file is therefore deleted
+        only after the endpoint and every session reference are gone; shared
+        provider secrets (``env://``, another safe ref) are never touched.
+        """
+        prefix = "secret-file://secrets/setup/"
+        if not key_ref.startswith(prefix):
+            return False
+        name = key_ref[len(prefix) :]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+\.key", name):
+            return False
+        if self.store.endpoints_using_key_ref(key_ref):
+            return False
+        if self.store.setup_sessions_using_key_ref(
+            key_ref, exclude_session=session_id
+        ):
+            return False
+        path = self.settings.home / "secrets" / "setup" / name
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+
     # -- secret files -----------------------------------------------------
 
     def _write_secret(self, session_id: str, value: str) -> tuple[str, Path]:
@@ -1372,6 +2015,7 @@ class SetupService:
             "warnings": warnings,
             "progress": self._progress(record, run, job),
             "job": job_public,
+            "actions": self._actions(record, job),
             "linked": {
                 "source_id": record.get("source_id") or None,
                 "harness_manifest_id": record.get("harness_manifest_id") or None,
@@ -1426,8 +2070,60 @@ class SetupService:
             "agent_run_id": data["agent_run_id"],
             "progress": data["progress"],
             "job": data["job"],
+            "actions": data["actions"],
             "linked": data["linked"],
             "error": data["error"],
+        }
+
+    def _actions(
+        self, record: dict[str, Any], job: Optional[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """Server-owned edit/duplicate/delete/retry/cancel affordances.
+
+        The UI renders these reasons instead of guessing; the API enforces the
+        same rules, so a stale page cannot perform an illegal transition.
+        """
+        status = str(record.get("status") or "")
+        run_id = str(record.get("run_id") or "")
+        active = bool(job and job.get("status") in {"queued", "running"})
+
+        def item(allowed: bool, reason: str = "") -> dict[str, Any]:
+            return {"allowed": bool(allowed), "reason": "" if allowed else reason}
+
+        edit_reason = (
+            "setup already produced a run; create a new session to change inputs"
+            if run_id
+            else f"only draft or failed sessions are editable (this is {status})"
+        )
+        delete_reason = (
+            "setup already produced a run; delete the run instead"
+            if run_id
+            else f"only draft or failed sessions are deletable (this is {status})"
+        )
+        retry_reason = (
+            "retry is available only for a failed or cancelled start"
+            if status not in RETRYABLE_STATUSES
+            else ""
+        )
+        cancel_reason = (
+            "the setup already produced a run; cancel the run instead"
+            if run_id
+            else "there is no queued or running setup job to cancel"
+        )
+        return {
+            "edit": item(status in EDITABLE_STATUSES and not run_id and not active, edit_reason),
+            "duplicate": item(True),
+            "delete": item(
+                status in DELETABLE_STATUSES and not run_id and not active, delete_reason
+            ),
+            "retry": item(
+                status in RETRYABLE_STATUSES and not run_id and not active, retry_reason
+            ),
+            "start": item(
+                not run_id and not active and status in STARTABLE_STATUSES,
+                "the session already has a run or an active setup job",
+            ),
+            "cancel": item(active, cancel_reason),
         }
 
     def _job_public(self, job: dict[str, Any]) -> dict[str, Any]:
