@@ -248,7 +248,7 @@ def test_edit_model_change_preserves_the_stored_key_reference(
         api_client,
         builtins,
         provider="openai-compatible",
-        base_url="fake://benchy",
+        base_url="https://api.example.invalid/v1",
         api_key="sk-edit-me",
     )
     session_id = created["session_id"]
@@ -285,7 +285,7 @@ def test_duplicate_copies_inputs_but_not_links_jobs_or_secrets(
         api_client,
         builtins,
         provider="openai-compatible",
-        base_url="fake://benchy",
+        base_url="https://api.example.invalid/v1",
         api_key=secret,
         trials_per_task=2,
     )
@@ -372,7 +372,7 @@ def test_delete_failed_session_cascades_and_is_idempotent(
         api_client,
         builtins,
         provider="openai-compatible",
-        base_url="fake://benchy",
+        base_url="https://api.example.invalid/v1",
         api_key=secret,
     )
     session_id = created["session_id"]
@@ -450,7 +450,7 @@ def test_shared_secret_survives_until_the_last_reference_is_deleted(
         api_client,
         builtins,
         provider="openai-compatible",
-        base_url="fake://benchy",
+        base_url="https://api.example.invalid/v1",
         api_key="sk-shared-secret",
     )
     copy = api_client.post(
