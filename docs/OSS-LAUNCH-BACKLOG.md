@@ -268,7 +268,7 @@ Status: `DONE` · merge `f081007` · evidence: `test_benchy_cost.py` 10 passed; 
 - Test unknown price, zero price, and mixed calls.
 
 ### OSS-018 — Retention, cleanup, and disk safety
-Status: `READY`
+Status: `DONE` · merge `9a9078e` · evidence: retention 14 + store/CLI/evidence 20 + API/execution 8 = 49 passed post-merge; `docs/RETENTION.md`. `benchy clean` with dry-run, protected active runs/verified evidence/unknown Docker objects.
 
 - `benchy clean` / retention policy for runs, artifacts, images, containers.
 - Warn on low disk before a benchmark.
