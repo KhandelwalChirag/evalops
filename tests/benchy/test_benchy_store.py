@@ -6,7 +6,7 @@ import time
 import pytest
 
 from benchy.domain import Trial
-from benchy.errors import Conflict
+from benchy.errors import Conflict, NotFound
 from benchy.states import TrialState
 
 
@@ -79,6 +79,40 @@ def test_run_status_cannot_be_reused_with_different_measurement(context, run_fac
         task_ids=["write-greeting"],
     )
     assert other.run_id != run.run_id
+
+
+def test_active_run_ids_include_unfinished_and_leased_runs(context, run_factory):
+    planned = run_factory(tasks=["write-greeting"], start=False)
+    assert context.store.get_run(planned.run_id).status.value == "PLANNED"
+    active = context.store.active_run_ids()
+    assert planned.run_id in active
+
+    queued = run_factory(tasks=["add-two-numbers"])
+    claim = context.store.claim_next_trial(holder_id="w", node_id="node", ttl_s=60)
+    assert claim is not None
+    context.store.set_run_status(claim.trial.run_id, "CANCELLED")
+    assert claim.trial.run_id in context.store.active_run_ids()
+
+
+def test_delete_run_cascades_and_artifacts_are_reference_counted(context, run_factory):
+    run = run_factory(tasks=["write-greeting"], start=False)
+    context.store.append_event(run.run_id, "test.event", {"n": 1})
+    artifact = context.artifacts.put_text("retention payload", "retention.txt")
+    context.store.record_artifact(run.run_id, artifact, kind="test")
+    assert context.store.artifact_usage()[artifact.sha256] == {run.run_id}
+
+    counts = context.store.delete_run(run.run_id)
+    assert counts["runs"] == 1
+    assert counts["events"] >= 1
+    assert counts["run_artifacts"] == 1
+    with pytest.raises(NotFound):
+        context.store.get_run(run.run_id)
+    assert run.run_id not in {item.run_id for item in context.store.list_all_runs()}
+    assert artifact.sha256 not in context.store.artifact_usage()
+    assert any(row["sha256"] == artifact.sha256 for row in context.store.artifact_rows())
+
+    assert context.store.delete_artifacts([artifact.sha256]) == 1
+    assert not any(row["sha256"] == artifact.sha256 for row in context.store.artifact_rows())
 
 
 def test_run_id_is_stable_with_idempotency_key(context, run_factory, frozen_harness, builtins):

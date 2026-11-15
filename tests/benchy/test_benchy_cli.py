@@ -11,6 +11,7 @@ import pytest
 
 from benchy.cli import main
 from benchy.demo import wait_for_run
+from benchy.errors import NotFound
 
 
 @contextmanager
@@ -131,6 +132,149 @@ def test_cli_run_start_wait_json_stdout_is_one_document(api_server, frozen_harne
     assert payload["report"]["denominator"]["scored"] == 1
     # Event logs are redirected to stderr when --json is set.
     assert "QUEUED" not in captured.out
+
+
+def _old_terminal_run(context, run_factory):
+    run = run_factory(tasks=["write-greeting"], start=False)
+    context.store.set_run_status(run.run_id, "CANCELLED")
+    with context.store._tx() as conn:
+        conn.execute(
+            "UPDATE runs SET created_at=1.0, updated_at=1.0, finished_at=1.0 WHERE run_id=?",
+            (run.run_id,),
+        )
+    return context.store.get_run(run.run_id)
+
+
+def _no_docker():
+    class _Docker:
+        def containers(self):
+            return []
+
+        def images(self):
+            return []
+
+    return _Docker()
+
+
+def test_cli_clean_dry_run_refusal_and_real_cleanup(
+    settings, context, run_factory, capsys, monkeypatch
+):
+    import benchy.retention as retention
+
+    monkeypatch.setattr(retention, "default_docker_inventory", _no_docker)
+    stale = _old_terminal_run(context, run_factory)
+    home = str(settings.home)
+    args = [
+        "clean",
+        "--home",
+        home,
+        "--runs",
+        "--artifacts",
+        "--older-than",
+        "0s",
+        "--keep-last",
+        "0",
+    ]
+
+    assert main([*args, "--dry-run", "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["dry_run"] is True
+    assert stale.run_id in plan["runs"]["delete_ids"]
+    assert plan["runs"]["deleted"] == []
+    assert context.store.get_run(stale.run_id).run_id == stale.run_id
+
+    # Non-interactive real cleanup without --yes is refused, not performed.
+    assert main(args) == 2
+    captured = capsys.readouterr()
+    assert "refusing to delete without confirmation" in captured.err
+    assert context.store.get_run(stale.run_id).run_id == stale.run_id
+
+    assert main([*args, "--yes", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["dry_run"] is False
+    assert result["runs"]["deleted"]
+    with pytest.raises(NotFound):
+        context.store.get_run(stale.run_id)
+
+
+def test_cli_clean_docker_scopes_respect_ownership(settings, capsys, monkeypatch):
+    import benchy.retention as retention
+
+    class _Docker:
+        def __init__(self):
+            self.removed_containers = []
+            self.removed_images = []
+
+        def containers(self):
+            return [
+                {
+                    "id": "c-owned",
+                    "name": "benchy-agent-dead",
+                    "state": "exited",
+                    "labels": {"benchy.managed": "true"},
+                    "created_at": 1.0,
+                },
+                {
+                    "id": "c-foreign",
+                    "name": "postgres",
+                    "state": "exited",
+                    "labels": {},
+                    "created_at": 1.0,
+                },
+            ]
+
+        def images(self):
+            return [
+                {
+                    "id": "sha256:owned",
+                    "repo_tags": ["benchy-harness-x:latest"],
+                    "created_at": 1.0,
+                    "labels": {},
+                },
+                {
+                    "id": "sha256:base",
+                    "repo_tags": ["python:3.12-slim"],
+                    "created_at": 1.0,
+                    "labels": {},
+                },
+            ]
+
+        def image_in_use(self, image_id):
+            return False
+
+        def remove_container(self, container_id):
+            self.removed_containers.append(container_id)
+            return True
+
+        def remove_image(self, image_id):
+            self.removed_images.append(image_id)
+            return True
+
+    docker = _Docker()
+    monkeypatch.setattr(retention, "default_docker_inventory", lambda: docker)
+    code = main(
+        [
+            "clean",
+            "--home",
+            str(settings.home),
+            "--images",
+            "--containers",
+            "--older-than",
+            "0s",
+            "--keep-last",
+            "0",
+            "--yes",
+            "--json",
+        ]
+    )
+    assert code == 0, capsys.readouterr()
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["id"] for item in payload["containers"]["deleted"]] == ["c-owned"]
+    assert [item["id"] for item in payload["images"]["deleted"]] == ["sha256:owned"]
+    assert payload["containers"]["ignored"] == 1
+    assert payload["images"]["ignored"] == 1
+    assert docker.removed_containers == ["c-owned"]
+    assert docker.removed_images == ["sha256:owned"]
 
 
 def test_cli_run_report_formats_and_out(api_server, context, run_factory, tmp_path, capsys):
