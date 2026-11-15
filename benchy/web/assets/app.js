@@ -30,6 +30,7 @@ const state = {
   healthError: "",
   system: { health: null, issues: null, capacity: null, available: false, checked: false, checkedAt: 0, loading: false, error: "" },
   route: "",
+  routed: false,
   generation: 0,
   drawerGeneration: 0,
   runs: [],
@@ -196,7 +197,7 @@ function modal({ title, body, confirm = "Confirm", cancel = "Cancel", danger = f
         <div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn drawer-close" data-close>×</button></div>
         <div class="modal-body">
           <div class="muted small">${body || ""}</div>
-          ${requireReason ? `<div class="field mt-16"><label>${esc(reasonLabel)}</label><textarea id="modal-reason" placeholder="Why? This is recorded in the audit."></textarea></div>` : ""}
+          ${requireReason ? `<div class="field mt-16"><label for="modal-reason">${esc(reasonLabel)}</label><textarea id="modal-reason" placeholder="Why? This is recorded in the audit."></textarea></div>` : ""}
           ${extra}
         </div>
         <div class="modal-foot">
@@ -319,6 +320,8 @@ function parseRoute() {
 }
 
 async function route() {
+  const firstRoute = !state.routed;
+  state.routed = true;
   const generation = ++state.generation;
   stopHandoffPoll();
   stopSetupPoll();
@@ -351,9 +354,14 @@ async function route() {
   } catch (err) {
     console.error(err);
     if (!isCurrent(generation) || !app.isConnected) return;
-    app.innerHTML = `<div class="empty"><div class="icon">!</div><h3>Something went wrong</h3><p>${esc(err.message || String(err))}</p><button class="btn" onclick="location.reload()">Reload</button></div>`;
+    app.innerHTML = `<div class="empty"><div class="icon">!</div><h3>Something went wrong</h3><p>${esc(err.message || String(err))}</p><button class="btn" data-reload>Reload</button></div>`;
+    app.querySelector("[data-reload]")?.addEventListener("click", () => location.reload());
   }
   window.scrollTo({ top: 0, behavior: "instant" });
+  // Keyboard/screen-reader route changes land on the new page content rather
+  // than leaving focus on the navigation link that was just used. The initial
+  // load keeps focus on the document so the skip link is the first tab stop.
+  if (!firstRoute) app.focus({ preventScroll: true });
 }
 
 function parseQuery() {
@@ -1266,7 +1274,7 @@ function bindRunTab() {
 async function pickTrial() {
   if (!state.trials.length) return;
   const options = state.trials.map((t) => `<option value="${esc(t.trial_id)}" ${t.trial_id === state.selectedTrial ? "selected" : ""}>${esc(t.task_id)} · ${esc(t.state)} · ${esc(t.model_id)}</option>`).join("");
-  const result = await modal({ title: "Select a trial", body: `<select id="trial-select">${options}</select>`, confirm: "Open", collect: true });
+  const result = await modal({ title: "Select a trial", body: `<select id="trial-select" aria-label="Trial">${options}</select>`, confirm: "Open", collect: true });
   if (result) {
     const value = result.values?.["trial-select"];
     if (value) { state.selectedTrial = value; state.liveLog = buildLogText(state.run.run_id, value); renderRunTab(); }
@@ -1562,7 +1570,7 @@ function wizardView(step) {
         </div>
         <div class="card mt-16">
           <div class="flex between center"><div class="kicker">Proposed manifest</div><button class="btn btn-small" id="edit-manifest">${w.edit ? "Cancel edit" : "Edit JSON"}</button></div>
-          ${w.edit ? `<textarea id="manifest-edit" class="mt-8" spellcheck="false">${esc(manifestText)}</textarea><div class="flex gap-8 mt-8"><button class="btn btn-primary btn-small" id="retry-gates">Save & re-run gates</button><span class="muted tiny">A human edit is allowed; the agent cannot edit benchmark content.</span></div>` : `<pre class="codeblock mt-8" style="max-height:310px">${esc(manifestText.slice(0, 16000))}</pre>`}
+          ${w.edit ? `<textarea id="manifest-edit" class="mt-8" spellcheck="false" aria-label="Harness manifest JSON">${esc(manifestText)}</textarea><div class="flex gap-8 mt-8"><button class="btn btn-primary btn-small" id="retry-gates">Save & re-run gates</button><span class="muted tiny">A human edit is allowed; the agent cannot edit benchmark content.</span></div>` : `<pre class="codeblock mt-8" style="max-height:310px">${esc(manifestText.slice(0, 16000))}</pre>`}
         </div>
         <div class="card mt-16"><div class="kicker">Onboarding report</div><div class="mt-8">${mdToHtml(h.report_md || "")}</div></div>
       </div>
@@ -2055,7 +2063,7 @@ function setupReviewView() {
     </div>
     <div class="form-row">
       <div class="field"><label for="setup-wall-clock">Max wall clock (seconds)</label><input id="setup-wall-clock" type="number" min="1" max="604800" value="${Number(f.maxWallClockS || 3600)}" /></div>
-      <div class="field"><label>Estimated trials</label><div class="estimate-box"><strong class="mono">${est.trials}</strong><span class="muted small">${est.tasks} task rows × ${Number(f.trialsPerTask || 1)} trial(s) × 1 model</span></div></div>
+      <div class="field"><span class="kicker">Estimated trials</span><div class="estimate-box"><strong class="mono">${est.trials}</strong><span class="muted small">${est.tasks} task rows × ${Number(f.trialsPerTask || 1)} trial(s) × 1 model</span></div></div>
     </div>
     ${warnings.length ? `<div class="notice warn mt-4"><div>${warnings.map(esc).join("<br/>")}</div></div>` : ""}
     <div class="notice info mt-12"><div><strong>Start is synchronous in this release.</strong> Cloning and onboarding gates can take minutes. This page polls the saved session and shows an honest setup state. Keep the tab open until the run is created.</div></div>
@@ -2616,9 +2624,9 @@ async function renderHandoff() {
         <div class="card mt-16">
           <div class="kicker">Controls</div>
           <div class="form-row-3 mt-8">
-            <div class="field"><label>Trials per task</label><input id="handoff-trials" type="number" min="1" value="${Number(h.trials || 1)}" /></div>
-            <div class="field"><label>Verifier repeats</label><input id="handoff-repeats" type="number" min="1" value="${Number(h.repeats || 2)}" /></div>
-            <div class="field"><label>Timeout (s)</label><input id="handoff-timeout" type="number" min="30" value="${Number(h.timeout || 600)}" /></div>
+            <div class="field"><label for="handoff-trials">Trials per task</label><input id="handoff-trials" type="number" min="1" value="${Number(h.trials || 1)}" /></div>
+            <div class="field"><label for="handoff-repeats">Verifier repeats</label><input id="handoff-repeats" type="number" min="1" value="${Number(h.repeats || 2)}" /></div>
+            <div class="field"><label for="handoff-timeout">Timeout (s)</label><input id="handoff-timeout" type="number" min="30" value="${Number(h.timeout || 600)}" /></div>
           </div>
           <label class="check mt-8"><input type="checkbox" id="handoff-auto-repair" ${h.autoRepair ? "checked" : ""} /><span><span class="name">Run guardian repair when the run finishes</span><span class="meta">Executes proposed/approved bounded repair actions. Recipe patches remain review-only.</span></span></label>
           <label class="check mt-6"><input type="checkbox" id="handoff-auto-verify" ${h.autoVerify ? "checked" : ""} /><span><span class="name">Verify the evidence bundle</span><span class="meta">Recomputes the manifest digest and every artifact hash through the API.</span></span></label>
@@ -2796,9 +2804,9 @@ async function renderNewRun(query) {
       <div>
         <div class="card">
           <div class="kicker">Harness</div>
-          <div class="field"><select id="run-harness">${frozen.map((h) => `<option value="${esc(h.manifest_id)}" ${h.manifest_id === selectedHarness ? "selected" : ""}>${esc(h.name)} · ${esc(h.manifest_id)} · ${short(h.content_hash, 10)}</option>`).join("")}</select></div>
+          <div class="field"><select id="run-harness" aria-label="Harness manifest">${frozen.map((h) => `<option value="${esc(h.manifest_id)}" ${h.manifest_id === selectedHarness ? "selected" : ""}>${esc(h.name)} · ${esc(h.manifest_id)} · ${short(h.content_hash, 10)}</option>`).join("")}</select></div>
           <div class="kicker mt-16">Benchmark version</div>
-          <div class="field"><select id="run-benchmark">${bmvs.map((b) => `<option value="${esc(b.benchmark_version_id)}" ${b.benchmark_version_id === selectedBmv ? "selected" : ""}>${esc(b.benchmark.name)} @${esc(b.version)} · ${b.verifier_mode} · ${b.task_count} tasks</option>`).join("")}</select></div>
+          <div class="field"><select id="run-benchmark" aria-label="Benchmark version">${bmvs.map((b) => `<option value="${esc(b.benchmark_version_id)}" ${b.benchmark_version_id === selectedBmv ? "selected" : ""}>${esc(b.benchmark.name)} @${esc(b.version)} · ${b.verifier_mode} · ${b.task_count} tasks</option>`).join("")}</select></div>
           <div class="flex between center mt-16"><div class="kicker">Task subset</div><button class="btn btn-small" id="select-all-tasks">Select all</button></div>
           <div id="task-list" class="mt-8" style="max-height:250px;overflow:auto">${tasks.map((t) => `<label class="check mb-6"><input type="checkbox" name="task" value="${esc(t.task_id)}" checked /><span><span class="name">${esc(t.task_id)}</span><span class="meta">${esc(t.verifier_mode)} · ${esc(t.metadata?.difficulty || "")} ${esc((t.metadata?.tags || []).join(", "))}</span></span></label>`).join("") || '<div class="muted small">No tasks loaded for this version.</div>'}</div>
         </div>
@@ -2810,15 +2818,15 @@ async function renderNewRun(query) {
         <div class="card mt-16">
           <div class="kicker">Controls</div>
           <div class="form-row-3 mt-8">
-            <div class="field"><label>Trials per task</label><input id="run-trials" type="number" min="1" value="1" /></div>
-            <div class="field"><label>Verifier repeats</label><input id="run-repeats" type="number" min="1" value="2" /></div>
-            <div class="field"><label>Max concurrency</label><input id="run-concurrency" type="number" min="1" value="2" /></div>
+            <div class="field"><label for="run-trials">Trials per task</label><input id="run-trials" type="number" min="1" value="1" /></div>
+            <div class="field"><label for="run-repeats">Verifier repeats</label><input id="run-repeats" type="number" min="1" value="2" /></div>
+            <div class="field"><label for="run-concurrency">Max concurrency</label><input id="run-concurrency" type="number" min="1" value="2" /></div>
           </div>
           <div class="form-row">
-            <div class="field"><label>Budget (USD)</label><input id="run-budget" type="number" min="0" step="0.5" value="5" /></div>
-            <div class="field"><label>Prompt token cap</label><input id="run-prompt-cap" type="number" min="0" value="2000000" /></div>
+            <div class="field"><label for="run-budget">Budget (USD)</label><input id="run-budget" type="number" min="0" step="0.5" value="5" /></div>
+            <div class="field"><label for="run-prompt-cap">Prompt token cap</label><input id="run-prompt-cap" type="number" min="0" value="2000000" /></div>
           </div>
-          <details class="mt-8"><summary class="muted small">Advanced metadata / fault injection</summary><div class="field mt-8"><textarea id="run-metadata" placeholder='{"inject": {"oom": {"trial_index": 2}}}'></textarea><div class="hint">Fixture-only fault injection. Planted failures are disclosed in the report.</div></div></details>
+          <details class="mt-8"><summary class="muted small">Advanced metadata / fault injection</summary><div class="field mt-8"><textarea id="run-metadata" aria-label="Advanced metadata and fault injection JSON" placeholder='{"inject": {"oom": {"trial_index": 2}}}'></textarea><div class="hint">Fixture-only fault injection. Planted failures are disclosed in the report.</div></div></details>
         </div>
       </div>
       <div>
@@ -2948,10 +2956,10 @@ async function addEndpointModal() {
     title: "Register a model endpoint",
     body: "The API key is read from the environment variable you name. It never enters the browser, a run spec, an event, a report, or a bundle.",
     confirm: "Register",
-    extra: `<div class="form-row mt-12"><div class="field"><label>Provider</label><select id="ep-provider"><option>openai-compatible</option><option>openrouter</option><option>nvidia-nim</option><option>vllm</option><option>openai</option></select></div><div class="field"><label>Label</label><input id="ep-label" placeholder="openrouter-main" /></div></div>
-      <div class="field"><label>Base URL</label><input id="ep-url" placeholder="https://openrouter.ai/api/v1" /></div>
-      <div class="form-row"><div class="field"><label>API key env var</label><input id="ep-key" placeholder="OPENROUTER_API_KEY" /></div><div class="field"><label>Model id</label><input id="ep-model" placeholder="vendor/model" /></div></div>
-      <div class="field"><label>Pricing JSON</label><textarea id="ep-price" placeholder='{"known":true,"source":"manual","input_per_1m":1.0,"output_per_1m":2.0}'></textarea></div>`,
+    extra: `<div class="form-row mt-12"><div class="field"><label for="ep-provider">Provider</label><select id="ep-provider"><option>openai-compatible</option><option>openrouter</option><option>nvidia-nim</option><option>vllm</option><option>openai</option></select></div><div class="field"><label for="ep-label">Label</label><input id="ep-label" placeholder="openrouter-main" /></div></div>
+      <div class="field"><label for="ep-url">Base URL</label><input id="ep-url" placeholder="https://openrouter.ai/api/v1" /></div>
+      <div class="form-row"><div class="field"><label for="ep-key">API key env var</label><input id="ep-key" placeholder="OPENROUTER_API_KEY" /></div><div class="field"><label for="ep-model">Model id</label><input id="ep-model" placeholder="vendor/model" /></div></div>
+      <div class="field"><label for="ep-price">Pricing JSON</label><textarea id="ep-price" placeholder='{"known":true,"source":"manual","input_per_1m":1.0,"output_per_1m":2.0}'></textarea></div>`,
     collect: true,
   });
   if (!result) return;
@@ -3067,8 +3075,8 @@ async function renderSettings() {
       </div>
       <div class="card">
         <div class="kicker">Concurrency</div>
-        <div class="field mt-8"><label>Max workers</label><input id="set-workers" type="number" min="1" max="64" value="${s.max_workers}" /></div>
-        <div class="field"><label>Simulation step delay (s)</label><input id="set-delay" type="number" min="0" step="0.01" value="0.02" /></div>
+        <div class="field mt-8"><label for="set-workers">Max workers</label><input id="set-workers" type="number" min="1" max="64" value="${s.max_workers}" /></div>
+        <div class="field"><label for="set-delay">Simulation step delay (s)</label><input id="set-delay" type="number" min="0" step="0.01" value="0.02" /></div>
         <button class="btn btn-primary" id="save-settings">Save</button>
       </div>
       <div class="card">
@@ -3105,8 +3113,8 @@ async function renderCompare() {
     <div class="page-head"><div><div class="eyebrow">Paired comparison</div><h1>Compare runs</h1><div class="sub">Matched task by task. Unpaired tasks are called out, never counted as wins or losses. One trial is a description, not a significance claim.</div></div></div>
     ${complete.length < 2 ? `<div class="empty"><div class="icon">⇄</div><h3>Need two completed runs</h3><p>Run the demo twice, or run a model sweep on the same benchmark version.</p><a class="btn btn-primary" href="#/new-run">New run</a></div>` : `
     <div class="compare-grid">
-      <div class="compare-card"><div class="kicker">Run A</div><select id="cmp-left">${complete.map((r) => `<option value="${esc(r.run_id)}" ${r.run_id === leftId ? "selected" : ""}>${esc(r.run_id)} · ${esc(r.harness?.name || "")}</option>`).join("")}</select><div id="cmp-left-body" class="mt-12"></div></div>
-      <div class="compare-card"><div class="kicker">Run B</div><select id="cmp-right">${complete.map((r) => `<option value="${esc(r.run_id)}" ${r.run_id === rightId ? "selected" : ""}>${esc(r.run_id)} · ${esc(r.harness?.name || "")}</option>`).join("")}</select><div id="cmp-right-body" class="mt-12"></div></div>
+      <div class="compare-card"><div class="kicker">Run A</div><select id="cmp-left" aria-label="Compare run A">${complete.map((r) => `<option value="${esc(r.run_id)}" ${r.run_id === leftId ? "selected" : ""}>${esc(r.run_id)} · ${esc(r.harness?.name || "")}</option>`).join("")}</select><div id="cmp-left-body" class="mt-12"></div></div>
+      <div class="compare-card"><div class="kicker">Run B</div><select id="cmp-right" aria-label="Compare run B">${complete.map((r) => `<option value="${esc(r.run_id)}" ${r.run_id === rightId ? "selected" : ""}>${esc(r.run_id)} · ${esc(r.harness?.name || "")}</option>`).join("")}</select><div id="cmp-right-body" class="mt-12"></div></div>
     </div>
     <div id="cmp-result" class="mt-20"></div>`}`;
   const update = async () => {
@@ -3187,6 +3195,10 @@ document.addEventListener("keydown", (e) => {
     if (more) more.removeAttribute("open");
   }
   if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) { e.preventDefault(); navigate("runs"); }
+});
+$("[data-skip-link]")?.addEventListener("click", (event) => {
+  event.preventDefault();
+  $("#app")?.focus();
 });
 loadHealth();
 route();
