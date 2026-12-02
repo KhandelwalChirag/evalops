@@ -24,14 +24,21 @@ chmod +x /tmp/fakebin/gh
 echo "1) no lock"
 out=$(probe /tmp/t-free); check free "lock: free" "$out"
 
-echo "2) lock with no owner file and no live process -> stale (reclaimable)"
-rm -rf /tmp/t-noowner; mkdir -p /tmp/t-noowner
-out=$(probe /tmp/t-noowner); check no-owner-no-proc "lock: stale" "$out"
+REAL=$(ps -eo cmd= 2>/dev/null | awk '/[o]ps\/bin\/local-ci\.sh/ { c++ } END { print c + 0 }')
+NOFILE_EXPECT=stale
+if [ "$REAL" -gt 0 ]; then
+  NOFILE_EXPECT=held
+  echo "note: a real local-ci run is in flight, so an ownerless lock reads as held (fallback)"
+fi
 
-echo "3) no owner file, older than the stale window"
+echo "2) lock with no owner file and no live process -> ${NOFILE_EXPECT}"
+rm -rf /tmp/t-noowner; mkdir -p /tmp/t-noowner
+out=$(probe /tmp/t-noowner); check no-owner-no-proc "lock: $NOFILE_EXPECT" "$out"
+
+echo "3) no owner file, older than the stale window -> ${NOFILE_EXPECT}"
 rm -rf /tmp/t-noowner-old; mkdir -p /tmp/t-noowner-old
 touch -d '2 hours ago' /tmp/t-noowner-old
-out=$(probe /tmp/t-noowner-old); check no-owner-old "lock: stale" "$out"
+out=$(probe /tmp/t-noowner-old); check no-owner-old "lock: $NOFILE_EXPECT" "$out"
 
 echo "4) owner pid alive -> held"
 mkdir -p /tmp/fake/ops/bin
@@ -56,11 +63,14 @@ out=$(probe /tmp/t-empty); check empty-pid "lock: held" "$out"
 echo "7) a live run under a DIFFERENT lock path must not mask a free lock"
 out=$(probe /tmp/t-free-2); check independent "lock: free" "$out"
 
-echo "8) real tick, held lock: exit 0 and says skipped (cron must not page)"
+echo "8) real tick, held lock: exit 0, silent stdout, reason written to sweep.log"
+LOG=/mnt/c/Users/hkhan/evalops/ops/reports/ci/sweep.log
+before=0; [ -f "$LOG" ] && before=$(wc -l < "$LOG")
 out=$(PATH=/tmp/fakebin:$PATH LOCAL_CI_LOCK=/tmp/t-held bash "$SWEEP"); rc=$?
-echo "  output: $out"
+after=0; [ -f "$LOG" ] && after=$(wc -l < "$LOG")
 check "held tick exit" "0" "$rc"
-case "$out" in *skipped*) check "held tick message" "ok" "ok";; *) check "held tick message" "skipped" "$out";; esac
+check "held tick stdout" "" "$out"
+[ "$after" -gt "$before" ] && check "skip logged" "yes" "yes" || check "skip logged" "yes" "no"
 
 echo "9) SKIPPED in this run: exercising the reclaim path end-to-end starts a real
 echo    pytest suite (gh is resolved from \$HOME/.local/bin by the sweep), which

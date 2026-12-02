@@ -54,7 +54,12 @@ state=$(lock_state)
 if [ "$MODE" = probe ]; then echo "lock: $state"; exit 0; fi
 case "$state" in
   held)
-    echo "local-ci: skipped - already running: $(cat "$LOCK/owner" 2>/dev/null | tr '\n' ' ')"
+    # A skip must not page: the suite is 11 minutes and this cron is 10, so an
+    # overlap happens on roughly half the ticks. Keep the reason in a log.
+    mkdir -p "$ROOT/ops/reports/ci" 2>/dev/null || true
+    printf '%s skipped - already running: %s\n' "$(date -Is)" \
+      "$(cat "$LOCK/owner" 2>/dev/null | tr '\n' ' ')" \
+      >> "$ROOT/ops/reports/ci/sweep.log" 2>/dev/null || true
     exit 0 ;;
   stale)
     echo "local-ci: reclaiming stale lock ($(cat "$LOCK/owner" 2>/dev/null | tr '\n' ' '))"
