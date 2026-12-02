@@ -170,3 +170,45 @@ def test_cli_json_and_exit_codes(capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["lock"]["packages"] >= 20
+
+
+# ---------------------------------------------------------------------------
+# GHSA-mf5v-w3w3-f6cg / CVE-2026-126360 — advisory floor for a transitive pin
+# ---------------------------------------------------------------------------
+
+
+def test_locked_opentelemetry_api_is_at_or_above_the_advisory_fix():
+    """The lockfile is what `uv run` syncs and what pip-audit then audits.
+
+    ``opentelemetry-api`` is a transitive dependency of ``fastapi``, so the
+    floor has to be enforced on the resolved lock, not on a pyproject range.
+    1.45.1 is affected by GHSA-mf5v-w3w3-f6cg (ReDoS in
+    ``TraceContextTextMapPropagator.extract``); the fix landed in 1.45.2.
+    """
+    from packaging.version import Version
+
+    report = audit_lockfile(ROOT)
+    assert "opentelemetry-api" in report.versions
+    locked = Version(report.versions["opentelemetry-api"])
+    assert locked >= Version("1.45.2"), (
+        f"uv.lock pins opentelemetry-api {locked}, which is vulnerable to "
+        "GHSA-mf5v-w3w3-f6cg; run `uv lock --upgrade-package opentelemetry-api`"
+    )
+
+
+def test_cli_labels_a_clean_live_audit_as_clean(monkeypatch, capsys):
+    """The pass line operators grep for is `advisories: clean`.
+
+    Only the display label changes: ``run_pip_audit`` keeps its
+    ``ok|vulnerable|skipped|error`` contract, which ``audit()`` reports as-is.
+    """
+    import benchy.supply_chain as supply_chain
+
+    def clean(*args, **kwargs):
+        return {"status": "ok", "detail": "pip-audit reported no known vulnerabilities"}
+
+    monkeypatch.setattr(supply_chain, "run_pip_audit", clean)
+    assert supply_chain.main(["--root", str(ROOT), "--live"]) == 0
+    out = capsys.readouterr().out
+    assert "advisories: clean — " in out
+    assert "advisories: ok" not in out

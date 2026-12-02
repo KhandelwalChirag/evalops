@@ -232,18 +232,30 @@ def test_restart_finalizes_a_run_that_crashed_before_finalize(context, run_facto
 # ---------------------------------------------------------------------------
 
 
-def _block_first_attempt(context, monkeypatch):
-    """Hold attempt 1 inside the agent so a preempt can observe a live trial."""
+def _gate_attempts(context, monkeypatch, numbers: tuple[int, ...] = (1, 2)):
+    """Hold chosen attempts inside the agent so assertions read durable state.
+
+    Attempt 1 is the preempted one (it must be live for the checkpoint).
+    Attempt 2 is the worker's re-claim of the requeued trial; gating it keeps
+    the requeue evidence on the trial row from being overwritten by the second
+    attempt's own progress while the test reads it.
+    """
     original = context.executor._run_simulated_agent
-    entered = threading.Event()
+    entered = {number: threading.Event() for number in numbers}
     release = threading.Event()
-    state = {"blocked": False}
+    held: set[int] = set()
+    lock = threading.Lock()
 
     def blocking(group, gateway, task, trial, run, model, attempt):
-        if attempt.attempt == 1 and not state["blocked"]:
-            state["blocked"] = True
-            entered.set()
-            assert release.wait(20), "test never released the blocked agent"
+        number = int(attempt.attempt)
+        gate = entered.get(number)
+        with lock:
+            hold = gate is not None and number not in held
+            if hold:
+                held.add(number)
+        if gate is not None and hold:
+            gate.set()
+            assert release.wait(30), f"test never released attempt {number}"
         return original(group, gateway, task, trial, run, model, attempt)
 
     monkeypatch.setattr(context.executor, "_run_simulated_agent", blocking)
@@ -283,10 +295,10 @@ def test_cli_preempt_with_live_worker_checkpoints_and_requeues(
     context, run_factory, monkeypatch, cli_preempt
 ):
     run = run_factory(tasks=["add-two-numbers"], concurrency={"max_trials": 1})
-    entered, release = _block_first_attempt(context, monkeypatch)
+    entered, release = _gate_attempts(context, monkeypatch)
     context.worker.start()
     try:
-        _wait_until(entered.is_set)
+        _wait_until(entered[1].is_set)
         trial = context.store.list_trials(run.run_id)[0]
         _wait_until(lambda: trial.trial_id in context.executor.live_trials())
 
@@ -307,9 +319,34 @@ def test_cli_preempt_with_live_worker_checkpoints_and_requeues(
         request = context.store.list_preempt_requests(state="DONE")[-1]
         assert request["checkpoint_id"] == checkpoint.checkpoint_id
 
+        # The requeue itself is durable before the CLI returns, so assert it on
+        # immutable evidence: the first attempt is closed as INTERRUPTED /
+        # NODE_LOST and the trial.requeued event carries the checkpoint id.
+        requeued_events = [
+            event
+            for event in context.store.list_events(run.run_id, kind="trial.requeued")
+            if event.trial_id == trial.trial_id
+        ]
+        assert requeued_events
+        requeue = requeued_events[-1].data
+        assert requeue["failure_class"] == "NODE_LOST"
+        assert requeue["retryable"] is True
+        assert requeue["checkpointed"] is True
+        assert requeue["checkpoint_id"] == checkpoint.checkpoint_id
+        preempted_attempt = [
+            attempt
+            for attempt in context.store.list_attempts(trial.trial_id)
+            if attempt.attempt == 1
+        ][-1]
+        assert preempted_attempt.state == "INTERRUPTED"
+        assert preempted_attempt.failure_class is FailureClass.NODE_LOST
+
+        # The worker's re-claim of the requeued trial is asynchronous: wait for
+        # the durable second attempt instead of assuming it already happened.
+        # CI lost that race and read attempts == 1 straight after the CLI.
+        _wait_until(entered[2].is_set)
+
         after = context.store.get_trial(trial.trial_id)
-        # The worker may already have re-claimed the requeued trial by the time
-        # the CLI returns; the durable requeue evidence is what matters.
         assert after.state in {
             TrialState.PENDING,
             TrialState.PROVISIONING,
@@ -318,10 +355,12 @@ def test_cli_preempt_with_live_worker_checkpoints_and_requeues(
         }
         assert after.failure_class is FailureClass.NODE_LOST
         assert after.excluded is False
-        assert after.attempts >= 2
+        assert after.attempts == 2
         assert "checkpoint" in after.exclude_reason
         assert "mid-trial resume is not implemented" in after.exclude_reason
-        assert context.store.active_lease(trial.trial_id) is not None
+        lease = context.store.active_lease(trial.trial_id)
+        assert lease is not None
+        assert (lease.attempt, lease.fence) == (2, 2)
 
         kinds = _event_kinds(context, run.run_id)
         assert "node.preempt_checkpoint" in kinds
