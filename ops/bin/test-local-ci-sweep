@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Test the local-ci sweep lock logic. Runs inside WSL, never starts a real suite:
 # every case either exits at the lock decision or is given a failing `gh`.
-#   wsl bash /mnt/c/Users/hkhan/AppData/Local/hermes/profiles/chief/cache/scratch/test-sweep3.sh
+#   cd <repo> && wsl bash ops/bin/test-local-ci-sweep
+#
+# The tested scripts are resolved from this file's own directory, not a fixed
+# checkout path, so the copies in the current worktree are what gets tested.
+# The ps scan is stubbed: the host's real process table is not a fixture (a real
+# local-ci run in flight flips an ownerless lock from stale to held), so every
+# case is deterministic in both host states.
 set -u
-SWEEP=/mnt/c/Users/hkhan/evalops/ops/bin/local-ci-sweep.sh
-LOCALCI=/mnt/c/Users/hkhan/evalops/ops/bin/local-ci.sh
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+SWEEP="$HERE/local-ci-sweep.sh"
+LOCALCI="$HERE/local-ci.sh"
 [ -f "$SWEEP" ] || { echo "FAIL: no sweep at $SWEEP"; exit 1; }
 bash -n "$SWEEP" || { echo "FAIL: sweep syntax"; exit 1; }
 bash -n "$LOCALCI" || { echo "FAIL: local-ci syntax"; exit 1; }
@@ -14,38 +21,48 @@ check() {
   if [ "$2" = "$3" ]; then echo "  ok   $1 -> $3"; pass=$((pass+1));
   else echo "  FAIL $1 -> expected [$2] got [$3]"; fail=$((fail+1)); fi
 }
-probe() { LOCAL_CI_LOCK="$1" bash "$SWEEP" --probe; }
+check_has() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then
+    echo "  ok   $1 contains [$2]"; pass=$((pass+1));
+  else
+    echo "  FAIL $1 -> [$3] does not contain [$2]"; fail=$((fail+1));
+  fi
+}
+probe() { PATH=/tmp/fakebin:$PATH LOCAL_CI_LOCK="$1" bash "$SWEEP" --probe; }
 
-# gh stub that always fails, so a reclaim never reaches a real pytest run
-mkdir -p /tmp/fakebin
+# gh stub that always fails, so a reclaim never reaches a real pytest run.
+# local-ci-sweep.sh prepends $HOME/.local/bin to PATH, and the real gh lives
+# there, so case 9 runs the sweep with HOME=/tmp/fakehome where the only gh is
+# this stub; a call log proves the pass stopped at it.
+# ps stub: prints /tmp/fakebin/ps.table, which is empty unless a case writes a
+# synthetic process row into it.
+mkdir -p /tmp/fakebin /tmp/fakehome/.local/bin
 printf '#!/bin/sh\nexit 1\n' > /tmp/fakebin/gh
-chmod +x /tmp/fakebin/gh
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> /tmp/fakebin/gh.calls\nexit 1\n' > /tmp/fakehome/.local/bin/gh
+printf '#!/bin/sh\ncat /tmp/fakebin/ps.table 2>/dev/null\n' > /tmp/fakebin/ps
+: > /tmp/fakebin/ps.table
+chmod +x /tmp/fakebin/gh /tmp/fakehome/.local/bin/gh /tmp/fakebin/ps
+LIVE_ROW='424242 1 bash /tmp/fake/ops/bin/local-ci.sh 9'
 
 echo "1) no lock"
 out=$(probe /tmp/t-free); check free "lock: free" "$out"
 
-REAL=$(ps -eo cmd= 2>/dev/null | awk '/[o]ps\/bin\/local-ci\.sh/ { c++ } END { print c + 0 }')
-NOFILE_EXPECT=stale
-if [ "$REAL" -gt 0 ]; then
-  NOFILE_EXPECT=held
-  echo "note: a real local-ci run is in flight, so an ownerless lock reads as held (fallback)"
-fi
-
-echo "2) lock with no owner file and no live process -> ${NOFILE_EXPECT}"
+echo "2) lock with no owner file and no live process -> stale"
 rm -rf /tmp/t-noowner; mkdir -p /tmp/t-noowner
-out=$(probe /tmp/t-noowner); check no-owner-no-proc "lock: $NOFILE_EXPECT" "$out"
+out=$(probe /tmp/t-noowner); check no-owner-no-proc "lock: stale" "$out"
 
-echo "3) no owner file, older than the stale window -> ${NOFILE_EXPECT}"
+echo "3) no owner file, older than the stale window -> stale"
 rm -rf /tmp/t-noowner-old; mkdir -p /tmp/t-noowner-old
 touch -d '2 hours ago' /tmp/t-noowner-old
-out=$(probe /tmp/t-noowner-old); check no-owner-old "lock: $NOFILE_EXPECT" "$out"
+out=$(probe /tmp/t-noowner-old); check no-owner-old "lock: stale" "$out"
 
 echo "4) owner pid alive -> held"
-mkdir -p /tmp/fake/ops/bin
-printf '#!/usr/bin/env bash\nsleep 30\n' > /tmp/fake/ops/bin/local-ci.sh
-bash /tmp/fake/ops/bin/local-ci.sh &
-LIVE=$!
-sleep 0.5
+# A plain sleep is enough: the owner branch only checks `kill -0`. Its cmdline
+# deliberately does not contain ops/bin/local-ci.sh, so a real sweep tick that
+# lands during this test cannot see a phantom run in the real process table.
+sleep 60 & LIVE=$!
+trap 'kill "$LIVE" 2>/dev/null' EXIT
+sleep 0.3
 rm -rf /tmp/t-held; mkdir -p /tmp/t-held
 printf 'pid=%s since=%s host=test\n' "$LIVE" "$(date +%s)" > /tmp/t-held/owner
 out=$(probe /tmp/t-held); check live-pid "lock: held" "$out"
@@ -55,28 +72,51 @@ rm -rf /tmp/t-dead; mkdir -p /tmp/t-dead
 printf 'pid=999999 since=%s host=test\n' "$(date +%s)" > /tmp/t-dead/owner
 out=$(probe /tmp/t-dead); check dead-pid "lock: stale" "$out"
 
-echo "6) empty pid field must not be read as a live holder"
+echo "6) empty pid field is not a live holder; the process scan decides"
 rm -rf /tmp/t-empty; mkdir -p /tmp/t-empty
 printf 'pid= since=%s host=test\n' "$(date +%s)" > /tmp/t-empty/owner
-out=$(probe /tmp/t-empty); check empty-pid "lock: held" "$out"
+out=$(probe /tmp/t-empty); check empty-pid-no-proc "lock: stale" "$out"
+printf '%s\n' "$LIVE_ROW" > /tmp/fakebin/ps.table
+out=$(probe /tmp/t-empty); check empty-pid-live-proc "lock: held" "$out"
+: > /tmp/fakebin/ps.table
 
 echo "7) a live run under a DIFFERENT lock path must not mask a free lock"
+printf '%s\n' "$LIVE_ROW" > /tmp/fakebin/ps.table
 out=$(probe /tmp/t-free-2); check independent "lock: free" "$out"
+: > /tmp/fakebin/ps.table
 
 echo "8) real tick, held lock: exit 0, silent stdout, reason written to sweep.log"
-LOG=/mnt/c/Users/hkhan/evalops/ops/reports/ci/sweep.log
+# Derive the log from the ROOT the sweep itself will write under.
+ROOT=$(sed -n 's/^ROOT="\(.*\)"$/\1/p' "$SWEEP" | head -1)
+LOG="$ROOT/ops/reports/ci/sweep.log"
 before=0; [ -f "$LOG" ] && before=$(wc -l < "$LOG")
-out=$(PATH=/tmp/fakebin:$PATH LOCAL_CI_LOCK=/tmp/t-held bash "$SWEEP"); rc=$?
+# HOME=/tmp/fakehome as well: if the lock is ever misread as stale, this case
+# must fail loudly on stdout instead of reaching the real gh and starting a suite.
+out=$(HOME=/tmp/fakehome PATH=/tmp/fakebin:$PATH LOCAL_CI_LOCK=/tmp/t-held bash "$SWEEP"); rc=$?
 after=0; [ -f "$LOG" ] && after=$(wc -l < "$LOG")
 check "held tick exit" "0" "$rc"
 check "held tick stdout" "" "$out"
 [ "$after" -gt "$before" ] && check "skip logged" "yes" "yes" || check "skip logged" "yes" "no"
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
 
-echo "9) SKIPPED in this run: exercising the reclaim path end-to-end starts a real
-echo    pytest suite (gh is resolved from \$HOME/.local/bin by the sweep), which
-echo    is the sweep's job, not a unit test's. Reclaim is covered by cases 2, 3, 5."
+echo "9) stale lock is reclaimed, then the failing gh ends the pass (no suite run)"
+rm -rf /tmp/t-reclaim; mkdir -p /tmp/t-reclaim
+printf 'pid=999999 since=%s host=test\n' "$(date +%s)" > /tmp/t-reclaim/owner
+: > /tmp/fakebin/gh.calls
+start=$SECONDS
+out=$(HOME=/tmp/fakehome PATH=/tmp/fakebin:$PATH \
+  LOCAL_CI_LOCK=/tmp/t-reclaim bash "$SWEEP"); rc=$?
+elapsed=$((SECONDS - start))
+check reclaim-exit "0" "$rc"
+check_has reclaim-message "local-ci: reclaiming stale lock (pid=999999 since=" "$out"
+[ -d /tmp/t-reclaim ] && seen=present || seen=gone
+check reclaim-lock-removed "gone" "$seen"
+check_has reclaim-hands-off-to-gh "pr list" "$(cat /tmp/fakebin/gh.calls 2>/dev/null)"
+# The suite takes minutes; returning immediately proves it never started.
+[ "$elapsed" -lt 30 ] && quick=yes || quick=no
+check reclaim-no-suite "yes" "$quick"
 
-kill "$LIVE" 2>/dev/null
-rm -rf /tmp/t-free /tmp/t-free-2 /tmp/t-noowner /tmp/t-noowner-old /tmp/t-held /tmp/t-dead /tmp/t-empty /tmp/t-orphan /tmp/fake /tmp/fakebin
+rm -rf /tmp/t-free /tmp/t-free-2 /tmp/t-noowner /tmp/t-noowner-old /tmp/t-held \
+  /tmp/t-dead /tmp/t-empty /tmp/t-reclaim /tmp/fake /tmp/fakebin /tmp/fakehome
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
