@@ -46,8 +46,10 @@ benchy 2.1.0
 ... "ok": true ...
 ```
 
-`benchy doctor` exits `1` when a **required** check fails, including a busy
-dashboard port. Pick another port if needed:
+`benchy doctor` exits `1` when a **required** check fails. A busy dashboard
+port fails unless the listener proves it is Benchy: an already-running
+dashboard on the configured port is reported `[pass] ... already running`,
+while a port held by anything else still fails. Pick another port in that case:
 
 ```bash
 BENCHY_PORT=8800 benchy doctor
