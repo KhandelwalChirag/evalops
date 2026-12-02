@@ -171,10 +171,19 @@ _LOCAL_PREFIXES = ("/", "./", "../", "~/")
 _START_LOCK = threading.RLock()
 
 
-def _stamp_updated_at(record: dict[str, Any]) -> None:
-    """Stamp a setup session clock without ever moving it backwards."""
-    previous = float(record.get("updated_at") or record.get("created_at") or 0.0)
-    record["updated_at"] = now_at_least(previous)
+def _stamp_updated_at(
+    record: dict[str, Any], *, previous: Optional[float] = None
+) -> None:
+    """Stamp a setup session clock without ever moving it backwards.
+
+    ``previous`` overrides the floor carried by ``record``. Callers that stamp a
+    freshly composed record (whose ``updated_at`` is the session's
+    ``created_at``) must pass the *stored* record's ``updated_at`` so a second
+    edit can never move the audit clock below the value already persisted.
+    """
+    if previous is None:
+        previous = float(record.get("updated_at") or record.get("created_at") or 0.0)
+    record["updated_at"] = now_at_least(float(previous))
 
 
 def _dedupe(values: list[str]) -> list[str]:
@@ -876,7 +885,12 @@ class SetupService:
                     updated["request"]["api_key_stored"] = bool(
                         old_request.get("api_key_stored")
                     ) and not updated["request"]["api_key_env"]
-                _stamp_updated_at(updated)
+                _stamp_updated_at(
+                    updated,
+                    previous=float(
+                        record.get("updated_at") or record.get("created_at") or 0.0
+                    ),
+                )
                 self.store.save_setup_session(updated)
             except Exception:
                 for path in created_secrets:
