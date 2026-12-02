@@ -34,6 +34,14 @@ Never merge a PR that edits its own tests to pass.
   banner. Log the condition and escalate instead.
 - Delete-on-error: if a post is wrong, post a correction; never silently delete.
 
+## Shared toolchain
+
+The repo has one shared `.venv` at the repo root, and `benchy demo`, the doctor
+and every acceptance run use it. A card must never delete, move, `--clear` or
+recreate that directory: install tests use a scratch venv outside the repo. If
+the shared venv is found broken, report it and rebuild only from a dedicated
+ops task.
+
 ## Escalation
 
 Only `chief` escalates to the human, and only for:
