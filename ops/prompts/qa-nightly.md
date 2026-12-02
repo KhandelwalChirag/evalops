@@ -8,12 +8,16 @@
    - `.venv/bin/benchy demo`
    - `.venv/bin/benchy verify <the demo bundle>`
    - `.venv/bin/benchy doctor`
-   - `make launch-gate`
+   - `make launch-gate` — run verbatim as
+     `wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && make launch-gate'`
+     (host prerequisite: GNU `make`; `sudo apt-get install -y make`)
 4. For every failure, create a card assigned to `lead` with: command, full
    error, expected vs actual, commit SHA, smallest reproduction, and the run or
    bundle path. Link the failing CI run.
 5. Verify the last day's merged PRs on the merge commit. Re-run the tests they
-   claimed to run.
+   claimed to run. In a worktree with no `.venv`, add
+   `PY=/mnt/c/Users/hkhan/evalops/.venv/bin/python` so the gate tests the merge
+   commit rather than the main repo.
 6. Write `ops/reports/qa/$(date +%F).md` with pass/fail counts, skips, and new
    cards. Commit and push.
 7. Reply with: gate results, new cards, and whether the release is blocked.
