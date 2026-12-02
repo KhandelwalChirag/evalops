@@ -16,3 +16,7 @@ probes/
 .env
 .worktrees/
 node_modules/
+
+# browser session state holds auth cookies - never commit it
+*.storage_state.json
+ops/marketing/.x_storage_state.json
