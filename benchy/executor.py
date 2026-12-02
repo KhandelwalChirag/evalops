@@ -392,6 +392,9 @@ class TrialExecutor:
                         harness_source_subdir=str(
                             (manifest.manifest.get("source") or {}).get("subdir") or "."
                         ),
+                        # Patch mode collects a git diff from this group; the
+                        # image must ship git or the trial dies at COLLECTING.
+                        requires_patch=task.verifier_mode == "patch",
                     )
                     create_span.set_attribute("benchy.sandbox.group_id", agent_group.group_id)
                 except Exception as exc:
@@ -406,6 +409,9 @@ class TrialExecutor:
                 "preinstalled": bool(getattr(agent_group, "harness_preinstalled", False)),
                 "cache_hit": bool(getattr(agent_group, "harness_image_cache_hit", False)),
             }
+            git_image_info = dict(getattr(agent_group, "git_image", {}) or {})
+            if git_image_info:
+                harness_image_info["git_image"] = git_image_info
             verification = dict(trial.verification or {})
             verification["harness_image"] = harness_image_info
             trial.verification = verification
@@ -415,12 +421,7 @@ class TrialExecutor:
                 "driver": self.groups.driver,
                 "isolated": self.groups.isolated,
                 "timeout_s": timeout.effective_s,
-                "harness_image": {
-                    "tag": getattr(agent_group, "harness_image", ""),
-                    "base_image": getattr(agent_group, "harness_image_base", ""),
-                    "preinstalled": bool(getattr(agent_group, "harness_preinstalled", False)),
-                    "cache_hit": bool(getattr(agent_group, "harness_image_cache_hit", False)),
-                },
+                "harness_image": dict(harness_image_info),
                 "network_policy": (
                     getattr(agent_group, "network_policy", None).to_dict()
                     if getattr(agent_group, "network_policy", None) is not None
