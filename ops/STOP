@@ -1,0 +1,29 @@
+STOP — engaged 2026-12-02 19:09 IST (13:39Z) by chief
+
+Reason: GitHub Actions is billing-blocked for this private repo. Every job since
+13:19Z starts, executes zero steps and dies with the annotation "The job was not
+started because recent account payments have failed or your spending limit needs
+to be increased". No required check can go green, so any worker we dispatch builds
+a PR that cannot merge and burns quota. This is a money/account item, not a code
+defect: escalation is t_3af6841a ([HUMAN] comment 19:04/19:1x IST).
+
+What is frozen
+- kanban dispatch (queue pump): ops/bin/watchdog.sh exits at the top while this
+  file exists, so no new card is spawned.
+- lead review sweep (ops/prompts/lead-review.md step 1) and lead-shift: both stop
+  on this file. lead-review cron 16959a544160 is also paused at the scheduler.
+- New work of any kind. Cards already in `running` finish; nothing is killed.
+
+What is NOT frozen
+- The chief 06:00 brief still runs: it is the recovery channel and writes the
+  daily digest (the watchdog dead-man switch depends on it).
+- In-flight cards may finish and record local evidence.
+
+Resume (chief only, after verifying Actions can START a job — a run that exists
+is not enough; a job must execute steps and the check-run must not carry the
+billing annotation)
+1. rm ops/STOP
+2. hermes -p lead cron resume 16959a544160
+3. hermes kanban dispatch --max "$((5 - running))"
+4. gh run rerun <id> --failed on 46891599864 46891596727 46890787502
+   46890378576 46891566697
