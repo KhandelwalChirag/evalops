@@ -151,8 +151,16 @@ def page(browser):
 
 
 def _advance(page, title: str) -> None:
-    page.locator("#setup-panel-title").wait_for(state="visible", timeout=SETUP_TIMEOUT_MS)
-    expect(page.locator("#setup-panel-title")).to_have_text(title, timeout=20_000)
+    """Assert the wizard is showing ``title``, then click Next.
+
+    The guided setup is a five-panel wizard (Repository -> Benchmark and scope
+    -> Model and provider -> Assistant harness -> Review and start). Every panel
+    except the last has a Next button, so the caller must name the panel that is
+    currently on screen -- not the one it wants to reach.
+    """
+    panel_title = page.locator("#setup-panel-title")
+    panel_title.wait_for(state="visible", timeout=SETUP_TIMEOUT_MS)
+    expect(panel_title).to_have_text(title, timeout=20_000)
     page.locator("[data-setup-next]").click()
 
 
@@ -164,12 +172,15 @@ def test_guided_setup_run_and_evidence_in_a_real_browser(live_server, page):
     page.locator("#setup-repo").wait_for(state="visible", timeout=30_000)
 
     page.locator("#setup-repo").fill("fixture://demo-harness")
+    # Step 1 is the Repository panel: assert it, then advance through every
+    # remaining panel in order. The last click lands on Review and start.
+    _advance(page, "Repository")
     _advance(page, "Benchmark and scope")
     _advance(page, "Model and provider")
     _advance(page, "Assistant harness")
-    _advance(page, "Review and start")
 
     # The review must name the fixture model and a concrete scope before start.
+    expect(page.locator("#setup-panel-title")).to_have_text("Review and start", timeout=20_000)
     expect(page.locator(".review-grid")).to_contain_text("fixture-model")
     page.locator("[data-setup-start]").click()
 
