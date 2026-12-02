@@ -1,5 +1,9 @@
 # Lead review sweep — every 2 hours
 
+> Runs under `ops/bin/lead-sweep`, which holds the single-flight lock
+> (`ops/POLICY.md` → Single flight). If you are started outside the wrapper,
+> run `ops/bin/lead-sweep --probe` first and stop on `held by`.
+
 1. If `ops/STOP` exists, stop.
 2. `gh pr list --state open --limit 20`.
 3. For each PR:

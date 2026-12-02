@@ -537,6 +537,10 @@ class VerificationService:
                         "timeout_s": timeout,
                     },
                     seed_files={} if verifier_build else baseline_files,
+                    # A patch-mode verifier applies the collected diff with
+                    # `git apply`; the image must ship git or every repeat is
+                    # an ERROR that hides the model's actual verdict.
+                    requires_patch=mode == "patch",
                 )
             except Exception as exc:  # noqa: BLE001 - create failure is an infra verdict
                 results.append(

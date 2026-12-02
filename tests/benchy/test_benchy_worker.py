@@ -1,8 +1,108 @@
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from benchy.states import RunStatus, TrialState
+
+
+def _wait_until(predicate, timeout_s: float = 20.0, interval_s: float = 0.02):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(interval_s)
+    raise AssertionError("condition not reached before timeout")
+
+
+def _tracked_threads(worker):
+    with worker._guard:
+        return list(worker._inflight.values())
+
+
+def test_reclaimed_trial_keeps_unwinding_attempt_thread_tracked(
+    context, run_factory, monkeypatch
+):
+    """A requeued trial must not orphan the attempt that is still unwinding.
+
+    Preemption (``benchy nodes preempt``) and worker restart both requeue a
+    trial while its first attempt is still alive. The worker's next claim is
+    for the same trial id, so an in-flight registry keyed by trial id alone
+    lets the second attempt's thread overwrite the first: ``stop()`` then
+    returns while the stale attempt still writes, and the capacity check
+    undercounts. Simulated runtime, no Docker.
+    """
+    run = run_factory(tasks=["add-two-numbers"], concurrency={"max_trials": 2})
+    entered = {1: threading.Event(), 2: threading.Event()}
+    release = {1: threading.Event(), 2: threading.Event()}
+    original = context.executor._run_simulated_agent
+
+    def gated(group, gateway, task, trial, run_, model, attempt):
+        number = int(attempt.attempt)
+        gate = entered.get(number)
+        if gate is not None and not gate.is_set():
+            gate.set()
+            assert release[number].wait(30), f"test never released attempt {number}"
+            if number == 1:
+                # The stale attempt takes a moment to unwind, so a stop()
+                # that ignores it cannot accidentally outlive this window.
+                time.sleep(0.5)
+        return original(group, gateway, task, trial, run_, model, attempt)
+
+    monkeypatch.setattr(context.executor, "_run_simulated_agent", gated)
+    worker = context.worker
+    worker.start()
+    try:
+        _wait_until(entered[1].is_set)
+        trial = context.store.list_trials(run.run_id)[0]
+        first = _wait_until(lambda: next(iter(_tracked_threads(worker)), None))
+        assert first is not None
+
+        # Requeue while the first attempt is still unwinding: the same durable
+        # path a preempt request or a controller restart takes.
+        requeued = context.store.revoke_active_leases(reason="preempted in test")
+        assert [item["trial_id"] for item in requeued] == [trial.trial_id]
+        assert requeued[0]["state"] == "PENDING"
+
+        _wait_until(entered[2].is_set)
+        second = _wait_until(
+            lambda: next((t for t in _tracked_threads(worker) if t is not first), None)
+        )
+        assert second is not first
+        # Both attempts are live right now, so both must be known.
+        assert first in _tracked_threads(worker)
+        assert second in _tracked_threads(worker)
+
+        # Let the second attempt finish first. The reaper must not drop the
+        # first attempt's entry just because the trial id is now idle.
+        release[2].set()
+        _wait_until(lambda: not second.is_alive())
+        _wait_until(lambda: second not in _tracked_threads(worker))
+        assert first.is_alive(), "the stale attempt should still be unwinding"
+        assert first in _tracked_threads(worker)
+
+        # stop() must join every live attempt thread, including the stale one.
+        stopped = threading.Event()
+
+        def stop_worker() -> None:
+            worker.stop()
+            stopped.set()
+
+        stopper = threading.Thread(target=stop_worker, name="test-stop-worker")
+        stopper.start()
+        time.sleep(0.2)
+        release[1].set()
+        assert stopped.wait(30), "stop() did not return"
+        stopper.join(timeout=5)
+        assert not first.is_alive(), "stop() returned before the stale attempt finished"
+        assert not second.is_alive()
+    finally:
+        release[1].set()
+        release[2].set()
+        worker.stop()
 
 
 def test_drain_completes_and_resume_never_repeats(context, run_factory):
