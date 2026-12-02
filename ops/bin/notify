@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Send one focused message to another Benchy agent profile.
+# Usage: ops/bin/notify <profile> "<message>"
+set -euo pipefail
+
+to="${1:?usage: notify <profile> <message>}"
+shift
+msg="${*:?usage: notify <profile> <message>}"
+from="${HERMES_PROFILE:-${HERMES_PROFILE_NAME:-agent}}"
+
+exec hermes -p "$to" chat -q "[from ${from}] ${msg}"
