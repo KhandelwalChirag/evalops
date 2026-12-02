@@ -47,9 +47,13 @@ if [ -n "${avail_kb:-}" ] && [ "$avail_kb" -lt 5242880 ]; then
 fi
 
 if [ -n "$msg" ]; then
-  if [ "$(cat "$STATE" 2>/dev/null)" != "$msg" ]; then
-    printf '%s' "$msg" > "$STATE"
-    printf '%s' "$msg"
+  # Signature without trailing newlines, so it compares equal to $(cat ...).
+  sig="$(printf '%s' "$msg")"
+  if [ "$(cat "$STATE" 2>/dev/null)" != "$sig" ]; then
+    printf '%s' "$sig" > "$STATE"
+    # State dedupe uses the bare message; the printed copy is dated so a delivery
+    # that queues behind a busy chat is readable as "this is what it was at 17:16".
+    printf '%s\n(checked %s)\n' "${msg%$'\n'}" "$(date '+%Y-%m-%d %H:%M')"
   fi
 else
   rm -f "$STATE"
