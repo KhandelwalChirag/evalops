@@ -369,7 +369,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  [{finding['severity']}] {finding['check']}: {finding['detail']}")
         advisories = report.get("advisories")
         if advisories:
-            print(f"advisories: {advisories['status']} — {advisories['detail'][:500]}")
+            # ``run_pip_audit`` keeps its ok|vulnerable|skipped|error contract
+            # (``audit()`` reports it verbatim); the CLI prints ``clean`` for
+            # ``ok`` because that is the word the advisory gate needs to read.
+            label = "clean" if advisories["status"] == "ok" else advisories["status"]
+            print(f"advisories: {label} — {advisories['detail'][:500]}")
     return 0 if report["ok"] else 1
 
 
