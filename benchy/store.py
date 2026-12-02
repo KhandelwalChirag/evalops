@@ -552,22 +552,22 @@ class Store:
         """Backfill the checkpoint write-order column on pre-`seq` databases.
 
         Before `seq`, insertion order was only recoverable from `rowid`, which
-        is exactly the order `created_at` was meant to express. Idempotent:
-        once the column exists the ALTER/backfill are skipped.
+        is exactly the order `created_at` was meant to express. Idempotent, and
+        atomic: a crash between the ALTER and the backfill cannot leave a
+        half-migrated table behind.
         """
-        with self._lock:
+        with self._tx() as c:
             columns = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(checkpoints)")
+                row["name"] for row in c.execute("PRAGMA table_info(checkpoints)")
             }
             if "seq" not in columns:
-                self._conn.execute(
+                c.execute(
                     "ALTER TABLE checkpoints ADD COLUMN seq INTEGER NOT NULL DEFAULT 0"
                 )
-                self._conn.execute("UPDATE checkpoints SET seq = rowid")
+                c.execute("UPDATE checkpoints SET seq = rowid")
             # Safe to enforce only now: a legacy table had no seq column when
             # _SCHEMA ran, and the backfill above gives every row a unique value.
-            self._conn.execute(
+            c.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_checkpoints_seq "
                 "ON checkpoints(seq)"
             )
