@@ -24,10 +24,16 @@ fi
 # chasing the 2026-12-02 billing wall as if it were a test regression.
 git fetch -q origin master 2>/dev/null || true
 head_short=$(git rev-parse --short origin/master 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "")
+# A disabled workflow explains "no run on the current head" far better than the
+# run list does: on 2026-12-02 the ci workflow sat in `disabled_manually` while
+# every agent assumed the billing wall was the only reason nothing ran.
+wf_state=$(gh api repos/KhandelwalChirag/evalops/actions/workflows   --jq '[.workflows[] | select(.path == ".github/workflows/ci.yml") | .state][0] // "unknown"' 2>/dev/null)
 ci=$(gh run list --branch master --limit 1 \
   --json databaseId,status,conclusion,displayTitle,headSha \
   --jq '.[0] | "\(.databaseId)|\(.status)|\(.conclusion // "-")|\(.headSha[0:7])|\(.displayTitle)"' 2>/dev/null)
-if [ -n "${ci:-}" ]; then
+if [ -n "${wf_state:-}" ] && [ "$wf_state" != "active" ]; then
+  add "master CI workflow is ${wf_state} - no run can start ('gh workflow enable ci.yml')"
+elif [ -n "${ci:-}" ]; then
   IFS='|' read -r run_id run_status run_conc run_sha run_title <<< "$ci"
   if [ -n "${run_sha:-}" ] && [ -n "${head_short:-}" ] && [ "$run_sha" != "$head_short" ]; then
     add "master CI has not run on the current head ($head_short); latest run is $run_sha ($run_status/$run_conc)"
