@@ -90,7 +90,10 @@ def test_run_checkpoints_are_full_workspace_fsdiff_and_restorable(process_contex
             if checkpoint.trial_id == trial.trial_id
         ]
         assert checkpoints, f"{trial.trial_id} has no checkpoint"
-        latest = max(checkpoints, key=lambda item: item.created_at)
+        # Exercise the product's own selection: "latest" is the last written
+        # checkpoint, not the one with the largest wall-clock timestamp.
+        latest = ctx.store.latest_checkpoint(trial.trial_id)
+        assert latest is not None
         assert latest.workspace.get("kind") == "fsdiff"
         assert latest.env_digest == trial.env_digest
         assert latest.manifest_hash == trial.manifest_hash

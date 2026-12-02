@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 
 import pytest
 
-from benchy.domain import Trial
+from benchy.domain import Checkpoint, Trial
 from benchy.errors import Conflict, NotFound
 from benchy.states import TrialState
+from benchy.store import Store
 
 
 def test_event_store_is_monotonic_and_mirrored(settings, context):
@@ -131,3 +133,149 @@ def test_run_id_is_stable_with_idempotency_key(context, run_factory, frozen_harn
     kwargs["task_ids"] = ["add-two-numbers"]
     with pytest.raises(Conflict):
         context.runs.create(**kwargs)
+
+
+# -- checkpoint write ordering (host clock must not decide "latest") ---------
+
+
+def _ckpt(
+    trial_id: str, *, kind: str, created_at: float, tag: str
+) -> Checkpoint:
+    checkpoint = Checkpoint.create(
+        trial_id=trial_id,
+        run_id="run_repro",
+        attempt=1,
+        env_digest="env" * 8,
+        manifest_hash="man" * 8,
+        kind=kind,
+        state={"phase": kind, "tag": tag},
+        workspace={"kind": "fsdiff", "artifact_sha": tag, "file_count": 1},
+        resume_mode="trial_boundary",
+    )
+    checkpoint.created_at = created_at
+    return checkpoint
+
+
+def test_latest_checkpoint_follows_write_order_not_wall_clock(context):
+    trial_id = "tr_repro"
+    baseline = context.store.save_checkpoint(
+        _ckpt(trial_id, kind="BASELINE", created_at=2000.0, tag="baseline")
+    )
+    post = context.store.save_checkpoint(
+        _ckpt(trial_id, kind="POST_AGENT", created_at=1000.0, tag="post-agent")
+    )
+    assert baseline.checkpoint_id != post.checkpoint_id
+    latest = context.store.latest_checkpoint(trial_id)
+    assert latest is not None
+    # The clock stepped backwards between the two captures; "latest" is still
+    # the last one written, not the one with the larger timestamp.
+    assert latest.checkpoint_id == post.checkpoint_id
+    assert latest.kind == "POST_AGENT"
+    # A future double allocation must fail loudly, not silently mis-order.
+    with sqlite3.connect(str(context.settings.db_path)) as raw:
+        index_sql = raw.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='idx_checkpoints_seq'"
+        ).fetchone()
+    assert index_sql is not None
+    assert "UNIQUE" in index_sql[0]
+
+
+def test_resaving_a_checkpoint_keeps_its_sequence(context):
+    trial_id = "tr_repro"
+    first = context.store.save_checkpoint(
+        _ckpt(trial_id, kind="BASELINE", created_at=3000.0, tag="baseline")
+    )
+    second = context.store.save_checkpoint(
+        _ckpt(trial_id, kind="POST_AGENT", created_at=2000.0, tag="post-agent")
+    )
+    # An identical content-hash snapshot can legitimately be captured again.
+    # Re-writing the old snapshot must not make it "latest" and must not
+    # duplicate the row.
+    context.store.save_checkpoint(first)
+    latest = context.store.latest_checkpoint(trial_id)
+    assert latest is not None
+    assert latest.checkpoint_id == second.checkpoint_id
+    inventory = context.store.list_checkpoints("run_repro")
+    assert [item.checkpoint_id for item in inventory] == [
+        first.checkpoint_id,
+        second.checkpoint_id,
+    ]
+
+
+_PRE_FIX_CHECKPOINTS_SCHEMA = """
+CREATE TABLE checkpoints (
+  checkpoint_id TEXT PRIMARY KEY,
+  trial_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  env_digest TEXT NOT NULL DEFAULT '',
+  manifest_hash TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  state_json TEXT NOT NULL DEFAULT '{}',
+  workspace_json TEXT NOT NULL DEFAULT '{}',
+  resume_mode TEXT NOT NULL DEFAULT 'none',
+  created_at REAL NOT NULL
+);
+"""
+
+
+def test_old_database_migrates_checkpoint_sequence_from_rowid(settings):
+    settings.ensure()
+    baseline = _ckpt("tr_legacy", kind="BASELINE", created_at=2000.0, tag="baseline")
+    post = _ckpt("tr_legacy", kind="POST_AGENT", created_at=1000.0, tag="post-agent")
+    raw = sqlite3.connect(str(settings.db_path))
+    try:
+        raw.executescript(_PRE_FIX_CHECKPOINTS_SCHEMA)
+        raw.executemany(
+            "INSERT INTO checkpoints(checkpoint_id,trial_id,run_id,attempt,env_digest,"
+            "manifest_hash,kind,state_json,workspace_json,resume_mode,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    item.checkpoint_id,
+                    item.trial_id,
+                    item.run_id,
+                    item.attempt,
+                    item.env_digest,
+                    item.manifest_hash,
+                    item.kind,
+                    json.dumps(item.state),
+                    json.dumps(item.workspace),
+                    item.resume_mode,
+                    item.created_at,
+                )
+                for item in (baseline, post)
+            ],
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    store = Store(settings)
+    try:
+        # Pre-fix insertion order is recovered from rowid: 1..n.
+        with sqlite3.connect(str(settings.db_path)) as check:
+            seqs = [
+                row[0]
+                for row in check.execute("SELECT seq FROM checkpoints ORDER BY seq")
+            ]
+        assert seqs == [1, 2]
+        latest = store.latest_checkpoint("tr_legacy")
+        assert latest is not None
+        assert latest.checkpoint_id == post.checkpoint_id
+    finally:
+        store.close()
+
+    # Re-opening an already migrated database must be a no-op.
+    store = Store(settings)
+    try:
+        with sqlite3.connect(str(settings.db_path)) as check:
+            seqs = [
+                row[0]
+                for row in check.execute("SELECT seq FROM checkpoints ORDER BY seq")
+            ]
+        assert seqs == [1, 2]
+    finally:
+        store.close()
+

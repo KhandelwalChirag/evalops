@@ -298,8 +298,12 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   state_json TEXT NOT NULL DEFAULT '{}',
   workspace_json TEXT NOT NULL DEFAULT '{}',
   resume_mode TEXT NOT NULL DEFAULT 'none',
-  created_at REAL NOT NULL
+  created_at REAL NOT NULL,
+  seq INTEGER NOT NULL DEFAULT 0
 );
+-- idx_checkpoints_seq is created by Store._migrate_checkpoint_sequence() after
+-- the legacy-DB ALTER TABLE: on a pre-seq database the column does not exist
+-- yet when this schema script runs.
 
 CREATE TABLE IF NOT EXISTS artifacts (
   sha256 TEXT PRIMARY KEY,
@@ -537,11 +541,36 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.executescript(_SCHEMA)
+        self._migrate_checkpoint_sequence()
         # Artifact blobs are written by the bundle/evidence service, but the
         # index lives here so every reference is queryable.
         self.settings.artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     # -- plumbing ---------------------------------------------------------
+
+    def _migrate_checkpoint_sequence(self) -> None:
+        """Backfill the checkpoint write-order column on pre-`seq` databases.
+
+        Before `seq`, insertion order was only recoverable from `rowid`, which
+        is exactly the order `created_at` was meant to express. Idempotent:
+        once the column exists the ALTER/backfill are skipped.
+        """
+        with self._lock:
+            columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(checkpoints)")
+            }
+            if "seq" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE checkpoints ADD COLUMN seq INTEGER NOT NULL DEFAULT 0"
+                )
+                self._conn.execute("UPDATE checkpoints SET seq = rowid")
+            # Safe to enforce only now: a legacy table had no seq column when
+            # _SCHEMA ran, and the backfill above gives every row a unique value.
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_checkpoints_seq "
+                "ON checkpoints(seq)"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -2233,10 +2262,30 @@ class Store:
 
     def save_checkpoint(self, checkpoint: Checkpoint) -> Checkpoint:
         with self._tx() as c:
+            existing = c.execute(
+                "SELECT seq FROM checkpoints WHERE checkpoint_id=?",
+                (checkpoint.checkpoint_id,),
+            ).fetchone()
+            if existing is None:
+                row = c.execute(
+                    "SELECT COALESCE(MAX(seq),0) AS s FROM checkpoints"
+                ).fetchone()
+                seq = int(row["s"] or 0) + 1
+            else:
+                # checkpoint_id is a content hash, so the same snapshot can be
+                # captured twice. It keeps its original write position: a
+                # re-saved old snapshot must never become "latest".
+                seq = int(existing["seq"])
             c.execute(
-                "INSERT OR REPLACE INTO checkpoints(checkpoint_id,trial_id,run_id,attempt,env_digest,"
-                "manifest_hash,kind,state_json,workspace_json,resume_mode,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO checkpoints(checkpoint_id,trial_id,run_id,attempt,env_digest,"
+                "manifest_hash,kind,state_json,workspace_json,resume_mode,created_at,seq) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(checkpoint_id) DO UPDATE SET "
+                "trial_id=excluded.trial_id, run_id=excluded.run_id, "
+                "attempt=excluded.attempt, env_digest=excluded.env_digest, "
+                "manifest_hash=excluded.manifest_hash, kind=excluded.kind, "
+                "state_json=excluded.state_json, workspace_json=excluded.workspace_json, "
+                "resume_mode=excluded.resume_mode, created_at=excluded.created_at",
                 (
                     checkpoint.checkpoint_id,
                     checkpoint.trial_id,
@@ -2249,13 +2298,16 @@ class Store:
                     canonical_json(checkpoint.workspace),
                     checkpoint.resume_mode,
                     checkpoint.created_at,
+                    seq,
                 ),
             )
         return checkpoint
 
     def latest_checkpoint(self, trial_id: str) -> Optional[Checkpoint]:
+        # "Latest" is last written (seq), not latest wall-clock reading: the
+        # host clock can step backwards between two captures.
         row = self._one(
-            "SELECT * FROM checkpoints WHERE trial_id=? ORDER BY created_at DESC LIMIT 1",
+            "SELECT * FROM checkpoints WHERE trial_id=? ORDER BY seq DESC LIMIT 1",
             (trial_id,),
         )
         if row is None:
@@ -2294,7 +2346,7 @@ class Store:
                 }
             )
             for r in self._all(
-                "SELECT * FROM checkpoints WHERE run_id=? ORDER BY created_at", (run_id,)
+                "SELECT * FROM checkpoints WHERE run_id=? ORDER BY seq", (run_id,)
             )
         ]
 
