@@ -11,6 +11,11 @@ The portable model is one derived image per
     FROM <benchmark agent image>
     RUN <install the exact harness release>
     RUN command -v <harness binary>
+    USER <the exec user the task image declares>
+
+The derived layer installs as root but always restores the base image's
+``Config.User``: a task image that declares ``USER nobody`` must not silently
+run as uid 0 just because a harness or git was added to it.
 
 The image tag is content-addressed, so a present image is a cache hit and a
 missing one is built once (serialised per tag). The executor then uses that
@@ -71,6 +76,67 @@ class HarnessImageError(SandboxError):
         super().__init__(message)
 
 
+# -- derived-image exec user -------------------------------------------------
+#
+# A derived image installs tooling as root but must hand the container back to
+# the exec user the task image declared (``USER nobody`` in risk-scorer-replay
+# would otherwise silently become uid 0). Every derived Dockerfile therefore
+# ends with ``USER <base user>`` when the base declares a non-root user.
+
+_ROOT_USER_SPECS = frozenset({"", "root", "0", "0:0", "root:root"})
+_USER_SPEC = re.compile(
+    r"^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*|[0-9]+)"
+    r"(?::(?:[A-Za-z0-9_][A-Za-z0-9_.-]*|[0-9]+))?$"
+)
+
+
+def normalize_exec_user(user: Any) -> str:
+    """Canonical ``USER`` value (``""`` means root, so no restore line)."""
+    text = str(user or "").strip()
+    if text in _ROOT_USER_SPECS:
+        return ""
+    if not _USER_SPEC.fullmatch(text):
+        raise HarnessImageError(
+            f"refusing to re-emit an unsafe image user {text!r}: a derived image "
+            "must run as the task image's declared exec user, never a smuggled "
+            "Dockerfile instruction"
+        )
+    return text
+
+
+def _user_restore_lines(base_user: Any) -> list[str]:
+    user = normalize_exec_user(base_user)
+    return [f"USER {user}"] if user else []
+
+
+def _read_exec_user(
+    image_user: Callable[[str], Optional[str]], base_image: str
+) -> str:
+    """Read and validate the base image's exec user (``""`` means root)."""
+    try:
+        raw = image_user(base_image)
+    except Exception as exc:  # noqa: BLE001 - image inspection is the infra seam
+        raise HarnessImageError(
+            f"cannot determine the exec user of {base_image!r}: {exc}",
+            base_image=base_image,
+            detail=str(exc),
+        ) from exc
+    if raw is None:
+        raise HarnessImageError(
+            f"cannot determine the exec user of {base_image!r}; refusing to derive "
+            "an image that could silently run as root instead of the user the task "
+            "image declares",
+            base_image=base_image,
+        )
+    return normalize_exec_user(raw)
+
+
+def _user_identity(base_user: Any) -> dict[str, Any]:
+    """Identity fragment for a non-root user (omitted for root: same image)."""
+    user = normalize_exec_user(base_user)
+    return {"base_user": user} if user else {}
+
+
 @dataclass(frozen=True)
 class HarnessInstallPlan:
     """How to install the harness inside a derived image (or last-resort trial)."""
@@ -126,6 +192,7 @@ class PreparedHarnessImage:
     preinstalled: bool
     cache_hit: bool
     install: dict[str, Any]
+    exec_user: str = "root"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +202,9 @@ class PreparedHarnessImage:
             "preinstalled": self.preinstalled,
             "cache_hit": self.cache_hit,
             "install": dict(self.install),
+            # Effective Config.User of the derived image: the task image's
+            # declared user, restored after the root-only install step.
+            "exec_user": self.exec_user,
         }
 
 
@@ -417,8 +487,9 @@ def harness_image_identity(
     manifest: Mapping[str, Any],
     content_hash: str,
     install: HarnessInstallPlan,
+    base_user: str = "",
 ) -> dict[str, Any]:
-    return {
+    identity = {
         "schema": IMAGE_SCHEMA,
         "base_image_id": base_image_id,
         "harness_name": str(manifest.get("name") or ""),
@@ -427,6 +498,10 @@ def harness_image_identity(
         "install": install.to_dict(),
         "install_command": install.command,
     }
+    # A non-root base adds a restore instruction to the Dockerfile, so it must
+    # also change the tag; a root base renders exactly the pre-fix text.
+    identity.update(_user_identity(base_user))
+    return identity
 
 
 def _slug(text: str) -> str:
@@ -440,18 +515,24 @@ def harness_image_tag(
     manifest: Mapping[str, Any],
     content_hash: str,
     install: HarnessInstallPlan,
+    base_user: str = "",
 ) -> str:
     identity = harness_image_identity(
         base_image_id=base_image_id,
         manifest=manifest,
         content_hash=content_hash,
         install=install,
+        base_user=base_user,
     )
     digest = sha256_json(identity)[:16]
     return f"{HARNESS_IMAGE_PREFIX}-{_slug(str(manifest.get('name') or 'harness'))}-{digest}"
 
 
-def render_harness_dockerfile(base_image: str, install: HarnessInstallPlan) -> str:
+def render_harness_dockerfile(
+    base_image: str,
+    install: HarnessInstallPlan,
+    base_user: str = "",
+) -> str:
     lines = [
         f"FROM {base_image}",
         "USER root",
@@ -468,6 +549,9 @@ def render_harness_dockerfile(base_image: str, install: HarnessInstallPlan) -> s
     if install.runtime_check:
         run += f" && {install.runtime_check}"
     lines.append(f"RUN {run}")
+    # Give the container back to the task image's exec user: the harness layer
+    # adds tooling, it must never escalate the agent to root.
+    lines.extend(_user_restore_lines(base_user))
     return "\n".join(lines) + "\n"
 
 
@@ -479,15 +563,18 @@ def prepare_harness_image(
     source_path: str | Path | None,
     source_subdir: str = ".",
     image_id: Callable[[str], Optional[str]],
+    image_user: Callable[[str], Optional[str]],
     image_exists: Callable[[str], bool],
     build: Callable[[HarnessImagePlan, Path], None],
     lock_for: Optional[Callable[[str], Any]] = None,
 ) -> PreparedHarnessImage:
     """Return a derived harness image, building it once per cache key.
 
-    ``image_id``/``image_exists``/``build`` are injected so the cache contract
-    is testable without Docker. ``build`` receives the plan and a prepared
-    build context directory.
+    ``image_id``/``image_user``/``image_exists``/``build`` are injected so the
+    cache contract is testable without Docker. The exec user of the base image
+    is part of the derived Dockerfile and tag, so a non-root task image keeps
+    its privilege boundary through the harness layer. ``build`` receives the
+    plan and a prepared build context directory.
     """
     if not str(base_image or "").strip():
         raise HarnessImageError("the task does not declare a base image for the harness")
@@ -510,6 +597,11 @@ def prepare_harness_image(
             base_image=base_image,
         )
 
+    # Read the declared exec user before any tag is computed: it is part of the
+    # derived Dockerfile, so it is part of the cache identity too.
+    exec_user = _read_exec_user(image_user, str(base_image))
+    effective_user = exec_user or "root"
+
     source_available = bool(source_path is not None and str(source_path).strip())
 
     try:
@@ -531,6 +623,7 @@ def prepare_harness_image(
             preinstalled=False,
             cache_hit=True,
             install={},
+            exec_user=effective_user,
         )
 
     tag = harness_image_tag(
@@ -538,12 +631,14 @@ def prepare_harness_image(
         manifest=manifest,
         content_hash=content_hash,
         install=install,
+        base_user=exec_user,
     )
     identity = harness_image_identity(
         base_image_id=base_id,
         manifest=manifest,
         content_hash=content_hash,
         install=install,
+        base_user=exec_user,
     )
 
     def _exists() -> bool:
@@ -560,6 +655,7 @@ def prepare_harness_image(
             preinstalled=True,
             cache_hit=True,
             install=install.to_dict(),
+            exec_user=effective_user,
         )
 
     def _build_locked() -> PreparedHarnessImage:
@@ -571,6 +667,7 @@ def prepare_harness_image(
                 preinstalled=True,
                 cache_hit=True,
                 install=install.to_dict(),
+                exec_user=effective_user,
             )
         plan = HarnessImagePlan(
             tag=tag,
@@ -580,7 +677,9 @@ def prepare_harness_image(
             harness_version=str(manifest.get("version") or ""),
             harness_content_hash=content_hash,
             install=install,
-            dockerfile=render_harness_dockerfile(str(base_image), install),
+            dockerfile=render_harness_dockerfile(
+                str(base_image), install, base_user=exec_user
+            ),
             cache_key=sha256_json(identity),
         )
         if install.needs_source and not source_available:
@@ -626,6 +725,7 @@ def prepare_harness_image(
             preinstalled=True,
             cache_hit=False,
             install=install.to_dict(),
+            exec_user=effective_user,
         )
 
     if lock_for is None:
@@ -670,6 +770,7 @@ class PreparedGitImage:
     base_image: str
     base_image_id: str
     cache_hit: bool
+    exec_user: str = "root"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -678,36 +779,48 @@ class PreparedGitImage:
             "base_image_id": self.base_image_id,
             "cache_hit": self.cache_hit,
             "provides": ["git"],
+            # Effective Config.User of the derived image: the task image's user,
+            # restored after the root-only bootstrap.
+            "exec_user": self.exec_user,
         }
 
 
-def git_image_identity(*, base_image_id: str) -> dict[str, Any]:
-    return {
+def git_image_identity(*, base_image_id: str, base_user: str = "") -> dict[str, Any]:
+    identity = {
         "schema": GIT_IMAGE_SCHEMA,
         "base_image_id": base_image_id,
         "bootstrap": GIT_BOOTSTRAP_COMMAND,
     }
+    # Only a non-root base adds a USER restore line, so only that case changes
+    # the tag; root-based images keep their pre-fix image and cache entry.
+    identity.update(_user_identity(base_user))
+    return identity
 
 
-def git_image_tag(*, base_image_id: str) -> str:
-    digest = sha256_json(git_image_identity(base_image_id=base_image_id))[:16]
+def git_image_tag(*, base_image_id: str, base_user: str = "") -> str:
+    digest = sha256_json(
+        git_image_identity(base_image_id=base_image_id, base_user=base_user)
+    )[:16]
     return f"{GIT_IMAGE_PREFIX}-{digest}"
 
 
-def render_git_dockerfile(base_image: str) -> str:
-    return "\n".join(
-        [
-            f"FROM {base_image}",
-            "USER root",
-            f"RUN {GIT_BOOTSTRAP_COMMAND}",
-        ]
-    ) + "\n"
+def render_git_dockerfile(base_image: str, base_user: str = "") -> str:
+    lines = [
+        f"FROM {base_image}",
+        "USER root",
+        f"RUN {GIT_BOOTSTRAP_COMMAND}",
+    ]
+    # Adding git must not change who the container runs as: restore the base
+    # image's exec user after the root-only bootstrap.
+    lines.extend(_user_restore_lines(base_user))
+    return "\n".join(lines) + "\n"
 
 
 def prepare_git_image(
     *,
     base_image: str,
     image_id: Callable[[str], Optional[str]],
+    image_user: Callable[[str], Optional[str]],
     image_exists: Callable[[str], bool],
     build: Callable[..., None],
     lock_for: Optional[Callable[[str], Any]] = None,
@@ -715,9 +828,10 @@ def prepare_git_image(
     """Return a git-capable image derived from ``base_image``.
 
     ``build(tag, dockerfile)`` is injected so the cache contract is testable
-    without a Docker daemon. A base image that is absent locally, or a build
-    that fails, raises :class:`HarnessImageError` — patch mode must never run
-    against an image that cannot collect evidence.
+    without a Docker daemon. A base image that is absent locally, a base image
+    whose exec user cannot be read, or a build that fails raises
+    :class:`HarnessImageError` — patch mode must never run against an image
+    that cannot collect evidence or that silently escalated to root.
     """
     base = str(base_image or "").strip()
     if not base:
@@ -739,11 +853,20 @@ def prepare_git_image(
             base_image=base,
         )
 
-    tag = git_image_tag(base_image_id=base_id)
+    # Read the exec user before the tag: it is part of the rendered Dockerfile,
+    # so it must be part of the cache identity too.
+    exec_user = _read_exec_user(image_user, base)
+    effective_user = exec_user or "root"
+
+    tag = git_image_tag(base_image_id=base_id, base_user=exec_user)
 
     def _cached() -> PreparedGitImage:
         return PreparedGitImage(
-            tag=tag, base_image=base, base_image_id=base_id, cache_hit=True
+            tag=tag,
+            base_image=base,
+            base_image_id=base_id,
+            cache_hit=True,
+            exec_user=effective_user,
         )
 
     try:
@@ -759,7 +882,7 @@ def prepare_git_image(
         except Exception:  # noqa: BLE001
             pass
         try:
-            build(tag, render_git_dockerfile(base))
+            build(tag, render_git_dockerfile(base, base_user=exec_user))
         except HarnessImageError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -782,7 +905,11 @@ def prepare_git_image(
                 tag=tag,
             )
         return PreparedGitImage(
-            tag=tag, base_image=base, base_image_id=base_id, cache_hit=False
+            tag=tag,
+            base_image=base,
+            base_image_id=base_id,
+            cache_hit=False,
+            exec_user=effective_user,
         )
 
     if lock_for is None:
@@ -813,6 +940,24 @@ def docker_image_id(image: str) -> Optional[str]:
     if proc.returncode != 0:
         return None
     return proc.stdout.strip() or None
+
+
+def docker_image_user(image: str) -> Optional[str]:
+    """Declared ``Config.User`` of a local image (``""`` means root).
+
+    Returns ``None`` only when the image cannot be inspected. Callers fail
+    loudly on ``None`` rather than assuming root: a wrong assumption here is
+    exactly the privilege escalation this seam exists to prevent.
+    """
+    try:
+        proc = _docker(
+            "image", "inspect", "--format", "{{.Config.User}}", image, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
 
 
 def docker_image_exists(tag: str) -> bool:
