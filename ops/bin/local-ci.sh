@@ -21,7 +21,8 @@ fi
 # Owner metadata lets the sweep tell a live run from an orphaned lock.
 printf 'pid=%s since=%s host=%s\n' "$$" "$(date +%s)" "$(hostname 2>/dev/null || echo wsl)" \
   > "$LOCK/owner" 2>/dev/null || true
-trap 'rm -rf "$LOCK" 2>/dev/null || true' EXIT
+# No trap here: cleanup() below installs the single EXIT trap that also removes
+# the lock. A second trap would replace this one and leak the lock.
 
 mkdir -p "$LOG_DIR"
 cd "$ROOT" || exit 2
@@ -54,6 +55,10 @@ post_status() {
 cleanup() {
   git worktree remove --force "$WT" >/dev/null 2>&1 || true
   rm -rf "$WT" 2>/dev/null || true
+  # The lock must be released here, not in an earlier trap: a second
+  # `trap ... EXIT` replaces the first, so a separate lock trap silently never
+  # runs and every completed run leaks the lock (observed at 21:31 and 22:11).
+  rm -rf "$LOCK" 2>/dev/null || true
 }
 trap 'cleanup; rm -rf "$WT"' EXIT
 
