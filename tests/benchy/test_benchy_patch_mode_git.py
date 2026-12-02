@@ -134,6 +134,59 @@ def test_patch_mode_agent_group_runs_on_a_git_capable_image(context, monkeypatch
     assert "git" in dockerfile and ("apt-get install" in dockerfile)
 
 
+def test_failed_git_image_derivation_marks_the_group_failed(context, monkeypatch):
+    """A failed derivation must not look like a group still being provisioned."""
+    manager, provider = _manager(context, monkeypatch)
+    import benchy.execution.harness_image as harness_image
+
+    def boom(**_kwargs):
+        raise HarnessImageError("docker build failed: no space left on device")
+
+    monkeypatch.setattr(harness_image, "prepare_git_image", boom)
+
+    with pytest.raises(HarnessImageError, match="no space left"):
+        manager.create(
+            run_id="run_test",
+            trial_id="trial_test",
+            purpose="agent",
+            recipe_id="rec_test",
+            environment={"base_image": "python:3.12-slim", "workdir": "/workspace"},
+            resources={"timeout_s": 900},
+            harness_manifest=dict(_NO_INSTALL_MANIFEST),
+            harness_content_hash="c" * 64,
+            requires_patch=True,
+        )
+
+    assert [g.state for g in context.store.list_groups("run_test")] == ["FAILED"]
+    # No sandbox was started on an image that could not collect a patch.
+    assert provider.recipes == []
+
+
+def test_unexpected_git_image_errors_are_wrapped_and_marked_failed(context, monkeypatch):
+    """A daemon error is still infra: same FAILED record, actionable message."""
+    manager, provider = _manager(context, monkeypatch)
+    import benchy.execution.harness_image as harness_image
+
+    def boom(**_kwargs):
+        raise RuntimeError("docker daemon not running")
+
+    monkeypatch.setattr(harness_image, "prepare_git_image", boom)
+
+    with pytest.raises(HarnessImageError, match="git-capable image"):
+        manager.create(
+            run_id="run_test",
+            trial_id="trial_test",
+            purpose="verifier-1",
+            recipe_id="verify-rec_test",
+            environment={"base_image": "python:3.12-slim", "workdir": "/workspace"},
+            resources={"timeout_s": 300},
+            requires_patch=True,
+        )
+
+    assert [g.state for g in context.store.list_groups("run_test")] == ["FAILED"]
+    assert provider.recipes == []
+
+
 def test_patch_mode_verifier_group_runs_on_a_git_capable_image(context, monkeypatch):
     """`git apply` of the collected patch happens in the verifier sandbox."""
     manager, provider = _manager(context, monkeypatch)
