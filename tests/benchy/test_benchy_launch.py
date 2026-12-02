@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.server
 import json
+import socket
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -200,15 +205,60 @@ def _patch_doctor_probes(
     *,
     docker: bool = True,
     port: bool = True,
+    identity: bool = False,
     home: bool = True,
     models: dict | None = None,
 ) -> None:
     monkeypatch.setattr(doctor, "docker_reachable", lambda: docker)
     port_free = port
     home_ok = home
+    identity_match = identity
     monkeypatch.setattr(doctor, "port_available", lambda host, port: port_free)
+    monkeypatch.setattr(
+        doctor, "dashboard_identity", lambda host, port: identity_match
+    )
     monkeypatch.setattr(doctor, "home_writable", lambda path: home_ok)
     monkeypatch.setattr(doctor, "model_setup", lambda settings: models or _passing_model_setup())
+
+
+def _patch_non_port_doctor_probes(monkeypatch) -> None:
+    """Stub every probe except the port and identity probes under test."""
+    monkeypatch.setattr(doctor, "docker_reachable", lambda: True)
+    monkeypatch.setattr(doctor, "home_writable", lambda path: True)
+    monkeypatch.setattr(
+        doctor, "model_setup", lambda settings: _passing_model_setup()
+    )
+
+
+@contextlib.contextmanager
+def _health_stub(*, status: int = 200, body: bytes):
+    """Serve a canned answer on ``/api/v1/health`` from a real HTTP server."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
+            if self.path != "/api/v1/health":
+                self.send_error(404)
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args) -> None:  # noqa: A002 - stdlib name
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
 
 
 def test_doctor_json_passes_and_does_not_print_secret_values(
@@ -285,6 +335,91 @@ def test_doctor_fails_port_home_and_model_checks(tmp_path, monkeypatch, capsys):
         assert payload["checks"][name]["required"] is True
 
 
+def test_doctor_passes_when_benchy_dashboard_holds_the_port(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    with _health_stub(body=b'{"status": "ok", "product": "benchy"}') as server:
+        port = server.server_port
+        settings = _settings(home, monkeypatch, BENCHY_PORT=str(port))
+        _patch_non_port_doctor_probes(monkeypatch)
+
+        payload = doctor.run_doctor(
+            settings,
+            port_probe=doctor.port_available,
+            identity_probe=doctor.dashboard_identity,
+        )
+        check = payload["checks"]["dashboard_port"]
+        assert payload["ok"] is True
+        assert check["status"] == "pass"
+        assert check["required"] is True
+        assert "already running" in check["detail"]
+        assert f"127.0.0.1:{port}" in check["detail"]
+
+        # The CLI acceptance path must agree and exit 0.
+        code = main(["doctor", "--json", "--home", str(home)])
+        cli_payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert cli_payload["ok"] is True
+    assert cli_payload["checks"]["dashboard_port"]["status"] == "pass"
+    assert "already running" in cli_payload["checks"]["dashboard_port"]["detail"]
+
+
+def test_doctor_fails_when_foreign_server_holds_the_port(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    with _health_stub(body=b'{"detail": "Not Found"}') as server:
+        port = server.server_port
+        settings = _settings(home, monkeypatch, BENCHY_PORT=str(port))
+        _patch_non_port_doctor_probes(monkeypatch)
+
+        payload = doctor.run_doctor(
+            settings,
+            port_probe=doctor.port_available,
+            identity_probe=doctor.dashboard_identity,
+        )
+        check = payload["checks"]["dashboard_port"]
+        assert payload["ok"] is False
+        assert check["status"] == "fail"
+        assert check["required"] is True
+        assert "already running" not in check["detail"]
+
+        # Same port configured, same foreign listener: the CLI exits 1.
+        code = main(["doctor", "--json", "--home", str(home)])
+        cli_payload = json.loads(capsys.readouterr().out)
+
+    assert code == 1
+    assert cli_payload["checks"]["dashboard_port"]["status"] == "fail"
+
+
+def test_doctor_fails_when_busy_port_does_not_answer_http(tmp_path, monkeypatch):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    port = listener.getsockname()[1]
+    try:
+        settings = _settings(tmp_path / "home", monkeypatch, BENCHY_PORT=str(port))
+        _patch_non_port_doctor_probes(monkeypatch)
+        started = time.monotonic()
+        payload = doctor.run_doctor(
+            settings,
+            port_probe=doctor.port_available,
+            identity_probe=doctor.dashboard_identity,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        listener.close()
+
+    check = payload["checks"]["dashboard_port"]
+    assert payload["ok"] is False
+    assert check["status"] == "fail"
+    assert check["required"] is True
+    assert elapsed < 5, f"doctor took {elapsed:.1f}s against a silent listener"
+
+
 def test_doctor_reports_an_unwritable_home_instead_of_raising(
     tmp_path, monkeypatch, capsys
 ):
@@ -293,6 +428,7 @@ def test_doctor_reports_an_unwritable_home_instead_of_raising(
     home = blocked / "home"
     monkeypatch.setattr(doctor, "docker_reachable", lambda: True)
     monkeypatch.setattr(doctor, "port_available", lambda host, port: True)
+    monkeypatch.setattr(doctor, "dashboard_identity", lambda host, port: False)
     monkeypatch.setattr(doctor, "model_setup", lambda settings: _passing_model_setup())
 
     code = main(["doctor", "--home", str(home), "--json"])
