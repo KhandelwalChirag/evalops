@@ -410,6 +410,7 @@ class GroupManager:
             build_docker_harness_image,
             docker_image_exists,
             docker_image_id,
+            docker_image_user,
             prepare_harness_image,
         )
 
@@ -420,6 +421,7 @@ class GroupManager:
             source_path=harness_source_path,
             source_subdir=harness_source_subdir,
             image_id=docker_image_id,
+            image_user=docker_image_user,
             image_exists=docker_image_exists,
             build=lambda plan, context: build_docker_harness_image(
                 plan,
@@ -443,12 +445,14 @@ class GroupManager:
             build_docker_derived_image,
             docker_image_exists,
             docker_image_id,
+            docker_image_user,
             prepare_git_image,
         )
 
         return prepare_git_image(
             base_image=base_image,
             image_id=docker_image_id,
+            image_user=docker_image_user,
             image_exists=docker_image_exists,
             build=lambda tag, dockerfile: build_docker_derived_image(
                 tag,

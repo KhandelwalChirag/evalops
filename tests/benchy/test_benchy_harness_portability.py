@@ -152,6 +152,7 @@ def test_prepare_reuses_existing_derived_image_without_building():
         content_hash="c" * 64,
         source_path=None,
         image_id=lambda _: "sha256:base1",
+        image_user=lambda _: "",
         image_exists=lambda candidate: candidate == tag,
         build=lambda plan, context: builds.append(plan.tag),
     )
@@ -179,6 +180,7 @@ def test_prepare_builds_once_then_hits_the_cache(tmp_path: Path):
         content_hash="c" * 64,
         source_path=None,
         image_id=lambda _: "sha256:base1",
+        image_user=lambda _: "",
         image_exists=lambda candidate: candidate in present,
         build=build,
     )
@@ -188,6 +190,7 @@ def test_prepare_builds_once_then_hits_the_cache(tmp_path: Path):
         content_hash="c" * 64,
         source_path=None,
         image_id=lambda _: "sha256:base1",
+        image_user=lambda _: "",
         image_exists=lambda candidate: candidate in present,
         build=build,
     )
@@ -214,6 +217,97 @@ def test_derived_dockerfile_copies_source_only_for_source_installs():
     assert "MANIFEST.in" in source_dockerfile
 
 
+def test_harness_image_restores_the_task_image_exec_user():
+    """The harness layer installs as root but must not leave the agent there."""
+    manifest = _mini_manifest()
+    plan = _plan(manifest)
+    root_tag = harness_image_tag(
+        base_image_id="sha256:base1",
+        manifest=manifest,
+        content_hash="c" * 64,
+        install=plan,
+    )
+    nonroot_tag = harness_image_tag(
+        base_image_id="sha256:base1",
+        manifest=manifest,
+        content_hash="c" * 64,
+        install=plan,
+        base_user="nobody",
+    )
+    # Only a non-root base renders a restore line, so only it changes the tag.
+    assert nonroot_tag != root_tag
+
+    root_dockerfile = render_harness_dockerfile("python:3.11", plan)
+    assert root_dockerfile.count("USER ") == 1
+    assert root_dockerfile.splitlines()[1] == "USER root"
+    nonroot_dockerfile = render_harness_dockerfile(
+        "python:3.11", plan, base_user="nobody"
+    )
+    assert nonroot_dockerfile.rstrip().splitlines()[-1] == "USER nobody"
+    assert nonroot_dockerfile.splitlines()[1] == "USER root"
+
+
+def test_prepare_harness_image_restores_and_discloses_the_base_user():
+    manifest = _mini_manifest()
+    tag = harness_image_tag(
+        base_image_id="sha256:base1",
+        manifest=manifest,
+        content_hash="c" * 64,
+        install=_plan(manifest),
+        base_user="nobody",
+    )
+    present: set[str] = set()
+    plans = []
+
+    def build(plan, context: Path) -> None:
+        assert (context / "Dockerfile").read_text() == plan.dockerfile
+        plans.append(plan)
+        present.add(plan.tag)
+
+    first = prepare_harness_image(
+        base_image="python:3.11",
+        manifest=manifest,
+        content_hash="c" * 64,
+        source_path=None,
+        image_id=lambda _: "sha256:base1",
+        image_user=lambda _: "nobody",
+        image_exists=lambda candidate: candidate in present,
+        build=build,
+    )
+    assert first.tag == tag
+    assert first.exec_user == "nobody"
+    assert first.to_dict()["exec_user"] == "nobody"
+    assert plans[0].dockerfile.rstrip().splitlines()[-1] == "USER nobody"
+
+    cached = prepare_harness_image(
+        base_image="python:3.11",
+        manifest=manifest,
+        content_hash="c" * 64,
+        source_path=None,
+        image_id=lambda _: "sha256:base1",
+        image_user=lambda _: "nobody",
+        image_exists=lambda candidate: candidate in present,
+        build=lambda plan, context: pytest.fail("cache miss: rebuilt the harness"),
+    )
+    assert cached.cache_hit is True
+    assert cached.exec_user == "nobody"
+
+
+def test_prepare_harness_image_refuses_an_unknown_base_user():
+    manifest = _mini_manifest()
+    with pytest.raises(HarnessImageError, match="exec user"):
+        prepare_harness_image(
+            base_image="python:3.11",
+            manifest=manifest,
+            content_hash="c" * 64,
+            source_path=None,
+            image_id=lambda _: "sha256:base1",
+            image_user=lambda _: None,
+            image_exists=lambda _: False,
+            build=lambda plan, context: None,
+        )
+
+
 def test_missing_base_image_is_a_loud_infra_error():
     manifest = _mini_manifest()
     with pytest.raises(HarnessImageError) as excinfo:
@@ -223,6 +317,7 @@ def test_missing_base_image_is_a_loud_infra_error():
             content_hash="c" * 64,
             source_path=None,
             image_id=lambda _: None,
+            image_user=lambda _: "",
             image_exists=lambda _: False,
             build=lambda plan, context: None,
         )
@@ -242,6 +337,7 @@ def test_failed_build_is_a_loud_actionable_infra_error():
             content_hash="c" * 64,
             source_path=None,
             image_id=lambda _: "sha256:base1",
+            image_user=lambda _: "",
             image_exists=lambda _: False,
             build=lambda plan, context: (_ for _ in ()).throw(
                 RuntimeError("no space left on device")
