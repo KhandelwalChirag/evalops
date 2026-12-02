@@ -15,7 +15,7 @@ from benchy.artifacts import ArtifactStore
 from benchy.config import Settings
 from benchy.execution.factory import GroupManager
 from benchy.executor import TrialExecutor
-from benchy.hashing import now
+from benchy.hashing import now, now_at_least
 from benchy.recovery import record_exclusion
 from benchy.run_service import RunService
 from benchy.states import FailureClass, RunStatus, TrialState
@@ -267,7 +267,9 @@ class Worker:
                 session = self.store.get_setup_session(session_id)
                 session["status"] = "failed"
                 session["error"] = {**error, "at": now()}
-                session["updated_at"] = now()
+                session["updated_at"] = now_at_least(
+                    float(session.get("updated_at") or session.get("created_at") or 0.0)
+                )
                 self.store.save_setup_session(session)
             except Exception:
                 pass
@@ -407,7 +409,9 @@ class Worker:
                     }
                 else:
                     session["status"] = "starting"
-                session["updated_at"] = now()
+                session["updated_at"] = now_at_least(
+                    float(session.get("updated_at") or session.get("created_at") or 0.0)
+                )
                 self.store.save_setup_session(session)
                 self.store.append_event(
                     f"setup-{item['session_id']}",

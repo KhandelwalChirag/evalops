@@ -130,6 +130,42 @@ def test_edit_draft_in_place_preserves_identity_and_audits(api_client, context, 
     assert "secret-file://" not in raw
 
 
+def test_setup_edit_updated_at_never_regresses_when_clock_steps_back(
+    api_client, context, builtins, monkeypatch
+):
+    """A backwards host-clock step must not move a session's audit clock back.
+
+    This host's wall clock is measured to step back by up to ~1.65 s under
+    load. The edit must still stamp ``updated_at`` at or above the value
+    already stored on the record, and must never rewrite ``created_at``.
+    """
+    from benchy import hashing
+    from benchy import setup as setup_mod
+
+    created = _create(api_client, builtins)
+    floor = float(created["updated_at"])
+    stepped_back = floor - 1.65  # the worst measured backward step on this host
+
+    # The module clock ``setup`` reads and the hashing clock the floor is
+    # taken against both report the stepped-back time.
+    monkeypatch.setattr(setup_mod, "now", lambda: stepped_back)
+    monkeypatch.setattr(hashing, "now", lambda: stepped_back)
+
+    edited = api_client.patch(
+        f"/api/v1/setup/sessions/{created['session_id']}",
+        json={
+            "commit": "main",
+            "trials_per_task": 3,
+            "max_usd": 9.5,
+            "actor": "alice",
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    payload = edited.json()
+    assert payload["created_at"] == created["created_at"]
+    assert payload["updated_at"] >= floor
+
+
 def test_edit_is_idempotent_with_an_idempotency_key(api_client, context, builtins):
     created = _create(api_client, builtins)
     session_id = created["session_id"]
