@@ -1,82 +1,258 @@
 #!/usr/bin/env bash
-# Test the local-ci sweep lock logic. Runs inside WSL, never starts a real suite:
-# every case either exits at the lock decision or is given a failing `gh`.
-#   wsl bash /mnt/c/Users/hkhan/AppData/Local/hermes/profiles/chief/cache/scratch/test-sweep3.sh
+# Test the local-ci lock: single-flight, identity-checked release, and the
+# sweep's stale-reclaim. Runs inside WSL and never starts a real suite: every
+# case either exits at the lock decision or is given a failing `gh` stub.
+#   cd <repo> && wsl bash ops/bin/test-local-ci-sweep
+#
+# The tested scripts are resolved from this file's own directory, not a fixed
+# checkout path, so the copies in the current worktree are what gets tested.
+# Every case uses a private lock path, a private root and a private sweep.log:
+# this file must never write a synthetic `pid=`/`host=test` line into the real
+# ops/reports/ci/sweep.log, which is the live gate's audit trail.
 set -u
-SWEEP=/mnt/c/Users/hkhan/evalops/ops/bin/local-ci-sweep.sh
-LOCALCI=/mnt/c/Users/hkhan/evalops/ops/bin/local-ci.sh
-[ -f "$SWEEP" ] || { echo "FAIL: no sweep at $SWEEP"; exit 1; }
-bash -n "$SWEEP" || { echo "FAIL: sweep syntax"; exit 1; }
-bash -n "$LOCALCI" || { echo "FAIL: local-ci syntax"; exit 1; }
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+SWEEP="$HERE/local-ci-sweep.sh"
+LOCALCI="$HERE/local-ci.sh"
+LIB="$HERE/local-ci-lock.sh"
+for f in "$SWEEP" "$LOCALCI" "$LIB"; do
+  [ -f "$f" ] || { echo "FAIL: missing $f"; exit 1; }
+  bash -n "$f" || { echo "FAIL: syntax error in $f"; exit 1; }
+done
 
 pass=0; fail=0
 check() {
   if [ "$2" = "$3" ]; then echo "  ok   $1 -> $3"; pass=$((pass+1));
   else echo "  FAIL $1 -> expected [$2] got [$3]"; fail=$((fail+1)); fi
 }
-probe() { LOCAL_CI_LOCK="$1" bash "$SWEEP" --probe; }
+check_has() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then echo "  ok   $1 contains [$2]"; pass=$((pass+1));
+  else echo "  FAIL $1 -> [$3] does not contain [$2]"; fail=$((fail+1)); fi
+}
 
-# gh stub that always fails, so a reclaim never reaches a real pytest run
-mkdir -p /tmp/fakebin
-printf '#!/bin/sh\nexit 1\n' > /tmp/fakebin/gh
-chmod +x /tmp/fakebin/gh
+T=$(mktemp -d "${TMPDIR:-/tmp}/lc-test.XXXXXX")
+mkdir -p "$T/bin" "$T/home/.local/bin" "$T/root" "$T/log"
+OLD=$(( $(date +%s) - 7200 ))   # older than the 45-minute default window
 
-echo "1) no lock"
-out=$(probe /tmp/t-free); check free "lock: free" "$out"
-
-REAL=$(ps -eo cmd= 2>/dev/null | awk '/[o]ps\/bin\/local-ci\.sh/ { c++ } END { print c + 0 }')
-NOFILE_EXPECT=stale
-if [ "$REAL" -gt 0 ]; then
-  NOFILE_EXPECT=held
-  echo "note: a real local-ci run is in flight, so an ownerless lock reads as held (fallback)"
+# gh stub. The sweep prepends $HOME/.local/bin, where the real gh lives, so
+# every sweep invocation runs with HOME=$T/home and cannot reach the real gh or
+# start a pytest suite. The runner takes LOCAL_CI_GH, pointed at the same stub.
+# `pr view` can be made slow (FAKE_GH_SLEEP) and successful (FAKE_GH_JSON) so a
+# run can be held inside the gate while another run replaces its lock.
+cat > "$T/home/.local/bin/gh" <<'GHSTUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+if [ "${1:-}" = pr ] && [ "${2:-}" = view ]; then
+  sleep "${FAKE_GH_SLEEP:-0}"
+  if [ -n "${FAKE_GH_JSON:-}" ] && [ -f "$FAKE_GH_JSON" ]; then cat "$FAKE_GH_JSON"; exit 0; fi
 fi
+exit 1
+GHSTUB
+cp "$T/home/.local/bin/gh" "$T/bin/gh"
+# git stub: only runs that set HOME=$T/home see it, and it always fails, so a
+# run reaches `fetch failed` (and therefore its EXIT trap) without a network
+# fetch or a worktree.
+cat > "$T/home/.local/bin/git" <<'GITSTUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GIT_LOG"
+exit 1
+GITSTUB
+chmod +x "$T/home/.local/bin/gh" "$T/bin/gh" "$T/home/.local/bin/git"
+export FAKE_GH_LOG="$T/gh.calls" FAKE_GH_SLEEP=0 FAKE_GIT_LOG="$T/git.calls"
+: > "$FAKE_GH_LOG"; : > "$FAKE_GIT_LOG"
 
-echo "2) lock with no owner file and no live process -> ${NOFILE_EXPECT}"
-rm -rf /tmp/t-noowner; mkdir -p /tmp/t-noowner
-out=$(probe /tmp/t-noowner); check no-owner-no-proc "lock: $NOFILE_EXPECT" "$out"
+probe() {  # probe <lock-dir>
+  HOME="$T/home" LOCAL_CI_ROOT="$T/root" LOCAL_CI_SWEEP_LOG="$T/log/sweep.log" \
+    LOCAL_CI_LOCK="$1" bash "$SWEEP" --probe
+}
+sweep() {  # sweep <lock-dir>
+  HOME="$T/home" LOCAL_CI_ROOT="$T/root" LOCAL_CI_SWEEP_LOG="$T/log/sweep.log" \
+    LOCAL_CI_LOCK="$1" bash "$SWEEP"
+}
+mkowner() {  # mkowner <lock-dir> <line>
+  mkdir -p "$1"; printf '%s\n' "$2" > "$1/owner"
+}
+# shellcheck source=local-ci-lock.sh
+. "$LIB"
 
-echo "3) no owner file, older than the stale window -> ${NOFILE_EXPECT}"
-rm -rf /tmp/t-noowner-old; mkdir -p /tmp/t-noowner-old
-touch -d '2 hours ago' /tmp/t-noowner-old
-out=$(probe /tmp/t-noowner-old); check no-owner-old "lock: $NOFILE_EXPECT" "$out"
+echo "1) no lock -> free"
+check free "lock: free" "$(probe "$T/free")"
 
-echo "4) owner pid alive -> held"
-mkdir -p /tmp/fake/ops/bin
-printf '#!/usr/bin/env bash\nsleep 30\n' > /tmp/fake/ops/bin/local-ci.sh
-bash /tmp/fake/ops/bin/local-ci.sh &
-LIVE=$!
-sleep 0.5
-rm -rf /tmp/t-held; mkdir -p /tmp/t-held
-printf 'pid=%s since=%s host=test\n' "$LIVE" "$(date +%s)" > /tmp/t-held/owner
-out=$(probe /tmp/t-held); check live-pid "lock: held" "$out"
+echo "2) fresh lock, owner file not written yet -> held"
+# mkdir is atomic; the owner file is a second write. A tick that lands in that
+# gap must not read the lock as an orphan and reclaim it.
+rm -rf "$T/noowner"; mkdir -p "$T/noowner"
+check no-owner-fresh "lock: held" "$(probe "$T/noowner")"
 
-echo "5) owner pid dead -> stale"
-rm -rf /tmp/t-dead; mkdir -p /tmp/t-dead
-printf 'pid=999999 since=%s host=test\n' "$(date +%s)" > /tmp/t-dead/owner
-out=$(probe /tmp/t-dead); check dead-pid "lock: stale" "$out"
+echo "3) ownerless lock, mtime older than the window -> stale"
+rm -rf "$T/noowner-old"; mkdir -p "$T/noowner-old"
+touch -d '2 hours ago' "$T/noowner-old"
+check no-owner-old "lock: stale" "$(probe "$T/noowner-old")"
 
-echo "6) empty pid field must not be read as a live holder"
-rm -rf /tmp/t-empty; mkdir -p /tmp/t-empty
-printf 'pid= since=%s host=test\n' "$(date +%s)" > /tmp/t-empty/owner
-out=$(probe /tmp/t-empty); check empty-pid "lock: held" "$out"
+echo "4) owner pid alive in this namespace -> held"
+sleep 60 & LIVE=$!
+trap 'kill "$LIVE" 2>/dev/null; rm -rf "$T"' EXIT
+sleep 0.3
+mkowner "$T/held" "pid=$LIVE run=live.1 since=$(date +%s) beat=$(date +%s) host=test"
+check live-pid "lock: held" "$(probe "$T/held")"
 
-echo "7) a live run under a DIFFERENT lock path must not mask a free lock"
-out=$(probe /tmp/t-free-2); check independent "lock: free" "$out"
+echo "5) foreign-pid owner with a FRESH heartbeat -> held"
+# pid 999999 does not exist here. Before the fix this read as stale and the
+# sweep deleted a live run's lock (the 2026-12-02 double-suite incident).
+mkowner "$T/foreign-fresh" "pid=999999 run=foreign.1 since=$(( $(date +%s) - 30 )) beat=$(( $(date +%s) - 30 )) host=other-ns"
+check foreign-fresh "lock: held" "$(probe "$T/foreign-fresh")"
 
-echo "8) real tick, held lock: exit 0, silent stdout, reason written to sweep.log"
-LOG=/mnt/c/Users/hkhan/evalops/ops/reports/ci/sweep.log
-before=0; [ -f "$LOG" ] && before=$(wc -l < "$LOG")
-out=$(PATH=/tmp/fakebin:$PATH LOCAL_CI_LOCK=/tmp/t-held bash "$SWEEP"); rc=$?
-after=0; [ -f "$LOG" ] && after=$(wc -l < "$LOG")
-check "held tick exit" "0" "$rc"
-check "held tick stdout" "" "$out"
-[ "$after" -gt "$before" ] && check "skip logged" "yes" "yes" || check "skip logged" "yes" "no"
+echo "6) acceptance (a): foreign-pid owner with a QUIET heartbeat -> stale"
+# Not live forever: once the heartbeat stops, the window expires and the lock is
+# reclaimable even though the pid was never visible in this namespace.
+mkowner "$T/foreign-old" "pid=999999 run=foreign.2 since=$OLD beat=$OLD host=other-ns"
+check foreign-old "lock: stale" "$(probe "$T/foreign-old")"
 
-echo "9) SKIPPED in this run: exercising the reclaim path end-to-end starts a real
-echo    pytest suite (gh is resolved from \$HOME/.local/bin by the sweep), which
-echo    is the sweep's job, not a unit test's. Reclaim is covered by cases 2, 3, 5."
+echo "7) owner file from the old format (no run=, no beat=) ages out by since="
+mkowner "$T/legacy" "pid=999999 since=$OLD host=test"
+check legacy-old "lock: stale" "$(probe "$T/legacy")"
+mkowner "$T/legacy-live" "pid=$LIVE since=$OLD host=test"
+check legacy-live-pid "lock: held" "$(probe "$T/legacy-live")"
 
-kill "$LIVE" 2>/dev/null
-rm -rf /tmp/t-free /tmp/t-free-2 /tmp/t-noowner /tmp/t-noowner-old /tmp/t-held /tmp/t-dead /tmp/t-empty /tmp/t-orphan /tmp/fake /tmp/fakebin
+echo "8) a held lock for a different path must not mask a free one"
+mkowner "$T/other" "pid=999999 run=other.1 since=$(date +%s) beat=$(date +%s) host=x"
+check independent "lock: free" "$(probe "$T/free-2")"
+
+echo "9) heartbeat rewrites the owner file and keeps since=/run= unchanged"
+# Compare the file, not two clock readings: this host's wall clock steps
+# backwards (t_4ae7c5ea), so `beat2 > beat1` is not a valid assertion. A rewrite
+# is proven by the owner file being replaced (new inode) with the same identity.
+rm -rf "$T/beat"; lc_acquire "$T/beat"; BEAT_RUN=$LC_RUN; BEAT_SINCE=$LC_SINCE
+BEAT1=$(lc_owner_get "$T/beat" beat)
+INO1=$(stat -c %i "$T/beat/owner" 2>/dev/null); MT1=$(stat -c %y "$T/beat/owner" 2>/dev/null)
+lc_heartbeat_loop "$T/beat" "$BEAT_RUN" 1 "$$" "$LC_SINCE" "$LC_HOST" & HB=$!
+sleep 2.5
+BEAT2=$(lc_owner_get "$T/beat" beat)
+INO2=$(stat -c %i "$T/beat/owner" 2>/dev/null); MT2=$(stat -c %y "$T/beat/owner" 2>/dev/null)
+kill "$HB" 2>/dev/null; wait "$HB" 2>/dev/null
+rewrote=no
+if [ "$INO1" != "$INO2" ] || [ "$MT1" != "$MT2" ]; then rewrote=yes; fi
+check heartbeat-rewrites "yes" "$rewrote"
+check heartbeat-beat-numeric "1" "$(printf '%s' "$BEAT2" | grep -c '^[0-9][0-9]*$')"
+check heartbeat-identity "$BEAT_RUN" "$(lc_owner_get "$T/beat" run)"
+check heartbeat-since-unchanged "$BEAT_SINCE" "$(lc_owner_get "$T/beat" since)"
+
+echo "10) a stale heartbeat over a REPLACED lock must not resurrect it"
+mkowner "$T/replaced-hb" "pid=999999 run=newer.1 since=$(date +%s) beat=$(date +%s) host=test"
+lc_heartbeat_loop "$T/replaced-hb" "old.run.1" 1 "$$" "$LC_SINCE" "$LC_HOST" & HB2=$!
+sleep 2.5
+kill "$HB2" 2>/dev/null; wait "$HB2" 2>/dev/null
+check replaced-hb-run "newer.1" "$(lc_owner_get "$T/replaced-hb" run)"
+check replaced-hb-pid "999999" "$(lc_owner_get "$T/replaced-hb" pid)"
+
+echo "11) release removes the lock this run owns"
+rm -rf "$T/own"; lc_acquire "$T/own"; OWN_RUN=$LC_RUN
+lc_release "$T/own" "$OWN_RUN" 2>/dev/null; rc=$?
+check release-own-rc "0" "$rc"
+[ -d "$T/own" ] && own=present || own=gone
+check release-own-removed "gone" "$own"
+
+echo "12) acceptance (b): a run whose lock was replaced does not delete the replacement"
+rm -rf "$T/swap"; lc_acquire "$T/swap"; MYRUN=$LC_RUN
+# Run A's lock is gone, and run B now holds a new one under the same path.
+rm -rf "$T/swap"; mkowner "$T/swap" "pid=999999 run=newer.2 since=$(date +%s) beat=$(date +%s) host=test"
+err=$(lc_release "$T/swap" "$MYRUN" 2>&1); rc=$?
+check release-replaced-rc "3" "$rc"
+[ -d "$T/swap" ] && swap=present || swap=gone
+check release-replaced-survives "present" "$swap"
+check release-replaced-owner "newer.2" "$(lc_owner_get "$T/swap" run)"
+check_has release-message "lock owned by 999999, not releasing" "$err"
+
+echo "13) an unset run id never matches (no accidental delete of an ownerless lock)"
+rm -rf "$T/noid"; mkdir -p "$T/noid"
+lc_release "$T/noid" "" 2>/dev/null; rc=$?
+[ -d "$T/noid" ] && noid=present || noid=gone
+check release-noid-rc "3" "$rc"
+check release-noid-survives "present" "$noid"
+
+echo "14) two concurrent acquires: exactly one wins, and it owns the lock"
+rm -rf "$T/race"
+( lc_acquire "$T/race" && echo "won $LC_RUN" > "$T/race.a" || echo "lost" > "$T/race.a" ) &
+A=$!
+( lc_acquire "$T/race" && echo "won $LC_RUN" > "$T/race.b" || echo "lost" > "$T/race.b" ) &
+B=$!
+wait "$A" "$B"
+won=$(grep -l '^won ' "$T/race.a" "$T/race.b" 2>/dev/null | wc -l)
+check concurrent-one-winner "1" "$won"
+WINRUN=$(sed -n 's/^won //p' "$T/race.a" "$T/race.b" 2>/dev/null | head -1)
+check concurrent-owner-matches-winner "$WINRUN" "$(lc_owner_get "$T/race" run)"
+
+echo "15) real tick on a foreign-fresh lock: exit 0, silent, logged, no reclaim"
+: > "$T/log/sweep.log"
+out=$(sweep "$T/foreign-fresh"); rc=$?
+check tick-held-exit "0" "$rc"
+check tick-held-stdout "" "$out"
+line=$(cat "$T/log/sweep.log" 2>/dev/null)
+check_has tick-log-skip "already running" "$line"
+check_has tick-log-owner-pid "pid=999999" "$line"
+check_has tick-log-owner-run "run=foreign.1" "$line"
+[ -d "$T/foreign-fresh" ] && fr=present || fr=gone
+check tick-held-not-reclaimed "present" "$fr"
+
+echo "16) real tick on a stale lock: reclaims, logs it, hands off to gh, no suite"
+: > "$T/log/sweep.log"; : > "$FAKE_GH_LOG"
+start=$SECONDS
+out=$(sweep "$T/foreign-old"); rc=$?
+elapsed=$(( SECONDS - start ))
+check tick-stale-exit "0" "$rc"
+check_has tick-stale-message "reclaiming stale lock" "$out"
+[ -d "$T/foreign-old" ] && fo=present || fo=gone
+check tick-stale-removed "gone" "$fo"
+check_has tick-stale-log "reclaimed stale lock" "$(cat "$T/log/sweep.log" 2>/dev/null)"
+check_has tick-stale-hands-off "pr list" "$(cat "$FAKE_GH_LOG" 2>/dev/null)"
+[ "$elapsed" -lt 30 ] && quick=yes || quick=no
+check tick-stale-no-suite "yes" "$quick"
+
+echo "17) end-to-end: a second local-ci while the first holds the lock exits 2"
+rm -rf "$T/e2e1"; mkdir -p "$T/root/ops/reports/ci"
+FAKE_GH_SLEEP=4
+export FAKE_GH_SLEEP
+LOCAL_CI_ROOT="$T/root" LOCAL_CI_LOCK="$T/e2e1" LOCAL_CI_GH="$T/bin/gh" \
+  LOCAL_CI_HEARTBEAT_SECONDS=60 bash "$LOCALCI" 999999 >"$T/a1.out" 2>&1 &
+A1=$!
+for _ in $(seq 1 100); do [ -d "$T/e2e1" ] && break; sleep 0.1; done
+[ -d "$T/e2e1" ] && took=yes || took=no
+check e2e-first-takes-lock "yes" "$took"
+out=$(LOCAL_CI_ROOT="$T/root" LOCAL_CI_LOCK="$T/e2e1" LOCAL_CI_GH="$T/bin/gh" \
+  bash "$LOCALCI" 999999 2>&1); rc=$?
+check e2e-second-refused "2" "$rc"
+check_has e2e-second-message "already running" "$out"
+wait "$A1"; rcA=$?
+check e2e-first-exit "2" "$rcA"
+[ -d "$T/e2e1" ] && e2e1=present || e2e1=gone
+check e2e-first-released "gone" "$e2e1"
+
+echo "18) end-to-end: a run whose lock was replaced leaves the replacement alone"
+# This run gets a successful `pr view` and a failing `git`, so it reaches
+# `fetch failed` and therefore its EXIT trap — the same path base took when it
+# deleted the next run's lock unconditionally.
+cat > "$T/pr.json" <<'JSON'
+{"headRefOid":"0123456789abcdef0123456789abcdef01234567","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/999999"}
+JSON
+rm -rf "$T/e2e2"
+HOME="$T/home" FAKE_GH_JSON="$T/pr.json" FAKE_GH_SLEEP=4 \
+  LOCAL_CI_ROOT="$T/root" LOCAL_CI_LOCK="$T/e2e2" LOCAL_CI_GH="$T/home/.local/bin/gh" \
+  LOCAL_CI_HEARTBEAT_SECONDS=60 bash "$LOCALCI" 999999 >"$T/a2.out" 2>"$T/a2.err" &
+A2=$!
+for _ in $(seq 1 100); do [ -d "$T/e2e2" ] && break; sleep 0.1; done
+# A newer run takes the same path while run A is still inside its gh call.
+rm -rf "$T/e2e2"; mkowner "$T/e2e2" "pid=999999 run=newer.3 since=$(date +%s) beat=$(date +%s) host=test"
+wait "$A2"; rc2=$?
+check_has e2e-replaced-reached-trap "fetch failed" "$(cat "$T/a2.out" "$T/a2.err" 2>/dev/null)"
+check e2e-replaced-owner "newer.3" "$(lc_owner_get "$T/e2e2" run)"
+check_has e2e-replaced-message "lock owned by 999999, not releasing" "$(cat "$T/a2.err" 2>/dev/null)"
+check e2e-replaced-exit "2" "$rc2"
+
+echo "19) this test did not touch the real ops/reports/ci/sweep.log"
+REALROOT=$(sed -n 's/^ROOT="${LOCAL_CI_ROOT:-\(.*\)}"$/\1/p' "$SWEEP" | head -1)
+REALLOG="$REALROOT/ops/reports/ci/sweep.log"
+touched=no
+if [ -f "$REALLOG" ] && grep -qF -- "$T" "$REALLOG"; then touched=yes; fi
+check real-sweep-log-untouched "no" "$touched"
+
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
