@@ -141,7 +141,16 @@ def test_phase_progression_is_observed_from_server_truth(
     response = api_client.post(f"/api/v1/setup/sessions/{session['session_id']}:start", json={})
     assert response.status_code == 202
 
-    seen_phases: list[str] = []
+    # ``queued`` is the transient phase between the 202 and the worker's first
+    # ``advance``. A poller can lose the race on a loaded host: the drain reaches
+    # ``resolving`` before the first sample, so the sampled set never contains
+    # ``queued``. Seed the observation from the server truth that already exists
+    # in the start response, and assert it, so the test still fails if setup
+    # never reports the queue phase at all.
+    started = response.json()
+    assert started["progress"]["phase"] == "queued", started["progress"]
+    seen_phases: list[str] = [started["progress"]["phase"]]
+
     thread = _drain_in_background(context)
     try:
         def progressed():
