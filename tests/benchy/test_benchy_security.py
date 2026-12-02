@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -135,7 +136,13 @@ def test_gc_removes_orphan_group_workdirs(context):
 
 
 def test_probe_policies_get_the_docker_host_gateway_route(context):
-    """The smoke gateway advertises host.docker.internal; probes must route too."""
+    """Probe groups must route to the host gateway on every Docker engine.
+
+    Docker Desktop advertises ``host.docker.internal``; a native Linux engine
+    (GitHub Actions) advertises the egress bridge's IPAM gateway instead.  The
+    guarantee is a non-loopback, policy-allowed host route plus the
+    ``--add-host`` flag, not one spelling of the host name.
+    """
     from benchy.execution.factory import GroupManager
     from benchy.network_policy import docker_flags_for_policy
 
@@ -145,11 +152,52 @@ def test_probe_policies_get_the_docker_host_gateway_route(context):
             purpose=purpose,
             environment={"base_image": "python:3.12-slim", "workdir": "/workspace"},
         )
-        assert policy.gateway_host == "host.docker.internal"
+        host = policy.gateway_host
+        assert host, f"{purpose} group lost its host gateway route"
+        if host != "host.docker.internal":
+            # A native engine exposes the host as the egress bridge gateway, a
+            # private address reachable from the container's own network.
+            assert ipaddress.ip_address(host).is_private, host
+            assert not ipaddress.ip_address(host).is_loopback, host
+        assert policy.check(host).allowed is True
         assert policy.network_mode() == "benchy-egress"
         flags = docker_flags_for_policy(policy)
         assert "--add-host" in flags
         assert "host.docker.internal:host-gateway" in flags
+
+
+def test_gateway_bind_tracks_the_docker_engine_shape(context, monkeypatch):
+    """Docker Desktop gets the DNS name; a native engine gets the bridge IP."""
+    import subprocess
+
+    import benchy.execution.factory as factory
+
+    class _Result:
+        def __init__(self, stdout: str):
+            self.returncode = 0
+            self.stdout = stdout
+            self.stderr = ""
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        argv = list(cmd) if isinstance(cmd, (list, tuple)) else []
+        if argv[:2] == ["docker", "info"]:
+            return _Result("Docker Desktop 4.34\n" if desktop else "Ubuntu 22.04.4 LTS\n")
+        if argv[:3] == ["docker", "network", "inspect"]:
+            return _Result("172.18.0.1\n")
+        return real_run(cmd, *args, **kwargs)
+
+    for desktop, expected in (
+        (True, "host.docker.internal"),
+        (False, "172.18.0.1"),
+    ):
+        monkeypatch.setattr(factory.subprocess, "run", fake_run)
+        bind, advertise = factory.GroupManager(
+            context.settings, context.store, runtime="docker"
+        ).gateway_bind()
+        assert bind == "0.0.0.0"
+        assert advertise == expected
 
 
 # ---------------------------------------------------------------------------
