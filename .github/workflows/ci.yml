@@ -1,7 +1,11 @@
 name: ci
 
 on:
+  # One suite per SHA. Pull requests are covered by `pull_request`; restricting
+  # `push` to master stops the duplicate push run that both doubled runner cost
+  # and raced its sibling suite, leaving mergeStateStatus BLOCKED on a green SHA.
   push:
+    branches: [master]
   pull_request:
   schedule:
     # Nightly adds the provider and agent-eval jobs; every launch gate below
