@@ -92,12 +92,19 @@ print(len([r for r in rows if r.get("state") != "pending" or age(r) < stale]))
 ' "$PENDING_STALE_MIN" 2>/dev/null)
   if [ "${LIVE:-0}" = "0" ]; then
     echo "local-ci: PR #$PR head ${SHA:0:12} has no local-ci status; running"
-    out=$(bash "$ROOT/ops/bin/local-ci.sh" "$PR" 2>&1); rc=$?
+    out=$(bash "${LOCAL_CI_BIN:-$ROOT/ops/bin/local-ci.sh}" "$PR" 2>&1); rc=$?
     printf '%s\n' "$out"
     # Lost a race to another sweep: a skip, not a failure. Match the message, not
     # the exit code alone — rc=2 also covers usage and fork PRs.
     if [ "$rc" = 2 ] && printf '%s' "$out" | grep -q "already running"; then
       echo "local-ci: another sweep holds the lock; skipping"
+      exit 0
+    fi
+    # A red suite is a RESULT, not a crash: the outcome is already recorded as a
+    # `local-ci` commit status on the head SHA and in the log. Exiting 1 made the
+    # cron wrapper report "Cron failed" for a normal red PR (2026-12-02, PR #41).
+    if [ "$rc" = 1 ]; then
+      echo "local-ci: PR #$PR RED on ${SHA:0:12} - result recorded on the PR; log ops/reports/ci/pr-${PR}-${SHA:0:12}.log"
       exit 0
     fi
     exit $rc
