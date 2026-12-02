@@ -10,7 +10,9 @@
    - `.venv/bin/benchy doctor`
    - `make launch-gate` — run verbatim as
      `wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && make launch-gate'`
-     (host prerequisite: GNU `make`; `sudo apt-get install -y make`)
+     (host prerequisite: GNU `make`; install with
+     `wsl -u root bash -lc 'apt-get install -y make'` — as `devstop`, `sudo`
+     needs a password the agent cannot supply)
 4. For every failure, create a card assigned to `lead` with: command, full
    error, expected vs actual, commit SHA, smallest reproduction, and the run or
    bundle path. Link the failing CI run.
