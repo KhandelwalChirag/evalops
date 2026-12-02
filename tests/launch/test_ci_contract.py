@@ -40,9 +40,51 @@ def test_ci_wires_docker_browser_install_upgrade_perf_and_a11y():
         "tests/launch/test_install_matrix.py",
         "release-artifacts:",
         "scripts/release/build_release.sh",
+        # OSS-011 security job: a required context on master, so its deletion
+        # must fail this contract rather than silently dropping a gate.
+        "security:",
+        "uv lock --check",
+        "scripts/security_audit.py",
+        "tests/benchy/test_benchy_security.py",
     )
     missing = [item for item in required if item not in WORKFLOW]
     assert not missing, missing
+
+
+def _job_keys() -> list[str]:
+    """Top-level job keys under ``jobs:`` (2-space indented map keys)."""
+    jobs_block = WORKFLOW.split("\njobs:", 1)[1]
+    keys: list[str] = []
+    for line in jobs_block.splitlines():
+        if line and not line.startswith(" ") and line != "":
+            break
+        if line.startswith("  ") and not line.startswith("   "):
+            stripped = line.strip()
+            if stripped.endswith(":") and not stripped.startswith("#"):
+                keys.append(stripped[:-1])
+    return keys
+
+
+def test_docs_list_every_ci_job():
+    # docs/LAUNCH-TEST-GATE.md §9 is introduced as the ci.yml job table. A job
+    # that exists in the workflow but not in the table (or vice versa) is a
+    # documentation drift bug: `security` was missing even though it is a
+    # required context on master (t_f8cc984a).
+    doc = (
+        Path(__file__).resolve().parents[2] / "docs" / "LAUNCH-TEST-GATE.md"
+    ).read_text(encoding="utf-8")
+    section = doc.split("## 9. CI wiring", 1)[1].split("\n## 10.", 1)[0]
+    documented = {
+        line.split("`")[1]
+        for line in section.splitlines()
+        if line.startswith("| `") and line.count("`") >= 2
+    }
+    jobs = set(_job_keys())
+    assert jobs, "no job keys parsed from ci.yml"
+    assert documented == jobs, {
+        "missing_from_docs": sorted(jobs - documented),
+        "documented_but_not_a_job": sorted(documented - jobs),
+    }
 
 
 def _trigger_block() -> str:
