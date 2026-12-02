@@ -79,11 +79,9 @@ class HarnessImageError(SandboxError):
 # -- derived-image exec user -------------------------------------------------
 #
 # A derived image installs tooling as root but must hand the container back to
-# the exec user the task image declared. Otherwise a task image with
-# ``USER nobody`` (risk-scorer-replay does) silently runs as uid 0 through
-# every derived layer, and the only visible difference is the image tag. Every
-# derived Dockerfile therefore ends with ``USER <base user>`` when the base
-# declared a non-root user.
+# the exec user the task image declared (``USER nobody`` in risk-scorer-replay
+# would otherwise silently become uid 0). Every derived Dockerfile therefore
+# ends with ``USER <base user>`` when the base declares a non-root user.
 
 _ROOT_USER_SPECS = frozenset({"", "root", "0", "0:0", "root:root"})
 _USER_SPEC = re.compile(
@@ -93,12 +91,7 @@ _USER_SPEC = re.compile(
 
 
 def normalize_exec_user(user: Any) -> str:
-    """Canonical ``USER`` value for a derived image (``""`` means root).
-
-    Docker treats an absent ``Config.User`` as uid 0, so ``""``/``root``/``0``
-    collapse to ``""``: no restore line is emitted and a root-based image keeps
-    the exact Dockerfile (and therefore cache tag) it had before this fix.
-    """
+    """Canonical ``USER`` value (``""`` means root, so no restore line)."""
     text = str(user or "").strip()
     if text in _ROOT_USER_SPECS:
         return ""
@@ -139,11 +132,7 @@ def _read_exec_user(
 
 
 def _user_identity(base_user: Any) -> dict[str, Any]:
-    """Identity fragment for a non-root base user.
-
-    Omitted for root bases so their derived-image tags (and caches) stay
-    identical to the pre-fix tags; the rendered Dockerfile is identical too.
-    """
+    """Identity fragment for a non-root user (omitted for root: same image)."""
     user = normalize_exec_user(base_user)
     return {"base_user": user} if user else {}
 
@@ -790,11 +779,9 @@ class PreparedGitImage:
             "base_image_id": self.base_image_id,
             "cache_hit": self.cache_hit,
             "provides": ["git"],
-            # Effective Config.User of the derived image. The git layer runs
-            # its install as root and then restores this user, so the agent and
-            # verifier keep the task image's privilege boundary.
+            # Effective Config.User of the derived image: the task image's user,
+            # restored after the root-only bootstrap.
             "exec_user": self.exec_user,
-            "base_user_preserved": True,
         }
 
 

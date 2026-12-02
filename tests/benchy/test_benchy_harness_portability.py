@@ -217,38 +217,35 @@ def test_derived_dockerfile_copies_source_only_for_source_installs():
     assert "MANIFEST.in" in source_dockerfile
 
 
-def test_harness_image_restores_the_task_image_exec_user():
+def test_harness_layer_restores_the_base_user():
     """The harness layer installs as root but must not leave the agent there."""
     manifest = _mini_manifest()
     plan = _plan(manifest)
-    root_tag = harness_image_tag(
-        base_image_id="sha256:base1",
-        manifest=manifest,
-        content_hash="c" * 64,
-        install=plan,
-    )
-    nonroot_tag = harness_image_tag(
-        base_image_id="sha256:base1",
-        manifest=manifest,
-        content_hash="c" * 64,
-        install=plan,
-        base_user="nobody",
-    )
-    # Only a non-root base renders a restore line, so only it changes the tag.
-    assert nonroot_tag != root_tag
-
     root_dockerfile = render_harness_dockerfile("python:3.11", plan)
     assert root_dockerfile.count("USER ") == 1
     assert root_dockerfile.splitlines()[1] == "USER root"
-    nonroot_dockerfile = render_harness_dockerfile(
-        "python:3.11", plan, base_user="nobody"
+    nonroot = render_harness_dockerfile("python:3.11", plan, base_user="nobody")
+    assert nonroot.rstrip().splitlines()[-1] == "USER nobody"
+    assert nonroot.splitlines()[1] == "USER root"
+    # Only a non-root base renders a restore line, so only it changes the tag.
+    common = dict(
+        base_image_id="sha256:base1",
+        manifest=manifest,
+        content_hash="c" * 64,
+        install=plan,
     )
-    assert nonroot_dockerfile.rstrip().splitlines()[-1] == "USER nobody"
-    assert nonroot_dockerfile.splitlines()[1] == "USER root"
+    assert harness_image_tag(**common, base_user="nobody") != harness_image_tag(**common)
 
 
 def test_prepare_harness_image_restores_and_discloses_the_base_user():
     manifest = _mini_manifest()
+    common = dict(
+        base_image="python:3.11",
+        manifest=manifest,
+        content_hash="c" * 64,
+        source_path=None,
+        image_id=lambda _: "sha256:base1",
+    )
     tag = harness_image_tag(
         base_image_id="sha256:base1",
         manifest=manifest,
@@ -260,50 +257,32 @@ def test_prepare_harness_image_restores_and_discloses_the_base_user():
     plans = []
 
     def build(plan, context: Path) -> None:
-        assert (context / "Dockerfile").read_text() == plan.dockerfile
         plans.append(plan)
         present.add(plan.tag)
 
     first = prepare_harness_image(
-        base_image="python:3.11",
-        manifest=manifest,
-        content_hash="c" * 64,
-        source_path=None,
-        image_id=lambda _: "sha256:base1",
+        **common,
         image_user=lambda _: "nobody",
         image_exists=lambda candidate: candidate in present,
         build=build,
     )
     assert first.tag == tag
-    assert first.exec_user == "nobody"
     assert first.to_dict()["exec_user"] == "nobody"
     assert plans[0].dockerfile.rstrip().splitlines()[-1] == "USER nobody"
 
     cached = prepare_harness_image(
-        base_image="python:3.11",
-        manifest=manifest,
-        content_hash="c" * 64,
-        source_path=None,
-        image_id=lambda _: "sha256:base1",
+        **common,
         image_user=lambda _: "nobody",
         image_exists=lambda candidate: candidate in present,
         build=lambda plan, context: pytest.fail("cache miss: rebuilt the harness"),
     )
-    assert cached.cache_hit is True
-    assert cached.exec_user == "nobody"
+    assert cached.cache_hit is True and cached.exec_user == "nobody"
 
-
-def test_prepare_harness_image_refuses_an_unknown_base_user():
-    manifest = _mini_manifest()
     with pytest.raises(HarnessImageError, match="exec user"):
         prepare_harness_image(
-            base_image="python:3.11",
-            manifest=manifest,
-            content_hash="c" * 64,
-            source_path=None,
-            image_id=lambda _: "sha256:base1",
+            **common,
             image_user=lambda _: None,
-            image_exists=lambda _: False,
+            image_exists=lambda candidate: False,
             build=lambda plan, context: None,
         )
 

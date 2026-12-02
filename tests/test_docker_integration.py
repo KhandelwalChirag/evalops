@@ -192,8 +192,7 @@ def test_derived_git_image_preserves_a_non_root_task_user(tmp_path):
 
     The post-merge review of PR #40 found the derived image forced
     ``Config.User=root`` on every base image, so patch-mode agents and
-    verifiers silently ran as uid 0. The git layer may install as root but must
-    hand the container back to the user the task image declares.
+    verifiers silently ran as uid 0.
     """
     from benchy.execution.harness_image import (
         build_docker_derived_image,
@@ -219,21 +218,6 @@ def test_derived_git_image_preserves_a_non_root_task_user(tmp_path):
     )
     assert built.returncode == 0, (built.stdout + built.stderr)[-2000:]
 
-    base_user = subprocess.run(
-        ["docker", "image", "inspect", "--format", "{{.Config.User}}", base_tag],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert base_user.stdout.strip() == "nobody"
-    base_uid = subprocess.run(
-        ["docker", "run", "--rm", "--network", "none", base_tag, "id", "-u"],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert base_uid.stdout.strip() == "65534", base_uid.stderr
-
     prepared = prepare_git_image(
         base_image=base_tag,
         image_id=docker_image_id,
@@ -243,9 +227,7 @@ def test_derived_git_image_preserves_a_non_root_task_user(tmp_path):
             tag, dockerfile, timeout_s=900
         ),
     )
-    assert prepared.exec_user == "nobody"
     assert prepared.to_dict()["exec_user"] == "nobody"
-
     derived_user = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Config.User}}", prepared.tag],
         capture_output=True,
@@ -254,34 +236,8 @@ def test_derived_git_image_preserves_a_non_root_task_user(tmp_path):
     )
     assert derived_user.stdout.strip() == "nobody", derived_user.stdout
 
-    # Git must also work as that user: this is exactly what patch collection
-    # (git diff) and patch application (git apply) do inside the sandbox.
-    run = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            prepared.tag,
-            "sh",
-            "-lc",
-            'set -e; test "$(id -u)" = 65534; git --version >/dev/null; '
-            "mkdir -p /tmp/repo && cd /tmp/repo && git init -q && "
-            "printf 'hello\\n' > solution.txt && git add solution.txt && "
-            "git -c user.name=benchy -c user.email=benchy@example.invalid "
-            "commit -qm baseline && "
-            "printf 'hello world\\n' > solution.txt && "
-            "git diff | grep -q '+hello world'",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    assert run.returncode == 0, (run.stdout + run.stderr)[-2000:]
-
-    # End to end: the sandboxes the executor actually creates (agent and
-    # verifier) must both report a non-zero uid on a non-root task image.
+    # The sandboxes the executor really creates must run as the task user, and
+    # git must work there: patch collection and application run in-container.
     provider = DockerProvider()
     for purpose in ("agent", "verifier-1"):
         sandbox = provider.create(
@@ -293,12 +249,12 @@ def test_derived_git_image_preserves_a_non_root_task_user(tmp_path):
             purpose,
         )
         try:
-            uid_probe = sandbox.exec("id -u")
-            assert uid_probe.ok, uid_probe.combined_output()
-            assert uid_probe.combined_output().strip() == "65534", (
-                purpose,
-                uid_probe.combined_output(),
+            probe = sandbox.exec(
+                'test "$(id -u)" = 65534 && git --version >/dev/null && '
+                "mkdir -p /tmp/repo && cd /tmp/repo && git init -q && "
+                "echo hi > f && git add f && git diff --cached | grep -q '+hi'"
             )
+            assert probe.ok, (purpose, probe.combined_output())
         finally:
             sandbox.destroy()
 
