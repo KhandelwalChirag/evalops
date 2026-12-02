@@ -23,6 +23,27 @@ If required checks are unavailable, the card uses a `local-only` contract and
 Never merge with a red, pending, missing, skipped, or neutral required check.
 Never merge a PR that edits its own tests to pass.
 
+## Single flight
+
+One `lead` review sweep runs at a time, enforced by `ops/bin/lead-sweep`. The
+wrapper takes an exclusive lock (`<state>/lead-sweep.lock`) before any work and
+releases it on exit; the `lead-review` cron job runs the wrapper, not the bare
+prompt.
+
+- A sweep that finds the lock held must not merge, comment, review, or
+  dispatch. It prints `held by <profile> pid <pid> since <t>` and exits 0.
+  Being locked out is a normal outcome, not a failure.
+- A lock older than 45 minutes is abandoned: it is broken with a
+  `broke stale lock` line and the run proceeds. A live sweep touches its lock
+  every 20 seconds, so only a dead sweep goes stale.
+- Never run `ops/prompts/lead-review.md` by hand while a sweep may be running.
+  Check with `ops/bin/lead-sweep --probe` first, or just run
+  `ops/bin/lead-sweep`, which refuses to overlap.
+- Two actors merging on the same PR head is the failure this rule exists to
+  prevent: it produces non-squash history, duplicate review comments, and
+  "already merged" races. Anything that needs a second actor must wait for the
+  lock, not work around it.
+
 ## Marketing policy
 
 - Browser only; no paid X API.

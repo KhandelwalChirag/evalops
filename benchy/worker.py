@@ -78,7 +78,11 @@ class Worker:
         self.setup_runner = setup_runner
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._inflight: dict[str, threading.Thread] = {}
+        # Keyed by (trial_id, attempt), not trial id: a preempted or
+        # lease-expired trial is re-claimed while its previous attempt is still
+        # unwinding, and a trial-id key would hide that stale thread from
+        # stop() and from the max_workers accounting.
+        self._inflight: dict[tuple[str, int], threading.Thread] = {}
         self._setup_inflight: dict[str, threading.Thread] = {}
         self._guard = threading.Lock()
         self._recovered = False
@@ -154,20 +158,23 @@ class Worker:
             )
             if claim is None:
                 break
+            attempt = int(claim.attempt.attempt)
             thread = threading.Thread(
-                target=self._run_claim, args=(claim,), name=f"benchy-trial-{claim.trial.trial_id}"
+                target=self._run_claim,
+                args=(claim,),
+                name=f"benchy-trial-{claim.trial.trial_id}-a{attempt}",
             )
             with self._guard:
-                self._inflight[claim.trial.trial_id] = thread
+                self._inflight[(claim.trial.trial_id, attempt)] = thread
             thread.start()
             started += 1
         self.finalize_terminal_runs()
         return started
 
     def _reap_threads(self) -> None:
-        finished = [trial_id for trial_id, thread in self._inflight.items() if not thread.is_alive()]
-        for trial_id in finished:
-            self._inflight.pop(trial_id, None)
+        finished = [key for key, thread in self._inflight.items() if not thread.is_alive()]
+        for key in finished:
+            self._inflight.pop(key, None)
         done = [job_id for job_id, thread in self._setup_inflight.items() if not thread.is_alive()]
         for job_id in done:
             self._setup_inflight.pop(job_id, None)
@@ -695,7 +702,8 @@ class Worker:
             trial_id = request["trial_id"]
             run_id = request["run_id"]
             if trial_id not in live:
-                behind = trial_id in self._inflight
+                with self._guard:
+                    behind = any(tid == trial_id for tid, _ in self._inflight)
                 detail = (
                     "trial is still provisioning in this worker; no workspace "
                     "exists to snapshot"
