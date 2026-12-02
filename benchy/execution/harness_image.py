@@ -644,7 +644,10 @@ def prepare_harness_image(
 # disclosed on the group so the effective image is auditable.
 
 GIT_IMAGE_PREFIX = "benchy-git"
-GIT_IMAGE_SCHEMA = 1
+# Schema 2 restores the base image's declared ``USER`` after the root-only git
+# install. The bump is required, not cosmetic: the tag is a cache key, so a
+# schema-1 image (which silently ran as root) would otherwise be reused.
+GIT_IMAGE_SCHEMA = 2
 
 # One idempotent shell snippet so the image tag is a function of the exact
 # command that produced it. `command -v git` keeps an image that already ships
@@ -670,6 +673,9 @@ class PreparedGitImage:
     base_image: str
     base_image_id: str
     cache_hit: bool
+    # Effective ``USER`` of the derived image (``""`` means the runtime
+    # default, i.e. root). Disclosed so a report can show the sandbox user.
+    user: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -677,6 +683,7 @@ class PreparedGitImage:
             "base_image": self.base_image,
             "base_image_id": self.base_image_id,
             "cache_hit": self.cache_hit,
+            "user": self.user,
             "provides": ["git"],
         }
 
@@ -694,20 +701,32 @@ def git_image_tag(*, base_image_id: str) -> str:
     return f"{GIT_IMAGE_PREFIX}-{digest}"
 
 
-def render_git_dockerfile(base_image: str) -> str:
-    return "\n".join(
-        [
-            f"FROM {base_image}",
-            "USER root",
-            f"RUN {GIT_BOOTSTRAP_COMMAND}",
-        ]
-    ) + "\n"
+def render_git_dockerfile(base_image: str, *, user: str = "") -> str:
+    """Dockerfile for the git layer.
+
+    The install runs as root because package managers require it, but the
+    sandbox must keep running as the user the base image declared: the derived
+    image is what ``docker run`` starts (``--user`` is unset by default), so
+    dropping ``USER`` would silently escalate every patch-mode trial to root.
+    ``user`` is the base image's ``Config.User``; ``""`` means the image
+    already defaults to root and no restore line is needed.
+    """
+    lines = [
+        f"FROM {base_image}",
+        "USER root",
+        f"RUN {GIT_BOOTSTRAP_COMMAND}",
+    ]
+    restore = str(user or "").strip()
+    if restore:
+        lines.append(f"USER {restore}")
+    return "\n".join(lines) + "\n"
 
 
 def prepare_git_image(
     *,
     base_image: str,
     image_id: Callable[[str], Optional[str]],
+    image_user: Callable[[str], Optional[str]],
     image_exists: Callable[[str], bool],
     build: Callable[..., None],
     lock_for: Optional[Callable[[str], Any]] = None,
@@ -715,9 +734,10 @@ def prepare_git_image(
     """Return a git-capable image derived from ``base_image``.
 
     ``build(tag, dockerfile)`` is injected so the cache contract is testable
-    without a Docker daemon. A base image that is absent locally, or a build
-    that fails, raises :class:`HarnessImageError` — patch mode must never run
-    against an image that cannot collect evidence.
+    without a Docker daemon. A base image that is absent locally, a build that
+    fails, or an unreadable ``Config.User`` raises :class:`HarnessImageError` —
+    patch mode must never run against an image that cannot collect evidence,
+    nor against one that escalated the declared sandbox user to root.
     """
     base = str(base_image or "").strip()
     if not base:
@@ -738,12 +758,32 @@ def prepare_git_image(
             "Build/pull the task image before running a patch-mode trial.",
             base_image=base,
         )
+    try:
+        base_user = image_user(base)
+    except Exception as exc:  # noqa: BLE001
+        raise HarnessImageError(
+            f"cannot read the declared user of {base!r}, so the git layer cannot "
+            f"preserve it: {exc}",
+            base_image=base,
+            detail=str(exc),
+        ) from exc
+    if base_user is None:
+        raise HarnessImageError(
+            f"cannot read the declared user of {base!r}, so the git layer cannot "
+            "preserve it; refusing to derive an image that would run as root",
+            base_image=base,
+        )
+    effective_user = str(base_user).strip()
 
     tag = git_image_tag(base_image_id=base_id)
 
     def _cached() -> PreparedGitImage:
         return PreparedGitImage(
-            tag=tag, base_image=base, base_image_id=base_id, cache_hit=True
+            tag=tag,
+            base_image=base,
+            base_image_id=base_id,
+            cache_hit=True,
+            user=effective_user,
         )
 
     try:
@@ -759,7 +799,7 @@ def prepare_git_image(
         except Exception:  # noqa: BLE001
             pass
         try:
-            build(tag, render_git_dockerfile(base))
+            build(tag, render_git_dockerfile(base, user=effective_user))
         except HarnessImageError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -782,7 +822,11 @@ def prepare_git_image(
                 tag=tag,
             )
         return PreparedGitImage(
-            tag=tag, base_image=base, base_image_id=base_id, cache_hit=False
+            tag=tag,
+            base_image=base,
+            base_image_id=base_id,
+            cache_hit=False,
+            user=effective_user,
         )
 
     if lock_for is None:
@@ -813,6 +857,24 @@ def docker_image_id(image: str) -> Optional[str]:
     if proc.returncode != 0:
         return None
     return proc.stdout.strip() or None
+
+
+def docker_image_user(image: str) -> Optional[str]:
+    """Declared ``Config.User`` of a local image.
+
+    Returns ``""`` when the image declares no user (Docker then runs as root)
+    and ``None`` only when the image cannot be inspected, so callers can tell
+    "runs as root by default" from "unknown user" instead of assuming either.
+    """
+    try:
+        proc = _docker(
+            "image", "inspect", "--format", "{{.Config.User}}", image, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
 
 
 def docker_image_exists(tag: str) -> bool:

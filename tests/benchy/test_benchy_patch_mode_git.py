@@ -19,11 +19,13 @@ import pytest
 
 from benchy.execution.harness_image import (
     GIT_BOOTSTRAP_COMMAND,
+    GIT_IMAGE_SCHEMA,
     HarnessImageError,
     git_image_tag,
     prepare_git_image,
     render_git_dockerfile,
 )
+from benchy.hashing import sha256_json
 from evalops.core.recipe import Recipe
 from evalops.exec.base import SandboxError
 from evalops.exec.local_docker import DockerSandbox
@@ -80,7 +82,9 @@ def _manager(context, monkeypatch):
     return manager, provider
 
 
-def _fake_docker_images(monkeypatch, *, base_id: str = "sha256:base1"):
+def _fake_docker_images(
+    monkeypatch, *, base_id: str = "sha256:base1", base_user: str = ""
+):
     """Injected docker adapters: no daemon, deterministic build recorder."""
     import benchy.execution.harness_image as harness_image
 
@@ -88,6 +92,7 @@ def _fake_docker_images(monkeypatch, *, base_id: str = "sha256:base1"):
     built: list[tuple[str, str]] = []
 
     monkeypatch.setattr(harness_image, "docker_image_id", lambda image: base_id)
+    monkeypatch.setattr(harness_image, "docker_image_user", lambda image: base_user)
     monkeypatch.setattr(harness_image, "docker_image_exists", lambda tag: tag in present)
 
     def build(tag: str, dockerfile: str, *, timeout_s: int = 0) -> None:
@@ -132,6 +137,67 @@ def test_patch_mode_agent_group_runs_on_a_git_capable_image(context, monkeypatch
     assert dockerfile.startswith("FROM python:3.12-slim")
     assert "command -v git" in dockerfile
     assert "git" in dockerfile and ("apt-get install" in dockerfile)
+
+
+def test_patch_mode_agent_group_keeps_the_base_image_user(context, monkeypatch):
+    """A task image that declares a non-root user must keep running as it.
+
+    ``docker_run_flags`` passes no ``--user`` unless hardening asks for one, so
+    the derived image's ``USER`` is the sandbox user. Before the fix the git
+    layer ended at ``USER root`` and every patch-mode group ran as root.
+    """
+    manager, provider = _manager(context, monkeypatch)
+    _present, built = _fake_docker_images(monkeypatch, base_user="appuser")
+
+    group = manager.create(
+        run_id="run_test",
+        trial_id="trial_test",
+        purpose="agent",
+        recipe_id="rec_test",
+        environment={"base_image": "qa-probe-nonroot:1", "workdir": "/workspace"},
+        resources={"timeout_s": 900},
+        harness_manifest=dict(_NO_INSTALL_MANIFEST),
+        harness_content_hash="c" * 64,
+        requires_patch=True,
+    )
+
+    dockerfile = built[0][1]
+    # Root only for the install, then back to the user the base declared.
+    assert dockerfile.splitlines()[-1] == "USER appuser"
+    assert "USER root" in dockerfile.splitlines()
+    assert provider.recipes[0].base_image == group.git_image["tag"]
+    assert group.git_image["user"] == "appuser"
+
+
+def test_failed_git_image_derivation_marks_the_group_failed(context, monkeypatch):
+    """A failed derivation must not look like a group still being provisioned."""
+    manager, provider = _manager(context, monkeypatch)
+    _fake_docker_images(monkeypatch)
+    import benchy.execution.harness_image as harness_image
+
+    def boom(tag: str, dockerfile: str, *, timeout_s: int = 0) -> None:
+        raise HarnessImageError("docker build failed: no space left on device")
+
+    monkeypatch.setattr(harness_image, "build_docker_derived_image", boom)
+
+    with pytest.raises(HarnessImageError, match="no space left"):
+        manager.create(
+            run_id="run_test",
+            trial_id="trial_test",
+            purpose="agent",
+            recipe_id="rec_test",
+            environment={"base_image": "python:3.12-slim", "workdir": "/workspace"},
+            resources={"timeout_s": 900},
+            harness_manifest=dict(_NO_INSTALL_MANIFEST),
+            harness_content_hash="c" * 64,
+            requires_patch=True,
+        )
+
+    groups = context.store.list_groups("run_test")
+    assert len(groups) == 1
+    assert groups[0].state == "FAILED"
+    # No sandbox was started with an image that could not collect a patch.
+    assert provider.recipes == []
 
 
 def test_patch_mode_verifier_group_runs_on_a_git_capable_image(context, monkeypatch):
@@ -188,12 +254,14 @@ def test_git_image_is_content_addressed_and_built_once(monkeypatch):
     first = prepare_git_image(
         base_image="python:3.12-slim",
         image_id=lambda image: "sha256:base1",
+        image_user=lambda image: "",
         image_exists=lambda tag: tag in present,
         build=build,
     )
     second = prepare_git_image(
         base_image="python:3.12-slim",
         image_id=lambda image: "sha256:base1",
+        image_user=lambda image: "",
         image_exists=lambda tag: tag in present,
         build=build,
     )
@@ -218,11 +286,25 @@ def test_git_bootstrap_is_idempotent_and_covers_minimal_images():
     assert GIT_BOOTSTRAP_COMMAND.rstrip().endswith("git --version >/dev/null")
 
 
+def test_git_dockerfile_restores_a_non_root_base_user():
+    dockerfile = render_git_dockerfile("qa-probe-nonroot:1", user="appuser")
+    lines = dockerfile.splitlines()
+    assert lines[0] == "FROM qa-probe-nonroot:1"
+    assert lines.index("USER root") < lines.index(f"RUN {GIT_BOOTSTRAP_COMMAND}")
+    # The derived image's USER is the sandbox user: it must be the last word.
+    assert lines[-1] == "USER appuser"
+    # Numeric and user:group forms are preserved verbatim.
+    assert render_git_dockerfile("b", user="1000:1000").splitlines()[-1] == "USER 1000:1000"
+    # An image that declares no user already runs as root: no empty USER line.
+    assert render_git_dockerfile("python:3.12-slim").splitlines()[-1].startswith("RUN ")
+
+
 def test_failed_build_and_missing_base_image_are_loud():
     with pytest.raises(HarnessImageError, match="no space left"):
         prepare_git_image(
             base_image=BASE,
             image_id=lambda image: "sha256:base1",
+            image_user=lambda image: "",
             image_exists=lambda tag: False,
             build=lambda tag, dockerfile, **kw: (_ for _ in ()).throw(
                 HarnessImageError("docker build failed: no space left on device")
@@ -232,9 +314,49 @@ def test_failed_build_and_missing_base_image_are_loud():
         prepare_git_image(
             base_image="missing:tag",
             image_id=lambda image: None,
+            image_user=lambda image: "",
             image_exists=lambda tag: False,
             build=lambda tag, dockerfile, **kw: None,
         )
+
+
+def test_unreadable_base_user_is_loud_instead_of_deriving_a_root_image():
+    """An unknown ``Config.User`` must fail, never silently fall back to root."""
+    built: list[str] = []
+
+    def build(tag: str, dockerfile: str, *, timeout_s: int = 0) -> None:
+        built.append(dockerfile)
+
+    with pytest.raises(HarnessImageError, match="declared user"):
+        prepare_git_image(
+            base_image=BASE,
+            image_id=lambda image: "sha256:base1",
+            image_user=lambda image: None,
+            image_exists=lambda tag: False,
+            build=build,
+        )
+    with pytest.raises(HarnessImageError, match="declared user"):
+        prepare_git_image(
+            base_image=BASE,
+            image_id=lambda image: "sha256:base1",
+            image_user=lambda image: (_ for _ in ()).throw(RuntimeError("boom")),
+            image_exists=lambda tag: False,
+            build=build,
+        )
+    assert built == []
+
+
+def test_schema_bump_invalidates_schema_1_git_images():
+    """The old tag must not be reused: it was built with the root-forcing USER."""
+    old_identity = {
+        "schema": 1,
+        "base_image_id": "sha256:base1",
+        "bootstrap": GIT_BOOTSTRAP_COMMAND,
+    }
+    old_tag = f"benchy-git-{sha256_json(old_identity)[:16]}"
+    assert GIT_IMAGE_SCHEMA == 2
+    assert git_image_tag(base_image_id="sha256:base1") != old_tag
+
 
 
 # -- trust invariant: never fabricate a patch without git ---------------------

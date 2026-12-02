@@ -443,12 +443,14 @@ class GroupManager:
             build_docker_derived_image,
             docker_image_exists,
             docker_image_id,
+            docker_image_user,
             prepare_git_image,
         )
 
         return prepare_git_image(
             base_image=base_image,
             image_id=docker_image_id,
+            image_user=docker_image_user,
             image_exists=docker_image_exists,
             build=lambda tag, dockerfile: build_docker_derived_image(
                 tag,
@@ -496,6 +498,7 @@ class GroupManager:
         harness_image: dict[str, Any] = {}
         git_image: dict[str, Any] = {}
         if self.driver == "docker":
+            from benchy.execution.harness_image import HarnessImageError
             from evalops.core.recipe import Recipe
 
             base_image = str(environment.get("base_image") or "python:3.12-slim")
@@ -509,8 +512,6 @@ class GroupManager:
                 and purpose in {"agent", "probe", "probe-repro", "health"}
                 and self.settings.harness_image_prepare
             ):
-                from benchy.execution.harness_image import HarnessImageError
-
                 try:
                     prepared = self._prepare_harness_image(
                         base_image=base_image,
@@ -536,8 +537,23 @@ class GroupManager:
             # it with `git apply` in a fresh verifier sandbox. Both need git in
             # the image; derive it once per (base image content) instead of
             # excluding a finished trial as INFRA_SANDBOX at collection time.
+            # A failed derivation is INFRA_ENV like a failed harness build, and
+            # the stored group is FAILED so it cannot be mistaken for one that
+            # is still being provisioned.
             if requires_patch:
-                prepared_git = self._prepare_git_image(base_image=base_image)
+                try:
+                    prepared_git = self._prepare_git_image(base_image=base_image)
+                except Exception as exc:  # noqa: BLE001 - always an infra failure
+                    record.state = "FAILED"
+                    self.store.save_group(record)
+                    if isinstance(exc, HarnessImageError):
+                        raise
+                    raise HarnessImageError(
+                        f"could not prepare the git-capable image from "
+                        f"{base_image!r} for patch collection: {exc}",
+                        base_image=base_image,
+                        detail=str(exc),
+                    ) from exc
                 base_image = prepared_git.tag
                 git_image = prepared_git.to_dict()
             recipe = Recipe(

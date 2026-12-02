@@ -138,12 +138,14 @@ def test_patch_mode_derived_git_image_collects_and_reapplies_the_patch():
         build_docker_derived_image,
         docker_image_exists,
         docker_image_id,
+        docker_image_user,
         prepare_git_image,
     )
 
     prepared = prepare_git_image(
         base_image="python:3.12-slim",
         image_id=docker_image_id,
+        image_user=docker_image_user,
         image_exists=docker_image_exists,
         build=lambda tag, dockerfile: build_docker_derived_image(
             tag, dockerfile, timeout_s=900
@@ -153,6 +155,7 @@ def test_patch_mode_derived_git_image_collects_and_reapplies_the_patch():
     assert prepare_git_image(
         base_image="python:3.12-slim",
         image_id=docker_image_id,
+        image_user=docker_image_user,
         image_exists=docker_image_exists,
         build=lambda tag, dockerfile: (_ for _ in ()).throw(AssertionError("rebuilt")),
     ).cache_hit is True
@@ -182,6 +185,87 @@ def test_patch_mode_derived_git_image_collects_and_reapplies_the_patch():
         assert verifier.get_text("notes.txt") == "public notes\n"
     finally:
         verifier.destroy()
+
+
+def test_derived_git_image_preserves_a_non_root_base_user():
+    """The git layer must not escalate the task image's declared USER to root.
+
+    POLICY §3 post-merge finding on PR #40: ``render_git_dockerfile`` ended at
+    ``USER root`` and ``docker_run_flags`` passes no ``--user`` by default, so
+    a patch-mode trial on an image that declares ``USER appuser`` ran as uid 0
+    and could write root-owned paths the declared user could not.
+    """
+    from benchy.execution.harness_image import (
+        build_docker_derived_image,
+        docker_image_exists,
+        docker_image_id,
+        docker_image_user,
+        git_image_tag,
+        prepare_git_image,
+    )
+
+    base_tag = "benchy-test-nonroot-base:1"
+    build_docker_derived_image(
+        base_tag,
+        "FROM python:3.12-slim\nRUN useradd -u 1000 -m appuser\nUSER appuser\n",
+        timeout_s=600,
+    )
+    assert docker_image_user(base_tag) == "appuser"
+
+    # The derived tag is a cache key, so a previous run (or a previous build of
+    # the broken Dockerfile) would short-circuit the build and hide a
+    # regression. Drop it and build for real.
+    derived_tag = git_image_tag(base_image_id=docker_image_id(base_tag) or "")
+    subprocess.run(
+        ["docker", "image", "rm", "-f", derived_tag],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    dockerfiles: list[str] = []
+
+    def build(tag: str, dockerfile: str, *, timeout_s: int = 900) -> None:
+        dockerfiles.append(dockerfile)
+        build_docker_derived_image(tag, dockerfile, timeout_s=timeout_s)
+
+    prepared = prepare_git_image(
+        base_image=base_tag,
+        image_id=docker_image_id,
+        image_user=docker_image_user,
+        image_exists=docker_image_exists,
+        build=build,
+    )
+
+    assert prepared.cache_hit is False
+    # The image, not a run-time --user flag, decides the sandbox user.
+    assert docker_image_user(prepared.tag) == "appuser"
+    assert prepared.user == "appuser"
+    assert dockerfiles and dockerfiles[0].splitlines()[-1] == "USER appuser"
+    run = subprocess.run(
+        ["docker", "run", "--rm", "--entrypoint", "id", prepared.tag],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stderr
+    assert "uid=1000(appuser)" in run.stdout
+
+    # git is usable by that user, not only by root.
+    git = subprocess.run(
+        ["docker", "run", "--rm", "--entrypoint", "git", prepared.tag, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert git.returncode == 0, git.stderr
+    assert "git version" in git.stdout
+
+    # Production flags add no --user, so the derived USER is what applies.
+    from evalops.exec.local_docker import docker_run_flags
+
+    flags = docker_run_flags(basic_recipe(base_image=prepared.tag), "agent")
+    assert "--user" not in flags
 
 
 def test_verifier_container_is_kernel_network_less():
