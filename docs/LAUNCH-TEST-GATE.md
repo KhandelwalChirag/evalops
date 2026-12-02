@@ -275,15 +275,21 @@ Manual checklist before launch (not automated):
 
 | Job | Trigger | What it runs |
 |---|---|---|
-| `test` | push/PR/nightly | full pytest suite on Python 3.11, 3.12, 3.13 |
-| `docker` | push/PR/nightly | real Docker integration suite |
-| `browser-e2e` | push/PR/nightly | Playwright + Chromium E2E |
-| `install-matrix` | push/PR/nightly | Linux/macOS × Python matrix |
-| `install-wsl-parity` | push/PR/nightly | WSL contract on Linux |
-| `launch-gate` | push/PR/nightly | upgrade, performance, accessibility, installer contracts |
-| `release-artifacts` | push/PR/nightly | wheel/sdist + checksums + SBOM, then clean wheel install and `benchy doctor` |
+| `test` | master push/PR/nightly | full pytest suite on Python 3.11, 3.12, 3.13 |
+| `docker` | master push/PR/nightly | real Docker integration suite |
+| `browser-e2e` | master push/PR/nightly | Playwright + Chromium E2E |
+| `install-matrix` | master push/PR/nightly | Linux/macOS × Python matrix |
+| `install-wsl-parity` | master push/PR/nightly | WSL contract on Linux |
+| `launch-gate` | master push/PR/nightly | upgrade, performance, accessibility, installer contracts |
+| `release-artifacts` | master push/PR/nightly | wheel/sdist + checksums + SBOM, then clean wheel install and `benchy doctor` |
 | `provider` | nightly | provider conformance; live Modal only with secrets |
 | `agent-eval` | nightly | deterministic demo/agent path with the fake model |
+| `harness-matrix` | nightly | real harness E2E matrix; every evidence bundle verified |
+
+`push` is limited to `master`; every PR branch is covered once by
+`pull_request`, so a head SHA never starts two identical suites in parallel.
+`workflow_dispatch` runs the full set, including the nightly-only jobs. The
+trigger contract is pinned by `tests/launch/test_ci_contract.py`.
 
 PR runs stay bounded by per-job timeouts. Docker and Playwright are heavier, but
 they are the launch claims that previously had no automated gate.

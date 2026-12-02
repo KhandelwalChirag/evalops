@@ -634,6 +634,163 @@ def prepare_harness_image(
         return _build_locked()
 
 
+# -- git-capable execution images (patch mode) ------------------------------
+#
+# A patch-mode trial collects the agent's work as a git diff and re-applies it
+# in a fresh verifier sandbox. Both steps need `git` *inside* the container, so
+# a benchmark base image without it (python:*-slim, most minimal distros) turns
+# a finished model call into an INFRA_SANDBOX exclusion after the fact. The
+# derived image below adds git once per base image, content-addressed, and is
+# disclosed on the group so the effective image is auditable.
+
+GIT_IMAGE_PREFIX = "benchy-git"
+GIT_IMAGE_SCHEMA = 1
+
+# One idempotent shell snippet so the image tag is a function of the exact
+# command that produced it. `command -v git` keeps an image that already ships
+# git a no-op layer; a missing package manager exits non-zero so the build
+# fails loudly instead of handing back an image that cannot collect a patch.
+GIT_BOOTSTRAP_COMMAND = (
+    "if command -v git >/dev/null 2>&1; then echo 'benchy: git already present'; "
+    "elif command -v apt-get >/dev/null 2>&1; then "
+    "apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
+    "apt-get install -y -qq --no-install-recommends git && rm -rf /var/lib/apt/lists/*; "
+    "elif command -v apk >/dev/null 2>&1; then apk add --no-cache git; "
+    "elif command -v dnf >/dev/null 2>&1; then dnf install -y git; "
+    "elif command -v yum >/dev/null 2>&1; then yum install -y git; "
+    "elif command -v microdnf >/dev/null 2>&1; then microdnf install -y git; "
+    "else echo 'benchy: no package manager found to install git' >&2; exit 42; fi; "
+    "git --version >/dev/null"
+)
+
+
+@dataclass(frozen=True)
+class PreparedGitImage:
+    tag: str
+    base_image: str
+    base_image_id: str
+    cache_hit: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tag": self.tag,
+            "base_image": self.base_image,
+            "base_image_id": self.base_image_id,
+            "cache_hit": self.cache_hit,
+            "provides": ["git"],
+        }
+
+
+def git_image_identity(*, base_image_id: str) -> dict[str, Any]:
+    return {
+        "schema": GIT_IMAGE_SCHEMA,
+        "base_image_id": base_image_id,
+        "bootstrap": GIT_BOOTSTRAP_COMMAND,
+    }
+
+
+def git_image_tag(*, base_image_id: str) -> str:
+    digest = sha256_json(git_image_identity(base_image_id=base_image_id))[:16]
+    return f"{GIT_IMAGE_PREFIX}-{digest}"
+
+
+def render_git_dockerfile(base_image: str) -> str:
+    return "\n".join(
+        [
+            f"FROM {base_image}",
+            "USER root",
+            f"RUN {GIT_BOOTSTRAP_COMMAND}",
+        ]
+    ) + "\n"
+
+
+def prepare_git_image(
+    *,
+    base_image: str,
+    image_id: Callable[[str], Optional[str]],
+    image_exists: Callable[[str], bool],
+    build: Callable[..., None],
+    lock_for: Optional[Callable[[str], Any]] = None,
+) -> PreparedGitImage:
+    """Return a git-capable image derived from ``base_image``.
+
+    ``build(tag, dockerfile)`` is injected so the cache contract is testable
+    without a Docker daemon. A base image that is absent locally, or a build
+    that fails, raises :class:`HarnessImageError` — patch mode must never run
+    against an image that cannot collect evidence.
+    """
+    base = str(base_image or "").strip()
+    if not base:
+        raise HarnessImageError(
+            "patch mode needs git inside the trial image, but the group declares no base image"
+        )
+    try:
+        base_id = str(image_id(base) or "").strip()
+    except Exception as exc:  # noqa: BLE001 - image inspection is the infra seam
+        raise HarnessImageError(
+            f"cannot inspect {base!r} to add git for patch collection: {exc}",
+            base_image=base,
+            detail=str(exc),
+        ) from exc
+    if not base_id:
+        raise HarnessImageError(
+            f"task image {base!r} is not available locally, so git cannot be added to it. "
+            "Build/pull the task image before running a patch-mode trial.",
+            base_image=base,
+        )
+
+    tag = git_image_tag(base_image_id=base_id)
+
+    def _cached() -> PreparedGitImage:
+        return PreparedGitImage(
+            tag=tag, base_image=base, base_image_id=base_id, cache_hit=True
+        )
+
+    try:
+        if image_exists(tag):
+            return _cached()
+    except Exception:  # noqa: BLE001 - an inspect failure means "not cached"
+        pass
+
+    def _build_locked() -> PreparedGitImage:
+        try:
+            if image_exists(tag):
+                return _cached()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            build(tag, render_git_dockerfile(base))
+        except HarnessImageError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HarnessImageError(
+                f"could not build a git-capable image from {base!r} for patch "
+                f"collection: {exc}",
+                base_image=base,
+                tag=tag,
+                detail=str(exc),
+            ) from exc
+        try:
+            present = bool(image_exists(tag))
+        except Exception:  # noqa: BLE001
+            present = False
+        if not present:
+            raise HarnessImageError(
+                f"git-capable image build finished but {tag} is not present; "
+                "patch mode cannot collect or apply a patch without git",
+                base_image=base,
+                tag=tag,
+            )
+        return PreparedGitImage(
+            tag=tag, base_image=base, base_image_id=base_id, cache_hit=False
+        )
+
+    if lock_for is None:
+        return _build_locked()
+    with lock_for(tag):
+        return _build_locked()
+
+
 # -- real Docker adapters (not used by the pure unit tests) -----------------
 
 
@@ -665,6 +822,43 @@ def docker_image_exists(tag: str) -> bool:
         return _docker("image", "inspect", tag, timeout=30).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def build_docker_derived_image(
+    tag: str,
+    dockerfile: str,
+    *,
+    timeout_s: int = DEFAULT_HARNESS_BUILD_TIMEOUT_S,
+) -> None:
+    """Build a self-contained derived image (no extra build context files).
+
+    Used for the git-capable layer that patch-mode groups need. The Dockerfile
+    is written into a temporary context so the build is reproducible from the
+    string alone (its content is part of the image tag).
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="benchy-derived-build-") as tmp:
+        context = Path(tmp)
+        (context / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+        proc = _docker(
+            "build",
+            "-t",
+            tag,
+            "--label",
+            "benchy.managed=true",
+            "--label",
+            "benchy.derived-image=true",
+            "-f",
+            str(context / "Dockerfile"),
+            str(context),
+            timeout=timeout_s,
+        )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-4000:]
+        raise HarnessImageError(
+            f"docker build failed for {tag}: {detail}", tag=tag, detail=detail
+        )
 
 
 def build_docker_harness_image(
