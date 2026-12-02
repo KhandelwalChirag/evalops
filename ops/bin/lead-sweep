@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# lead-sweep — single-flight wrapper around the lead review sweep.
+#
+# Two `lead` sweeps ran concurrently on 2026-12-02 and raced each other's
+# merges. This wrapper makes one sweep at a time a hard rule instead of a
+# prompt suggestion: the sweep only runs while it owns
+# <state>/lead-sweep.lock, and a second invocation exits 0 immediately,
+# printing who holds the lock.
+#
+# Usage:
+#   ops/bin/lead-sweep            # take the lock and run the sweep
+#   ops/bin/lead-sweep --probe    # report free / held, never run, never take
+#   ops/bin/lead-sweep --noop     # take the lock, hold it briefly, run nothing
+#
+# Acceptance tests: ops/bin/test-lead-sweep
+#
+# Knobs (env):
+#   LEAD_SWEEP_STATE          state dir, default
+#                             /c/Users/hkhan/AppData/Local/hermes/cache/benchy-ops
+#   LEAD_SWEEP_PROFILE        profile that runs the sweep (default: lead)
+#   LEAD_SWEEP_PROMPT         prompt file (default: ops/prompts/lead-review.md)
+#   LEAD_SWEEP_HERMES         hermes executable (default: found on PATH)
+#   LEAD_SWEEP_STALE_MINUTES  age at which a lock is abandoned (default: 45)
+#   LEAD_SWEEP_HOLD           seconds --noop holds the lock (default: 2)
+#
+# Exit codes: 0 when the sweep ran, when the lock was held by someone else
+# (that is a normal no-op, not an error), or when --probe reported state;
+# the sweep's own status when it ran; 2 on usage errors.
+set -uo pipefail
+
+MODE=run
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --probe) MODE=probe ;;
+    --noop)  MODE=noop ;;
+    --run)   MODE=run ;;
+    -h|--help)
+      sed -n '3,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *)
+      echo "lead-sweep: unknown argument: $1" >&2
+      echo "usage: lead-sweep [--probe|--noop|--run]" >&2
+      exit 2 ;;
+  esac
+  shift
+done
+
+REPO="${LEAD_SWEEP_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+STATE="${LEAD_SWEEP_STATE:-/c/Users/hkhan/AppData/Local/hermes/cache/benchy-ops}"
+LOCK="$STATE/lead-sweep.lock"
+OWNER="$LOCK/owner"
+LOG="$STATE/lead-sweep.log"
+PROFILE="${LEAD_SWEEP_PROFILE:-lead}"
+PROMPT="${LEAD_SWEEP_PROMPT:-$REPO/ops/prompts/lead-review.md}"
+STALE_MIN="${LEAD_SWEEP_STALE_MINUTES:-45}"
+HOLD="${LEAD_SWEEP_HOLD:-2}"
+
+ACQUIRED=0
+HB_PID=""
+CHILD_PID=""
+HELD_MSG=""
+
+now_iso() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+
+log() {
+  mkdir -p "$STATE" 2>/dev/null || true
+  printf '%s lead-sweep[%s] %s\n' "$(now_iso)" "$$" "$*" >>"$LOG" 2>/dev/null || true
+}
+
+# Read one field out of the lock's owner file. Empty when absent.
+owner_field() {
+  [ -f "$OWNER" ] || return 0
+  sed -n "s/^$1=//p" "$OWNER" 2>/dev/null | head -1
+}
+
+# Prints the path when the lock dir is older than $1 minutes; empty otherwise.
+older_than() {
+  find "$LOCK" -maxdepth 0 -mmin "+$1" 2>/dev/null
+}
+
+lock_description() {
+  local profile pid since
+  profile="$(owner_field profile)"
+  pid="$(owner_field pid)"
+  since="$(owner_field since)"
+  [ -n "$since" ] || since="$(date -r "$LOCK" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo unknown)"
+  printf 'held by %s pid %s since %s\n' "${profile:-unknown}" "${pid:-unknown}" "$since"
+}
+
+write_owner() {
+  # Written inside a lock dir we already own; a partially written owner file
+  # only degrades the message, never the exclusion.
+  {
+    printf 'profile=%s\n' "$PROFILE"
+    printf 'pid=%s\n' "$$"
+    printf 'since=%s\n' "$(now_iso)"
+    printf 'host=%s\n' "$(hostname 2>/dev/null || echo unknown)"
+  } >"$OWNER" 2>/dev/null || true
+  ACQUIRED=1
+}
+
+# Sets ACQUIRED=1 and returns 0 when this process owns the lock; sets
+# HELD_MSG and returns 1 when another process holds it. Must run in the
+# current shell (never inside $(...)) so ACQUIRED survives for the trap.
+acquire() {
+  mkdir -p "$STATE" 2>/dev/null || true
+
+  # mkdir is the atomic primitive: exactly one process creates the directory.
+  if mkdir "$LOCK" 2>/dev/null; then
+    write_owner
+    log "acquired mode=$MODE"
+    return 0
+  fi
+
+  # Someone holds it. Abandoned only when the directory is older than
+  # STALE_MIN minutes; a running sweep touches its lock every 20s, so a live
+  # sweep is never stale.
+  if [ -n "$(older_than "$STALE_MIN")" ]; then
+    local victim="$LOCK.stale.$$" desc
+    desc="$(lock_description)"
+    # Rename, don't rm: only one of two racing breakers can win the rename,
+    # and a fresh lock that slipped in between is put back untouched.
+    if mv "$LOCK" "$victim" 2>/dev/null; then
+      if [ -z "$(find "$victim" -maxdepth 0 -mmin "+$STALE_MIN" 2>/dev/null)" ]; then
+        mv "$victim" "$LOCK" 2>/dev/null || true
+        HELD_MSG="$desc"
+        log "held (raced a fresh lock onto the stale path)"
+        return 1
+      fi
+      rm -rf "$victim"
+      printf 'broke stale lock: %s\n' "${desc#held by }"
+      log "broke stale lock: ${desc#held by }"
+      if mkdir "$LOCK" 2>/dev/null; then
+        write_owner
+        log "acquired mode=$MODE after breaking stale lock"
+        return 0
+      fi
+    fi
+  fi
+
+  HELD_MSG="$(lock_description)"
+  log "held: $HELD_MSG"
+  return 1
+}
+
+start_heartbeat() {
+  # Keep a long sweep from being mistaken for an abandoned one. Output goes to
+  # /dev/null so the loop (and any sleep left behind when it is killed) never
+  # holds the caller's stdout open.
+  ( while :; do
+      sleep 20
+      [ -d "$LOCK" ] || exit 0
+      touch "$LOCK" 2>/dev/null || exit 0
+    done ) >/dev/null 2>&1 &
+  HB_PID=$!
+}
+
+stop_heartbeat() {
+  [ -n "${HB_PID:-}" ] || return 0
+  kill "$HB_PID" 2>/dev/null || true
+  pkill -P "$HB_PID" 2>/dev/null || true
+  wait "$HB_PID" 2>/dev/null || true
+  HB_PID=""
+}
+
+release() {
+  stop_heartbeat
+  # Bash defers traps until the running foreground command returns, so the
+  # sweep runs as a waited-on child: a signal interrupts the wait and lands
+  # here while the child is still alive. Stop it, or a killed sweep would keep
+  # merging in the background with no lock held.
+  if [ -n "${CHILD_PID:-}" ]; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    pkill -P "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+    CHILD_PID=""
+  fi
+  [ "$ACQUIRED" = 1 ] || return 0
+  # Only remove a lock we still own.
+  if [ "$(owner_field pid)" = "$$" ]; then
+    rm -rf "$LOCK" 2>/dev/null || true
+    log "released"
+  fi
+  ACQUIRED=0
+}
+
+trap release EXIT
+trap 'release; exit 130' INT
+trap 'release; exit 143' TERM
+
+hermes_bin() {
+  if [ -n "${LEAD_SWEEP_HERMES:-}" ]; then
+    printf '%s\n' "$LEAD_SWEEP_HERMES"
+    return 0
+  fi
+  if command -v hermes >/dev/null 2>&1; then
+    command -v hermes
+    return 0
+  fi
+  # Cron script runs get a sanitised PATH; fall back to the install path.
+  local candidate
+  for candidate in \
+    "/c/Users/hkhan/AppData/Local/hermes/hermes-agent/.hermes/bin/hermes.exe" \
+    "/c/Users/hkhan/AppData/Local/hermes/hermes-agent/.hermes/bin/hermes"; do
+    if [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+case "$MODE" in
+  probe)
+    # Read-only: a probe never takes the lock and never disturbs a live sweep.
+    if [ -d "$LOCK" ]; then
+      lock_description
+      if [ -n "$(older_than "$STALE_MIN")" ]; then
+        echo "(lock is older than ${STALE_MIN}m; a run would break it)"
+      fi
+      exit 0
+    fi
+    echo "free"
+    exit 0
+    ;;
+  noop)
+    if ! acquire; then
+      printf '%s\n' "$HELD_MSG"
+      exit 0
+    fi
+    echo "acquired"
+    sleep "$HOLD"
+    exit 0
+    ;;
+  run)
+    if [ -f "$REPO/ops/STOP" ]; then
+      echo "STOP file present: lead sweep not run"
+      exit 0
+    fi
+    if ! acquire; then
+      printf '%s\n' "$HELD_MSG"
+      exit 0
+    fi
+    start_heartbeat
+    if ! bin="$(hermes_bin)"; then
+      echo "lead-sweep: hermes executable not found (set LEAD_SWEEP_HERMES)" >&2
+      log "error: hermes executable not found"
+      exit 127
+    fi
+    if [ ! -f "$PROMPT" ]; then
+      echo "lead-sweep: prompt file not found: $PROMPT" >&2
+      log "error: prompt file not found: $PROMPT"
+      exit 2
+    fi
+    log "run start profile=$PROFILE prompt=$PROMPT"
+    "$bin" -p "$PROFILE" chat -q "$(cat "$PROMPT")" &
+    CHILD_PID=$!
+    wait "$CHILD_PID"
+    rc=$?
+    CHILD_PID=""
+    log "run end profile=$PROFILE rc=$rc"
+    exit "$rc"
+    ;;
+esac

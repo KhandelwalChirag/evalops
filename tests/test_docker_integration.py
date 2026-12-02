@@ -127,6 +127,63 @@ def test_git_baseline_diff_and_isolated_apply():
         verifier.destroy()
 
 
+def test_patch_mode_derived_git_image_collects_and_reapplies_the_patch():
+    """Patch mode on an image without git: the derived layer makes it work.
+
+    run_d4cdf65b8006586d lost a finished trial to INFRA_SANDBOX because
+    python:3.12-slim ships no git. The git-capable derived image must let the
+    agent sandbox collect a real diff and a fresh verifier sandbox apply it.
+    """
+    from benchy.execution.harness_image import (
+        build_docker_derived_image,
+        docker_image_exists,
+        docker_image_id,
+        prepare_git_image,
+    )
+
+    prepared = prepare_git_image(
+        base_image="python:3.12-slim",
+        image_id=docker_image_id,
+        image_exists=docker_image_exists,
+        build=lambda tag, dockerfile: build_docker_derived_image(
+            tag, dockerfile, timeout_s=900
+        ),
+    )
+    assert prepared.tag.startswith("benchy-git-")
+    assert prepare_git_image(
+        base_image="python:3.12-slim",
+        image_id=docker_image_id,
+        image_exists=docker_image_exists,
+        build=lambda tag, dockerfile: (_ for _ in ()).throw(AssertionError("rebuilt")),
+    ).cache_hit is True
+
+    provider = DockerProvider()
+    agent = provider.create(
+        basic_recipe(recipe_id="docker-git-image", base_image=prepared.tag, network=False),
+        "agent",
+    )
+    try:
+        assert agent.has_git is True
+        assert not agent.has_changes()
+        agent.put_text("notes.txt", "public notes\n")
+        patch = agent.diff()
+        assert "notes.txt" in patch
+        assert "+public notes" in patch
+    finally:
+        agent.destroy()
+
+    verifier = provider.create(
+        basic_recipe(recipe_id="docker-git-image", base_image=prepared.tag, network=False),
+        "verifier",
+    )
+    try:
+        assert verifier.has_git is True
+        verifier.apply_patch(patch)
+        assert verifier.get_text("notes.txt") == "public notes\n"
+    finally:
+        verifier.destroy()
+
+
 def test_verifier_container_is_kernel_network_less():
     """A verifier policy wins over recipe.network: only loopback exists."""
     from benchy.network_policy import build_policy
