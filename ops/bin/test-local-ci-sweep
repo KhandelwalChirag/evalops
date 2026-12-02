@@ -250,6 +250,10 @@ check e2e-replaced-exit "2" "$rc2"
 echo "19) this test did not touch the real ops/reports/ci/sweep.log"
 REALROOT=$(sed -n 's/^ROOT="${LOCAL_CI_ROOT:-\(.*\)}"$/\1/p' "$SWEEP" | head -1)
 REALLOG="$REALROOT/ops/reports/ci/sweep.log"
+# Guard against a vacuous pass: if the default root cannot be read out of the
+# sweep, this check would silently prove nothing.
+[ -n "$REALROOT" ] && [ -f "$REALLOG" ] && found=yes || found=no
+check real-sweep-log-found "yes" "$found"
 touched=no
 if [ -f "$REALLOG" ] && grep -qF -- "$T" "$REALLOG"; then touched=yes; fi
 check real-sweep-log-untouched "no" "$touched"
