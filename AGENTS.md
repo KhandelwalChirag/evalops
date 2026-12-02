@@ -40,6 +40,19 @@ The host is Windows; the real toolchain is WSL2 Ubuntu.
 - QA verifies after merge. A failure becomes a new linked card; it is never
   silently dropped.
 
+## Board hygiene
+
+- One failure, one card. Before creating a card, run `hermes kanban list` and
+  `hermes kanban list --status running` and search the board for the same
+  symptom; comment on the existing card instead of creating a second one.
+  Duplicate cards buy two branches for one fix and burn the quota cap.
+- Respect the caps in `ops/BUDGET.md`: max 5 cards in `running`, max 3 workers.
+  If the board is at the cap, comment on the responsible card instead of
+  creating a new runnable one.
+- `ops/` is the control plane: reports, prompts, and ops scripts may be
+  committed to `master` by `chief`. Product code (`benchy/`, `evalops/`,
+  `tests/`, `scripts/`) never is.
+
 ## Forbidden
 
 - Editing verifier, gold, or protected test fixtures to make a test pass.

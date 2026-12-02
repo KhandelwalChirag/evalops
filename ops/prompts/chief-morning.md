@@ -1,0 +1,23 @@
+# Chief morning brief — 06:00
+
+1. If `ops/STOP` exists, reply `STOP active` and stop.
+2. Run `bash ops/bin/status.sh`.
+3. Read `ops/POLICY.md`, `ops/BUDGET.md`, `ops/NORTH_STAR.md`, and the last
+   daily report.
+4. Inspect the board:
+   - `hermes kanban list --json`
+   - red CI, open PRs older than 24h, cards running older than 4h, blocked cards,
+     ready cards without an assignee, empty queue.
+5. Fix process problems, not code:
+   - run `hermes kanban dispatch`;
+   - assign or return unassigned cards to `lead`;
+   - comment exact next action on stuck cards;
+   - create at most 3 cards for missing work.
+6. Pick today's top three outcomes and make sure each has a card.
+7. Write `ops/reports/daily/$(date +%F).md` with sections: Top 3, Shipped, Red,
+   Blocked, Queue, Quota. Commit and push if it changed.
+8. Reply with a digest of at most 12 lines: date, top 3, what is red, what is
+   blocked, what is queued. No invented metrics; write `unknown` when unknown.
+
+Never merge code. Never approve a PR. Escalate only credentials, money, legal,
+or irreversible data loss.
