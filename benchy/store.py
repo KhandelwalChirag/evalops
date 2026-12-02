@@ -556,19 +556,52 @@ class Store:
         legacy table has no ``seq`` column, and every row reads back as 0 until
         backfilled, so this must run before the unique index exists. ``rowid``
         *is* the historical insertion order, which is what the column records.
-        Idempotent: once the column exists the ALTER/backfill are skipped.
+
+        Atomic and idempotent, like ``_migrate_checkpoint_sequence``: the ALTER
+        and the backfill commit together, so a crash cannot leave a table whose
+        ``seq`` column exists but is all zeros. A database already in that state
+        is repaired instead of failing on ``idx_setup_jobs_seq`` -- the failure
+        mode of the first cut of this migration. ``seq`` legitimately starts at
+        1, so any row still at 0 was never backfilled; it is numbered above the
+        current maximum in ``rowid`` order, which keeps the repair unique and
+        puts rows written by a pre-``seq`` binary after the rows it followed.
         """
-        with self._lock:
+        with self._tx() as c:
             columns = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(setup_jobs)")
+                row["name"] for row in c.execute("PRAGMA table_info(setup_jobs)")
             }
             if "seq" not in columns:
-                self._conn.execute(
+                c.execute(
                     "ALTER TABLE setup_jobs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0"
                 )
-                self._conn.execute("UPDATE setup_jobs SET seq = rowid")
-            self._conn.execute(
+                backfill = True
+            else:
+                backfill = (
+                    c.execute(
+                        "SELECT 1 FROM setup_jobs WHERE seq = 0 LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+            if backfill:
+                max_seq = c.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM setup_jobs"
+                ).fetchone()[0]
+                c.executemany(
+                    "UPDATE setup_jobs SET seq = ? WHERE job_id = ?",
+                    [
+                        (max_seq + offset, row["job_id"])
+                        for offset, row in enumerate(
+                            c.execute(
+                                "SELECT job_id FROM setup_jobs "
+                                "WHERE seq = 0 ORDER BY rowid"
+                            ).fetchall(),
+                            start=1,
+                        )
+                    ],
+                )
+            # Safe to enforce only now: a legacy table had no seq column when
+            # _SCHEMA ran, and the backfill above gives every row a unique value.
+            c.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_setup_jobs_seq "
                 "ON setup_jobs(seq)"
             )

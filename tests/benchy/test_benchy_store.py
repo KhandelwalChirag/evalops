@@ -252,3 +252,72 @@ def test_old_database_migrates_setup_job_sequence_from_rowid(settings):
         assert seq == {"setup_legacy_first": 1, "setup_legacy_retry": 2}
     finally:
         store.close()
+
+
+def test_half_migrated_setup_job_sequence_is_repaired_not_fatal(settings):
+    """An interrupted legacy migration must not brick the home database.
+
+    The first cut of the ``seq`` migration committed the ALTER on its own, so a
+    crash before the backfill left ``seq`` present, every row at 0 and no
+    ``idx_setup_jobs_seq``. On that database ``CREATE UNIQUE INDEX`` raised
+    ``sqlite3.IntegrityError`` from ``Store.__init__`` on every start, i.e. the
+    CLI could not open its own home. Opening must repair the column instead.
+    """
+    import sqlite3
+
+    from benchy.store import Store
+
+    settings.ensure()
+    raw = sqlite3.connect(str(settings.db_path))
+    try:
+        raw.executescript(_PRE_SEQ_SETUP_JOBS_SCHEMA)
+        raw.execute(
+            "ALTER TABLE setup_jobs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0"
+        )
+        raw.executemany(
+            "INSERT INTO setup_jobs(job_id,session_id,project_id,status,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?)",
+            [
+                ("setup_legacy_first", "setup_legacy", "proj_order", "cancelled", 200.0, 200.0),
+                ("setup_legacy_retry", "setup_legacy", "proj_order", "queued", 100.0, 100.0),
+            ],
+        )
+        raw.commit()
+        # The exact interrupted state: column present, no unique index yet.
+        assert (
+            raw.execute(
+                "SELECT 1 FROM sqlite_master"
+                " WHERE type='index' AND name='idx_setup_jobs_seq'"
+            ).fetchone()
+            is None
+        )
+    finally:
+        raw.close()
+
+    store = Store(settings)
+    try:
+        current = store.get_setup_job_for_session("setup_legacy")
+        assert current is not None
+        assert current["job_id"] == "setup_legacy_retry"
+    finally:
+        store.close()
+
+    with sqlite3.connect(str(settings.db_path)) as check:
+        seq = dict(check.execute("SELECT job_id, seq FROM setup_jobs").fetchall())
+        assert seq == {"setup_legacy_first": 1, "setup_legacy_retry": 2}
+        assert (
+            check.execute(
+                "SELECT 1 FROM sqlite_master"
+                " WHERE type='index' AND name='idx_setup_jobs_seq'"
+            ).fetchone()
+            is not None
+        )
+    # The repair is idempotent: a second start opens and leaves the order alone.
+    reopened = Store(settings)
+    try:
+        current = reopened.get_setup_job_for_session("setup_legacy")
+        assert current is not None
+        assert current["job_id"] == "setup_legacy_retry"
+    finally:
+        reopened.close()
+
