@@ -4,7 +4,7 @@ set -uo pipefail
 cd /c/Users/hkhan/evalops 2>/dev/null || exit 0
 [ -f ops/STOP ] && exit 0
 
-STATE="C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchdog.state"
+STATE="${WATCHDOG_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchdog.state}"
 msg=""
 add() { msg="${msg}$1"$'\n'; }
 
@@ -19,11 +19,27 @@ if ! wsl bash -lc 'docker version >/dev/null 2>&1'; then
   if [ "$ok" = 1 ]; then add "Docker was down; started it."; else add "Docker is down and did not start within 90s."; fi
 fi
 
-# Latest master CI
-ci=$(gh run list --branch master --limit 1 --json status,conclusion,displayTitle --jq '.[0] | "\(.status) \(.conclusion // "-") \(.displayTitle)"' 2>/dev/null)
-case "$ci" in
-  *"completed failure"*) add "master CI is red: ${ci}" ;;
-esac
+# Latest master CI, distinguished three ways: not run yet, cannot run (billing or
+# workflow startup), or a real failure. Reporting all three as "red" sent the chief
+# chasing the 2026-12-02 billing wall as if it were a test regression.
+git fetch -q origin master 2>/dev/null || true
+head_short=$(git rev-parse --short origin/master 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "")
+ci=$(gh run list --branch master --limit 1 \
+  --json databaseId,status,conclusion,displayTitle,headSha \
+  --jq '.[0] | "\(.databaseId)|\(.status)|\(.conclusion // "-")|\(.headSha[0:7])|\(.displayTitle)"' 2>/dev/null)
+if [ -n "${ci:-}" ]; then
+  IFS='|' read -r run_id run_status run_conc run_sha run_title <<< "$ci"
+  if [ -n "${run_sha:-}" ] && [ -n "${head_short:-}" ] && [ "$run_sha" != "$head_short" ]; then
+    add "master CI has not run on the current head ($head_short); latest run is $run_sha ($run_status/$run_conc)"
+  elif [ "${run_conc:-}" = "failure" ]; then
+    jobs_started=$(gh run view "$run_id" --json jobs --jq '[.jobs[] | (.steps | length)] | add' 2>/dev/null)
+    if [ "${jobs_started:-1}" = "0" ]; then
+      add "master CI cannot run: no job started on $run_sha (billing or workflow startup) - $run_title"
+    else
+      add "master CI is red: $run_sha $run_title"
+    fi
+  fi
+fi
 
 # Queue pump — respect the running cap from ops/BUDGET.md (5 running cards)
 running=$(hermes kanban list --status running 2>/dev/null | grep -c '^●')
