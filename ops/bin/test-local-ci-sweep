@@ -258,5 +258,139 @@ touched=no
 if [ -f "$REALLOG" ] && grep -qF -- "$T" "$REALLOG"; then touched=yes; fi
 check real-sweep-log-untouched "no" "$touched"
 
+# ---------------------------------------------------------------------------
+# 20) test_behind_head_is_updated_before_gating
+# ---------------------------------------------------------------------------
+# One pass is one serialized gate-then-merge step: a BEHIND head is updated
+# before it is gated, a green is merged only while its head is still the head,
+# a green staled by another merge is discarded, and a pass never starts a
+# second gate. Driven against a stateful `gh` stub and a gate stub, so no suite
+# and no network.
+test_behind_head_is_updated_before_gating() {
+  local S="$T/sweep20"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root"
+
+  # Stateful gh stub. `pr list` serves the candidate list, `pr view` serves the
+  # PR's current head and merge state, `pr update-branch` swaps in the head
+  # GitHub created, `pr merge` is recorded, and the status API is answered per
+  # commit SHA. Everything is appended to $FAKE_GH_LOG so a test can assert what
+  # the sweep asked for -- and, more importantly, what it never asked for.
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB2'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+cmd="${1:-} ${2:-}"
+case "$cmd" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr update-branch")
+    [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
+    cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr merge") exit 0 ;;
+  "api repos/"*)
+    sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
+    if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
+    printf '[]\n'; exit 0 ;;
+  *) exit 1 ;;
+esac
+GHSTUB2
+  cat > "$S/home/.local/bin/git" <<'GITSTUB2'
+#!/bin/sh
+exit 1
+GITSTUB2
+  # Gate stub. Records which SHA the PR head holds at gate time, whether the
+  # pass lock was held while it ran, and optionally re-stales the head (as a
+  # neighbouring merge would) by copying view.after.json over view.json.
+  cat > "$S/bin/gate" <<'GATESTUB'
+#!/bin/sh
+printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
+if [ -d "$LOCAL_CI_LOCK" ]; then echo lock-present >> "$FAKE_LOCK_LOG"; else echo no-lock >> "$FAKE_LOCK_LOG"; fi
+sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "$FAKE_STATE/view.json" 2>/dev/null | head -1 >> "$FAKE_GATE_SHA_LOG"
+[ -f "$FAKE_STATE/gate.red" ] && exit 1
+if [ -f "$FAKE_STATE/view.after.json" ]; then cp "$FAKE_STATE/view.after.json" "$FAKE_STATE/view.json"; fi
+exit 0
+GATESTUB
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/git" "$S/bin/gate"
+
+  sweep2() {
+    HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
+      FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" \
+      FAKE_LOCK_LOG="$S/lock.state" bash "$SWEEP"
+  }
+  reset2() {
+    rm -rf "$ST" "$S/lock" "$S/sweep.log"
+    mkdir -p "$ST"; : > "$S/gh.calls"; : > "$S/gate.calls"; : > "$S/gate.sha"; : > "$S/lock.state"
+  }
+  # 40-hex heads, so the stub and the assertions cannot drift on a typo.
+  local H_OLD=1111111111111111111111111111111111111111
+  local H_NEW=2222222222222222222222222222222222222222
+  local H_GREEN=3333333333333333333333333333333333333333
+  local H_BEHIND=4444444444444444444444444444444444444444
+  local H_UPD=5555555555555555555555555555555555555555
+
+  echo "  a) a BEHIND head is updated first and only the new head is gated"
+  # Two actionable PRs: the pass must gate the first and end, never start a
+  # second gate in the same pass (#105 stays for the next pass).
+  reset2
+  printf '[{"number":101,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":105,"updatedAt":"2026-12-03T02:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_OLD" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_NEW" > "$ST/view.updated.json"
+  out=$(sweep2); rc=$?
+  check behind-exit 0 "$rc"
+  check_has behind-update-branch "pr update-branch 101" "$(cat "$S/gh.calls")"
+  check behind-gate-once 1 "$(grep -c . "$S/gate.calls")"
+  check behind-gated-head "$H_NEW" "$(head -1 "$S/gate.sha")"
+  # The stale head is never gated, merged, or even read a status for.
+  check behind-stale-sha-untouched 0 "$(grep -c "$H_OLD" "$S/gh.calls")"
+  check behind-gate-lock-held "lock-present" "$(head -1 "$S/lock.state")"
+  check_has behind-merge "pr merge 101" "$(cat "$S/gh.calls")"
+  check_has behind-merge-match-head "--match-head-commit $H_NEW" "$(cat "$S/gh.calls")"
+  check behind-second-pr-untouched 0 "$(grep -c ' 105' "$S/gh.calls")"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check behind-lock-released gone "$lk"
+
+  echo "  b) a CLEAN head with a green local-ci status is merged, gate not started"
+  reset2
+  printf '[{"number":102,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_GREEN" > "$ST/view.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_GREEN.json"
+  out=$(sweep2); rc=$?
+  check green-exit 0 "$rc"
+  check green-no-gate 0 "$(grep -c . "$S/gate.calls")"
+  check_has green-merge "pr merge 102" "$(cat "$S/gh.calls")"
+  check_has green-merge-match-head "--match-head-commit $H_GREEN" "$(cat "$S/gh.calls")"
+
+  echo "  c) a green whose head fell BEHIND during the gate is discarded, not merged"
+  reset2
+  printf '[{"number":103,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_BEHIND" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD" > "$ST/view.updated.json"
+  # A neighbouring merge lands while the gate runs: the gated head is BEHIND now.
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_UPD" > "$ST/view.after.json"
+  out=$(sweep2); rc=$?
+  check stale-exit 0 "$rc"
+  check_has stale-green-message "stale-green discarded $H_UPD" "$out"
+  check_has stale-green-log "stale-green discarded $H_UPD" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check stale-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+
+  echo "  d) the gate never releases the pass lock"
+  # The sweep hands its lock identity down instead of having the gate take it
+  # again; the gate must leave that lock alone on exit.
+  rm -rf "$S/inh"; lc_acquire "$S/inh"; INRUN=$LC_RUN
+  HOME="$S/home" FAKE_STATE="$ST" \
+    LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/inh" LOCAL_CI_LOCK_OWNER="$INRUN" \
+    LOCAL_CI_GH="$S/home/.local/bin/gh" bash "$LOCALCI" 101 >"$S/inh.out" 2>&1
+  [ -d "$S/inh" ] && inh=present || inh=gone
+  check inherited-lock-kept present "$inh"
+  check inherited-owner "$INRUN" "$(lc_owner_get "$S/inh" run)"
+  # It must have got past the lock: the lock is not re-acquired, so the run
+  # reaches the (stubbed, failing) fetch instead of refusing with exit 2.
+  check_has inherited-reached-gate "fetch failed" "$(cat "$S/inh.out" 2>/dev/null)"
+}
+
+test_behind_head_is_updated_before_gating
+
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
