@@ -1,6 +1,40 @@
 #!/usr/bin/env bash
 # Benchy watchdog: silent when healthy, prints only state changes.
 set -uo pipefail
+
+# The shared toolchain lives at the repo root; WATCHDOG_ROOT is overridable so
+# ops/bin/test-watchdog-venv can drive the probe against scratch roots.
+WATCHDOG_ROOT="${WATCHDOG_ROOT:-/mnt/c/Users/hkhan/evalops}"
+VENV_BROKEN='Shared .venv is broken (no working .venv/bin/python); rebuild it only from a dedicated ops task (POLICY §Shared toolchain) — cards must not delete or --clear it.'
+
+# Run a snippet against the shared venv on whichever side of the Windows/WSL
+# boundary this script was started from: cron runs it in git-bash, where the
+# Linux interpreter has to be reached through wsl.
+venv_sh() {
+  if [ -n "${WSL_DISTRO_NAME:-}" ] || [ -d /mnt/c ]; then bash -c "$1"
+  else wsl bash -lc "$1"; fi
+}
+
+# Healthy means the editable install works, not just that the directory shape
+# exists: the 2026-12-02 breakage had pyvenv.cfg and no bin/ at all, and a
+# half-rebuilt venv can have a python that cannot `import benchy`. Detect only:
+# this function never writes inside the venv (POLICY §Shared toolchain).
+venv_probe() {
+  local py="$WATCHDOG_ROOT/.venv/bin/python"
+  venv_sh "test -x '$py' && '$py' -c 'import benchy'" >/dev/null 2>&1
+}
+
+# `--probe-only` runs just the venv check and reports it; ops/bin/test-watchdog-venv
+# drives this so no docker/gh/dispatch side effect fires during the test.
+if [ "${1:-}" = "--probe-only" ]; then
+  if venv_probe; then exit 0; fi
+  printf '%s\n' "$VENV_BROKEN"
+  exit 1
+fi
+
+# Sourced by a test: expose the helpers above and run no checks.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+
 cd /c/Users/hkhan/evalops 2>/dev/null || exit 0
 [ -f ops/STOP ] && exit 0
 
@@ -8,8 +42,14 @@ STATE="${WATCHDOG_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchd
 msg=""
 add() { msg="${msg}$1"$'\n'; }
 
-# Docker Desktop / WSL daemon
-if ! wsl bash -lc 'docker version >/dev/null 2>&1'; then
+# Report a broken venv instead of letting every interpreter-backed check
+# misread it (a missing python used to surface as "Benchy API is down").
+venv_ok=0
+if venv_probe; then venv_ok=1; else add "$VENV_BROKEN"; fi
+
+# Docker Desktop / WSL daemon. Skipped while the venv is broken: `benchy up`
+# runs from that interpreter, so starting Docker would only hard-fail.
+if [ "$venv_ok" = 1 ] && ! wsl bash -lc 'docker version >/dev/null 2>&1'; then
   cmd.exe /c start "" "C:\Program Files\Docker\Docker\Docker Desktop.exe" >/dev/null 2>&1
   ok=0
   for _ in $(seq 1 30); do
