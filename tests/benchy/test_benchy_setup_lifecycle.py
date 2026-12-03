@@ -130,6 +130,90 @@ def test_edit_draft_in_place_preserves_identity_and_audits(api_client, context, 
     assert "secret-file://" not in raw
 
 
+def test_setup_edit_updated_at_never_regresses_when_clock_steps_back(
+    api_client, context, builtins, monkeypatch
+):
+    """A backwards host-clock step must not move a session's audit clock back.
+
+    This host's wall clock is measured to step back by up to ~1.65 s under
+    load. The edit must still stamp ``updated_at`` at or above the value
+    already stored on the record, and must never rewrite ``created_at``.
+    """
+    from benchy import hashing
+    from benchy import setup as setup_mod
+
+    created = _create(api_client, builtins)
+    floor = float(created["updated_at"])
+    stepped_back = floor - 1.65  # the worst measured backward step on this host
+
+    # The module clock ``setup`` reads and the hashing clock the floor is
+    # taken against both report the stepped-back time.
+    monkeypatch.setattr(setup_mod, "now", lambda: stepped_back)
+    monkeypatch.setattr(hashing, "now", lambda: stepped_back)
+
+    edited = api_client.patch(
+        f"/api/v1/setup/sessions/{created['session_id']}",
+        json={
+            "commit": "main",
+            "trials_per_task": 3,
+            "max_usd": 9.5,
+            "actor": "alice",
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    payload = edited.json()
+    assert payload["created_at"] == created["created_at"]
+    assert payload["updated_at"] >= floor
+
+
+def test_setup_second_edit_never_regresses_below_stored_updated_at(
+    api_client, context, builtins, monkeypatch
+):
+    """A later edit must floor against the *stored* stamp, not ``created_at``.
+
+    The edit path composes a fresh record whose ``updated_at`` is the session's
+    ``created_at``. Once an earlier edit has advanced the stamp, a backwards
+    clock step between created_at and that stamp must not move ``updated_at``
+    backwards below the value already persisted.
+    """
+    from benchy import hashing
+    from benchy import setup as setup_mod
+
+    created = _create(api_client, builtins)
+    session_id = created["session_id"]
+    created_at = float(created["created_at"])
+
+    # Deterministic first edit: the clock sits 5 s ahead, so the stored stamp
+    # is unambiguously above created_at regardless of the host clock.
+    first_stamp = created_at + 5.0
+    monkeypatch.setattr(setup_mod, "now", lambda: first_stamp)
+    monkeypatch.setattr(hashing, "now", lambda: first_stamp)
+    first = api_client.patch(
+        f"/api/v1/setup/sessions/{session_id}",
+        json={"trials_per_task": 3, "actor": "alice"},
+    )
+    assert first.status_code == 200, first.text
+    stored = float(first.json()["updated_at"])
+    assert stored > created_at
+
+    # The clock steps back by half the gap: still above created_at, but below
+    # the stored stamp. Flooring against created_at would regress the record.
+    stepped_back = created_at + (stored - created_at) / 2.0
+    monkeypatch.setattr(setup_mod, "now", lambda: stepped_back)
+    monkeypatch.setattr(hashing, "now", lambda: stepped_back)
+
+    second = api_client.patch(
+        f"/api/v1/setup/sessions/{session_id}",
+        json={"trials_per_task": 4, "actor": "alice"},
+    )
+    assert second.status_code == 200, second.text
+    payload = second.json()
+    assert payload["created_at"] == created["created_at"]
+    assert float(payload["updated_at"]) >= stored, (
+        f"regressed below stored updated_at: {payload['updated_at']} < {stored}"
+    )
+
+
 def test_edit_is_idempotent_with_an_idempotency_key(api_client, context, builtins):
     created = _create(api_client, builtins)
     session_id = created["session_id"]
