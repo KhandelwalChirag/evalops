@@ -46,8 +46,10 @@ benchy 2.1.0
 ... "ok": true ...
 ```
 
-`benchy doctor` exits `1` when a **required** check fails, including a busy
-dashboard port. Pick another port if needed:
+`benchy doctor` exits `1` when a **required** check fails. A busy dashboard
+port fails unless the listener proves it is Benchy: an already-running
+dashboard on the configured port is reported `[pass] ... already running`,
+while a port held by anything else still fails. Pick another port in that case:
 
 ```bash
 BENCHY_PORT=8800 benchy doctor
@@ -228,7 +230,8 @@ benchy ci <run_id>
 
 The README lists the full command surface. Every data command supports `--json`;
 exit codes are stable (`0` success, `1` failed measurement/verification, `2`
-usage/API error, `3` infrastructure error).
+usage/API error, `3` infrastructure error, `4` reachable but not healthy — `benchy
+health` got an answer that was not `status: "ok"`).
 
 ## 7. Housekeeping
 
