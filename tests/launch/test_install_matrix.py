@@ -9,6 +9,7 @@ and the matrix checker reports each supported platform and Python version.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -23,6 +24,7 @@ INSTALL = ROOT / "install.sh"
 MATRIX = ROOT / "scripts" / "launch" / "install_matrix.py"
 MATRIX_SH = ROOT / "scripts" / "launch" / "install_matrix.sh"
 DOCS = ROOT / "docs" / "LAUNCH-TEST-GATE.md"
+GITATTRIBUTES = ROOT / ".gitattributes"
 
 
 def _run(args: list[str], *, env: dict[str, str] | None = None, cwd: Path = ROOT):
@@ -121,6 +123,7 @@ def test_install_matrix_check_passes_for_this_host():
     assert payload["checks"]["install_script_parses"] is True
     assert payload["checks"]["install_fallbacks_present"] is True
     assert payload["checks"]["pyproject_supported"] is True
+    assert payload["checks"]["checkout_line_endings_lf"] is True
 
 
 @pytest.mark.parametrize("platform", ["linux", "wsl", "macos"])
@@ -145,3 +148,49 @@ def test_install_matrix_script_is_executable_and_parses():
     assert MATRIX_SH.exists()
     syntax = _run(["bash", "-n", str(MATRIX_SH)])
     assert syntax.returncode == 0, syntax.stderr
+
+
+def test_checkout_normalizes_text_to_lf():
+    """A Windows checkout (`core.autocrlf=true`) must still materialize LF.
+
+    Without an ``eol=lf`` rule the working tree gets CRLF, ``bash -n
+    install.sh`` fails with a syntax error, and 10 launch tests go red for a
+    reason unrelated to the change under test.
+    """
+    assert GITATTRIBUTES.exists(), (
+        "missing .gitattributes: Windows checkouts with core.autocrlf=true "
+        "materialize CRLF and break the launch gate"
+    )
+    rules = [
+        line.split("#", 1)[0].strip()
+        for line in GITATTRIBUTES.read_text(encoding="utf-8").splitlines()
+    ]
+    rules = [rule for rule in rules if rule]
+    assert any(
+        rule.split()[0] == "*" and "text=auto" in rule and "eol=lf" in rule
+        for rule in rules
+    ), rules
+    assert any(
+        rule.split()[0] == "*.sh" and "eol=lf" in rule for rule in rules
+    ), rules
+
+
+def _load_matrix_module():
+    spec = importlib.util.spec_from_file_location("install_matrix_under_test", MATRIX)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_install_matrix_reports_a_crlf_checkout_explicitly(tmp_path: Path, monkeypatch):
+    module = _load_matrix_module()
+    script = tmp_path / "install.sh"
+    script.write_bytes(b"#!/usr/bin/env bash\r\nset -euo pipefail\r\necho hi\r\n")
+    monkeypatch.setattr(module, "INSTALL_SCRIPT", script)
+    monkeypatch.setattr(module, "INTERPRETER_ROOTS", ())
+    payload = module.check(platform_override="linux")
+    assert payload["checks"]["checkout_line_endings_lf"] is False
+    assert "CRLF checkout detected" in payload["detail"]["line_endings"]
+    assert "install.sh" in payload["detail"]["line_endings"]
+    assert payload["ok"] is False
