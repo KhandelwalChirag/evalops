@@ -181,6 +181,35 @@ def test_latest_checkpoint_follows_write_order_not_wall_clock(context):
     assert "UNIQUE" in index_sql[0]
 
 
+def test_latest_checkpoint_orders_by_write_sequence(context):
+    """Two captures stamped with the same instant: the later write wins.
+
+    A coarse or frozen clock makes ``created_at`` a tie, and on a tie the old
+    ``ORDER BY created_at DESC`` fell back to the first row in scan order, i.e.
+    the *older* snapshot. Dependency-free proof that write order -- not the
+    timestamp -- decides "latest".
+    """
+    trial_id = "tr_tie"
+    first = context.store.save_checkpoint(
+        _ckpt(trial_id, kind="BASELINE", created_at=1500.0, tag="baseline")
+    )
+    second = context.store.save_checkpoint(
+        _ckpt(trial_id, kind="POST_AGENT", created_at=1500.0, tag="post-agent")
+    )
+    assert first.checkpoint_id != second.checkpoint_id
+    assert first.created_at == second.created_at
+    latest = context.store.latest_checkpoint(trial_id)
+    assert latest is not None
+    assert latest.checkpoint_id == second.checkpoint_id
+    assert latest.kind == "POST_AGENT"
+    # The inventory stays in insertion order for the same reason.
+    inventory = context.store.list_checkpoints("run_repro")
+    assert [item.checkpoint_id for item in inventory] == [
+        first.checkpoint_id,
+        second.checkpoint_id,
+    ]
+
+
 def test_resaving_a_checkpoint_keeps_its_sequence(context):
     trial_id = "tr_repro"
     first = context.store.save_checkpoint(
@@ -216,6 +245,89 @@ CREATE TABLE checkpoints (
   workspace_json TEXT NOT NULL DEFAULT '{}',
   resume_mode TEXT NOT NULL DEFAULT 'none',
   created_at REAL NOT NULL
+);
+"""
+
+
+# -- setup job ordering ----------------------------------------------------
+#
+# The API reports "the" job of a setup session from ``get_setup_job_for_session``.
+# Ordering those rows by ``created_at`` made the answer depend on the wall clock:
+# WSL2 under load can step ``time.time()`` backwards between a cancel and the
+# retry, and the retry response then reported the cancelled job's id even though
+# a second job had been created. Insert order is the only total order here.
+
+
+def _setup_job(job_id, *, status, created_at, session_id="setup_order"):
+    return {
+        "job_id": job_id,
+        "session_id": session_id,
+        "project_id": "proj_order",
+        "status": status,
+        "phase": status,
+        "created_at": created_at,
+        "updated_at": created_at,
+    }
+
+
+def test_current_setup_job_follows_insert_order_not_the_wall_clock(context):
+    context.store.create_setup_job(
+        _setup_job("setup_first", status="cancelled", created_at=200.0)
+    )
+    context.store.create_setup_job(
+        _setup_job("setup_second", status="queued", created_at=100.0)
+    )
+    # The retry job was inserted last but is stamped 100s "earlier"; the session
+    # must still report it, or a retried setup looks like an id reuse.
+    assert (
+        context.store.get_setup_job_for_session("setup_order")["job_id"]
+        == "setup_second"
+    )
+    assert (
+        context.store.get_setup_job_for_session("setup_order", active_only=True)[
+            "job_id"
+        ]
+        == "setup_second"
+    )
+
+
+def test_saving_a_setup_job_keeps_its_position_in_the_session_history(context):
+    first = context.store.create_setup_job(
+        _setup_job("setup_first", status="cancelled", created_at=200.0)
+    )[0]
+    context.store.create_setup_job(
+        _setup_job("setup_second", status="cancelled", created_at=100.0)
+    )
+    saved = context.store.save_setup_job({**first, "phase_detail": "audited"})
+    assert saved["phase_detail"] == "audited"
+    assert (
+        context.store.get_setup_job_for_session("setup_order")["job_id"]
+        == "setup_second"
+    )
+
+
+_PRE_SEQ_SETUP_JOBS_SCHEMA = """
+CREATE TABLE setup_jobs (
+  job_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  phase TEXT NOT NULL DEFAULT 'queued',
+  phase_detail TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  attempt INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 2,
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  cancel_reason TEXT NOT NULL DEFAULT '',
+  holder_id TEXT NOT NULL DEFAULT '',
+  lease_expires_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  started_at REAL,
+  finished_at REAL,
+  error_json TEXT NOT NULL DEFAULT '{}',
+  result_json TEXT NOT NULL DEFAULT '{}',
+  phases_json TEXT NOT NULL DEFAULT '[]'
 );
 """
 
@@ -278,4 +390,110 @@ def test_old_database_migrates_checkpoint_sequence_from_rowid(settings):
         assert seqs == [1, 2]
     finally:
         store.close()
+
+
+def test_old_database_migrates_setup_job_sequence_from_rowid(settings):
+    """A pre-``seq`` home must keep its historical job order after upgrade."""
+    # Imported here so this test owns its own legacy-DB setup and does not
+    # collide with the checkpoint sequence migration in the same file.
+    import sqlite3
+
+    from benchy.store import Store
+
+    settings.ensure()
+    raw = sqlite3.connect(str(settings.db_path))
+    try:
+        raw.executescript(_PRE_SEQ_SETUP_JOBS_SCHEMA)
+        raw.executemany(
+            "INSERT INTO setup_jobs(job_id,session_id,project_id,status,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?)",
+            [
+                ("setup_legacy_first", "setup_legacy", "proj_order", "cancelled", 200.0, 200.0),
+                ("setup_legacy_retry", "setup_legacy", "proj_order", "queued", 100.0, 100.0),
+            ],
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    store = Store(settings)
+    try:
+        current = store.get_setup_job_for_session("setup_legacy")
+        assert current is not None
+        # The retry was inserted second with a smaller timestamp; after the
+        # backfill it must still be the session's current job.
+        assert current["job_id"] == "setup_legacy_retry"
+        with sqlite3.connect(str(settings.db_path)) as check:
+            seq = dict(check.execute("SELECT job_id, seq FROM setup_jobs").fetchall())
+        assert seq == {"setup_legacy_first": 1, "setup_legacy_retry": 2}
+    finally:
+        store.close()
+
+
+def test_half_migrated_setup_job_sequence_is_repaired_not_fatal(settings):
+    """An interrupted legacy migration must not brick the home database.
+
+    The first cut of the ``seq`` migration committed the ALTER on its own, so a
+    crash before the backfill left ``seq`` present, every row at 0 and no
+    ``idx_setup_jobs_seq``. On that database ``CREATE UNIQUE INDEX`` raised
+    ``sqlite3.IntegrityError`` from ``Store.__init__`` on every start, i.e. the
+    CLI could not open its own home. Opening must repair the column instead.
+    """
+    import sqlite3
+
+    from benchy.store import Store
+
+    settings.ensure()
+    raw = sqlite3.connect(str(settings.db_path))
+    try:
+        raw.executescript(_PRE_SEQ_SETUP_JOBS_SCHEMA)
+        raw.execute(
+            "ALTER TABLE setup_jobs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0"
+        )
+        raw.executemany(
+            "INSERT INTO setup_jobs(job_id,session_id,project_id,status,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?)",
+            [
+                ("setup_legacy_first", "setup_legacy", "proj_order", "cancelled", 200.0, 200.0),
+                ("setup_legacy_retry", "setup_legacy", "proj_order", "queued", 100.0, 100.0),
+            ],
+        )
+        raw.commit()
+        # The exact interrupted state: column present, no unique index yet.
+        assert (
+            raw.execute(
+                "SELECT 1 FROM sqlite_master"
+                " WHERE type='index' AND name='idx_setup_jobs_seq'"
+            ).fetchone()
+            is None
+        )
+    finally:
+        raw.close()
+
+    store = Store(settings)
+    try:
+        current = store.get_setup_job_for_session("setup_legacy")
+        assert current is not None
+        assert current["job_id"] == "setup_legacy_retry"
+    finally:
+        store.close()
+
+    with sqlite3.connect(str(settings.db_path)) as check:
+        seq = dict(check.execute("SELECT job_id, seq FROM setup_jobs").fetchall())
+        assert seq == {"setup_legacy_first": 1, "setup_legacy_retry": 2}
+        assert (
+            check.execute(
+                "SELECT 1 FROM sqlite_master"
+                " WHERE type='index' AND name='idx_setup_jobs_seq'"
+            ).fetchone()
+            is not None
+        )
+    # The repair is idempotent: a second start opens and leaves the order alone.
+    reopened = Store(settings)
+    try:
+        current = reopened.get_setup_job_for_session("setup_legacy")
+        assert current is not None
+        assert current["job_id"] == "setup_legacy_retry"
+    finally:
+        reopened.close()
 

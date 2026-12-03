@@ -1178,7 +1178,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--artifacts", action="store_true", help="sweep unreferenced artifact blobs and tmp files"
     )
     p.add_argument(
-        "--images", action="store_true", help="remove stale benchy-harness-* images"
+        "--images", action="store_true", help="remove stale benchy-harness-* and benchy-git-* images"
     )
     p.add_argument(
         "--containers", action="store_true", help="remove stopped benchy-managed containers"
