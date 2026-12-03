@@ -505,3 +505,77 @@ def test_cli_models_rotate_and_delete_key(context, capsys, monkeypatch):
         assert deleted["deleted"] is True
         assert deleted["file_removed"] is True
         assert not path.exists()
+
+
+# ---------------------------------------------------------------------------
+# `benchy health` exit-code contract.
+#
+# The watchdog gates its API restart on `if ! ... benchy health --json`; a zero
+# exit must therefore mean "API up", and every failure path must be non-zero.
+# ---------------------------------------------------------------------------
+
+
+def _closed_port() -> int:
+    """Reserve then release a TCP port so nothing is listening on it."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+def test_health_json_unreachable_api_exits_nonzero(capsys):
+    from benchy import cli
+
+    url = f"http://127.0.0.1:{_closed_port()}"
+    code = main(["health", "--url", url, "--json"])
+    captured = capsys.readouterr()
+
+    # Non-zero is what makes `if ! ... health` in ops/bin/watchdog.sh true.
+    assert code == cli.EXIT_INFRA
+    assert code != 0
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["status"] == "unreachable"
+    assert payload["url"] == url
+    assert "unreachable" in payload["detail"]
+
+
+def test_health_json_reachable_api_exits_zero(api_server, capsys):
+    from benchy import cli
+
+    code = main(["health", "--url", api_server, "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0 == cli.EXIT_OK
+    assert payload["ok"] is True
+    assert payload["status"] == "ok"
+    assert payload["product"] == "benchy"
+
+
+def test_health_json_degraded_uses_distinct_exit_code(monkeypatch, capsys):
+    from benchy import cli
+
+    monkeypatch.setattr(
+        cli.ApiClient,
+        "get",
+        lambda self, path: {"status": "degraded", "product": "benchy"},
+    )
+    code = main(["health", "--url", "http://127.0.0.1:1", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == cli.EXIT_DEGRADED
+    assert code not in {0, cli.EXIT_INFRA}
+    assert payload["ok"] is False
+    assert payload["status"] == "degraded"
+
+    # A reachable API that answers with an HTTP error is degraded, not "down".
+    def _http_error(self, path):
+        raise cli.ApiError(500, {"detail": "boom"})
+
+    monkeypatch.setattr(cli.ApiClient, "get", _http_error)
+    code = main(["health", "--url", "http://127.0.0.1:1", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == cli.EXIT_DEGRADED
+    assert payload["ok"] is False
+    assert payload["status"] == "error"
+    assert payload["http_status"] == 500
