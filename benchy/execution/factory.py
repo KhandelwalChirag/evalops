@@ -68,6 +68,8 @@ class DockerGroup:
         self.purpose = purpose
         self.workspace = "/workspace"
         self.harness_dir = "/opt/benchy-harness"
+        # Disclosed derived git layer for patch-mode groups ({} when unused).
+        self.git_image: dict[str, Any] = {}
         self._destroyed = False
         self._logs: list[str] = []
 
@@ -408,6 +410,7 @@ class GroupManager:
             build_docker_harness_image,
             docker_image_exists,
             docker_image_id,
+            docker_image_user,
             prepare_harness_image,
         )
 
@@ -418,6 +421,7 @@ class GroupManager:
             source_path=harness_source_path,
             source_subdir=harness_source_subdir,
             image_id=docker_image_id,
+            image_user=docker_image_user,
             image_exists=docker_image_exists,
             build=lambda plan, context: build_docker_harness_image(
                 plan,
@@ -427,6 +431,36 @@ class GroupManager:
             lock_for=self._harness_lock,
         )
         return prepared
+
+    def _prepare_git_image(self, *, base_image: str) -> Any:
+        """Derive a git-capable image for a patch-mode group.
+
+        Patch collection (``git diff``) and patch application (``git apply``)
+        both run inside the sandbox, so an image without git would exclude a
+        trial after the model already answered. Raises
+        :class:`HarnessImageError` (``INFRA_ENV``) rather than running the
+        trial without a way to collect evidence.
+        """
+        from benchy.execution.harness_image import (
+            build_docker_derived_image,
+            docker_image_exists,
+            docker_image_id,
+            docker_image_user,
+            prepare_git_image,
+        )
+
+        return prepare_git_image(
+            base_image=base_image,
+            image_id=docker_image_id,
+            image_user=docker_image_user,
+            image_exists=docker_image_exists,
+            build=lambda tag, dockerfile: build_docker_derived_image(
+                tag,
+                dockerfile,
+                timeout_s=int(self.settings.harness_image_build_timeout_s or 1800),
+            ),
+            lock_for=self._harness_lock,
+        )
 
     def create(
         self,
@@ -444,6 +478,7 @@ class GroupManager:
         harness_content_hash: str = "",
         harness_source_path: str | Path | None = None,
         harness_source_subdir: str = ".",
+        requires_patch: bool = False,
     ) -> Any:
         group_id = new_id("grp")
         network_policy, hardening = self._policy_for(
@@ -463,7 +498,9 @@ class GroupManager:
         )
         self.store.save_group(record)
         harness_image: dict[str, Any] = {}
+        git_image: dict[str, Any] = {}
         if self.driver == "docker":
+            from benchy.execution.harness_image import HarnessImageError
             from evalops.core.recipe import Recipe
 
             base_image = str(environment.get("base_image") or "python:3.12-slim")
@@ -477,8 +514,6 @@ class GroupManager:
                 and purpose in {"agent", "probe", "probe-repro", "health"}
                 and self.settings.harness_image_prepare
             ):
-                from benchy.execution.harness_image import HarnessImageError
-
                 try:
                     prepared = self._prepare_harness_image(
                         base_image=base_image,
@@ -500,6 +535,29 @@ class GroupManager:
                 harness_image = prepared.to_dict()
                 if prepared.preinstalled:
                     base_image = prepared.tag
+            # Patch mode collects `git diff` inside the sandbox and re-applies
+            # it with `git apply` in a fresh verifier sandbox. Both need git in
+            # the image; derive it once per (base image content) instead of
+            # excluding a finished trial as INFRA_SANDBOX at collection time.
+            # A failed derivation is an infra failure like a failed harness
+            # build, and the stored group is marked FAILED so it cannot be
+            # mistaken for one that is still being provisioned.
+            if requires_patch:
+                try:
+                    prepared_git = self._prepare_git_image(base_image=base_image)
+                except Exception as exc:  # noqa: BLE001 - always an infra failure
+                    record.state = "FAILED"
+                    self.store.save_group(record)
+                    if isinstance(exc, HarnessImageError):
+                        raise
+                    raise HarnessImageError(
+                        f"could not prepare the git-capable image from "
+                        f"{base_image!r} for patch collection: {exc}",
+                        base_image=base_image,
+                        detail=str(exc),
+                    ) from exc
+                base_image = prepared_git.tag
+                git_image = prepared_git.to_dict()
             recipe = Recipe(
                 recipe_id=recipe_id,
                 base_image=base_image,
@@ -549,6 +607,7 @@ class GroupManager:
             group.harness_image_cache_hit = bool(harness_image.get("cache_hit"))
             group.harness_preinstalled = bool(harness_image.get("preinstalled"))
             group.harness_install = dict(harness_image.get("install") or {})
+            group.git_image = dict(git_image)
         else:
             root = self.settings.run_dir(run_id) / "sandboxes" / group_id
             group = LocalGroup(
@@ -583,6 +642,8 @@ class GroupManager:
             }
             if harness_image:
                 record.stats["harness_image"] = dict(harness_image)
+            if git_image:
+                record.stats["git_image"] = dict(git_image)
         except Exception:
             record.stats = {"driver": self.driver, "isolated": self.isolated}
         self.store.save_group(record)

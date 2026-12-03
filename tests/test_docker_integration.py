@@ -127,6 +127,138 @@ def test_git_baseline_diff_and_isolated_apply():
         verifier.destroy()
 
 
+def test_patch_mode_derived_git_image_collects_and_reapplies_the_patch():
+    """Patch mode on an image without git: the derived layer makes it work.
+
+    run_d4cdf65b8006586d lost a finished trial to INFRA_SANDBOX because
+    python:3.12-slim ships no git. The git-capable derived image must let the
+    agent sandbox collect a real diff and a fresh verifier sandbox apply it.
+    """
+    from benchy.execution.harness_image import (
+        build_docker_derived_image,
+        docker_image_exists,
+        docker_image_id,
+        docker_image_user,
+        prepare_git_image,
+    )
+
+    prepared = prepare_git_image(
+        base_image="python:3.12-slim",
+        image_id=docker_image_id,
+        image_user=docker_image_user,
+        image_exists=docker_image_exists,
+        build=lambda tag, dockerfile: build_docker_derived_image(
+            tag, dockerfile, timeout_s=900
+        ),
+    )
+    assert prepared.tag.startswith("benchy-git-")
+    assert prepare_git_image(
+        base_image="python:3.12-slim",
+        image_id=docker_image_id,
+        image_user=docker_image_user,
+        image_exists=docker_image_exists,
+        build=lambda tag, dockerfile: (_ for _ in ()).throw(AssertionError("rebuilt")),
+    ).cache_hit is True
+
+    provider = DockerProvider()
+    agent = provider.create(
+        basic_recipe(recipe_id="docker-git-image", base_image=prepared.tag, network=False),
+        "agent",
+    )
+    try:
+        assert agent.has_git is True
+        assert not agent.has_changes()
+        agent.put_text("notes.txt", "public notes\n")
+        patch = agent.diff()
+        assert "notes.txt" in patch
+        assert "+public notes" in patch
+    finally:
+        agent.destroy()
+
+    verifier = provider.create(
+        basic_recipe(recipe_id="docker-git-image", base_image=prepared.tag, network=False),
+        "verifier",
+    )
+    try:
+        assert verifier.has_git is True
+        verifier.apply_patch(patch)
+        assert verifier.get_text("notes.txt") == "public notes\n"
+    finally:
+        verifier.destroy()
+
+
+def test_derived_git_image_preserves_a_non_root_task_user(tmp_path):
+    """A task image with ``USER nobody`` must stay non-root after the git layer.
+
+    The post-merge review of PR #40 found the derived image forced
+    ``Config.User=root`` on every base image, so patch-mode agents and
+    verifiers silently ran as uid 0.
+    """
+    from benchy.execution.harness_image import (
+        build_docker_derived_image,
+        docker_image_exists,
+        docker_image_id,
+        docker_image_user,
+        prepare_git_image,
+    )
+
+    base_tag = "benchy-test-nonroot-base:latest"
+    (tmp_path / "Dockerfile").write_text(
+        # A realistic non-root task image: the declared user owns its workdir.
+        "FROM python:3.12-slim\n"
+        "RUN mkdir -p /workspace && chown nobody:nogroup /workspace\n"
+        "USER nobody\n",
+        encoding="utf-8",
+    )
+    built = subprocess.run(
+        ["docker", "build", "-q", "-t", base_tag, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert built.returncode == 0, (built.stdout + built.stderr)[-2000:]
+
+    prepared = prepare_git_image(
+        base_image=base_tag,
+        image_id=docker_image_id,
+        image_user=docker_image_user,
+        image_exists=docker_image_exists,
+        build=lambda tag, dockerfile: build_docker_derived_image(
+            tag, dockerfile, timeout_s=900
+        ),
+    )
+    assert prepared.to_dict()["exec_user"] == "nobody"
+    derived_user = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Config.User}}", prepared.tag],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert derived_user.stdout.strip() == "nobody", derived_user.stdout
+
+    # The sandboxes the executor really creates must run as the task user, and
+    # git must work there: patch collection and application run in-container.
+    provider = DockerProvider()
+    for purpose in ("agent", "verifier-1"):
+        sandbox = provider.create(
+            basic_recipe(
+                recipe_id=f"docker-git-image-{purpose}",
+                base_image=prepared.tag,
+                network=False,
+            ),
+            purpose,
+        )
+        try:
+            probe = sandbox.exec(
+                'test "$(id -u)" = 65534 && git --version >/dev/null && '
+                "mkdir -p /tmp/repo && cd /tmp/repo && git init -q && "
+                "echo hi > f && git add f && git diff --cached | grep -q '+hi'"
+            )
+            assert probe.ok, (purpose, probe.combined_output())
+        finally:
+            sandbox.destroy()
+
+
 def test_verifier_container_is_kernel_network_less():
     """A verifier policy wins over recipe.network: only loopback exists."""
     from benchy.network_policy import build_policy

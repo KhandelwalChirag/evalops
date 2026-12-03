@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Local CI gate: run the required checks on a PR head and post a `local-ci`
+# commit status. Replaces GitHub-hosted Actions on this repo (no billing).
+#
+# Usage: ops/bin/local-ci.sh <pr-number>
+# Exit: 0 success, 1 failed, 2 usage/lock/infra.
+#
+# Single-flight contract (t_9a1c2d36): the lock directory is the mutual
+# exclusion and `$LOCK/owner` carries a per-run identity plus a heartbeat. This
+# run may remove the lock only while it is still that identity's owner, and the
+# sweep may reclaim it only once the heartbeat has been quiet for
+# LOCAL_CI_STALE_MINUTES. Both rules exist because on 2026-12-02 two full suites
+# ran at once: one run's cleanup() removed a newer run's lock, and the sweep
+# reclaimed a live lock whose pid was not visible in its own namespace.
+#
+# Knobs (env):
+#   LOCAL_CI_ROOT               repo checkout (default /mnt/c/Users/hkhan/evalops)
+#   LOCAL_CI_LOCK               lock directory (default /tmp/benchy-local-ci.lock)
+#   LOCAL_CI_HEARTBEAT_SECONDS  owner heartbeat interval (default 60)
+#   LOCAL_CI_GH                 gh binary (default: gh)
+#   LOCAL_CI_LOCK_LIB           lock helpers (default: sibling local-ci-lock.sh)
+set -uo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+OWNER_REPO="KhandelwalChirag/evalops"
+ROOT="${LOCAL_CI_ROOT:-/mnt/c/Users/hkhan/evalops}"
+PR="${1:-}"
+LOG_DIR="$ROOT/ops/reports/ci"
+LOCK="${LOCAL_CI_LOCK:-/tmp/benchy-local-ci.lock}"
+GH_BIN="${LOCAL_CI_GH:-gh}"
+HEARTBEAT_SECONDS="${LOCAL_CI_HEARTBEAT_SECONDS:-60}"
+
+SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
+LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
+# A copied script (e.g. /tmp/qa-local-ci.sh, used to gate a head without
+# touching the checkout) has no sibling library: fall back to the repo copy.
+[ -f "$LOCK_LIB" ] || LOCK_LIB="$ROOT/ops/bin/local-ci-lock.sh"
+# shellcheck source=local-ci-lock.sh
+. "$LOCK_LIB" 2>/dev/null || { echo "local-ci: cannot load lock helpers from $LOCK_LIB" >&2; exit 2; }
+
+if [ -z "$PR" ]; then echo "usage: local-ci.sh <pr-number>" >&2; exit 2; fi
+if ! lc_acquire "$LOCK"; then
+  echo "local-ci is already running (lock $LOCK)" >&2
+  exit 2
+fi
+# Remember the identity: cleanup() may only release the lock this run acquired.
+LOCK_RUN="$LC_RUN"
+
+# One EXIT trap, installed before the first exit path after acquiring: a second
+# `trap ... EXIT` would replace this one and leak the lock. It must come this
+# early — a failing `gh pr view` exits 2, and with the trap installed later that
+# path left the lock held with nothing to release it.
+cleanup() {
+  # Stop the heartbeat first: it must not rewrite the owner file of a lock this
+  # run no longer owns (it also stops by itself once the parent pid is gone).
+  if [ -n "${LOCK_BEAT_PID:-}" ]; then kill "$LOCK_BEAT_PID" 2>/dev/null || true; fi
+  if [ -n "${WT:-}" ]; then
+    git -C "$ROOT" worktree remove --force "$WT" >/dev/null 2>&1 || true
+    rm -rf "$WT" 2>/dev/null || true
+  fi
+  # lc_release removes the lock only while $LOCK/owner still names this run. A
+  # run whose lock was replaced (or stolen by a bad reclaim) must not delete the
+  # new owner's lock — that is how two suites ended up running at once on
+  # 2026-12-02.
+  if [ -n "${LOCK_RUN:-}" ]; then lc_release "$LOCK" "$LOCK_RUN" || true; fi
+}
+trap cleanup EXIT
+
+lc_heartbeat_loop "$LOCK" "$LOCK_RUN" "$HEARTBEAT_SECONDS" "$$" "$LC_SINCE" "$LC_HOST" &
+LOCK_BEAT_PID=$!
+
+mkdir -p "$LOG_DIR"
+cd "$ROOT" || exit 2
+
+META=$("$GH_BIN" pr view "$PR" --json headRefOid,headRefName,baseRefName,isCrossRepository,url 2>/dev/null) || {
+  echo "cannot read PR #$PR" >&2; exit 2;
+}
+SHA=$(printf '%s' "$META" | python3 -c 'import sys,json; print(json.load(sys.stdin)["headRefOid"])')
+BRANCH=$(printf '%s' "$META" | python3 -c 'import sys,json; print(json.load(sys.stdin)["headRefName"])')
+BASE=$(printf '%s' "$META" | python3 -c 'import sys,json; print(json.load(sys.stdin)["baseRefName"])')
+CROSS=$(printf '%s' "$META" | python3 -c 'import sys,json; print(json.load(sys.stdin)["isCrossRepository"])')
+URL=$(printf '%s' "$META" | python3 -c 'import sys,json; print(json.load(sys.stdin)["url"])')
+
+if [ "$CROSS" = "True" ]; then
+  echo "PR #$PR is from a fork; local CI cannot guarantee the head. Skipping." >&2
+  exit 2
+fi
+
+LOG="$LOG_DIR/pr-${PR}-${SHA:0:12}.log"
+WT="$ROOT/.worktrees/ci-pr-${PR}"
+STATUS_API="repos/${OWNER_REPO}/statuses/${SHA}"
+
+post_status() {
+  local state="$1" desc="$2"
+  "$GH_BIN" api -X POST "$STATUS_API" \
+    -f state="$state" -f context="local-ci" \
+    -f description="$desc" -f target_url="$URL" >/dev/null 2>&1 || true
+}
+
+post_status pending "local gates running on ${SHA:0:12}"
+
+# Fresh worktree, LF checkout. Never use core.autocrlf=true here: it breaks
+# shell scripts (see t_b34d83f7).
+git fetch -q origin "+refs/pull/${PR}/head:refs/remotes/origin/pr/${PR}" || {
+  post_status error "cannot fetch PR head"
+  echo "fetch failed" >&2; exit 2;
+}
+git -c core.autocrlf=false worktree add --detach "$WT" "origin/pr/${PR}" >/dev/null 2>&1 || {
+  post_status error "cannot create worktree"
+  echo "worktree failed" >&2; exit 2;
+}
+
+cd "$WT" || exit 2
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$ROOT/.uv-cache}"
+export UV_PROJECT_ENVIRONMENT="$WT/.venv"
+
+run_gate() {
+  local name="$1"; shift
+  echo "=== $name ===" >>"$LOG"
+  "$@" >>"$LOG" 2>&1
+  local rc=$?
+  echo "=== $name exit=$rc ===" >>"$LOG"
+  return $rc
+}
+
+FAILED=""
+{
+  echo "PR #$PR  $URL"
+  echo "head $SHA  base $BASE  branch $BRANCH"
+  echo "started $(date -Is)"
+} >"$LOG"
+
+if ! run_gate "venv" uv venv --python 3.12; then
+  FAILED="venv"
+elif ! run_gate "install" uv pip install -e ".[dev]"; then
+  FAILED="install"
+elif ! run_gate "pytest" uv run pytest -q; then
+  FAILED="pytest"
+elif ! run_gate "security" uv run python scripts/security_audit.py; then
+  FAILED="security"
+fi
+
+echo "finished $(date -Is)" >>"$LOG"
+
+if [ -z "$FAILED" ]; then
+  post_status success "local gates: pytest + security passed (${SHA:0:12})"
+  "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] green
+
+\`local-ci\` passed on \`${SHA:0:12}\`: full \`pytest -q\` + \`scripts/security_audit.py\`.
+Log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`" >/dev/null 2>&1 || true
+  echo "GREEN PR #$PR $SHA"
+  exit 0
+else
+  post_status failure "local gates failed: $FAILED (${SHA:0:12})"
+  TAIL=$(tail -n 30 "$LOG" 2>/dev/null | sed 's/`/\\`/g')
+  "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] red — $FAILED
+
+\`${SHA:0:12}\` failed at **$FAILED**. Full log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`
+
+\`\`\`text
+$TAIL
+\`\`\`" >/dev/null 2>&1 || true
+  echo "RED PR #$PR $SHA at $FAILED"
+  exit 1
+fi

@@ -141,14 +141,34 @@ def test_phase_progression_is_observed_from_server_truth(
     response = api_client.post(f"/api/v1/setup/sessions/{session['session_id']}:start", json={})
     assert response.status_code == 202
 
-    seen_phases: list[str] = []
+    # ``queued`` is the transient phase between the 202 and the worker's first
+    # ``advance``. A poller can lose the race on a loaded host: the drain reaches
+    # ``resolving`` before the first sample, so the sampled set never contains
+    # ``queued``. Seed the observation from the server truth that already exists
+    # in the start response, and assert it, so the test still fails if setup
+    # never reports the queue phase at all.
+    started = response.json()
+    assert started["progress"]["phase"] == "queued", started["progress"]
+    seen_phases: list[str] = [started["progress"]["phase"]]
+
     thread = _drain_in_background(context)
     try:
         def progressed():
             current = _session(api_client, session["session_id"])
-            phase = current["progress"]["phase"]
-            if phase not in seen_phases:
-                seen_phases.append(phase)
+            # Sample the durable phase history, not only the instantaneous
+            # ``progress.phase``. The instantaneous field only shows the phase
+            # that is current at sample time, so a starved poll can step over a
+            # transient one (``resolving`` is current for 0.35 s here). The
+            # history is append-only server truth, so any later sample --
+            # including the terminal one that ends this loop -- still reports
+            # every phase the worker recorded. Coverage therefore does not
+            # depend on poll scheduling.
+            history = [
+                item["phase"] for item in (current.get("job") or {}).get("phases") or []
+            ]
+            for phase in [current["progress"]["phase"], *history]:
+                if phase not in seen_phases:
+                    seen_phases.append(phase)
             if current["status"] in {"started", "failed", "cancelled"}:
                 return current
             return None

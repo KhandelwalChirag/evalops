@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# Acceptance tests for ops/bin/lead-sweep (single-flight lead review sweep).
+#
+# Run: bash ops/bin/test-lead-sweep
+# Exit: 0 when every test passes, 1 otherwise.
+#
+# These live in ops/ on purpose: the lock is control-plane behaviour, not
+# product code, so it is exercised here rather than in tests/ (which the
+# chief never commits to master).
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SWEEP="$HERE/lead-sweep"
+TMPROOT="${TMPDIR:-/tmp}/lead-sweep-test.$$"
+rm -rf "$TMPROOT"
+mkdir -p "$TMPROOT" || { echo "cannot create $TMPROOT" >&2; exit 1; }
+cleanup() { rm -rf "$TMPROOT"; }
+trap cleanup EXIT INT TERM
+
+PASS=0
+FAIL=0
+T0=$(date +%s)
+ok()  { printf 'PASS %s (%ss)\n' "$1" "$(( $(date +%s) - T0 ))"; PASS=$((PASS + 1)); T0=$(date +%s); }
+bad() { printf 'FAIL %s -- %s\n' "$1" "$2"; FAIL=$((FAIL + 1)); T0=$(date +%s); }
+
+[ -x "$SWEEP" ] || { echo "missing or not executable: $SWEEP" >&2; exit 1; }
+
+# ---------------------------------------------------------------- stale helpers
+# Backdate a lock directory so the wrapper has to treat it as abandoned.
+backdate_lock() {
+  local lock="$1" minutes="$2"
+  mkdir -p "$lock"
+  printf 'profile=lead\npid=999999\nsince=2000-01-01T00:00:00+0000\n' > "$lock/owner"
+  touch -d "@$(( $(date +%s) - minutes * 60 ))" "$lock" 2>/dev/null \
+    || touch -d "$(date -d "-${minutes} minutes" '+%Y-%m-%d %H:%M:%S')" "$lock"
+}
+
+# ------------------------------------------------------------------- the tests
+
+# Named acceptance test from the card. Two sweeps start inside the same
+# second: exactly one acquires, the other reports the holder and exits 0;
+# once the holder releases, the next invocation acquires again; and a lock
+# older than the stale cut-off is broken and the run proceeds.
+test_two_concurrent_sweeps_only_one_runs() {
+  local name=test_two_concurrent_sweeps_only_one_runs
+  local dir="$TMPROOT/concurrent"
+  local state="$dir/state"
+  mkdir -p "$dir"
+
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=4 "$SWEEP" --noop >"$dir/a.out" 2>&1 &
+  local pa=$!
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=4 "$SWEEP" --noop >"$dir/b.out" 2>&1 &
+  local pb=$!
+
+  wait "$pa"; local rca=$?
+  wait "$pb"; local rcb=$?
+
+  local acquired held
+  acquired=$(cat "$dir/a.out" "$dir/b.out" | grep -c '^acquired$')
+  held=$(cat "$dir/a.out" "$dir/b.out" | grep -cE '^held by lead pid [0-9]+ since [^ ]+$')
+
+  [ "$acquired" = 1 ] || { bad "$name" "expected exactly 1 'acquired', got $acquired"; return; }
+  [ "$held" = 1 ]     || { bad "$name" "expected exactly 1 'held by', got $held"; return; }
+  [ "$rca" = 0 ] || { bad "$name" "first waiter exited $rca"; return; }
+  [ "$rcb" = 0 ] || { bad "$name" "second waiter exited $rcb"; return; }
+  [ ! -d "$state/lead-sweep.lock" ] || { bad "$name" "lock not released after exit"; return; }
+
+  # After the holder exits, the lock is free again.
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/c.out" 2>&1
+  grep -qx 'acquired' "$dir/c.out" || { bad "$name" "next invocation did not acquire: $(cat "$dir/c.out")"; return; }
+
+  # A lock older than the 45 minute cut-off is broken and the run proceeds.
+  local stale="$dir/stale"
+  mkdir -p "$stale"
+  backdate_lock "$stale/lead-sweep.lock" 50
+  LEAD_SWEEP_STATE="$stale" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/d.out" 2>&1
+  grep -q 'broke stale lock' "$dir/d.out" || { bad "$name" "stale lock not broken: $(cat "$dir/d.out")"; return; }
+  grep -q '^acquired' "$dir/d.out" || { bad "$name" "run did not proceed after breaking stale lock"; return; }
+  [ ! -d "$stale/lead-sweep.lock" ] || { bad "$name" "lock left behind after stale break"; return; }
+
+  ok "$name"
+}
+
+# A sweep that finds the lock held must not run anything: no hermes process,
+# no merge, no comment, no dispatch.
+test_held_lock_never_runs_the_sweep() {
+  local name=test_held_lock_never_runs_the_sweep
+  local dir="$TMPROOT/held"
+  local state="$dir/state"
+  local marker="$dir/hermes-was-called"
+  mkdir -p "$dir"
+
+  # Stub "hermes" that would leave a fingerprint if it were ever executed.
+  cat >"$dir/fake-hermes" <<EOF
+#!/usr/bin/env bash
+printf 'called %s\n' "\$*" >>"$marker"
+exit 0
+EOF
+  chmod +x "$dir/fake-hermes"
+  printf '# prompt\n' >"$dir/prompt.md"
+
+  # One sweep holds the lock while a second tries to run for real.
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=4 "$SWEEP" --noop >"$dir/holder.out" 2>&1 &
+  local holder=$!
+  sleep 1
+
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HERMES="$dir/fake-hermes" \
+    LEAD_SWEEP_PROMPT="$dir/prompt.md" "$SWEEP" >"$dir/second.out" 2>&1
+  local rc=$?
+  wait "$holder"
+
+  grep -qx 'acquired' "$dir/holder.out" || { bad "$name" "holder did not acquire"; return; }
+  [ "$rc" = 0 ] || { bad "$name" "second sweep exited $rc, expected 0"; return; }
+  grep -qE '^held by lead pid [0-9]+ since ' "$dir/second.out" \
+    || { bad "$name" "no held message: $(cat "$dir/second.out")"; return; }
+  [ ! -f "$marker" ] || { bad "$name" "hermes ran while the lock was held"; return; }
+  ok "$name"
+}
+
+# Under the lock, run mode invokes exactly the lead review prompt, and the
+# lock is gone once the sweep returns.
+test_run_mode_runs_prompt_under_lock() {
+  local name=test_run_mode_runs_prompt_under_lock
+  local dir="$TMPROOT/run"
+  local state="$dir/state"
+  mkdir -p "$dir"
+
+  printf '# lead review prompt\nMERGE NOTHING\n' >"$dir/prompt.md"
+  cat >"$dir/fake-hermes" <<EOF
+#!/usr/bin/env bash
+{
+  printf 'args=%s\n' "\$*"
+  printf 'lock_during_run=%s\n' "\$([ -d "$state/lead-sweep.lock" ] && echo yes || echo no)"
+} >"$dir/hermes.log"
+printf 'sweep output\n'
+exit 0
+EOF
+  chmod +x "$dir/fake-hermes"
+
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HERMES="$dir/fake-hermes" \
+    LEAD_SWEEP_PROMPT="$dir/prompt.md" "$SWEEP" >"$dir/run.out" 2>&1
+  local rc=$?
+
+  [ "$rc" = 0 ] || { bad "$name" "run exited $rc"; return; }
+  grep -q 'sweep output' "$dir/run.out" || { bad "$name" "hermes stdout not passed through"; return; }
+  grep -q '^args=-p lead chat -q # lead review prompt' "$dir/hermes.log" \
+    || { bad "$name" "unexpected hermes args: $(cat "$dir/hermes.log")"; return; }
+  grep -q 'MERGE NOTHING' "$dir/hermes.log" || { bad "$name" "prompt body not passed"; return; }
+  grep -qx 'lock_during_run=yes' "$dir/hermes.log" \
+    || { bad "$name" "lock was not held while the sweep ran"; return; }
+  [ ! -d "$state/lead-sweep.lock" ] || { bad "$name" "lock not released after run"; return; }
+  ok "$name"
+}
+
+# A killed sweep must not wedge the single-flight lock for 45 minutes.
+test_lock_released_when_sweep_is_killed() {
+  local name=test_lock_released_when_sweep_is_killed
+  local dir="$TMPROOT/kill"
+  local state="$dir/state"
+  mkdir -p "$dir"
+
+  printf '# prompt\n' >"$dir/prompt.md"
+  cat >"$dir/fake-hermes" <<'EOF'
+#!/usr/bin/env bash
+touch "$(dirname "$0")/started"
+sleep 60 >/dev/null 2>&1
+EOF
+  chmod +x "$dir/fake-hermes"
+
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HERMES="$dir/fake-hermes" \
+    LEAD_SWEEP_PROMPT="$dir/prompt.md" "$SWEEP" >"$dir/out" 2>&1 &
+  local pid=$!
+  for _ in $(seq 1 50); do [ -f "$dir/started" ] && break; sleep 0.1; done
+  [ -f "$dir/started" ] || { bad "$name" "stub sweep never started"; kill "$pid" 2>/dev/null; return; }
+
+  kill -TERM "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  sleep 0.3
+  [ ! -d "$state/lead-sweep.lock" ] || { bad "$name" "lock survived SIGTERM"; return; }
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/after.out" 2>&1
+  grep -qx 'acquired' "$dir/after.out" || { bad "$name" "next sweep could not acquire: $(cat "$dir/after.out")"; return; }
+  ok "$name"
+}
+
+test_probe_is_read_only() {
+  local name=test_probe_is_read_only
+  local dir="$TMPROOT/probe"
+  local state="$dir/state"
+  mkdir -p "$dir"
+
+  LEAD_SWEEP_STATE="$state" "$SWEEP" --probe >"$dir/free.out" 2>&1
+  grep -qx 'free' "$dir/free.out" || { bad "$name" "expected 'free': $(cat "$dir/free.out")"; return; }
+  [ ! -d "$state/lead-sweep.lock" ] || { bad "$name" "probe created a lock"; return; }
+
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=3 "$SWEEP" --noop >"$dir/holder.out" 2>&1 &
+  local holder=$!
+  sleep 1
+  LEAD_SWEEP_STATE="$state" "$SWEEP" --probe >"$dir/held.out" 2>&1
+  local rc=$?
+  wait "$holder"
+  [ "$rc" = 0 ] || { bad "$name" "probe exited $rc"; return; }
+  grep -qE '^held by lead pid [0-9]+ since ' "$dir/held.out" \
+    || { bad "$name" "probe did not name the holder: $(cat "$dir/held.out")"; return; }
+  ok "$name"
+}
+
+test_owner_file_records_profile_pid_and_start() {
+  local name=test_owner_file_records_profile_pid_and_start
+  local dir="$TMPROOT/owner"
+  local state="$dir/state"
+  mkdir -p "$dir"
+
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=3 "$SWEEP" --noop >"$dir/out" 2>&1 &
+  local pid=$!
+  local owner="$state/lead-sweep.lock/owner"
+  for _ in $(seq 1 50); do [ -f "$owner" ] && break; sleep 0.1; done
+  local profile="" since=""
+  [ -f "$owner" ] && profile=$(sed -n 's/^profile=//p' "$owner") && since=$(sed -n 's/^since=//p' "$owner")
+  local held_listing
+  held_listing=$(cat "$dir/out" 2>/dev/null)
+  wait "$pid"
+
+  [ "$profile" = lead ] || { bad "$name" "owner profile='$profile'"; return; }
+  printf '%s' "$since" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}' \
+    || { bad "$name" "owner since='$since' is not an ISO timestamp"; return; }
+  ok "$name"
+}
+
+# ------------------------------------------------------------------------ run
+
+echo "== lead-sweep acceptance =="
+test_two_concurrent_sweeps_only_one_runs
+test_held_lock_never_runs_the_sweep
+test_run_mode_runs_prompt_under_lock
+test_lock_released_when_sweep_is_killed
+test_probe_is_read_only
+test_owner_file_records_profile_pid_and_start
+
+# A shell-level error (renamed function, typo'd command) usually surfaces on
+# stderr of a run whose assertions still happen to pass. Fail the suite on it.
+if grep -rh 'command not found' "$TMPROOT" 2>/dev/null | grep -q .; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL no-shell-errors -- %s\n' \
+    "$(grep -rh 'command not found' "$TMPROOT" 2>/dev/null | head -3 | tr '\n' ' ')"
+fi
+
+echo
+echo "passed: $PASS  failed: $FAIL"
+[ "$FAIL" = 0 ] || exit 1
+exit 0
