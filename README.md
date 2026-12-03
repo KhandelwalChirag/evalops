@@ -236,8 +236,9 @@ benchy settings
 
 Every data command supports `--json`. Exit codes are stable: `0` success, `1`
 failed measurement or failed verification, `2` usage/API error, `3` infrastructure
-error. `benchy ci` returns nonzero if any scored trial failed, anything was
-excluded, evidence is missing, or the bundle does not verify.
+error, `4` reachable but not healthy (`benchy health` got an answer that was not
+`status: "ok"`). `benchy ci` returns nonzero if any scored trial failed, anything
+was excluded, evidence is missing, or the bundle does not verify.
 
 ---
 

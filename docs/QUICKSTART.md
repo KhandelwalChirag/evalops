@@ -230,7 +230,8 @@ benchy ci <run_id>
 
 The README lists the full command surface. Every data command supports `--json`;
 exit codes are stable (`0` success, `1` failed measurement/verification, `2`
-usage/API error, `3` infrastructure error).
+usage/API error, `3` infrastructure error, `4` reachable but not healthy — `benchy
+health` got an answer that was not `status: "ok"`).
 
 ## 7. Housekeeping
 
