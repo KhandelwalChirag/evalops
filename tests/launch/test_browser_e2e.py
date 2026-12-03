@@ -164,12 +164,33 @@ def _advance(page, title: str) -> None:
     page.locator("[data-setup-next]").click()
 
 
-def test_guided_setup_run_and_evidence_in_a_real_browser(live_server, page):
+def test_guided_run_reaches_verified_evidence(live_server, page):
     base = live_server["base_url"]
     page_errors: list[str] = []
     page.on("pageerror", lambda error: page_errors.append(str(error)))
     page.goto(f"{base}/#/setup", wait_until="domcontentloaded")
     page.locator("#setup-repo").wait_for(state="visible", timeout=30_000)
+
+    # Deterministic model of the CI flake (run 46887227606 attempt 1): the run
+    # detail poll can land after the status flips to COMPLETED but before
+    # finalize() exports and verifies the evidence bundle. Strip the bundle
+    # from the first terminal run-detail response so the page must keep polling
+    # instead of freezing on a terminal page with no "evidence verified" badge.
+    race = {"stripped": 0}
+    run_detail = re.compile(r"/api/v1/runs/run_[0-9a-f]+$")
+
+    def strip_first_terminal_bundle(route):
+        response = route.fetch()
+        payload = response.json()
+        terminal = payload.get("status") in {"COMPLETED", "FAILED", "CANCELLED"}
+        if terminal and payload.get("bundle") and race["stripped"] == 0:
+            payload["bundle"] = None
+            race["stripped"] = 1
+            route.fulfill(response=response, json=payload)
+        else:
+            route.fulfill(response=response)
+
+    page.route(run_detail, strip_first_terminal_bundle)
 
     page.locator("#setup-repo").fill("fixture://demo-harness")
     # Step 1 is the Repository panel: assert it, then advance through every
@@ -192,7 +213,13 @@ def test_guided_setup_run_and_evidence_in_a_real_browser(live_server, page):
     expect(page.locator(".run-id")).to_have_text(run_id, timeout=30_000)
     expect(page.locator("body")).to_contain_text("COMPLETED", timeout=SETUP_TIMEOUT_MS)
     expect(page.locator("body")).to_contain_text("2/2", timeout=30_000)
-    expect(page.locator("body")).to_contain_text("evidence verified", timeout=30_000)
+    # The badge is its own element, and it is the evidence verdict: wait on the
+    # badge, not on the whole body text, so a re-render can never satisfy this
+    # with unrelated copy.
+    verified_badge = page.locator("[data-run-verified]")
+    expect(verified_badge).to_be_visible(timeout=30_000)
+    expect(verified_badge).to_have_text("evidence verified")
+    assert race["stripped"] == 1, "race probe never saw a terminal run page without its bundle"
 
     # Evidence tab: the bundle paths, digest, and content-addressed artifacts
     # come from the API, not from a static placeholder.

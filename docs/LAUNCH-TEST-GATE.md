@@ -98,7 +98,9 @@ Chromium:
 1. open `#/setup`, choose the fixture repository;
 2. step through benchmark, model, assistant, and review;
 3. start the evaluation and wait for `#/runs/<run_id>`;
-4. assert `COMPLETED`, `2/2`, and `evidence verified`;
+4. assert `COMPLETED`, `2/2`, and the `[data-run-verified]` badge reading
+   `evidence verified` (the badge is waited on as its own element, because the
+   page re-renders after the run goes terminal);
 5. open the Evidence tab, assert the verified bundle notice, content-addressed
    artifact names, and 64-hex hashes;
 6. open the Report tab, then cross-check the same run through
