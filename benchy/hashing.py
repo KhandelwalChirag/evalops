@@ -21,6 +21,17 @@ def now() -> float:
     return time.time()
 
 
+def now_at_least(previous: float) -> float:
+    """Wall-clock time that never moves an audit stamp backwards.
+
+    The host clock can step backwards (measured on WSL2 under load), so audit
+    timestamps are floored per record: callers pass the stamp already stored
+    on the record. This is deliberately not a process-wide clamp, so evidence,
+    signing, lease and event timestamps keep reporting the real clock.
+    """
+    return max(now(), float(previous))
+
+
 def _sanitize(value: Any) -> Any:
     if isinstance(value, float):
         if math.isnan(value) or math.isinf(value):
