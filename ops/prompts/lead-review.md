@@ -12,8 +12,12 @@
    - if the head SHA has no `local-ci` status, run
      `wsl bash /mnt/c/Users/hkhan/evalops/ops/bin/local-ci.sh <n>` and wait for
      it to finish (about 12 minutes). It posts `local-ci` success/failure.
-   - if `local-ci` is pending, wait or re-check; if it is failure, comment the
-     failing gate from `ops/reports/ci/pr-<n>-<sha>.log`.
+   - if `local-ci` is pending, **wait**: the gate is single-flight, so a busy
+     lock means another run is in progress, not a missing gate. Never `--admin`
+     past it. A `pending` older than ~20 minutes has no live run behind it:
+     treat it as absent and run `ops/bin/local-ci.sh <n>` again.
+   - if `local-ci` is failure, comment the failing gate from
+     `ops/reports/ci/pr-<n>-<sha>.log`.
    - merge only when `local-ci` is **success** on the exact head SHA and the
      review checklist passes.
 4. Run `hermes kanban dispatch` once.
