@@ -158,7 +158,11 @@ if ! run_gate "venv" uv venv --python 3.12; then
   FAILED="venv"
 elif ! run_gate "install" uv pip install -e ".[dev]"; then
   FAILED="install"
-elif ! run_gate "pytest" uv run pytest -q; then
+# The gate host must be able to build the harness image, so a missing Docker
+# daemon is a failure here, not a skip (t_0d2a5ec1). The subshell confines the
+# flag to the pytest child: the security gate below, and a bare `pytest` in the
+# checkout, keep the skip-not-fail behaviour.
+elif ! ( export BENCHY_REQUIRE_DOCKER=1; run_gate "pytest" uv run pytest -q ); then
   FAILED="pytest"
 elif ! run_gate "security" uv run python scripts/security_audit.py; then
   FAILED="security"
