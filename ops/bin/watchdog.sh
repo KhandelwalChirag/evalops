@@ -47,11 +47,14 @@ elif [ -n "${ci:-}" ]; then
   fi
 fi
 
-# Queue pump — respect the running cap from ops/BUDGET.md (5 running cards)
+# Queue pump — respect the running cap from ops/BUDGET.md (5 running cards).
+# --max passes the remaining headroom: without it a single pass spawns every
+# ready card at once, so completing one parent can burst the board from 3 to 7
+# (observed 19:03 when t_1abbc407 completed and released three children).
 running=$(hermes kanban list --status running 2>/dev/null | grep -c '^●')
 running=${running:-0}
 if [ "$running" -lt 5 ]; then
-  spawned=$(hermes kanban dispatch 2>/dev/null | awk '/^Spawned:/ {print $2}')
+  spawned=$(hermes kanban dispatch --max "$((5 - running))" 2>/dev/null | awk '/^Spawned:/ {print $2}')
   if [ "${spawned:-0}" != "0" ]; then add "Dispatched ${spawned} queued card(s)."; fi
 fi
 
