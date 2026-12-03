@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -34,6 +35,14 @@ PROVIDER_KEY_ENVS = (
 )
 FIXTURE_PROVIDERS = {"benchy-fake"}
 
+# The dashboard identifies itself on ``GET /api/v1/health`` with a JSON body
+# carrying ``"product": "benchy"``. ``GET /`` is not proof: the web app answers
+# 200 with an SPA fallback for any path, so any foreign server could imitate it.
+DASHBOARD_IDENTITY_PATH = "/api/v1/health"
+DASHBOARD_IDENTITY_BYTES = 4096
+DASHBOARD_IDENTITY_TIMEOUT_S = 1.5
+_WILDCARD_HOSTS = {"", "0.0.0.0", "*", "::", "[::]", "localhost"}
+
 
 def docker_reachable() -> bool:
     from benchy.execution.factory import docker_available
@@ -54,6 +63,28 @@ def port_available(host: str, port: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def dashboard_identity(host: str, port: int) -> bool:
+    """True only when the listener on host:port answers as a Benchy dashboard."""
+    address = (host or "").strip()
+    if address.lower() in _WILDCARD_HOSTS:
+        address = "127.0.0.1"
+    address = address.strip("[]")
+    if ":" in address:
+        address = f"[{address}]"
+    url = f"http://{address}:{int(port)}{DASHBOARD_IDENTITY_PATH}"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with opener.open(request, timeout=DASHBOARD_IDENTITY_TIMEOUT_S) as response:
+            if getattr(response, "status", None) != 200:
+                return False
+            body = response.read(DASHBOARD_IDENTITY_BYTES)
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - a probe never raises or prints the body
+        return False
+    return isinstance(payload, dict) and payload.get("product") == "benchy"
 
 
 def home_writable(home: Path) -> bool:
@@ -168,10 +199,18 @@ def _docker_check(runtime: str, reachable: bool) -> dict[str, Any]:
     )
 
 
-def _port_check(host: str, port: int, available: bool) -> dict[str, Any]:
+def _port_check(
+    host: str, port: int, available: bool, own_dashboard: bool = False
+) -> dict[str, Any]:
     target = f"{host or '127.0.0.1'}:{port}"
     if available:
         return _check("dashboard_port", PASS, f"dashboard port {target} is available")
+    if own_dashboard:
+        return _check(
+            "dashboard_port",
+            PASS,
+            f"Benchy dashboard already running on {target}",
+        )
     return _check(
         "dashboard_port",
         FAIL,
@@ -234,6 +273,7 @@ def run_doctor(
     *,
     docker_probe: Callable[[], bool] | None = None,
     port_probe: Callable[[str, int], bool] | None = None,
+    identity_probe: Callable[[str, int], bool] | None = None,
     home_probe: Callable[[Path], bool] | None = None,
     model_probe: Callable[[Settings], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -243,13 +283,16 @@ def run_doctor(
     port = int(settings.port)
     docker_probe = docker_probe or docker_reachable
     port_probe = port_probe or port_available
+    identity_probe = identity_probe or dashboard_identity
     home_probe = home_probe or home_writable
     model_probe = model_probe or model_setup
 
+    available = bool(port_probe(host, port))
+    own_dashboard = False if available else bool(identity_probe(host, port))
     checks = [
         _python_check(),
         _docker_check(runtime, bool(docker_probe())),
-        _port_check(host, port, bool(port_probe(host, port))),
+        _port_check(host, port, available, own_dashboard),
         _home_check(settings.home, bool(home_probe(settings.home))),
         _models_check(model_probe(settings)),
     ]

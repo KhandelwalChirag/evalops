@@ -298,8 +298,12 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   state_json TEXT NOT NULL DEFAULT '{}',
   workspace_json TEXT NOT NULL DEFAULT '{}',
   resume_mode TEXT NOT NULL DEFAULT 'none',
-  created_at REAL NOT NULL
+  created_at REAL NOT NULL,
+  seq INTEGER NOT NULL DEFAULT 0
 );
+-- idx_checkpoints_seq is created by Store._migrate_checkpoint_sequence() after
+-- the legacy-DB ALTER TABLE: on a pre-seq database the column does not exist
+-- yet when this schema script runs.
 
 CREATE TABLE IF NOT EXISTS artifacts (
   sha256 TEXT PRIMARY KEY,
@@ -448,7 +452,8 @@ CREATE TABLE IF NOT EXISTS setup_jobs (
   finished_at REAL,
   error_json TEXT NOT NULL DEFAULT '{}',
   result_json TEXT NOT NULL DEFAULT '{}',
-  phases_json TEXT NOT NULL DEFAULT '[]'
+  phases_json TEXT NOT NULL DEFAULT '[]',
+  seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_setup_jobs_status
   ON setup_jobs(status, created_at);
@@ -456,6 +461,9 @@ CREATE INDEX IF NOT EXISTS idx_setup_jobs_session
   ON setup_jobs(session_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_setup_jobs_active
   ON setup_jobs(session_id) WHERE status IN ('queued', 'running');
+-- idx_setup_jobs_seq is created by Store._migrate_setup_job_sequence() after the
+-- legacy-DB ALTER TABLE: on a pre-seq database the column does not exist yet
+-- when this schema script runs.
 
 -- Deleting a setup session is idempotent: the row is removed (and its jobs
 -- cascade), while this tombstone keeps the audit answer for a repeated
@@ -537,11 +545,95 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.executescript(_SCHEMA)
+        self._migrate_checkpoint_sequence()
+        self._migrate_setup_job_sequence()
         # Artifact blobs are written by the bundle/evidence service, but the
         # index lives here so every reference is queryable.
         self.settings.artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     # -- plumbing ---------------------------------------------------------
+
+    def _migrate_checkpoint_sequence(self) -> None:
+        """Backfill the checkpoint write-order column on pre-`seq` databases.
+
+        Before `seq`, insertion order was only recoverable from `rowid`, which
+        is exactly the order `created_at` was meant to express. Idempotent, and
+        atomic: a crash between the ALTER and the backfill cannot leave a
+        half-migrated table behind.
+        """
+        with self._tx() as c:
+            columns = {
+                row["name"] for row in c.execute("PRAGMA table_info(checkpoints)")
+            }
+            if "seq" not in columns:
+                c.execute(
+                    "ALTER TABLE checkpoints ADD COLUMN seq INTEGER NOT NULL DEFAULT 0"
+                )
+                c.execute("UPDATE checkpoints SET seq = rowid")
+            # Safe to enforce only now: a legacy table had no seq column when
+            # _SCHEMA ran, and the backfill above gives every row a unique value.
+            c.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_checkpoints_seq "
+                "ON checkpoints(seq)"
+            )
+
+    def _migrate_setup_job_sequence(self) -> None:
+        """Backfill the setup-job write-order column on pre-``seq`` databases.
+
+        ``get_setup_job_for_session`` orders by ``seq``, not ``created_at``:
+        the wall clock can step backwards between a cancel and its retry. A
+        legacy table has no ``seq`` column, and every row reads back as 0 until
+        backfilled, so this must run before the unique index exists. ``rowid``
+        *is* the historical insertion order, which is what the column records.
+
+        Atomic and idempotent, like ``_migrate_checkpoint_sequence``: the ALTER
+        and the backfill commit together, so a crash cannot leave a table whose
+        ``seq`` column exists but is all zeros. A database already in that state
+        is repaired instead of failing on ``idx_setup_jobs_seq`` -- the failure
+        mode of the first cut of this migration. ``seq`` legitimately starts at
+        1, so any row still at 0 was never backfilled; it is numbered above the
+        current maximum in ``rowid`` order, which keeps the repair unique and
+        puts rows written by a pre-``seq`` binary after the rows it followed.
+        """
+        with self._tx() as c:
+            columns = {
+                row["name"] for row in c.execute("PRAGMA table_info(setup_jobs)")
+            }
+            if "seq" not in columns:
+                c.execute(
+                    "ALTER TABLE setup_jobs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0"
+                )
+                backfill = True
+            else:
+                backfill = (
+                    c.execute(
+                        "SELECT 1 FROM setup_jobs WHERE seq = 0 LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+            if backfill:
+                max_seq = c.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM setup_jobs"
+                ).fetchone()[0]
+                c.executemany(
+                    "UPDATE setup_jobs SET seq = ? WHERE job_id = ?",
+                    [
+                        (max_seq + offset, row["job_id"])
+                        for offset, row in enumerate(
+                            c.execute(
+                                "SELECT job_id FROM setup_jobs "
+                                "WHERE seq = 0 ORDER BY rowid"
+                            ).fetchall(),
+                            start=1,
+                        )
+                    ],
+                )
+            # Safe to enforce only now: a legacy table had no seq column when
+            # _SCHEMA ran, and the backfill above gives every row a unique value.
+            c.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_setup_jobs_seq "
+                "ON setup_jobs(seq)"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -2233,10 +2325,30 @@ class Store:
 
     def save_checkpoint(self, checkpoint: Checkpoint) -> Checkpoint:
         with self._tx() as c:
+            existing = c.execute(
+                "SELECT seq FROM checkpoints WHERE checkpoint_id=?",
+                (checkpoint.checkpoint_id,),
+            ).fetchone()
+            if existing is None:
+                row = c.execute(
+                    "SELECT COALESCE(MAX(seq),0) AS s FROM checkpoints"
+                ).fetchone()
+                seq = int(row["s"] or 0) + 1
+            else:
+                # checkpoint_id is a content hash, so the same snapshot can be
+                # captured twice. It keeps its original write position: a
+                # re-saved old snapshot must never become "latest".
+                seq = int(existing["seq"])
             c.execute(
-                "INSERT OR REPLACE INTO checkpoints(checkpoint_id,trial_id,run_id,attempt,env_digest,"
-                "manifest_hash,kind,state_json,workspace_json,resume_mode,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO checkpoints(checkpoint_id,trial_id,run_id,attempt,env_digest,"
+                "manifest_hash,kind,state_json,workspace_json,resume_mode,created_at,seq) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(checkpoint_id) DO UPDATE SET "
+                "trial_id=excluded.trial_id, run_id=excluded.run_id, "
+                "attempt=excluded.attempt, env_digest=excluded.env_digest, "
+                "manifest_hash=excluded.manifest_hash, kind=excluded.kind, "
+                "state_json=excluded.state_json, workspace_json=excluded.workspace_json, "
+                "resume_mode=excluded.resume_mode, created_at=excluded.created_at",
                 (
                     checkpoint.checkpoint_id,
                     checkpoint.trial_id,
@@ -2249,13 +2361,16 @@ class Store:
                     canonical_json(checkpoint.workspace),
                     checkpoint.resume_mode,
                     checkpoint.created_at,
+                    seq,
                 ),
             )
         return checkpoint
 
     def latest_checkpoint(self, trial_id: str) -> Optional[Checkpoint]:
+        # "Latest" is last written (seq), not latest wall-clock reading: the
+        # host clock can step backwards between two captures.
         row = self._one(
-            "SELECT * FROM checkpoints WHERE trial_id=? ORDER BY created_at DESC LIMIT 1",
+            "SELECT * FROM checkpoints WHERE trial_id=? ORDER BY seq DESC LIMIT 1",
             (trial_id,),
         )
         if row is None:
@@ -2294,7 +2409,7 @@ class Store:
                 }
             )
             for r in self._all(
-                "SELECT * FROM checkpoints WHERE run_id=? ORDER BY created_at", (run_id,)
+                "SELECT * FROM checkpoints WHERE run_id=? ORDER BY seq", (run_id,)
             )
         ]
 
@@ -2782,13 +2897,42 @@ class Store:
         }
 
     def save_setup_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        # seq is insert-only: it records where the job sits in the session
+        # history, so re-saving an existing job must not move it to the end.
+        # For the same reason this is an UPDATE, not INSERT OR REPLACE.
         with self._tx() as c:
+            existing = c.execute(
+                "SELECT seq FROM setup_jobs WHERE job_id=?", (job["job_id"],)
+            ).fetchone()
+            if existing is None:
+                seq = (
+                    int(
+                        c.execute(
+                            "SELECT COALESCE(MAX(seq),0) AS s FROM setup_jobs"
+                        ).fetchone()["s"]
+                    )
+                    + 1
+                )
+            else:
+                seq = int(existing["seq"])
             c.execute(
-                "INSERT OR REPLACE INTO setup_jobs(job_id,session_id,project_id,status,"
+                "INSERT INTO setup_jobs(job_id,session_id,project_id,status,"
                 "phase,phase_detail,reason,attempt,max_attempts,cancel_requested,cancel_reason,"
                 "holder_id,lease_expires_at,created_at,updated_at,started_at,finished_at,"
-                "error_json,result_json,phases_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "error_json,result_json,phases_json,seq) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(job_id) DO UPDATE SET "
+                "session_id=excluded.session_id, project_id=excluded.project_id, "
+                "status=excluded.status, phase=excluded.phase, "
+                "phase_detail=excluded.phase_detail, reason=excluded.reason, "
+                "attempt=excluded.attempt, max_attempts=excluded.max_attempts, "
+                "cancel_requested=excluded.cancel_requested, "
+                "cancel_reason=excluded.cancel_reason, holder_id=excluded.holder_id, "
+                "lease_expires_at=excluded.lease_expires_at, "
+                "created_at=excluded.created_at, updated_at=excluded.updated_at, "
+                "started_at=excluded.started_at, finished_at=excluded.finished_at, "
+                "error_json=excluded.error_json, result_json=excluded.result_json, "
+                "phases_json=excluded.phases_json",
                 (
                     job["job_id"],
                     job["session_id"],
@@ -2810,6 +2954,7 @@ class Store:
                     canonical_json(job.get("error") or {}),
                     canonical_json(job.get("result") or {}),
                     canonical_json(job.get("phases") or []),
+                    seq,
                 ),
             )
         self._notify()
@@ -2819,23 +2964,33 @@ class Store:
         """Insert a job unless the session already has an active one.
 
         The partial unique index makes this atomic across API processes; the
-        second caller receives the existing job and ``created=False``.
+        second caller receives the existing job and ``created=False``. ``seq``
+        is allocated inside the same write transaction, so it is the job's
+        position in the session history and never depends on the wall clock.
         """
         with self._tx() as c:
             row = c.execute(
                 "SELECT * FROM setup_jobs WHERE session_id=? "
-                "AND status IN ('queued','running') ORDER BY created_at LIMIT 1",
+                "AND status IN ('queued','running') ORDER BY seq LIMIT 1",
                 (job["session_id"],),
             ).fetchone()
             if row is not None:
                 return self._setup_job_row(row), False
+            seq = (
+                int(
+                    c.execute(
+                        "SELECT COALESCE(MAX(seq),0) AS s FROM setup_jobs"
+                    ).fetchone()["s"]
+                )
+                + 1
+            )
             try:
                 c.execute(
                     "INSERT INTO setup_jobs(job_id,session_id,project_id,status,phase,"
                     "phase_detail,reason,attempt,max_attempts,cancel_requested,cancel_reason,"
                     "holder_id,lease_expires_at,created_at,updated_at,started_at,"
-                    "finished_at,error_json,result_json,phases_json) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "finished_at,error_json,result_json,phases_json,seq) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         job["job_id"],
                         job["session_id"],
@@ -2857,12 +3012,13 @@ class Store:
                         canonical_json(job.get("error") or {}),
                         canonical_json(job.get("result") or {}),
                         canonical_json(job.get("phases") or []),
+                        seq,
                     ),
                 )
             except sqlite3.IntegrityError:
                 row = c.execute(
                     "SELECT * FROM setup_jobs WHERE session_id=? "
-                    "AND status IN ('queued','running') ORDER BY created_at LIMIT 1",
+                    "AND status IN ('queued','running') ORDER BY seq LIMIT 1",
                     (job["session_id"],),
                 ).fetchone()
                 if row is None:
@@ -2880,10 +3036,19 @@ class Store:
     def get_setup_job_for_session(
         self, session_id: str, *, active_only: bool = False
     ) -> Optional[dict[str, Any]]:
+        """The session's current setup job.
+
+        Ordered by ``seq`` (the insert-time write order), not ``created_at``: the
+        wall clock can step backwards between a cancel and its retry, and asking
+        the clock which job is current then reported the cancelled job for a
+        retry that had created a second one. A session has at most one active job
+        and it is always the last one inserted, so write order also makes the
+        active job win.
+        """
         sql = "SELECT * FROM setup_jobs WHERE session_id=?"
         if active_only:
             sql += " AND status IN ('queued','running')"
-        sql += " ORDER BY created_at DESC LIMIT 1"
+        sql += " ORDER BY seq DESC LIMIT 1"
         row = self._one(sql, (session_id,))
         return self._setup_job_row(row) if row is not None else None
 
