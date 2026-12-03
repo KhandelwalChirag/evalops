@@ -367,6 +367,36 @@ def test_worker_restart_requeues_a_claimed_job(api_client, context, builtins):
     assert final["job"]["attempt"] == 2
 
 
+def test_terminal_failure_never_pushes_session_updated_at_backwards(
+    api_client, context, builtins, monkeypatch
+):
+    """The worker's terminal-status write must not regress the audit clock."""
+    session = _create(api_client, builtins)
+    started = api_client.post(
+        f"/api/v1/setup/sessions/{session['session_id']}:start", json={}
+    )
+    assert started.status_code == 202, started.text
+    claimed = context.store.claim_next_setup_job(
+        holder_id=context.worker.holder_id, ttl_s=60
+    )
+    assert claimed["job_id"] == started.json()["job"]["job_id"]
+
+    record = context.store.get_setup_session(session["session_id"])
+    future = float(record["updated_at"]) + 3600.0
+    record["updated_at"] = future
+    context.store.save_setup_session(record)
+
+    def boom(job_id: str) -> None:
+        raise RuntimeError("forced setup failure")
+
+    monkeypatch.setattr(context.worker, "setup_runner", boom)
+    context.worker._run_setup_job(claimed)
+
+    after = context.store.get_setup_session(session["session_id"])
+    assert after["status"] == "failed"
+    assert after["updated_at"] >= future
+
+
 def test_lost_job_fails_with_attempt_budget_detail(api_client, context, builtins):
     session = _create(api_client, builtins)
     started = api_client.post(f"/api/v1/setup/sessions/{session['session_id']}:start", json={})

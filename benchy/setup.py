@@ -33,7 +33,7 @@ from benchy.concurrency import (
 from benchy.costing import resolve_pricing
 from benchy.domain import Budget, ModelEndpoint, ModelInfo, ModelRef
 from benchy.errors import BenchyError, Conflict, NotFound, ValidationError
-from benchy.hashing import now
+from benchy.hashing import now, now_at_least
 from benchy.ids import new_id
 from benchy.states import (
     TERMINAL_RUN_STATES,
@@ -169,6 +169,21 @@ _LOCAL_PREFIXES = ("/", "./", "../", "~/")
 # One start lock per process. API requests build a fresh SetupService, so an
 # instance lock would not serialize two concurrent starts of the same session.
 _START_LOCK = threading.RLock()
+
+
+def _stamp_updated_at(
+    record: dict[str, Any], *, previous: Optional[float] = None
+) -> None:
+    """Stamp a setup session clock without ever moving it backwards.
+
+    ``previous`` overrides the floor carried by ``record``. Callers that stamp a
+    freshly composed record (whose ``updated_at`` is the session's
+    ``created_at``) must pass the *stored* record's ``updated_at`` so a second
+    edit can never move the audit clock below the value already persisted.
+    """
+    if previous is None:
+        previous = float(record.get("updated_at") or record.get("created_at") or 0.0)
+    record["updated_at"] = now_at_least(float(previous))
 
 
 def _dedupe(values: list[str]) -> list[str]:
@@ -751,7 +766,7 @@ class SetupService:
         request["concurrency"] = explicit
         request["warnings"] = list(resolution.warnings)
         record["request"] = request
-        record["updated_at"] = now()
+        _stamp_updated_at(record)
         self.store.save_setup_session(record)
         return self._public_session(record)
     def session_events(self, session_id: str, *, limit: int = 200) -> dict[str, Any]:
@@ -870,7 +885,12 @@ class SetupService:
                     updated["request"]["api_key_stored"] = bool(
                         old_request.get("api_key_stored")
                     ) and not updated["request"]["api_key_env"]
-                updated["updated_at"] = now()
+                _stamp_updated_at(
+                    updated,
+                    previous=float(
+                        record.get("updated_at") or record.get("created_at") or 0.0
+                    ),
+                )
                 self.store.save_setup_session(updated)
             except Exception:
                 for path in created_secrets:
@@ -973,7 +993,7 @@ class SetupService:
             if warnings:
                 record["request"]["warnings"] = warnings
             if source_endpoint or warnings:
-                record["updated_at"] = now()
+                _stamp_updated_at(record)
                 self.store.save_setup_session(record)
                 created = self.get_session(new_session_id)
             return created
@@ -1091,7 +1111,7 @@ class SetupService:
             if active is not None:
                 if record["status"] != "starting":
                     record["status"] = "starting"
-                    record["updated_at"] = now()
+                    _stamp_updated_at(record)
                     self.store.save_setup_session(record)
                 return self._public_session(self.store.get_setup_session(session_id))
             if record["status"] not in STARTABLE_STATUSES:
@@ -1120,7 +1140,10 @@ class SetupService:
                 record = self.store.get_setup_session(session_id)
                 record["status"] = "starting"
                 record["error"] = {}
-                record["updated_at"] = created
+                record["updated_at"] = max(
+                    float(created),
+                    float(record.get("updated_at") or record.get("created_at") or 0.0),
+                )
                 if idempotency_key:
                     record["start_key"] = idempotency_key
                 self.store.save_setup_session(record)
@@ -1142,7 +1165,7 @@ class SetupService:
                 record = self.store.get_setup_session(session_id)
                 if record["status"] != "starting":
                     record["status"] = "starting"
-                    record["updated_at"] = now()
+                    _stamp_updated_at(record)
                     self.store.save_setup_session(record)
             return self._public_session(self.store.get_setup_session(session_id))
 
@@ -1220,7 +1243,7 @@ class SetupService:
                 # Still running: the phase view stays honest until the worker
                 # observes cancel_requested at the next boundary.
                 record["status"] = "starting"
-            record["updated_at"] = now()
+            _stamp_updated_at(record)
             self.store.save_setup_session(record)
             self._audit_session(
                 record,
@@ -1273,13 +1296,13 @@ class SetupService:
             job = updated
             if job["cancel_requested"]:
                 raise _SetupCancelled(job.get("cancel_reason") or "cancelled by user")
-            record["updated_at"] = now()
+            _stamp_updated_at(record)
             self.store.save_setup_session(record)
 
         advance("resolving", "resolving the repository and exact commit")
         source = self._source_for(record, on_phase=advance)
         record["source_id"] = source.source_id
-        record["updated_at"] = now()
+        _stamp_updated_at(record)
         self.store.save_setup_session(record)
 
         advance("gates", "scanning the repository and running required onboarding gates")
@@ -1287,7 +1310,7 @@ class SetupService:
         record["harness_manifest_id"] = harness.manifest_id
         record["agent_run_id"] = agent_run_id
         record["selection"]["gates"] = gates
-        record["updated_at"] = now()
+        _stamp_updated_at(record)
         self.store.save_setup_session(record)
 
         if harness.status not in {ManifestStatus.GATED, ManifestStatus.FROZEN}:
@@ -1297,7 +1320,7 @@ class SetupService:
             harness = self.context.onboarding.freeze(harness.manifest_id)
             record["harness_manifest_id"] = harness.manifest_id
             record["selection"]["gates"] = gates
-            record["updated_at"] = now()
+            _stamp_updated_at(record)
             self.store.save_setup_session(record)
         if harness.status is not ManifestStatus.FROZEN:
             raise self._gate_conflict(harness)
@@ -1365,7 +1388,7 @@ class SetupService:
                 "legacy setup session with an explicit concurrency choice"
             )
         selection["concurrency_resolution"] = applied_concurrency
-        record["updated_at"] = now()
+        _stamp_updated_at(record)
         self.store.save_setup_session(record)
         self.store.append_event(
             run.run_id,
@@ -1397,7 +1420,7 @@ class SetupService:
             "started_at": now(),
         }
         record["error"] = {}
-        record["updated_at"] = now()
+        _stamp_updated_at(record)
         self.store.save_setup_session(record)
         self.store.finish_setup_job(
             job_id,
@@ -1474,7 +1497,7 @@ class SetupService:
         )
         record["status"] = status
         record["error"] = error
-        record["updated_at"] = now()
+        _stamp_updated_at(record)
         self.store.save_setup_session(record)
         self._audit_session(
             record,
