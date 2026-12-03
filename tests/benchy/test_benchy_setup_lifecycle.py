@@ -663,6 +663,42 @@ def test_retry_cancelled_session_uses_saved_inputs(api_client, context, builtins
     assert "setup.session.retried" in kinds
 
 
+def test_retry_after_cancel_reports_the_new_job_even_if_the_clock_steps_back(
+    api_client, context, builtins, monkeypatch
+):
+    """A retried setup must never answer with the cancelled job's id.
+
+    Cancel and retry are two requests milliseconds apart. Under host load
+    ``time.time()`` can step backwards between them (WSL2 syncs to the Windows
+    clock), and the API picked "the" job of a session by ``created_at`` — so the
+    retry response reported the *cancelled* job even though a second job row
+    existed. The current job is now the last inserted row, which cannot depend
+    on the clock.
+    """
+    created = _create(api_client, builtins)
+    session_id = created["session_id"]
+    api_client.post(f"/api/v1/setup/sessions/{session_id}:start", json={})
+    cancelled = api_client.post(
+        f"/api/v1/setup/sessions/{session_id}:cancel", json={"reason": "pause"}
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "cancelled"
+    first_job = cancelled.json()["job"]["job_id"]
+
+    stale = context.store.get_setup_job(first_job)["created_at"] - 5.0
+    monkeypatch.setattr("benchy.setup.now", lambda: stale)
+    retried = api_client.post(
+        f"/api/v1/setup/sessions/{session_id}:retry", json={"actor": "gina"}
+    )
+    assert retried.status_code == 202, retried.text
+    reported = retried.json()["job"]["job_id"]
+    assert reported != first_job
+    jobs = context.store.list_setup_jobs(session_id=session_id)
+    assert len(jobs) == 2, jobs
+    assert set(job["job_id"] for job in jobs) == {first_job, reported}
+    assert _session(api_client, session_id)["job"]["job_id"] == reported
+
+
 def test_events_endpoint_404s_after_delete(api_client, context, builtins):
     created = _create(api_client, builtins)
     session_id = created["session_id"]

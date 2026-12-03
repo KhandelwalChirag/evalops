@@ -12,8 +12,9 @@ contract for ``benchy clean`` and for the pre-run disk preflight:
 * Docker containers are removed only when they carry
   ``benchy.managed=true`` *and* their name starts with ``benchy-`` *and* they
   are stopped.
-* Docker images are removed only when every tag starts with
-  ``benchy-harness-`` and no container references the image.
+* Docker images are removed only when every tag starts with a managed benchy
+  prefix (``benchy-harness-`` for harness images, ``benchy-git-`` for the
+  derived git-capable execution images) and no container references the image.
 * The home directory, database, repositories, configuration, reports of
   retained runs, and every unknown container/image are never touched.
 
@@ -45,6 +46,11 @@ CONTAINER_NAME_PREFIX = "benchy-"
 CONTAINER_OWNER_LABEL = "benchy.managed"
 CONTAINER_OWNER_VALUE = "true"
 IMAGE_TAG_PREFIX = "benchy-harness-"
+# Every tag on an image must match one of these prefixes. A derived execution
+# image (``benchy-git-<digest>``, one per base image id) is as much benchy's as
+# a harness image, so retention owns it instead of leaking it forever. Never
+# add a prefix here that a user or third party could also produce.
+IMAGE_TAG_PREFIXES: tuple[str, ...] = (IMAGE_TAG_PREFIX, "benchy-git-")
 RUN_DIR_RE = re.compile(r"^run_[A-Za-z0-9_-]+$")
 # Event streams that are not runs (onboarding gates and node lifecycle write
 # policy/audit events under these ids). Their mirror directories are never
@@ -65,7 +71,7 @@ NEVER_DELETED = (
     "artifact blobs referenced by any surviving run",
     "running or paused Docker containers",
     "Docker containers without label benchy.managed=true or without a benchy- name",
-    "Docker images not named benchy-harness-* (including all benchmark base images)",
+    "Docker images not named benchy-harness-* or benchy-git-* (including all benchmark base images)",
     "Docker images used by any container",
 )
 
@@ -290,7 +296,7 @@ def container_is_owned(container: dict[str, Any]) -> bool:
 
 
 def image_is_owned(image: dict[str, Any]) -> bool:
-    """Strict ownership: every real tag starts with ``benchy-harness-``.
+    """Strict ownership: every real tag starts with a managed benchy prefix.
 
     An image with one foreign tag is protected even if it also has a benchy
     tag, because removing by id would delete the shared content.
@@ -299,7 +305,13 @@ def image_is_owned(image: dict[str, Any]) -> bool:
     real = [tag for tag in tags if not tag.startswith("<none>")]
     if not real:
         return False
-    return all(tag.rsplit(":", 1)[0].startswith(IMAGE_TAG_PREFIX) for tag in real)
+    return all(
+        any(
+            tag.rsplit(":", 1)[0].startswith(prefix)
+            for prefix in IMAGE_TAG_PREFIXES
+        )
+        for tag in real
+    )
 
 
 def _container_state(container: dict[str, Any]) -> str:
@@ -878,7 +890,7 @@ class RetentionService:
             if float(image.get("created_at") or 0.0) > cutoff:
                 protected.append({**entry, "reason": "newer than the cutoff"})
                 continue
-            candidates.append({**entry, "reason": "stale benchy-owned harness image"})
+            candidates.append({**entry, "reason": "stale benchy-owned image"})
         keep = max(0, int(keep_last or 0))
         candidates.sort(key=lambda item: item.get("created_at") or 0.0, reverse=True)
         if keep and len(candidates) > keep:
