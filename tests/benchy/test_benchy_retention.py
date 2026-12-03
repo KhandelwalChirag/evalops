@@ -17,6 +17,7 @@ from benchy.demo import wait_for_run
 from benchy.errors import NotFound, ValidationError
 from benchy.retention import (
     DiskStatus,
+    DockerInventory,
     RetentionOptions,
     RetentionService,
     check_disk,
@@ -321,6 +322,81 @@ def test_container_and_image_ownership_helpers():
     assert not image_is_owned(_image("i2", "python:3.12"))
     assert not image_is_owned(_image("i3", "benchy-harness-x:latest", "python:3.12"))
     assert not image_is_owned(_image("i4", "<none>:<none>"))
+    # Derived execution images (git layer per base image id) are managed too.
+    assert image_is_owned(_image("i5", "benchy-git-0123456789abcdef:latest"))
+    assert image_is_owned(
+        _image("i6", "benchy-git-0123456789abcdef:latest", "benchy-harness-x:latest")
+    )
+    assert not image_is_owned(
+        _image("i7", "benchy-git-0123456789abcdef:latest", "python:3.12")
+    )
+    assert not image_is_owned(_image("i8", "benchy-gitnotderived:latest"))
+
+
+def test_stale_derived_git_image_is_swept_but_a_live_one_is_protected(settings, context):
+    docker = FakeDocker(
+        images=[
+            _image("sha256:git-stale", "benchy-git-0123456789abcdef:latest"),
+            _image("sha256:git-busy", "benchy-git-fedcba9876543210:latest"),
+            _image(
+                "sha256:git-shared",
+                "benchy-git-aabbccddeeff0011:latest",
+                "python:3.12-slim",
+            ),
+        ],
+        in_use={"sha256:git-busy"},
+    )
+
+    plan = clean(settings, context.store, _options(dry_run=False), docker=docker)
+
+    assert plan["ok"] is True, plan["errors"]
+    assert [item["id"] for item in plan["images"]["deleted"]] == ["sha256:git-stale"]
+    assert docker.removed_images == ["sha256:git-stale"]
+    kept = {item["id"]: item["reason"] for item in plan["images"]["kept"]}
+    assert kept.get("sha256:git-busy") == "used by a container"
+    # The derived image that also carries a foreign tag stays ignored.
+    assert plan["images"]["ignored"] == 1
+
+
+class _RecordingDockerRunner:
+    """Minimal ``docker`` CLI double for the real DockerInventory adapter."""
+
+    def __init__(self, *, repo_tags, in_use=False):
+        self.repo_tags = list(repo_tags)
+        self.in_use = in_use
+        self.calls: list[tuple[str, ...]] = []
+
+    def __call__(self, *args, timeout=60):
+        self.calls.append(args)
+        if args[:2] == ("image", "inspect"):
+            payload = [
+                {
+                    "Id": args[2],
+                    "RepoTags": self.repo_tags,
+                    "Config": {"Labels": {}},
+                    "Created": "2026-01-01T00:00:00Z",
+                }
+            ]
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+        if args[:1] == ("ps",):
+            return SimpleNamespace(
+                returncode=0, stdout="c-live\n" if self.in_use else "", stderr=""
+            )
+        if args[:2] == ("image", "rm"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected call {args}")
+
+
+def test_remove_image_owns_derived_git_tags_and_refuses_live_usage():
+    runner = _RecordingDockerRunner(repo_tags=["benchy-git-0123456789abcdef:latest"])
+    assert DockerInventory(runner=runner).remove_image("sha256:derived") is True
+    assert ("image", "rm", "sha256:derived") in runner.calls
+
+    busy = _RecordingDockerRunner(
+        repo_tags=["benchy-git-0123456789abcdef:latest"], in_use=True
+    )
+    assert DockerInventory(runner=busy).remove_image("sha256:derived") is False
+    assert ("image", "rm", "sha256:derived") not in busy.calls
 
 
 def test_check_disk_warn_error_and_unknown(tmp_path):
