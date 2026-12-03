@@ -281,6 +281,7 @@ Manual checklist before launch (not automated):
 | `install-matrix` | master push/PR/nightly | Linux/macOS × Python matrix |
 | `install-wsl-parity` | master push/PR/nightly | WSL contract on Linux |
 | `launch-gate` | master push/PR/nightly | upgrade, performance, accessibility, installer contracts |
+| `security` | master push/PR/nightly | `uv lock --check`, offline `scripts/security_audit.py`, baseline auth/security/egress/dependency tests, live `pip-audit` |
 | `release-artifacts` | master push/PR/nightly | wheel/sdist + checksums + SBOM, then clean wheel install and `benchy doctor` |
 | `provider` | nightly | provider conformance; live Modal only with secrets |
 | `agent-eval` | nightly | deterministic demo/agent path with the fake model |
@@ -288,6 +289,8 @@ Manual checklist before launch (not automated):
 
 `push` is limited to `master`; every PR branch is covered once by
 `pull_request`, so a head SHA never starts two identical suites in parallel.
+A branch push with no open pull request therefore produces **no** CI run — open
+the PR (or run `workflow_dispatch`) to get a suite before merging.
 `workflow_dispatch` runs the full set, including the nightly-only jobs. The
 trigger contract is pinned by `tests/launch/test_ci_contract.py`.
 
