@@ -1,5 +1,9 @@
 # Chief morning brief — 06:00
 
+0. If `ops/reports/daily/$(date +%F).md` already exists, reply
+   `digest for today already written` with its first heading and stop. This job
+   runs at 06:00 and again at 09:00 so a sleeping host does not cost the day its
+   brief; the second run must be a cheap no-op, not a second report.
 1. If `ops/STOP` exists, reply `STOP active` and stop.
 2. Run `bash ops/bin/status.sh`.
 3. Read `ops/POLICY.md`, `ops/BUDGET.md`, `ops/NORTH_STAR.md`, and the last
