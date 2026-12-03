@@ -3,7 +3,7 @@
 # Designed for a Hermes no-agent cron every 10 minutes. One PR per pass.
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
-ROOT="/mnt/c/Users/hkhan/evalops"
+ROOT="${LOCAL_CI_ROOT:-/mnt/c/Users/hkhan/evalops}"
 REPO="KhandelwalChirag/evalops"
 cd "$ROOT" || exit 0
 
@@ -14,55 +14,57 @@ cd "$ROOT" || exit 0
 #
 # Exit: 0 = ran, nothing to do, or another sweep holds the lock; 2 = infra error.
 # --probe reports lock state without taking it or running anything.
+#
+# Knobs (env):
+#   LOCAL_CI_LOCK                    lock directory (default /tmp/benchy-local-ci.lock)
+#   LOCAL_CI_STALE_MINUTES           heartbeat silence that makes a lock reclaimable (45)
+#   LOCAL_CI_PENDING_STALE_MINUTES   a pending status older than this is abandoned (20)
+#   LOCAL_CI_ROOT                    repo checkout (default /mnt/c/Users/hkhan/evalops)
+#   LOCAL_CI_SWEEP_LOG               skip/reclaim log (default <root>/ops/reports/ci/sweep.log)
+#   LOCAL_CI_LOCK_LIB                lock helpers (default: sibling local-ci-lock.sh)
 LOCK="${LOCAL_CI_LOCK:-/tmp/benchy-local-ci.lock}"
 STALE_MIN="${LOCAL_CI_STALE_MINUTES:-45}"
 PENDING_STALE_MIN="${LOCAL_CI_PENDING_STALE_MINUTES:-20}"
+SWEEP_LOG="${LOCAL_CI_SWEEP_LOG:-$ROOT/ops/reports/ci/sweep.log}"
 MODE=run
 [ "${1:-}" = "--probe" ] && MODE=probe
 
-lock_state() {
-  [ -d "$LOCK" ] || { echo free; return; }
-  local now since age pid
-  now=$(date +%s)
-  # Field-based parse: an empty "pid=" must not swallow the rest of the line.
-  since=$(awk '{for(i=1;i<=NF;i++) if ($i ~ /^since=/) print substr($i,7)}' "$LOCK/owner" 2>/dev/null | head -1)
-  pid=$(awk '{for(i=1;i<=NF;i++) if ($i ~ /^pid=/) print substr($i,5)}' "$LOCK/owner" 2>/dev/null | head -1)
-  [ -n "${since:-}" ] || since=$(stat -c %Y "$LOCK" 2>/dev/null || echo "$now")
-  age=$(( now - since ))
-  # Owner metadata is authoritative: a live pid is a real run, a dead pid is an
-  # orphan. Never key on "some local-ci process exists" — another run for a
-  # different lock path would then masquerade as the holder.
-  if [ -n "${pid:-}" ]; then
-    if kill -0 "$pid" 2>/dev/null; then echo held; else echo stale; fi
-    return
-  fi
-  # No owner file (lock written by an older local-ci.sh): the only signal is
-  # whether some local-ci.sh is alive. Waiting out the 45-minute window here
-  # would stall the merge gate — a killed run left exactly such a lock at 21:31
-  # today — so a lock with no owner and no live process is stale.
-  # Exclude this process and its parent: their command lines contain the
-  # pattern when the sweep is invoked through a shell wrapper.
-  if ps -eo pid=,ppid=,cmd= 2>/dev/null | awk -v me=$$ -v dad=$PPID \
-      '($1 != me && $1 != dad) && /[o]ps\/bin\/local-ci\.sh/ { f = 1 } END { exit(f ? 0 : 1) }'; then
-    echo held
-  else
-    echo stale
-  fi
-}
+SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
+LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
+[ -f "$LOCK_LIB" ] || LOCK_LIB="$ROOT/ops/bin/local-ci-lock.sh"
+# shellcheck source=local-ci-lock.sh
+. "$LOCK_LIB" 2>/dev/null || { echo "local-ci-sweep: cannot load $LOCK_LIB" >&2; exit 2; }
+
+# free | held | stale. Staleness is aged from the owner's heartbeat, not from
+# `kill -0`: a run started in another pid namespace is alive there but invisible
+# here, and reclaiming its lock is what let two suites run at once (t_9a1c2d36).
+lock_state() { lc_state "$LOCK" "$STALE_MIN"; }
 
 state=$(lock_state)
 if [ "$MODE" = probe ]; then echo "lock: $state"; exit 0; fi
 case "$state" in
   held)
     # A skip must not page: the suite is 11 minutes and this cron is 10, so an
-    # overlap happens on roughly half the ticks. Keep the reason in a log.
-    mkdir -p "$ROOT/ops/reports/ci" 2>/dev/null || true
-    printf '%s skipped - already running: %s\n' "$(date -Is)" \
-      "$(cat "$LOCK/owner" 2>/dev/null | tr '\n' ' ')" \
-      >> "$ROOT/ops/reports/ci/sweep.log" 2>/dev/null || true
+    # overlap happens on roughly half the ticks. Keep the reason in a log. The
+    # line is rendered from $LOCK/owner at this moment, so a skip always names
+    # the run that actually holds the lock -- identity included, which is what
+    # made the 2026-12-02 log ambiguous (foreign `host=test` pids from tests and
+    # real runs were indistinguishable).
+    mkdir -p "$(dirname "$SWEEP_LOG")" 2>/dev/null || true
+    printf '%s skipped - already running: %s\n' "$(date -Is)" "$(lc_owner_line "$LOCK")" \
+      >> "$SWEEP_LOG" 2>/dev/null || true
     exit 0 ;;
   stale)
-    echo "local-ci: reclaiming stale lock ($(cat "$LOCK/owner" 2>/dev/null | tr '\n' ' '))"
+    echo "local-ci: reclaiming stale lock ($(lc_owner_line "$LOCK"))"
+    # Re-read immediately before removing: a heartbeat that landed since
+    # lock_state() must not cost a live run its lock. Two suites at once is the
+    # failure mode this whole path exists to prevent, so err towards waiting.
+    if [ "$(lock_state)" != stale ]; then
+      echo "local-ci: owner heartbeat is live again; not reclaiming"
+      exit 0
+    fi
+    printf '%s reclaimed stale lock: %s\n' "$(date -Is)" "$(lc_owner_line "$LOCK")" \
+      >> "$SWEEP_LOG" 2>/dev/null || true
     rm -rf "$LOCK" ;;
 esac
 PRS=$(gh pr list --state open --json number --jq '.[].number' 2>/dev/null) || exit 0
