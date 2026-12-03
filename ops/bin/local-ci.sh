@@ -3,7 +3,7 @@
 # commit status. Replaces GitHub-hosted Actions on this repo (no billing).
 #
 # Usage: ops/bin/local-ci.sh <pr-number>
-# Exit: 0 success, 1 failed, 2 usage/lock/infra.
+# Exit: 0 success, 1 failed, 2 usage/lock/infra, 3 head moved during the run.
 #
 # Single-flight contract (t_9a1c2d36): the lock directory is the mutual
 # exclusion and `$LOCK/owner` carries a per-run identity plus a heartbeat. This
@@ -141,6 +141,22 @@ elif ! run_gate "security" uv run python scripts/security_audit.py; then
 fi
 
 echo "finished $(date -Is)" >>"$LOG"
+
+# $SHA was read before the ~12-minute run. If the PR head moved (a push, a
+# rebase, a merge of master), the result belongs to a head nobody can merge on,
+# while the new head would carry no status at all. Re-read the head *before any
+# verdict* and void the run instead: an `error` on the old head, nothing on the
+# new one. A failed re-read must not fail an otherwise good run, so an empty
+# answer falls through to the normal verdict.
+NEW_META=$("$GH_BIN" pr view "$PR" --json headRefOid 2>/dev/null) || true
+NEW_SHA=$(printf '%s' "$NEW_META" | python3 -c 'import sys,json; print(json.load(sys.stdin)["headRefOid"])' 2>/dev/null) || true
+if [ -n "$NEW_SHA" ] && [ "$NEW_SHA" != "$SHA" ]; then
+  MOVED="head moved during run (${SHA:0:12} -> ${NEW_SHA:0:12}); re-run the gate"
+  echo "$MOVED" >>"$LOG"
+  post_status error "$MOVED"
+  echo "STALE PR #$PR $SHA -> $NEW_SHA"
+  exit 3
+fi
 
 if [ -z "$FAILED" ]; then
   post_status success "local gates: pytest + security passed (${SHA:0:12})"
