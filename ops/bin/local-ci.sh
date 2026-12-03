@@ -3,7 +3,7 @@
 # commit status. Replaces GitHub-hosted Actions on this repo (no billing).
 #
 # Usage: ops/bin/local-ci.sh <pr-number>
-# Exit: 0 success, 1 failed, 2 usage/lock/infra.
+# Exit: 0 success, 1 failed, 2 usage/lock/infra, 3 head moved during the run.
 #
 # Single-flight contract (t_9a1c2d36): the lock directory is the mutual
 # exclusion and `$LOCK/owner` carries a per-run identity plus a heartbeat. This
@@ -19,6 +19,7 @@
 #   LOCAL_CI_HEARTBEAT_SECONDS  owner heartbeat interval (default 60)
 #   LOCAL_CI_GH                 gh binary (default: gh)
 #   LOCAL_CI_LOCK_LIB           lock helpers (default: sibling local-ci-lock.sh)
+#   LOCAL_CI_LOCK_OWNER         run id of a lock the caller already holds (sweep)
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -39,12 +40,28 @@ LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
 . "$LOCK_LIB" 2>/dev/null || { echo "local-ci: cannot load lock helpers from $LOCK_LIB" >&2; exit 2; }
 
 if [ -z "$PR" ]; then echo "usage: local-ci.sh <pr-number>" >&2; exit 2; fi
-if ! lc_acquire "$LOCK"; then
-  echo "local-ci is already running (lock $LOCK)" >&2
-  exit 2
+# The sweep owns the lock for its whole pass (gate + merge is one atomic step,
+# t_b61b5219) and hands that identity down. Then this run must not acquire a
+# second lock under the same path -- it would always fail -- and must not
+# release the caller's lock on exit. It only checks that the identity it was
+# given still owns the lock.
+INHERITED_LOCK="${LOCAL_CI_LOCK_OWNER:-}"
+if [ -n "$INHERITED_LOCK" ]; then
+  LOCK_RUN="$INHERITED_LOCK"
+  LC_SINCE="${LOCAL_CI_LOCK_SINCE:-$(lc_now)}"
+  LC_HOST="${LOCAL_CI_LOCK_HOST:-$(hostname 2>/dev/null || echo unknown)}"
+  if ! lc_owns "$LOCK" "$LOCK_RUN"; then
+    echo "local-ci: inherited lock $LOCK is not owned by $LOCK_RUN" >&2
+    exit 2
+  fi
+else
+  if ! lc_acquire "$LOCK"; then
+    echo "local-ci is already running (lock $LOCK)" >&2
+    exit 2
+  fi
+  # Remember the identity: cleanup() may only release the lock this run acquired.
+  LOCK_RUN="$LC_RUN"
 fi
-# Remember the identity: cleanup() may only release the lock this run acquired.
-LOCK_RUN="$LC_RUN"
 
 # One EXIT trap, installed before the first exit path after acquiring: a second
 # `trap ... EXIT` would replace this one and leak the lock. It must come this
@@ -61,13 +78,20 @@ cleanup() {
   # lc_release removes the lock only while $LOCK/owner still names this run. A
   # run whose lock was replaced (or stolen by a bad reclaim) must not delete the
   # new owner's lock — that is how two suites ended up running at once on
-  # 2026-12-02.
-  if [ -n "${LOCK_RUN:-}" ]; then lc_release "$LOCK" "$LOCK_RUN" || true; fi
+  # 2026-12-02. An inherited lock belongs to the sweep that is waiting on us:
+  # releasing it here would let a second gate in before the sweep merges.
+  if [ -z "${INHERITED_LOCK:-}" ] && [ -n "${LOCK_RUN:-}" ]; then
+    lc_release "$LOCK" "$LOCK_RUN" || true
+  fi
 }
 trap cleanup EXIT
 
-lc_heartbeat_loop "$LOCK" "$LOCK_RUN" "$HEARTBEAT_SECONDS" "$$" "$LC_SINCE" "$LC_HOST" &
-LOCK_BEAT_PID=$!
+# The inherited owner heartbeats the lock for the whole pass, including this
+# run; a second heartbeat would only race it for the owner file.
+if [ -z "$INHERITED_LOCK" ]; then
+  lc_heartbeat_loop "$LOCK" "$LOCK_RUN" "$HEARTBEAT_SECONDS" "$$" "$LC_SINCE" "$LC_HOST" &
+  LOCK_BEAT_PID=$!
+fi
 
 mkdir -p "$LOG_DIR"
 cd "$ROOT" || exit 2
@@ -141,6 +165,22 @@ elif ! run_gate "security" uv run python scripts/security_audit.py; then
 fi
 
 echo "finished $(date -Is)" >>"$LOG"
+
+# $SHA was read before the ~12-minute run. If the PR head moved (a push, a
+# rebase, a merge of master), the result belongs to a head nobody can merge on,
+# while the new head would carry no status at all. Re-read the head *before any
+# verdict* and void the run instead: an `error` on the old head, nothing on the
+# new one. A failed re-read must not fail an otherwise good run, so an empty
+# answer falls through to the normal verdict.
+NEW_META=$("$GH_BIN" pr view "$PR" --json headRefOid 2>/dev/null) || true
+NEW_SHA=$(printf '%s' "$NEW_META" | python3 -c 'import sys,json; print(json.load(sys.stdin)["headRefOid"])' 2>/dev/null) || true
+if [ -n "$NEW_SHA" ] && [ "$NEW_SHA" != "$SHA" ]; then
+  MOVED="head moved during run (${SHA:0:12} -> ${NEW_SHA:0:12}); re-run the gate"
+  echo "$MOVED" >>"$LOG"
+  post_status error "$MOVED"
+  echo "STALE PR #$PR $SHA -> $NEW_SHA"
+  exit 3
+fi
 
 if [ -z "$FAILED" ]; then
   post_status success "local gates: pytest + security passed (${SHA:0:12})"

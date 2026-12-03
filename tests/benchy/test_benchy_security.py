@@ -140,8 +140,9 @@ def test_probe_policies_get_the_docker_host_gateway_route(context):
 
     Docker Desktop advertises ``host.docker.internal``; a native Linux engine
     (GitHub Actions) advertises the egress bridge's IPAM gateway instead.  The
-    guarantee is a non-loopback, policy-allowed host route plus the
-    ``--add-host`` flag, not one spelling of the host name.
+    guarantee is a non-loopback gateway route plus deny-by-default for every
+    other private address and the ``--add-host`` flag, not one spelling of the
+    host name.
     """
     from benchy.execution.factory import GroupManager
     from benchy.network_policy import docker_flags_for_policy
@@ -157,9 +158,15 @@ def test_probe_policies_get_the_docker_host_gateway_route(context):
         if host != "host.docker.internal":
             # A native engine exposes the host as the egress bridge gateway, a
             # private address reachable from the container's own network.
-            assert ipaddress.ip_address(host).is_private, host
-            assert not ipaddress.ip_address(host).is_loopback, host
-        assert policy.check(host).allowed is True
+            addr = ipaddress.ip_address(host)
+            assert addr.is_private, host
+            assert not addr.is_loopback, host
+            assert not addr.is_unspecified, host
+            assert not addr.is_link_local, host
+        # Only the gateway route is permitted; any other private address is
+        # denied by default.  ``check(policy.gateway_host)`` would be tautological
+        # here: ``_gateway_match`` short-circuits on its own gateway host.
+        assert policy.check("10.0.0.5").allowed is False
         assert policy.network_mode() == "benchy-egress"
         flags = docker_flags_for_policy(policy)
         assert "--add-host" in flags
