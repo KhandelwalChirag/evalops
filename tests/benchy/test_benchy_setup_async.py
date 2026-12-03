@@ -155,9 +155,20 @@ def test_phase_progression_is_observed_from_server_truth(
     try:
         def progressed():
             current = _session(api_client, session["session_id"])
-            phase = current["progress"]["phase"]
-            if phase not in seen_phases:
-                seen_phases.append(phase)
+            # Sample the durable phase history, not only the instantaneous
+            # ``progress.phase``. The instantaneous field only shows the phase
+            # that is current at sample time, so a starved poll can step over a
+            # transient one (``resolving`` is current for 0.35 s here). The
+            # history is append-only server truth, so any later sample --
+            # including the terminal one that ends this loop -- still reports
+            # every phase the worker recorded. Coverage therefore does not
+            # depend on poll scheduling.
+            history = [
+                item["phase"] for item in (current.get("job") or {}).get("phases") or []
+            ]
+            for phase in [current["progress"]["phase"], *history]:
+                if phase not in seen_phases:
+                    seen_phases.append(phase)
             if current["status"] in {"started", "failed", "cancelled"}:
                 return current
             return None
