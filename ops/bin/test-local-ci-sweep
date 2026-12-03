@@ -107,6 +107,14 @@ echo "6) acceptance (a): foreign-pid owner with a QUIET heartbeat -> stale"
 mkowner "$T/foreign-old" "pid=999999 run=foreign.2 since=$OLD beat=$OLD host=other-ns"
 check foreign-old "lock: stale" "$(probe "$T/foreign-old")"
 
+echo "6b) old since= + FRESH beat= -> held (a long live run keeps its lock)"
+# The pair to case 6: same since=, but the heartbeat is fresh. This is the run
+# the heartbeat exists for -- a suite older than LOCAL_CI_STALE_MINUTES that is
+# still working. Ageing from since= instead of beat= would reclaim it here, so
+# this case (and only this case) fails if lc_state stops reading beat=.
+mkowner "$T/long-live" "pid=999999 run=long.1 since=$OLD beat=$(date +%s) host=other-ns"
+check long-live-fresh-beat "lock: held" "$(probe "$T/long-live")"
+
 echo "7) owner file from the old format (no run=, no beat=) ages out by since="
 mkowner "$T/legacy" "pid=999999 since=$OLD host=test"
 check legacy-old "lock: stale" "$(probe "$T/legacy")"
