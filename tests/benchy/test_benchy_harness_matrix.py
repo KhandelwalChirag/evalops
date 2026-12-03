@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
+import uuid
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -293,3 +296,163 @@ def test_derived_image_build_sets_ownership_labels(monkeypatch, tmp_path):
     assert "benchy.managed=true" in labels
     assert "benchy.harness-image=true" in labels
     assert argv[argv.index("-f") + 1] == str(context / "Dockerfile")
+
+
+# -- the emitted Dockerfile must actually build ------------------------------
+
+_DOCKERFILE_INSTRUCTIONS = frozenset(
+    {
+        "ADD",
+        "ARG",
+        "CMD",
+        "COPY",
+        "ENTRYPOINT",
+        "ENV",
+        "EXPOSE",
+        "FROM",
+        "HEALTHCHECK",
+        "LABEL",
+        "MAINTAINER",
+        "ONBUILD",
+        "RUN",
+        "SHELL",
+        "STOPSIGNAL",
+        "USER",
+        "VOLUME",
+        "WORKDIR",
+    }
+)
+
+
+def _install_for(runner, cell_id: str):
+    from benchy.execution import harness_image
+
+    cell = next(cell for cell in runner.cells() if cell.id == cell_id)
+    install = harness_image.plan_harness_install(cell.manifest(), source_available=False)
+    assert install is not None
+    return cell, install
+
+
+def test_emitted_dockerfile_is_one_instruction_per_line(runner):
+    """Docker parses newlines as instruction separators, so a RUN payload that
+    embeds a multi-line shell string fails with ``unknown instruction``. That is
+    the nightly harness-matrix INFRA_ENV: the launcher source (written by
+    ``_pypi_install_command``) used to carry raw newlines inside a quoted
+    argument, splitting one RUN into bogus instructions."""
+    from benchy.execution import harness_image
+
+    for cell_id in ("mini-swe-agent-no-git", "aider-git-tag-install"):
+        cell, install = _install_for(runner, cell_id)
+        dockerfile = harness_image.render_harness_dockerfile(cell.base_image, install)
+        for number, line in enumerate(dockerfile.splitlines(), start=1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            instruction = line.split(None, 1)[0].upper()
+            assert instruction in _DOCKERFILE_INSTRUCTIONS, (
+                f"{cell_id}: Dockerfile line {number} is not an instruction "
+                f"({instruction!r}); docker fails with 'unknown instruction'"
+            )
+
+
+def test_render_rejects_a_multiline_run_payload():
+    """The guard turns a would-be docker parse error into an actionable failure."""
+    from benchy.execution import harness_image
+
+    install = harness_image.HarnessInstallPlan(kind="pip", command="echo one\necho two")
+    with pytest.raises(harness_image.HarnessImageError, match="newline"):
+        harness_image.render_harness_dockerfile("python:3.12-slim", install)
+
+
+def _docker_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        proc = subprocess.run(
+            ["docker", "version", "--format", "{{.Server.Version}}"],
+            capture_output=True,
+            timeout=30,
+        )
+    except Exception:  # noqa: BLE001 - availability probe
+        return False
+    return proc.returncode == 0
+
+
+def _write_stub_wheel(directory: Path, name: str, version: str) -> None:
+    """A dependency-free wheel so pip installs hermetically from a stub index."""
+    module = name.replace("-", "_")
+    dist_info = f"{module}-{version}.dist-info"
+    with zipfile.ZipFile(directory / f"{module}-{version}-py3-none-any.whl", "w") as wheel:
+        wheel.writestr(
+            f"{dist_info}/METADATA",
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+        )
+        wheel.writestr(
+            f"{dist_info}/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: benchy-stub\n"
+            "Root-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        wheel.writestr(f"{dist_info}/RECORD", "")
+
+
+@pytest.mark.skipif(not _docker_available(), reason="docker daemon not available")
+def test_harness_images_build_from_the_emitted_dockerfile(runner, tmp_path):
+    """Build the emitted mini-swe-agent Dockerfile against a stub package index.
+
+    No network: pip resolves ``mini-swe-agent==2.4.6`` and ``mcp`` from a local
+    find-links directory, so this fails the normal suite whenever the emitted
+    RUN payload stops being a valid Dockerfile instruction, instead of only
+    surfacing as an INFRA_ENV exclusion in the nightly matrix.
+    """
+    from benchy.execution import harness_image
+
+    cell, install = _install_for(runner, "mini-swe-agent-no-git")
+    assert install.package == "mini-swe-agent" and install.version == "2.4.6"
+
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    _write_stub_wheel(stub, "mini-swe-agent", "2.4.6")
+    _write_stub_wheel(stub, "mcp", "0.0.1")
+
+    dockerfile = harness_image.render_harness_dockerfile(cell.base_image, install)
+    # Redirect pip at the stub index without editing the RUN payload under test.
+    assert dockerfile.count("RUN ") == 1
+    dockerfile = dockerfile.replace(
+        "RUN ",
+        "COPY stub /stub\nENV PIP_NO_INDEX=1 PIP_FIND_LINKS=/stub\nRUN ",
+        1,
+    )
+    (tmp_path / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+
+    tag = f"benchy-harness-stub-build-{uuid.uuid4().hex[:10]}"
+    try:
+        proc = subprocess.run(
+            [
+                "docker",
+                "build",
+                "--progress=plain",
+                "-t",
+                tag,
+                "-f",
+                str(tmp_path / "Dockerfile"),
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        assert proc.returncode == 0, (proc.stdout + proc.stderr)[-4000:]
+        installed = subprocess.run(
+            ["docker", "run", "--rm", "--entrypoint", "sh", tag, "-c", "command -v mini"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert installed.returncode == 0, installed.stderr
+        assert installed.stdout.strip() == "/usr/local/bin/mini"
+    finally:
+        subprocess.run(
+            ["docker", "image", "rm", "-f", tag],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
