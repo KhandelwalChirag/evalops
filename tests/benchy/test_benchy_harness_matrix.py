@@ -1,18 +1,29 @@
 """Contracts for the real harness E2E matrix.
 
-These are offline tests: no Docker daemon, no model provider, no package
-install. The live matrix itself is bounded and runs in the nightly CI job; these
+Most of this file is offline: no model provider, no package install, no Docker
+daemon. The live matrix itself is bounded and runs in the nightly CI job; these
 tests keep the runner honest even when that job cannot run.
+
+One test needs a Docker daemon: ``test_harness_images_build_from_the_emitted_dockerfile``
+runs a real ``docker build`` of the emitted mini-swe-agent Dockerfile against a
+hermetic stub index, so a broken RUN payload fails this suite instead of only
+surfacing as an INFRA_ENV exclusion in the nightly matrix. On a host with no
+daemon that one test skips with a reason naming the missing prerequisite (and a
+warning in the summary, because ``-q`` otherwise shows it only as a skipped
+count); ``BENCHY_REQUIRE_DOCKER=1`` turns the missing daemon into a failure for
+a gate that must not accept a silent skip.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 import uuid
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -363,18 +374,52 @@ def test_render_rejects_a_multiline_run_payload():
         harness_image.render_harness_dockerfile("python:3.12-slim", install)
 
 
-def _docker_available() -> bool:
+_BUILD_TEST_NAME = "test_harness_images_build_from_the_emitted_dockerfile"
+_REQUIRE_DOCKER_FLAG = "BENCHY_REQUIRE_DOCKER"
+
+
+def _require_docker() -> bool:
+    return os.environ.get(_REQUIRE_DOCKER_FLAG, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _docker_missing_reason() -> str | None:
+    """Why the Docker-gated build test cannot run here, or ``None`` when it can."""
     if shutil.which("docker") is None:
-        return False
+        return "the 'docker' executable is not on PATH"
     try:
         proc = subprocess.run(
             ["docker", "version", "--format", "{{.Server.Version}}"],
             capture_output=True,
+            text=True,
             timeout=30,
         )
-    except Exception:  # noqa: BLE001 - availability probe
-        return False
-    return proc.returncode == 0
+    except Exception as exc:  # noqa: BLE001 - availability probe
+        return f"'docker version' could not be executed ({type(exc).__name__}: {exc})"
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+        detail = f" ({lines[-1]})" if lines else ""
+        return f"'docker version' reached no daemon{detail}"
+    return None
+
+
+_DOCKER_MISSING = _docker_missing_reason()
+
+_DOCKER_SKIP_REASON = (
+    f"{_BUILD_TEST_NAME} needs a running Docker daemon and none is available: "
+    f"{_DOCKER_MISSING}"
+    if _DOCKER_MISSING is not None
+    else ""
+)
+
+if _DOCKER_MISSING is not None:
+    # `-q` renders a skip as a bare "1 skipped"; warn so the missing prerequisite
+    # is named in the summary even when the reviewer does not pass `-rs`.
+    warnings.warn(
+        f"SKIPPED {_DOCKER_SKIP_REASON}"
+        + ("" if _require_docker() else f"; set {_REQUIRE_DOCKER_FLAG}=1 to make this fatal"),
+        pytest.PytestWarning,
+        stacklevel=1,
+    )
 
 
 def _write_stub_wheel(directory: Path, name: str, version: str) -> None:
@@ -394,9 +439,14 @@ def _write_stub_wheel(directory: Path, name: str, version: str) -> None:
         wheel.writestr(f"{dist_info}/RECORD", "")
 
 
-@pytest.mark.skipif(not _docker_available(), reason="docker daemon not available")
+@pytest.mark.skipif(
+    _DOCKER_MISSING is not None and not _require_docker(), reason=_DOCKER_SKIP_REASON
+)
 def test_harness_images_build_from_the_emitted_dockerfile(runner, tmp_path):
     """Build the emitted mini-swe-agent Dockerfile against a stub package index.
+
+    Needs a running Docker daemon; without one this test skips with a reason
+    naming the daemon as the missing prerequisite.
 
     No network: pip resolves ``mini-swe-agent==2.4.6`` and ``mcp`` from a local
     find-links directory, so this fails the normal suite whenever the emitted
@@ -404,6 +454,10 @@ def test_harness_images_build_from_the_emitted_dockerfile(runner, tmp_path):
     surfacing as an INFRA_ENV exclusion in the nightly matrix.
     """
     from benchy.execution import harness_image
+
+    if _DOCKER_MISSING is not None:
+        # Only reachable when BENCHY_REQUIRE_DOCKER asked for a hard failure.
+        pytest.fail(f"{_REQUIRE_DOCKER_FLAG} is set but this test cannot run: {_DOCKER_MISSING}")
 
     cell, install = _install_for(runner, "mini-swe-agent-no-git")
     assert install.package == "mini-swe-agent" and install.version == "2.4.6"
