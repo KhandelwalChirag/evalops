@@ -35,12 +35,37 @@ fi
 # Sourced by a test: expose the helpers above and run no checks.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
+msg=""
+add() { msg="${msg}$1"$'\n'; }
+
+# Benchy API/worker: start it after a reboot or crash. Health is cheap; the
+# nohup/setsid child must outlive this WSL invocation.
+api_check() {
+  if ! wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && .venv/bin/benchy health --json >/dev/null 2>&1'; then
+    wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && setsid nohup .venv/bin/benchy up >/tmp/benchy-up.log 2>&1 < /dev/null &' >/dev/null 2>&1
+    sleep 4
+    if wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && .venv/bin/benchy health --json >/dev/null 2>&1'; then
+      add "Benchy API was down; started it."
+    else
+      add "Benchy API is down and did not start (see /tmp/benchy-up.log)."
+    fi
+  fi
+}
+
+# `--api-only` runs just the API check and prints the messages it would add;
+# ops/bin/test-watchdog-venv drives it with a stub `wsl` earlier on PATH, so the
+# suite touches no real Docker, WSL venv, state file or live API. It sits above
+# the git-bash `cd` so the suite can drive it from inside WSL.
+if [ "${1:-}" = "--api-only" ]; then
+  api_check
+  printf '%s' "$msg"
+  exit 0
+fi
+
 cd /c/Users/hkhan/evalops 2>/dev/null || exit 0
 [ -f ops/STOP ] && exit 0
 
 STATE="${WATCHDOG_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchdog.state}"
-msg=""
-add() { msg="${msg}$1"$'\n'; }
 
 # Report a broken venv instead of letting every interpreter-backed check
 # misread it (a missing python used to surface as "Benchy API is down").
@@ -58,6 +83,10 @@ if [ "$venv_ok" = 1 ] && ! wsl bash -lc 'docker version >/dev/null 2>&1'; then
   done
   if [ "$ok" = 1 ]; then add "Docker was down; started it."; else add "Docker is down and did not start within 90s."; fi
 fi
+
+# Benchy API/worker. Skipped while the venv is broken: a missing interpreter
+# used to surface as "Benchy API is down", which is misleading.
+if [ "$venv_ok" = 1 ]; then api_check; fi
 
 # Latest master CI, distinguished three ways: not run yet, cannot run (billing or
 # workflow startup), or a real failure. Reporting all three as "red" sent the chief
