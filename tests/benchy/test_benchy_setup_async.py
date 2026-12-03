@@ -141,14 +141,34 @@ def test_phase_progression_is_observed_from_server_truth(
     response = api_client.post(f"/api/v1/setup/sessions/{session['session_id']}:start", json={})
     assert response.status_code == 202
 
-    seen_phases: list[str] = []
+    # ``queued`` is the transient phase between the 202 and the worker's first
+    # ``advance``. A poller can lose the race on a loaded host: the drain reaches
+    # ``resolving`` before the first sample, so the sampled set never contains
+    # ``queued``. Seed the observation from the server truth that already exists
+    # in the start response, and assert it, so the test still fails if setup
+    # never reports the queue phase at all.
+    started = response.json()
+    assert started["progress"]["phase"] == "queued", started["progress"]
+    seen_phases: list[str] = [started["progress"]["phase"]]
+
     thread = _drain_in_background(context)
     try:
         def progressed():
             current = _session(api_client, session["session_id"])
-            phase = current["progress"]["phase"]
-            if phase not in seen_phases:
-                seen_phases.append(phase)
+            # Sample the durable phase history, not only the instantaneous
+            # ``progress.phase``. The instantaneous field only shows the phase
+            # that is current at sample time, so a starved poll can step over a
+            # transient one (``resolving`` is current for 0.35 s here). The
+            # history is append-only server truth, so any later sample --
+            # including the terminal one that ends this loop -- still reports
+            # every phase the worker recorded. Coverage therefore does not
+            # depend on poll scheduling.
+            history = [
+                item["phase"] for item in (current.get("job") or {}).get("phases") or []
+            ]
+            for phase in [current["progress"]["phase"], *history]:
+                if phase not in seen_phases:
+                    seen_phases.append(phase)
             if current["status"] in {"started", "failed", "cancelled"}:
                 return current
             return None
@@ -345,6 +365,36 @@ def test_worker_restart_requeues_a_claimed_job(api_client, context, builtins):
     assert final["job"]["job_id"] == job_id
     assert final["job"]["status"] == "succeeded"
     assert final["job"]["attempt"] == 2
+
+
+def test_terminal_failure_never_pushes_session_updated_at_backwards(
+    api_client, context, builtins, monkeypatch
+):
+    """The worker's terminal-status write must not regress the audit clock."""
+    session = _create(api_client, builtins)
+    started = api_client.post(
+        f"/api/v1/setup/sessions/{session['session_id']}:start", json={}
+    )
+    assert started.status_code == 202, started.text
+    claimed = context.store.claim_next_setup_job(
+        holder_id=context.worker.holder_id, ttl_s=60
+    )
+    assert claimed["job_id"] == started.json()["job"]["job_id"]
+
+    record = context.store.get_setup_session(session["session_id"])
+    future = float(record["updated_at"]) + 3600.0
+    record["updated_at"] = future
+    context.store.save_setup_session(record)
+
+    def boom(job_id: str) -> None:
+        raise RuntimeError("forced setup failure")
+
+    monkeypatch.setattr(context.worker, "setup_runner", boom)
+    context.worker._run_setup_job(claimed)
+
+    after = context.store.get_setup_session(session["session_id"])
+    assert after["status"] == "failed"
+    assert after["updated_at"] >= future
 
 
 def test_lost_job_fails_with_attempt_budget_detail(api_client, context, builtins):

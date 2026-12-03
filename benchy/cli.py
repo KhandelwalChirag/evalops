@@ -36,6 +36,7 @@ EXIT_OK = 0
 EXIT_FAILED_MEASUREMENT = 1
 EXIT_USAGE = 2
 EXIT_INFRA = 3
+EXIT_DEGRADED = 4  # API reachable but not reporting status=ok
 
 
 def _print(value: Any, as_json: bool = False) -> None:
@@ -1003,10 +1004,36 @@ def cmd_settings(args: argparse.Namespace) -> int:
 
 
 def cmd_health(args: argparse.Namespace) -> int:
+    """Check the API, with an exit code automation can trust.
+
+    ``0`` only when the API answered and reported ``status=ok``; ``3`` when it
+    is unreachable; ``4`` when it answers but is unhealthy (an HTTP error or a
+    non-ok status). The watchdog gates restarts on this code, so a failure must
+    never look healthy. With ``--json`` exactly one parseable object is printed,
+    including the failure case.
+    """
     client = _client(args)
-    data = client.get("/health")
-    _print(data, args.json)
-    return EXIT_OK if data.get("status") == "ok" else EXIT_INFRA
+    try:
+        data = client.get("/health")
+    except ApiError as exc:
+        detail = str(exc.payload.get("detail", exc.payload))
+        payload = {
+            "ok": False,
+            "status": "unreachable" if exc.status == 0 else "error",
+            "http_status": exc.status,
+            "url": client.base_url,
+            "detail": detail,
+        }
+        if args.json:
+            _print(payload, True)
+        else:
+            print(f"API error ({exc.status}): {detail}", file=sys.stderr)
+        # 3 = nothing answered; 4 = it answered, but not healthily.
+        return EXIT_INFRA if exc.status == 0 else EXIT_DEGRADED
+    payload = dict(data) if isinstance(data, dict) else {"data": data}
+    payload["ok"] = payload.get("status") == "ok"
+    _print(payload, args.json)
+    return EXIT_OK if payload["ok"] else EXIT_DEGRADED
 
 
 # ---------------------------------------------------------------------------
@@ -1149,7 +1176,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-secret-scan", action="store_true")
     p.set_defaults(func=cmd_verify)
 
-    p = sub.add_parser("health", help="check the API")
+    p = sub.add_parser(
+        "health",
+        help="check the API (exit 0 ok, 3 unreachable, 4 degraded)",
+    )
     common(p)
     p.set_defaults(func=cmd_health)
 
@@ -1178,7 +1208,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--artifacts", action="store_true", help="sweep unreferenced artifact blobs and tmp files"
     )
     p.add_argument(
-        "--images", action="store_true", help="remove stale benchy-harness-* images"
+        "--images", action="store_true", help="remove stale benchy-harness-* and benchy-git-* images"
     )
     p.add_argument(
         "--containers", action="store_true", help="remove stopped benchy-managed containers"

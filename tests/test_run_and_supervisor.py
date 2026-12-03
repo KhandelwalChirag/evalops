@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from evalops.adapters.fake import FakeAdapter
@@ -244,17 +246,44 @@ def test_missing_gateway_log_is_free_and_quiet(tmp_path):
 # ------------------------------------------------------- local multi-node
 
 
-class _SlowAdapter(FakeAdapter):
-    """Each trial takes a fixed amount of wall-clock, so overlap is measurable."""
+class _RendezvousAdapter(FakeAdapter):
+    """Blocks every worker inside its own task until all of them have arrived.
 
-    def __init__(self, delay: float = 0.3, **kwargs):
+    Overlap is proven by a barrier the workers must reach from inside
+    ``run()``, not by measuring wall-clock: a serial scheduler can never
+    release it, however fast or slow the host is, so the probe cannot be
+    fooled by CI load. The barrier times out only when a party is missing.
+    """
+
+    def __init__(self, parties: int, *, timeout: float = 30.0, **kwargs):
         super().__init__(**kwargs)
-        self.delay = delay
+        self.barrier = threading.Barrier(parties, timeout=timeout)
+        self._lock = threading.Lock()
+        self._inside = 0
+        self._seen: set[str] = set()
+        self.max_concurrent = 0
+        self.rendezvoused = False
 
     def run(self, sandbox, task, *, model, model_base_url, api_key="", timeout=900):
-        import time as _time
-
-        _time.sleep(self.delay)
+        first_visit = False
+        with self._lock:
+            self._inside += 1
+            self.max_concurrent = max(self.max_concurrent, self._inside)
+            if task.task_id not in self._seen:
+                self._seen.add(task.task_id)
+                first_visit = True
+        try:
+            # Only the first attempt of a trial joins the barrier, so an
+            # infra retry can never consume a second slot and deadlock it.
+            if first_visit:
+                self.barrier.wait()
+                self.rendezvoused = True
+        except threading.BrokenBarrierError:
+            # A missing worker: the barrier is broken and overlap is disproved.
+            pass
+        finally:
+            with self._lock:
+                self._inside -= 1
         return super().run(
             sandbox, task, model=model, model_base_url=model_base_url, api_key=api_key, timeout=timeout
         )
@@ -287,18 +316,29 @@ def test_parallel_workers_keep_results_ordered_and_auditable(tmp_path):
 
 def test_parallel_workers_actually_overlap(tmp_path):
     demo = build_demo(tmp_path / "demo")
-    adapter = _SlowAdapter(delay=0.6, scripts=demo.scripts)
-    tasks = ["write-hello", "fix-greeting", "tamper-attempt"]
+    tasks = ["write-hello", "fix-greeting"]
+    adapter = _RendezvousAdapter(parties=len(tasks), scripts=demo.scripts)
 
-    import time as _time
+    result = _run(tmp_path, demo, adapter, tasks=tasks, workers=len(tasks))
 
-    started = _time.time()
-    _run(tmp_path, demo, adapter, tasks=tasks, workers=3)
-    elapsed = _time.time() - started
+    # Both workers must be inside their task at the same time. The barrier is
+    # the durable signal: it only releases once every expected worker reaches
+    # it, so this assertion is independent of how loaded the machine is.
+    assert adapter.rendezvoused, "workers did not run inside their task simultaneously"
+    assert adapter.max_concurrent == len(tasks), adapter.max_concurrent
+    assert result.summary["scored"] == len(tasks)
 
-    # Three 0.6 s tasks: ~1.8 s sequentially, ~0.6 s in parallel. Leave
-    # headroom for CI/container load so overlap is not a wall-clock flake.
-    assert elapsed < 1.4, f"workers did not overlap (took {elapsed:.2f}s)"
+
+def test_overlap_probe_rejects_serial_execution(tmp_path):
+    """Negative control: at concurrency 1 the probe must never report overlap."""
+    demo = build_demo(tmp_path / "demo")
+    tasks = ["write-hello", "fix-greeting"]
+    adapter = _RendezvousAdapter(parties=len(tasks), timeout=2.0, scripts=demo.scripts)
+
+    _run(tmp_path, demo, adapter, tasks=tasks, workers=1)
+
+    assert not adapter.rendezvoused
+    assert adapter.max_concurrent == 1
 
 
 def test_parallel_mode_keeps_exclusions_visible(tmp_path):

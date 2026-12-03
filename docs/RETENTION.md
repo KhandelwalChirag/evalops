@@ -1,9 +1,9 @@
 # Retention, cleanup, and disk safety
 
 Benchy writes runs, event mirrors, evidence bundles, content-addressed
-artifacts, and (on Docker) derived harness images. `benchy clean` removes old
-material **only** when it can prove the material is stale and owned by Benchy.
-When a rule is ambiguous, nothing is deleted.
+artifacts, and (on Docker) derived harness and patch-mode git images.
+`benchy clean` removes old material **only** when it can prove the material is
+stale and owned by Benchy. When a rule is ambiguous, nothing is deleted.
 
 ## Commands
 
@@ -28,7 +28,7 @@ benchy clean --runs --artifacts --dry-run --json
 | `--dry-run` | Print the plan and make **no** database, filesystem, or Docker changes. |
 | `--runs` | Sweep terminal runs and their run directories. |
 | `--artifacts` | Sweep content-addressed blobs that no surviving run references, plus stale `artifacts/tmp` partial writes. |
-| `--images` | Remove stale `benchy-harness-*` images. |
+| `--images` | Remove stale `benchy-harness-*` and `benchy-git-*` images. |
 | `--containers` | Remove stopped containers labelled `benchy.managed=true` and named `benchy-*`. |
 | `--older-than DUR` | Age window: `45s`, `30m`, `12h`, `7d`, `2w`, or plain seconds. Default `30d`. |
 | `--keep-last N` | Always keep the newest `N` runs/containers/images. Default `10`; `0` disables the floor. |
@@ -64,10 +64,12 @@ payload under `never_deleted`:
 7. **Docker containers not owned by Benchy** — ownership requires **both**
    `benchy.managed=true` and a name beginning with `benchy-`. Running, paused,
    restarting, and unknown-state containers are never removed.
-8. **Docker images not owned by Benchy** — every real tag must begin with
-   `benchy-harness-`. If an image also carries a foreign tag, it is retained
-   because removing by id would remove shared content. Benchmark base images are
-   never candidates.
+8. **Docker images not owned by Benchy** — every real tag must begin with a
+   managed prefix, `benchy-harness-` or `benchy-git-`. If an image also carries
+   a foreign tag, it is retained because removing by id would remove shared
+   content. Benchmark base images are never candidates. A `benchy-git-*` image
+   is a per-base-image-id cache, so sweeping one only costs a rebuild on the
+   next patch-mode trial that uses that base image.
 9. **Docker images used by any container** — even a stale-looking harness image
    is retained while a container references it.
 10. **The `benchy-egress` network**, volumes, and every other Docker object —
