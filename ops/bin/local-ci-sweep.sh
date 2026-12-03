@@ -246,6 +246,16 @@ for PR in $PICKS; do
     echo "local-ci: another sweep holds the lock; skipping"
     exit 0
   fi
+  # A red suite is a RESULT, not a crash: local-ci.sh has already recorded it as
+  # a `local-ci` commit status on the head SHA and written the log. Exiting 1
+  # made the cron wrapper report "Cron failed" for a normal red PR
+  # (2026-12-02, PR #41), which #46 removed and this branch must not bring back.
+  # The pass still ends here: a red head is not merged, and the next tick skips
+  # it because the recorded status is `failure`.
+  if [ "$rc" = 1 ]; then
+    log "PR #$PR RED on ${SHA:0:12}; result recorded, not merging"
+    exit 0
+  fi
   if [ "$rc" != 0 ]; then
     log "PR #$PR gate failed (rc=$rc); not merging"
     exit "$rc"

@@ -107,6 +107,14 @@ echo "6) acceptance (a): foreign-pid owner with a QUIET heartbeat -> stale"
 mkowner "$T/foreign-old" "pid=999999 run=foreign.2 since=$OLD beat=$OLD host=other-ns"
 check foreign-old "lock: stale" "$(probe "$T/foreign-old")"
 
+echo "6b) old since= + FRESH beat= -> held (a long live run keeps its lock)"
+# The pair to case 6: same since=, but the heartbeat is fresh. This is the run
+# the heartbeat exists for -- a suite older than LOCAL_CI_STALE_MINUTES that is
+# still working. Ageing from since= instead of beat= would reclaim it here, so
+# this case (and only this case) fails if lc_state stops reading beat=.
+mkowner "$T/long-live" "pid=999999 run=long.1 since=$OLD beat=$(date +%s) host=other-ns"
+check long-live-fresh-beat "lock: held" "$(probe "$T/long-live")"
+
 echo "7) owner file from the old format (no run=, no beat=) ages out by since="
 mkowner "$T/legacy" "pid=999999 since=$OLD host=test"
 check legacy-old "lock: stale" "$(probe "$T/legacy")"
@@ -329,6 +337,7 @@ GATESTUB
   local H_GREEN=3333333333333333333333333333333333333333
   local H_BEHIND=4444444444444444444444444444444444444444
   local H_UPD=5555555555555555555555555555555555555555
+  local H_RED=6666666666666666666666666666666666666666
 
   echo "  a) a BEHIND head is updated first and only the new head is gated"
   # Two actionable PRs: the pass must gate the first and end, never start a
@@ -388,6 +397,23 @@ GATESTUB
   # It must have got past the lock: the lock is not re-acquired, so the run
   # reaches the (stubbed, failing) fetch instead of refusing with exit 2.
   check_has inherited-reached-gate "fetch failed" "$(cat "$S/inh.out" 2>/dev/null)"
+
+  echo "  e) a RED gate is a result: logged, not merged, exit 0"
+  # #46: local-ci.sh exit 1 means the suite ran and failed, and that outcome is
+  # already durable (a `local-ci` failure status on the head + its log). Exiting
+  # 1 here is what paged the cron for a normal red PR, so the pass must record
+  # the red, not merge, and end clean.
+  reset2
+  : > "$ST/gate.red"
+  printf '[{"number":106,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_RED" > "$ST/view.json"
+  out=$(sweep2); rc=$?
+  check red-gate-exit 0 "$rc"
+  check red-gate-stdout "1" "$(printf '%s' "$out" | grep -cF "RED on ${H_RED:0:12}")"
+  check red-gate-logged "1" "$(grep -cF "RED on ${H_RED:0:12}" "$S/sweep.log" 2>/dev/null)"
+  check red-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  [ -d "$S/lock" ] && rlk=present || rlk=gone
+  check red-lock-released gone "$rlk"
 }
 
 test_behind_head_is_updated_before_gating
