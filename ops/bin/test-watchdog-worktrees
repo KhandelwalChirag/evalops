@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# Test the watchdog's orphaned-worktree sweep (t_0bb4615b): a directory whose
+# git admin dir is gone may only be moved aside when the card that owns it is
+# provably dead. The regression this guards is 2026-12-04: a WSL-side
+# `git worktree prune` deleted .git/worktrees/t_3eec7ff3 while qa's run 187 was
+# still executing inside that directory, and "rev-parse fails" alone read that
+# live, uncommitted work as an orphan.
+#   cd <repo> && wsl bash ops/bin/test-watchdog-worktrees
+#
+# Runs in WSL or git-bash, needs no network, no repo and no live board: every
+# case is a scratch root under mktemp with a fake kanban.db built here. The
+# tested script is resolved from this file's own directory, so a worktree run
+# tests the worktree copy.
+#
+# The DB read has two backends (sqlite3 CLI on git-bash, python3 on WSL), and
+# only one of them exists on either host: run this suite on both sides to
+# exercise both. HERMES_KANBAN_DB is scrubbed for every case, so no code path
+# here can reach the live board.
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+WATCHDOG="$HERE/watchdog.sh"
+[ -f "$WATCHDOG" ] || { echo "FAIL: missing $WATCHDOG"; exit 1; }
+bash -n "$WATCHDOG" || { echo "FAIL: syntax error in $WATCHDOG"; exit 1; }
+
+# Pre-flight: without these the sweep has no testable entrypoint and the suite
+# would silently assert nothing (or, worse, start the whole watchdog body).
+for pat in '^worktree_sweep()' '^task_row()' '^path_key()' '^pid_alive()' \
+           '--worktrees-only' 'WATCHDOG_KANBAN_DB'; do
+  grep -q -- "$pat" "$WATCHDOG" || { echo "FAIL: $WATCHDOG has no $pat"; exit 1; }
+done
+
+pass=0; fail=0
+check() {
+  if [ "$2" = "$3" ]; then echo "  ok   $1 -> [$3]"; pass=$((pass+1));
+  else echo "  FAIL $1 -> expected [$2] got [$3]"; fail=$((fail+1)); fi
+}
+check_has() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then echo "  ok   $1 contains [$2]"; pass=$((pass+1));
+  else echo "  FAIL $1 -> [$3] does not contain [$2]"; fail=$((fail+1)); fi
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/wd-wt.XXXXXX")
+# Spell the scratch root natively before anything reads it: under git-bash the
+# mingw python and native git.exe do not understand /tmp (an MSYS mount), and a
+# `.git` file's `gitdir:` line is never path-translated -- both would fail with
+# "unable to open database file" / "not a git repository" on a perfectly valid
+# directory. Under WSL cygpath does not exist and the POSIX spelling is correct.
+if command -v cygpath >/dev/null 2>&1; then
+  T=$(cygpath -m "$T")
+fi
+LIVE_PID=""
+cleanup() {
+  [ -n "$LIVE_PID" ] && kill "$LIVE_PID" 2>/dev/null
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
+DB="$T/board.db"
+
+# board: (re)write rows into the fake board. Input is TSV-ish on stdin:
+#   id|status|workspace_path|worker_pid|claim_lock|claim_expires
+# python3 rather than the sqlite3 CLI: WSL has no sqlite3 binary, and this
+# suite must run on both sides of the boundary. The rows travel through an env
+# var, not stdin: the interpreter reads its PROGRAM from the heredoc, and a
+# `python3 -` program that also tries `sys.stdin.read()` sees nothing (that bug
+# made every case here insert zero rows and pass for the wrong reason).
+board() {
+  ROWS="$(cat)" python3 - "$DB" <<'PY'
+import os, sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("""create table if not exists tasks(
+  id text primary key, status text not null, workspace_path text,
+  worker_pid integer, claim_lock text, claim_expires integer)""")
+for line in os.environ["ROWS"].splitlines():
+    if not line.strip() or line.lstrip().startswith("#"):
+        continue
+    f = (line.split("|") + [""] * 6)[:6]
+    con.execute("insert or replace into tasks values(?,?,?,?,?,?)",
+                (f[0], f[1], f[2], f[3] or None, f[4] or None,
+                 int(f[5]) if f[5] else None))
+con.commit()
+PY
+}
+
+ROOT=""
+newroot() { ROOT="$T/$1/repo"; mkdir -p "$ROOT/.worktrees"; }
+
+# broken: the 2026-12-04 shape -- a .git file whose admin dir no longer exists
+# (pruned by another checkout). Every git call inside it fails.
+broken() {
+  mkdir -p "$ROOT/.worktrees/$1"
+  printf 'gitdir: %s/admin-absent/%s\n' "$T" "$1" > "$ROOT/.worktrees/$1/.git"
+}
+
+# healthy: a .git file resolving to a real admin dir, so `rev-parse --git-dir`
+# succeeds and the sweep has no business touching it.
+healthy() {
+  mkdir -p "$T/admin/$1/objects" "$T/admin/$1/refs" "$ROOT/.worktrees/$1"
+  printf 'ref: refs/heads/main\n' > "$T/admin/$1/HEAD"
+  printf 'gitdir: %s\n' "$T/admin/$1" > "$ROOT/.worktrees/$1/.git"
+}
+
+# age: make every entry under a directory (itself included) look untouched for
+# two hours, so the freshness census cannot be what a case is measuring.
+age() { find "$1" -exec touch -d '2 hours ago' {} + ; }
+
+# win_path / dir_forms: the board stores Windows spellings, the sweep walks
+# whatever the current host calls the same directory.
+win_path() { local p="$1"; printf '%s' "${p//\//\\}"; }
+
+run() { # [$1 = board DB to use instead of the fake board] -> OUT, RC
+  OUT=$(env -u HERMES_KANBAN_DB -u WATCHDOG_ROOT \
+    WATCHDOG_ROOT="$ROOT" WATCHDOG_KANBAN_DB="${1:-$DB}" \
+    bash "$WATCHDOG" --worktrees-only 2>&1)
+  RC=$?
+}
+stale_of() { ls -d "$ROOT/.worktrees/.stale-$1-"* 2>/dev/null | head -1; }
+
+# ---------------------------------------------------------------------------
+# a) The incident: broken .git, card still running with a live pid. Not moved,
+#    and the message says why -- right next to a real orphan it did move, since
+#    the watchdog must stay silent when nothing was moved.
+# ---------------------------------------------------------------------------
+newroot a
+broken t_dead
+broken t_live
+sleep 300 & LIVE_PID=$!
+age "$ROOT/.worktrees/t_dead"
+age "$ROOT/.worktrees/t_live"
+board <<EOF
+t_dead|done|$(win_path "$ROOT/.worktrees/t_dead")|||
+t_live|running|$ROOT/.worktrees/t_live/|$LIVE_PID||
+EOF
+run
+check "a: live card skipped, dead card moved (one line)" \
+  "Moved 1 orphaned task worktree(s) aside (.git does not resolve): t_dead, t_live (running, skipped)" "$OUT"
+check "a: rc" "0" "$RC"
+check "a: live worktree still in place" "yes" \
+  "$([ -d "$ROOT/.worktrees/t_live" ] && echo yes || echo no)"
+check "a: dead worktree moved aside" "no" \
+  "$([ -d "$ROOT/.worktrees/t_dead" ] && echo yes || echo no)"
+check_has "a: destination stays dot-prefixed" ".stale-t_dead-" "$(stale_of t_dead)"
+
+# ---------------------------------------------------------------------------
+# b) Broken .git, card in `running` but its pid is dead and the claim has
+#    expired: nothing is alive, so the move is allowed and the card is named.
+# ---------------------------------------------------------------------------
+newroot b
+broken t_crash
+age "$ROOT/.worktrees/t_crash"
+board <<EOF
+t_crash|running|$(win_path "$ROOT/.worktrees/t_crash")|999999||$(( $(date +%s) - 600 ))
+EOF
+run
+check "b: dead worker with expired claim is moved and named" \
+  "Moved 1 orphaned task worktree(s) aside (.git does not resolve): t_crash" "$OUT"
+
+# ---------------------------------------------------------------------------
+# c) No live pid, but an unexpired claim (a review handoff): still live, so a
+#    card in `review` is never moved -- and with nothing moved the sweep prints
+#    nothing at all.
+# ---------------------------------------------------------------------------
+newroot c
+broken t_review
+age "$ROOT/.worktrees/t_review"
+board <<EOF
+t_review|review|$(win_path "$ROOT/.worktrees/t_review")||Harshit-Zenbook:34452|$(( $(date +%s) + 900 ))
+EOF
+run
+check "c: unexpired claim in review -> silent" "" "$OUT"
+check "c: unexpired claim in review -> not moved" "yes" \
+  "$([ -d "$ROOT/.worktrees/t_review" ] && echo yes || echo no)"
+
+# ---------------------------------------------------------------------------
+# d) No board row at all, but a file inside was touched minutes ago: absence of
+#    a card is not evidence of an empty directory, so it stays.
+# ---------------------------------------------------------------------------
+newroot d
+broken t_ghost
+printf 'probe output\n' > "$ROOT/.worktrees/t_ghost/probe.txt"
+run
+check "d: no row but fresh activity -> silent" "" "$OUT"
+check "d: no row but fresh activity -> not moved" "yes" \
+  "$([ -d "$ROOT/.worktrees/t_ghost" ] && echo yes || echo no)"
+
+# g) ... and the same directory with a board that cannot be read at all (the
+#    env pointer can be wrong, the DB can be locked): still silent, never a
+#    blanket move.
+newroot g
+broken t_noboard
+printf 'probe output\n' > "$ROOT/.worktrees/t_noboard/probe.txt"
+BOARD="$T/no-such-board.db"
+run "$BOARD"
+check "g: unreadable board + fresh activity -> silent" "" "$OUT"
+check "g: unreadable board + fresh activity -> not moved" "yes" \
+  "$([ -d "$ROOT/.worktrees/t_noboard" ] && echo yes || echo no)"
+
+# ---------------------------------------------------------------------------
+# e) No board row and every entry older than the stale window: the census is
+#    evidence, so it moves -- and names the directory (worktrees are named after
+#    their card), not just a count.
+# ---------------------------------------------------------------------------
+newroot e
+broken t_orphan
+age "$ROOT/.worktrees/t_orphan"
+run
+check "e: no row, nothing touched in 60 min -> moved and named" \
+  "Moved 1 orphaned task worktree(s) aside (.git does not resolve): t_orphan" "$OUT"
+
+# ---------------------------------------------------------------------------
+# f) A healthy worktree is never touched, even with no board row and old mtimes.
+# ---------------------------------------------------------------------------
+newroot f
+healthy t_ok
+age "$ROOT/.worktrees/t_ok"
+run
+check "f: healthy worktree -> silent" "" "$OUT"
+check "f: healthy worktree -> untouched" "yes" \
+  "$(git -C "$ROOT/.worktrees/t_ok" rev-parse --git-dir >/dev/null 2>&1 && echo yes || echo no)"
+
+# ---------------------------------------------------------------------------
+# h) The destination is dot-prefixed, so a second pass cannot see it: moved
+#    once, never renamed again.
+# ---------------------------------------------------------------------------
+newroot h
+broken t_once
+age "$ROOT/.worktrees/t_once"
+board <<EOF
+t_once|done|$(win_path "$ROOT/.worktrees/t_once")|||
+EOF
+run
+check "h: first pass moves it" \
+  "Moved 1 orphaned task worktree(s) aside (.git does not resolve): t_once" "$OUT"
+run
+check "h: second pass is silent (no rename cascade)" "" "$OUT"
+check "h: exactly one .stale-* copy" "1" \
+  "$(ls -d "$ROOT/.worktrees/.stale-t_once-"* 2>/dev/null | wc -l | tr -d ' ')"
+
+# ---------------------------------------------------------------------------
+# i) WATCHDOG_KANBAN_DB wins over HERMES_KANBAN_DB. Decoy (the inherited var)
+#    says the card is live and running; the pointer the watchdog must use says
+#    `done`. Getting this backwards is how a test would read the live board.
+# ---------------------------------------------------------------------------
+newroot i
+broken t_prio
+age "$ROOT/.worktrees/t_prio"
+board <<EOF
+t_prio|done|$(win_path "$ROOT/.worktrees/t_prio")|||
+EOF
+DECOY="$T/decoy.db"
+python3 - "$DECOY" "$(win_path "$ROOT/.worktrees/t_prio")" "$LIVE_PID" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("create table tasks(id text primary key, status text, workspace_path text, worker_pid integer, claim_lock text, claim_expires integer)")
+con.execute("insert into tasks values('t_prio','running',?,?,NULL,NULL)", (sys.argv[2], int(sys.argv[3])))
+con.commit()
+PY
+OUT=$(env -u WATCHDOG_KANBAN_DB -u WATCHDOG_ROOT \
+  HERMES_KANBAN_DB="$DECOY" WATCHDOG_ROOT="$ROOT" WATCHDOG_KANBAN_DB="$DB" \
+  bash "$WATCHDOG" --worktrees-only 2>&1); RC=$?
+check "i: WATCHDOG_KANBAN_DB wins over HERMES_KANBAN_DB" \
+  "Moved 1 orphaned task worktree(s) aside (.git does not resolve): t_prio" "$OUT"
+
+# ---------------------------------------------------------------------------
+# j) Path spellings: the board's C:\... row, git-bash's /c/... and WSL's
+#    /mnt/c/... must all resolve to the same key, trailing slash or not.
+# ---------------------------------------------------------------------------
+# shellcheck disable=SC1090
+. "$WATCHDOG"
+check "j: C:\\... key" "c:/users/hkhan/evalops/.worktrees/t_x" \
+  "$(path_key 'C:\Users\hkhan\evalops\.worktrees\t_x\')"
+check "j: /c/... key" "c:/users/hkhan/evalops/.worktrees/t_x" \
+  "$(path_key '/c/Users/hkhan/evalops/.worktrees/t_x')"
+check "j: /mnt/c/... key" "c:/users/hkhan/evalops/.worktrees/t_x" \
+  "$(path_key '/mnt/c/Users/hkhan/evalops/.worktrees/t_x/')"
+
+# ---------------------------------------------------------------------------
+# k) The liveness probe has to see the namespace the dispatcher writes into.
+#    On this host worker pids are native Windows pids, and git-bash's `kill -0`
+#    cannot see those at all -- that is why the pre-fix sweep read a live worker
+#    as gone. Skipped where `ps -W` does not exist (WSL).
+# ---------------------------------------------------------------------------
+W=$(ps -W 2>/dev/null | awk 'NR > 1 && $4 + 0 > 0 { print $4; exit }')
+if [ -n "${W:-}" ]; then
+  check "k: native Windows pid reads as alive" "alive" \
+    "$(pid_alive "$W" && echo alive || echo dead)"
+fi
+check "k: absent pid reads as dead" "dead" \
+  "$(pid_alive 999999 && echo alive || echo dead)"
+check "k: junk pid reads as dead" "dead" \
+  "$(pid_alive 'not-a-pid' && echo alive || echo dead)"
+
+echo "== pass=$pass fail=$fail"
+[ "$fail" -eq 0 ]
