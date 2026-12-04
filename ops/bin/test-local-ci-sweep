@@ -689,7 +689,145 @@ SLOWGATE
   check kill-lock-released gone "$lk"
 }
 
+# ---------------------------------------------------------------------------
+# 22) test_review_evidence_helper
+# ---------------------------------------------------------------------------
+# The review gate's decision function, exercised directly. This section lands
+# before any merger calls the helper, so the mechanism is proven on its own:
+# "<verdict>\t<detail>" on stdout, exit 0 ok / 1 missing-review / 2 missing-qa.
+# Nothing here starts a sweep or reads the live board.
+test_review_evidence_helper() {
+  local D="$T/review-evidence"
+  local DB="$D/kanban.db"
+  rm -rf "$D"; mkdir -p "$D"
+  local HELPER="$HERE/review-evidence.py"
+  local H=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  local X=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+  [ -f "$HELPER" ] || { echo "FAIL: missing $HELPER"; fail=$((fail+1)); return; }
+
+  python3 - "$DB" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("create table task_comments (id integer primary key autoincrement,"
+            " task_id text, author text, body text, created_at integer)")
+con.commit(); con.close()
+PY
+
+  note() {  # note <task> <author> <body>
+    python3 - "$DB" "$1" "$2" "$3" <<'PY'
+import sqlite3, sys
+db, task, author, body = sys.argv[1:5]
+con = sqlite3.connect(db)
+con.execute("insert into task_comments (task_id, author, body, created_at)"
+            " values (?,?,?,1796317206)", (task, author, body))
+con.commit(); con.close()
+PY
+  }
+  # ask <sha> <pr-json> -> OUT, RC. The helper is the only thing consulted.
+  ask() {
+    OUT=$(printf '%s' "$2" | python3 "$HELPER" "$1" "$DB" 2>/dev/null); RC=$?
+  }
+  prjson() {  # prjson <title> <files-json> <reviews-json>
+    printf '{"title":"%s","body":"","files":%s,"reviews":%s}' "$1" "$2" "$3"
+  }
+  verdict_of() { printf '%s' "${1%%$'\t'*}"; }
+
+  local OUT RC v
+
+  echo "  a) an APPROVED PR review on this exact head is ok"
+  ask "$H" "$(prjson '[t_3eec0001] x' '[]' \
+    "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H\"}}]")"
+  check helper-pr-approval "$(printf 'ok\tapproving PR review by alice')" "$OUT"
+  check helper-pr-approval-rc 0 "$RC"
+
+  echo "  b) an approval of an earlier revision does not authorise this head"
+  ask "$H" "$(prjson '[t_3eec0002] x' '[]' \
+    "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$X\"}}]")"
+  check helper-stale-approval "missing-review	" "$OUT"
+  check helper-stale-approval-rc 1 "$RC"
+
+  echo "  c) APPROVED then CHANGES_REQUESTED on the same head is a refusal"
+  ask "$H" "$(prjson '[t_3eec0003] x' '[]' \
+    "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H\"}},{\"state\":\"CHANGES_REQUESTED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H\"}}]")"
+  check helper-superseded-approval "missing-review	" "$OUT"
+
+  echo "  d) no review and no card note: missing-review, exit 1"
+  ask "$H" "$(prjson '[t_3eec0004] x' '[]' '[]')"
+  check helper-no-evidence "missing-review	" "$OUT"
+  check helper-no-evidence-rc 1 "$RC"
+
+  echo "  e) a card note that approves and names the criteria is ok, and names its author"
+  note t_3eec0005 dev1 "Review — round 1 (artifact lens): APPROVED.
+Acceptance criteria checked one by one. Verdict: approve."
+  ask "$H" "$(prjson '[t_3eec0005] x' '[]' '[]')"
+  check "helper-card-note" "ok	card note t_3eec0005/1 by dev1" "$OUT"
+  check_has helper-card-note-author " by dev1" "$OUT"
+  check helper-card-note-rc 0 "$RC"
+
+  echo "  f) the newest review-shaped note governs: a refusal revokes an approval"
+  note t_3eec0006 dev1 "Review round 1: APPROVED. Acceptance criteria checked."
+  note t_3eec0006 lead "Review round 2 — acceptance criteria checked, not approved.
+I request changes: the test does not fail without the fix."
+  ask "$H" "$(prjson '[t_3eec0006] x' '[]' '[]')"
+  check helper-newest-refusal "missing-review	" "$OUT"
+  check helper-newest-refusal-rc 1 "$RC"
+  note t_3eec0006 dev1 "Review round 3: APPROVED. Acceptance criteria checked again."
+  ask "$H" "$(prjson '[t_3eec0006] x' '[]' '[]')"
+  check_has helper-refusal-recovers "ok	card note t_3eec0006/" "$OUT"
+
+  echo "  g) an approval written by a non-reviewer profile is not evidence"
+  note t_3eec0007 marketeer "Approved. Acceptance criteria checked."
+  ask "$H" "$(prjson '[t_3eec0007] x' '[]' '[]')"
+  check helper-non-reviewer "missing-review	" "$OUT"
+
+  echo "  h) a trust-sensitive path on a lead note: missing-qa names the path, exit 2"
+  note t_3eec0008 lead "Review: APPROVED. Acceptance criteria checked."
+  ask "$H" "$(prjson '[t_3eec0008] x' '[{"path":"benchy/verification.py"}]' '[]')"
+  check helper-trust-refused "$(printf 'missing-qa\tbenchy/verification.py')" "$OUT"
+  check helper-trust-refused-rc 2 "$RC"
+
+  echo "  i) the same path on a qa note merges, and the qa sign-off is named"
+  note t_3eec0009 qa "QA sign-off: APPROVED. Acceptance criteria checked."
+  ask "$H" "$(prjson '[t_3eec0009] x' '[{"path":"evalops/core/evidence.py"}]' '[]')"
+  check_has "helper-trust-qa-note" "ok	qa sign-off: card note t_3eec0009/" "$OUT"
+  check_has helper-trust-qa-note-author " by qa" "$OUT"
+  check helper-trust-qa-note-rc 0 "$RC"
+
+  echo "  j) a qa PR review on the head authorises a trust-sensitive path"
+  ask "$H" "$(prjson '[t_3eec0010] x' '[{"path":"benchy/auth.py"}]' \
+    "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"qa-benchy\"},\"commit\":{\"oid\":\"$H\"}}]")"
+  check helper-trust-qa-review "ok	qa sign-off: approving PR review by qa-benchy" "$OUT"
+
+  echo "  k) unreadable inputs fail closed"
+  OUT=$(printf 'not json' | python3 "$HELPER" "$H" "$DB" 2>/dev/null); RC=$?
+  check helper-bad-json "missing-review	" "$OUT"
+  check helper-bad-json-rc 1 "$RC"
+  OUT=$(printf '%s' "$(prjson '[t_3eec0011] x' '[]' '[]')" \
+    | python3 "$HELPER" "$H" "$D/no-such.db" 2>/dev/null); RC=$?
+  check helper-missing-db "missing-review	" "$OUT"
+
+  echo "  l) each named trust path classifies as missing-qa (the list cannot shrink)"
+  for v in benchy/auth.py benchy/costing.py benchy/gateway.py benchy/verification.py \
+           benchy/artifacts.py benchy/hashing.py benchy/secrets.py benchy/signing.py \
+           evalops/core/evidence.py evalops/core/hashing.py evalops/core/secretstore.py \
+           evalops/gateway/relay.py evalops/orchestrator/verify.py \
+           evalops/orchestrator/artifact_verify.py \
+           tests/benchy/test_benchy_auth.py tests/benchy/test_benchy_cost.py \
+           tests/benchy/test_benchy_evidence.py tests/benchy/test_benchy_gateway.py \
+           tests/benchy/test_benchy_hashing.py tests/test_gateway.py tests/test_trust.py \
+           ops/POLICY.md ops/bin/local-ci-lock.sh ops/bin/local-ci-sweep.sh \
+           ops/bin/review-evidence.py ops/bin/test-local-ci-sweep; do
+    ask "$H" "$(prjson '[t_3eec0012] x' "[{\"path\":\"$v\"}]" '[]')"
+    check "trust-path $v" "missing-qa" "$(verdict_of "$OUT")"
+  done
+  echo "  m) a sandbox path is trust-sensitive by name, not by list membership"
+  ask "$H" "$(prjson '[t_3eec0013] x' '[{"path":"benchy/runtime/sandbox_docker.py"}]' '[]')"
+  check helper-sandbox "missing-qa" "$(verdict_of "$OUT")"
+}
+
 test_gate_bound_and_signals
+test_review_evidence_helper
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
