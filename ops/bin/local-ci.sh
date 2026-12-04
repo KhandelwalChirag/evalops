@@ -20,6 +20,10 @@
 #   LOCAL_CI_GH                 gh binary (default: gh)
 #   LOCAL_CI_LOCK_LIB           lock helpers (default: sibling local-ci-lock.sh)
 #   LOCAL_CI_LOCK_OWNER         run id of a lock the caller already holds (sweep)
+#   LOCAL_CI_PYTEST_TIMEOUT     bound on `pytest -q` in seconds (default 2700).
+#                               Exit 124 is a bound, not a red test: it is
+#                               recorded as a `failure` status, never left
+#                               `pending` (t_34f22cb3).
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -30,6 +34,7 @@ LOG_DIR="$ROOT/ops/reports/ci"
 LOCK="${LOCAL_CI_LOCK:-/tmp/benchy-local-ci.lock}"
 GH_BIN="${LOCAL_CI_GH:-gh}"
 HEARTBEAT_SECONDS="${LOCAL_CI_HEARTBEAT_SECONDS:-60}"
+PYTEST_TIMEOUT="${LOCAL_CI_PYTEST_TIMEOUT:-2700}"
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
@@ -121,6 +126,23 @@ post_status() {
     -f description="$desc" -f target_url="$URL" >/dev/null 2>&1 || true
 }
 
+# A terminate (cron/runner bound, `kill -TERM`) must not strand the PR on the
+# `pending` posted below. Bash defers a trap while a foreground child runs, so
+# the gates are launched in the background and reaped with `wait`, which a
+# signal does interrupt. Resolve the status before exiting; the EXIT trap then
+# releases the lock as for any other path.
+GATE_PID=""
+interrupted() {
+  if [ -n "${GATE_PID:-}" ]; then kill "$GATE_PID" 2>/dev/null || true; fi
+  if [ -n "${SHA:-}" ]; then
+    echo "interrupted by signal before the verdict" >>"$LOG"
+    post_status failure "local gates interrupted by signal (${SHA:0:12})"
+    echo "INTERRUPTED PR #$PR $SHA"
+  fi
+  exit 143
+}
+trap interrupted TERM INT HUP
+
 post_status pending "local gates running on ${SHA:0:12}"
 
 # Fresh worktree, LF checkout. Never use core.autocrlf=true here: it breaks
@@ -141,13 +163,19 @@ export UV_PROJECT_ENVIRONMENT="$WT/.venv"
 run_gate() {
   local name="$1"; shift
   echo "=== $name ===" >>"$LOG"
-  "$@" >>"$LOG" 2>&1
+  # Background + wait, not a foreground call: a signal interrupts `wait`, so
+  # interrupted() runs mid-suite instead of after a hung child finishes.
+  "$@" >>"$LOG" 2>&1 &
+  GATE_PID=$!
+  wait "$GATE_PID"
   local rc=$?
+  GATE_PID=""
   echo "=== $name exit=$rc ===" >>"$LOG"
   return $rc
 }
 
 FAILED=""
+TIMED_OUT=""
 {
   echo "PR #$PR  $URL"
   echo "head $SHA  base $BASE  branch $BRANCH"
@@ -158,14 +186,27 @@ if ! run_gate "venv" uv venv --python 3.12; then
   FAILED="venv"
 elif ! run_gate "install" uv pip install -e ".[dev]"; then
   FAILED="install"
-# The gate host must be able to build the harness image, so a missing Docker
-# daemon is a failure here, not a skip (t_0d2a5ec1). The subshell confines the
-# flag to the pytest child: the security gate below, and a bare `pytest` in the
-# checkout, keep the skip-not-fail behaviour.
-elif ! ( export BENCHY_REQUIRE_DOCKER=1; run_gate "pytest" uv run pytest -q ); then
-  FAILED="pytest"
-elif ! run_gate "security" uv run python scripts/security_audit.py; then
-  FAILED="security"
+else
+  # The gate host must be able to build the harness image, so a missing Docker
+  # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
+  # this gate's process tree (timeout -> uv -> pytest), so the security gate
+  # below, and a bare `pytest` in the checkout, keep skip-not-fail. The gate
+  # still runs inside run_gate under the bound: exit 124 keeps its failure
+  # verdict and the TERM trap still interrupts `wait` (t_48169610).
+  if run_gate "pytest" env BENCHY_REQUIRE_DOCKER=1 timeout "$PYTEST_TIMEOUT" uv run pytest -q; then
+    if ! run_gate "security" uv run python scripts/security_audit.py; then
+      FAILED="security"
+    fi
+  else
+    rc=$?
+    FAILED="pytest"
+    # 124 is `timeout` stopping a hung suite: a bound, not a red test. Record
+    # it as a failure verdict so the head never sits on `pending`.
+    [ "$rc" = 124 ] && TIMED_OUT="$PYTEST_TIMEOUT"
+  fi
+fi
+if [ -n "$TIMED_OUT" ]; then
+  echo "gates timed out after ${TIMED_OUT}s in $FAILED" >>"$LOG"
 fi
 
 echo "finished $(date -Is)" >>"$LOG"
@@ -186,7 +227,22 @@ if [ -n "$NEW_SHA" ] && [ "$NEW_SHA" != "$SHA" ]; then
   exit 3
 fi
 
-if [ -z "$FAILED" ]; then
+if [ -n "$TIMED_OUT" ]; then
+  # The suite hit its bound. Post a real verdict (a failure) so the head does
+  # not keep `pending` for the rest of the day; the log names the bound.
+  post_status failure "gates timed out after ${TIMED_OUT}s (${SHA:0:12})"
+  TAIL=$(tail -n 30 "$LOG" 2>/dev/null | sed 's/`/\\`/g')
+  "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] red — timed out
+
+\`${SHA:0:12}\` hit the **${TIMED_OUT}s** bound in **$FAILED**; the suite was stopped.
+Full log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`
+
+\`\`\`text
+$TAIL
+\`\`\`" >/dev/null 2>&1 || true
+  echo "TIMEOUT PR #$PR $SHA after ${TIMED_OUT}s in $FAILED"
+  exit 1
+elif [ -z "$FAILED" ]; then
   post_status success "local gates: pytest + security passed (${SHA:0:12})"
   "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] green
 
