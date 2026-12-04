@@ -1,5 +1,36 @@
 {
   "version": 1,
-  "updated_at": "2026-12-02T00:00:00Z",
-  "posts": []
+  "updated_at": "2026-12-04T09:50:00Z",
+  "posts": [
+    {
+      "id": "mkt-2026-12-04-01",
+      "status": "for_human",
+      "drafted_for": "2026-12-04",
+      "created_at": "2026-12-04T15:20:00+05:30",
+      "pillar": "benchmark literacy",
+      "hook": "The verifier restored test files. It did not restore binaries.",
+      "text": "The verifier restored test files. It did not restore binaries.\n\nIn SWE-Bench Pro's original harness, an agent could swap python3 for a script printing PASSED and score 1. Scale's V2 re-grades every patch on a fresh image.\n\nA grader the agent can reach is a suggestion.",
+      "chars": 268,
+      "why_it_travels": "A named failure mode with a one-line exploit. Anyone who has run evals in Docker sees their own harness in it, and the fix fits in one sentence.",
+      "visual": "crop of SWE-Bench Pro V2 paper, section 3.5 'Grading' paragraph (arXiv 2610.24206 PDF) — the line 'replaces python3 with a script printing PASSED scores 1'",
+      "best_time": "18:30",
+      "proof": "https://arxiv.org/abs/2610.24206",
+      "brand_self_check": "no banned words; claim is the paper's own result, not our measurement; no model quality claim; source linked"
+    },
+    {
+      "id": "mkt-2026-12-04-02",
+      "status": "for_human",
+      "drafted_for": "2026-12-04",
+      "created_at": "2026-12-04T15:20:00+05:30",
+      "pillar": "benchmark literacy",
+      "hook": "Only 164 of 500 SWE-bench Verified tasks separate its top ten.",
+      "text": "Only 164 of 500 SWE-bench Verified tasks separate its top ten.\n\nThe ten share 285 solved and 51 unsolved. Across the top thirty, none of the 29 adjacent pairs separates under an exact McNemar test at 0.05. Eight systems sit in one tier, 76.4-79.2%.\n\nRead: arXiv 2609.17394",
+      "chars": 272,
+      "why_it_travels": "Contradicts the leaderboard people quote weekly, with a number they can check. The takeaway (report tiers, not ranks) is actionable for anyone writing a model card.",
+      "visual": "crop of Table 5 / Figure 3 from arXiv 2609.17394 — tier 1 spans 382-396 of 500 across 8 systems",
+      "best_time": "21:30",
+      "proof": "https://arxiv.org/abs/2609.17394",
+      "brand_self_check": "no banned words; no invented metric; every number quoted from the paper's abstract or tables; no competitor attack"
+    }
+  ]
 }
