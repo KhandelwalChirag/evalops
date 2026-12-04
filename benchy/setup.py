@@ -499,10 +499,16 @@ class SetupService:
         event_kind: str = "setup.session.created",
         event_detail: str = "setup session created",
         event_data: Optional[dict[str, Any]] = None,
+        created_at_floor: Optional[float] = None,
     ) -> dict[str, Any]:
         self.store.get_project(project_id)
         session_id = new_id("setup")
         created = now()
+        if created_at_floor is not None:
+            # A copy must never predate the session it was copied from: the host
+            # clock can step backwards (measured on WSL2 under load), so a fresh
+            # read is only an upper bound, not a guarantee of ordering.
+            created = max(created, float(created_at_floor))
 
         created_secrets: list[Path] = []
         try:
@@ -953,6 +959,7 @@ class SetupService:
                 event_kind="setup.session.duplicated",
                 event_detail=reason,
                 event_data={"source_session_id": session_id},
+                created_at_floor=float(source["created_at"]),
             )
             new_session_id = created["session_id"]
             record = self.store.get_setup_session(new_session_id)
