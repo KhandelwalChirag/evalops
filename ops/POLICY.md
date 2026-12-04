@@ -53,9 +53,13 @@ prompt.
 - A sweep that finds the lock held must not merge, comment, review, or
   dispatch. It prints `held by <profile> pid <pid> since <t>` and exits 0.
   Being locked out is a normal outcome, not a failure.
-- A lock older than 45 minutes is abandoned: it is broken with a
-  `broke stale lock` line and the run proceeds. A live sweep touches its lock
-  every 20 seconds, so only a dead sweep goes stale.
+- A lock is abandoned when its owner pid is gone, or when it is older than 45
+  minutes: it is broken with a `broke stale lock … (reason=dead-owner pid=<pid>)`
+  or `(reason=stale-age)` line and the run proceeds. A live sweep touches its
+  lock every 20 seconds and its owner pid is alive, so a live lock passes both
+  tests. A sweep killed with SIGKILL cannot run its exit trap, which is why the
+  owner-pid check frees its lock on the next window instead of after 45 minutes;
+  the age rule remains the fallback for a missing owner file or a stuck pid.
 - Never run `ops/prompts/lead-review.md` by hand while a sweep may be running.
   Check with `ops/bin/lead-sweep --probe` first, or just run
   `ops/bin/lead-sweep`, which refuses to overlap.
