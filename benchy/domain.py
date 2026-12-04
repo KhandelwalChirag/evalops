@@ -881,6 +881,7 @@ class Trial:
         return observed_cost_status(
             calls=int(gateway.get("calls", 0) or 0),
             unknown_price_calls=int(gateway.get("unknown_price_calls", 0) or 0),
+            unknown_usage_calls=int(gateway.get("unknown_usage_calls", 0) or 0),
             cost_usd=float(self.cost_usd or 0.0),
             fallback=fallback,
         )

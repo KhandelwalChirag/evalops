@@ -146,6 +146,9 @@ class CallRecord:
     error: str = ""
     budget_exceeded: str = ""
     cost_status: str = CostStatus.UNKNOWN.value
+    # False when a streamed call carried no usable ``usage`` object. The token
+    # counts are then genuinely unknown, not a measured zero.
+    usage_known: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -158,6 +161,7 @@ class CallRecord:
             "cost_usd": self.cost_usd,
             "price_known": self.price_known,
             "cost_status": self.cost_status,
+            "usage_known": self.usage_known,
             "status": self.status,
             "duration_s": round(self.duration_s, 4),
             "path": self.path,
@@ -176,6 +180,7 @@ class GatewayStats:
     completion_tokens: int = 0
     cost_usd: float = 0.0
     unknown_price_calls: int = 0
+    unknown_usage_calls: int = 0
     cost_status: str = CostStatus.UNKNOWN.value
     errors: int = 0
     budget_exceeded: bool = False
@@ -188,8 +193,11 @@ class GatewayStats:
             "completion_tokens": self.completion_tokens,
             "cost_usd": round(self.cost_usd, 6),
             "unknown_price_calls": self.unknown_price_calls,
+            "unknown_usage_calls": self.unknown_usage_calls,
             "cost_status": self.cost_status,
-            "usd_cap_enforceable": self.unknown_price_calls == 0,
+            "usd_cap_enforceable": (
+                self.unknown_price_calls == 0 and self.unknown_usage_calls == 0
+            ),
             "errors": self.errors,
             "budget_exceeded": self.budget_exceeded,
             "budget_reason": self.budget_reason,
@@ -469,6 +477,7 @@ class Gateway:
     ) -> CallRecord:
         prompt_tokens = 0
         completion_tokens = 0
+        usage_known = True
         response_json: dict[str, Any] = {}
         try:
             response_json = json.loads(response_payload.decode("utf-8"))
@@ -488,6 +497,7 @@ class Gateway:
             # price an unknown as a known zero.
             prompt_tokens = 0
             completion_tokens = 0
+            usage_known = False
         else:
             prompt_tokens = estimate_prompt_tokens(
                 request_body.get("messages") or request_body.get("prompt") or ""
@@ -516,6 +526,11 @@ class Gateway:
                 + completion_tokens / 1_000_000 * model_ref.output_per_1m,
                 6,
             )
+        record_status = status_value
+        if not usage_known:
+            # The price may be known, but the token counts are not: pricing an
+            # unknown usage at zero would claim a measured cost of $0.00.
+            record_status = CostStatus.UNKNOWN.value
         if status >= 500 or status == 429:
             # A rejected call still has a real (usually empty) usage record; the
             # Guardian uses the status, not an invented token count.
@@ -542,7 +557,8 @@ class Gateway:
                 else ""
             ),
             budget_exceeded=budget_reason,
-            cost_status=status_value,
+            cost_status=record_status,
+            usage_known=usage_known,
         )
         self._append(record, request_body, response_payload)
         with self._lock:
@@ -552,9 +568,12 @@ class Gateway:
             self.stats.cost_usd = round(self.stats.cost_usd + cost, 6)
             if not price_known:
                 self.stats.unknown_price_calls += 1
+            if not usage_known:
+                self.stats.unknown_usage_calls += 1
             self.stats.cost_status = observed_cost_status(
                 calls=self.stats.calls,
                 unknown_price_calls=self.stats.unknown_price_calls,
+                unknown_usage_calls=self.stats.unknown_usage_calls,
                 cost_usd=self.stats.cost_usd,
                 fallback=status_value,
             )
@@ -594,6 +613,7 @@ class Gateway:
                     },
                     "cost_usd": record.cost_usd,
                     "price_known": record.price_known,
+                    "usage_known": record.usage_known,
                     "status": record.status,
                 }
                 with open(self._transcript_path, "a", encoding="utf-8") as f:
@@ -673,6 +693,7 @@ class RunBudget:
     completion_tokens: int = 0
     calls: int = 0
     unknown_price_calls: int = 0
+    unknown_usage_calls: int = 0
     cost_status: str = CostStatus.UNKNOWN.value
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
@@ -684,9 +705,12 @@ class RunBudget:
             self.completion_tokens += int(call.get("completion_tokens", 0))
             if not call.get("price_known", True):
                 self.unknown_price_calls += 1
+            if not call.get("usage_known", True):
+                self.unknown_usage_calls += 1
             self.cost_status = observed_cost_status(
                 calls=self.calls,
                 unknown_price_calls=self.unknown_price_calls,
+                unknown_usage_calls=self.unknown_usage_calls,
                 cost_usd=self.spent_usd,
                 fallback=str(call.get("cost_status") or CostStatus.UNKNOWN.value),
             )
@@ -704,6 +728,9 @@ class RunBudget:
                 "completion_tokens": self.completion_tokens,
                 "calls": self.calls,
                 "unknown_price_calls": self.unknown_price_calls,
+                "unknown_usage_calls": self.unknown_usage_calls,
                 "cost_status": self.cost_status,
-                "usd_cap_enforceable": self.unknown_price_calls == 0,
+                "usd_cap_enforceable": (
+                    self.unknown_price_calls == 0 and self.unknown_usage_calls == 0
+                ),
             }

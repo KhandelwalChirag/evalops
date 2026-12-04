@@ -389,6 +389,10 @@ def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
         int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0))
         for t in trials
     )
+    unknown_usage_calls = sum(
+        int((t.verification or {}).get("gateway", {}).get("unknown_usage_calls", 0))
+        for t in trials
+    )
     gateway_calls = sum(
         int((t.verification or {}).get("gateway", {}).get("calls", 0)) for t in trials
     )
@@ -402,7 +406,7 @@ def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
         if called_trials
         else combine_statuses([arm.model.cost_status for arm in run.spec.arms])
     )
-    if unknown_price_calls:
+    if unknown_price_calls or unknown_usage_calls:
         cost_status = CostStatus.UNKNOWN.value
     observed_cost = round(sum(t.cost_usd for t in trials), 6)
     prompt_tokens = sum(t.prompt_tokens for t in trials)
@@ -422,6 +426,8 @@ def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
         "completion_tokens": completion_tokens,
         "calls": gateway_calls,
         "unknown_price_calls": unknown_price_calls,
+        "unknown_usage_calls": unknown_usage_calls,
+        "usage_known": unknown_usage_calls == 0,
         "budget": {
             "max_usd": budget.max_usd,
             "spent_usd": observed_cost,
@@ -787,6 +793,10 @@ def create_app(
             int((t.verification or {}).get("gateway", {}).get("unknown_price_calls", 0))
             for t in trials
         )
+        unknown_usage_calls = sum(
+            int((t.verification or {}).get("gateway", {}).get("unknown_usage_calls", 0))
+            for t in trials
+        )
         called = [
             t
             for t in trials
@@ -796,7 +806,7 @@ def create_app(
         for run in runs:
             statuses.extend(arm.model.cost_status for arm in run.spec.arms)
         cost_status = combine_statuses(statuses)
-        if unknown_calls:
+        if unknown_calls or unknown_usage_calls:
             cost_status = CostStatus.UNKNOWN.value
         observed_cost = round(sum(t.cost_usd for t in trials), 6)
         return {
@@ -812,6 +822,7 @@ def create_app(
             "cost_status": cost_status,
             "cost_display": display_cost(observed_cost, cost_status),
             "unknown_price_calls": unknown_calls,
+            "unknown_usage_calls": unknown_usage_calls,
         }
 
     # -- system observation (T6; additive, read-only except capacity:apply) --

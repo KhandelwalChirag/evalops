@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from benchy.costing import CostStatus, display_cost
 from benchy.domain import ModelRef
 from benchy.gateway import Gateway, GatewayConfig, usage_from_sse
 
@@ -192,12 +193,14 @@ def test_streamed_usage_chunk_records_exact_token_counts(tmp_path):
         streamed=True,
     )
     assert record.streamed is True
+    assert record.usage_known is True
     assert record.prompt_tokens == 7618
     assert record.completion_tokens == 73
     assert record.cost_usd == pytest.approx(7618 / 1e6 * 1.0 + 73 / 1e6 * 2.0)
     assert record.price_known is True
     assert gateway.stats.prompt_tokens == 7618
     assert gateway.stats.completion_tokens == 73
+    assert gateway.stats.unknown_usage_calls == 0
 
 
 def test_streamed_call_without_usage_invents_no_tokens_and_stays_unknown(tmp_path):
@@ -235,6 +238,64 @@ def test_streamed_call_without_usage_invents_no_tokens_and_stays_unknown(tmp_pat
     assert record.price_known is False
     assert record.cost_status == "UNKNOWN"
     assert gateway.stats.unknown_price_calls == 1
+
+
+def test_streamed_call_without_usage_on_a_priced_model_is_never_priced_at_zero(tmp_path):
+    """A known price does not make unknown token usage a measured $0.00.
+
+    The upstream can reject ``stream_options`` (the gateway retries without it),
+    so "streamed, no usage" is a normal outcome for a *priced* model. Recording
+    0/0 and pricing it would claim a measured cost and keep a USD cap
+    unenforceable-but-green; the honest status is UNKNOWN.
+    """
+    model = ModelRef(
+        endpoint_id="mep_priced",
+        model_id="priced-model",
+        price_known=True,
+        input_per_1m=3.0,
+        output_per_1m=15.0,
+    )
+    gateway = Gateway(
+        GatewayConfig(
+            run_id="run_test",
+            trial_id="trial_test",
+            model=model,
+            upstream_base_url="http://127.0.0.1:9",
+            log_path=tmp_path / "gateway.jsonl",
+        )
+    )
+    payload = (
+        b'data: {"choices":[{"delta":{"content":"a streamed answer of real length"}}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":" and more"}}]}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    record = gateway.record(
+        path="/v1/chat/completions",
+        request_body={
+            "model": "priced-model",
+            "messages": [{"role": "user", "content": "x" * 40_000}],
+            "stream": True,
+        },
+        response_payload=payload,
+        status=200,
+        duration_s=0.5,
+        streamed=True,
+    )
+    assert record.usage_known is False
+    assert record.prompt_tokens == 0
+    assert record.completion_tokens == 0
+    # The price is not what we made unknown: the missing measurement is the usage.
+    assert record.price_known is True
+    assert record.cost_status == CostStatus.UNKNOWN.value
+    assert gateway.stats.unknown_usage_calls == 1
+    assert gateway.stats.unknown_price_calls == 0
+    assert gateway.stats.cost_status == CostStatus.UNKNOWN.value
+    assert display_cost(gateway.stats.cost_usd, gateway.stats.cost_status) == "unknown"
+    assert gateway.stats.to_dict()["usd_cap_enforceable"] is False
+    row = json.loads((tmp_path / "gateway.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert row["usage_known"] is False
+    assert row["price_known"] is True
+    assert row["cost_status"] == CostStatus.UNKNOWN.value
 
 
 def test_streaming_request_asks_the_upstream_for_usage(tmp_path, upstream):
