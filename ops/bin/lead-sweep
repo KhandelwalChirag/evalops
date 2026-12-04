@@ -326,8 +326,9 @@ print("%s\t%d" % (state, age))
 # Why a head with this mergeStateStatus can never be gated. Prints the reason
 # and returns 0 for the states that are the author's to resolve; returns 1 for
 # states the 10-minute gate can still cover (CLEAN/BEHIND/UNKNOWN/...).
-# A DIRTY/DRAFT head will not become gated however long the pass waits, so
-# reporting it as "waiting" hides the rebase from the reviewer.
+# A DIRTY head will not become gated however long the pass waits, so reporting
+# it as "waiting" hides the rebase from the reviewer. Drafts never get here: a
+# draft reads CLEAN/BEHIND, so run_plan classifies it by `isDraft` before this.
 # BLOCKED is deliberately not here: this repo's only required check is
 # `local-ci`, so a fresh head with no status is BLOCKED until the gate posts
 # one (#88: BLOCKED, statusCheckRollup=[]). Calling that unmergeable would
@@ -340,11 +341,30 @@ unmergeable_reason() {
   esac
 }
 
+# One line for a draft head. GitHub reports `mergeStateStatus` CLEAN or BEHIND
+# for a draft (never DRAFT — PR #92/#90 at 22:07 on 2026-12-04), so `isDraft` is
+# the only signal. The gate cron skips drafts (`not r.get("isDraft")`), so no
+# tick will ever gate one: "waiting on the gate" is a state that cannot resolve
+# and it spent a reviewed-PR slot (t_82150b6b). A draft is unmergeable whatever
+# status its head carries, so it never reaches the merge-eligible bucket either.
+# Facts that also block the author are printed on the same line.
+draft_line() {
+  local num="$1" sha="$2" ms="$3"
+  local label="draft" reason="author must mark it ready for review"
+  case "$ms" in
+    BEHIND) label="draft, behind"
+            reason="$reason, then run gh pr update-branch $num" ;;
+    DIRTY)  label="draft, dirty"
+            reason="$reason, after rebasing onto master" ;;
+  esac
+  printf 'PR #%s %s %s: %s\n' "$num" "$sha" "$label" "$reason"
+}
+
 # Read-only: what this pass would review, and what waits for the gate.
 run_plan() {
-  local json lines num sha ms lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0
+  local json lines num sha ms is_draft lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0 drafts=0
   json=$("$GH_BIN" pr list --state open --limit 20 \
-    --json number,headRefOid,mergeStateStatus,state 2>/dev/null) || {
+    --json number,headRefOid,mergeStateStatus,isDraft,state 2>/dev/null) || {
     echo "lead-sweep: cannot list open PRs with $GH_BIN" >&2
     exit 2
   }
@@ -354,24 +374,33 @@ try:
     rows = json.load(sys.stdin) or []
 except Exception:
     rows = []
-# mergeStateStatus carries DRAFT/BEHIND/DIRTY/BLOCKED for a head that cannot
-# merge; isDraft is not read separately for that reason.
+# mergeStateStatus carries BEHIND/DIRTY/BLOCKED for a head that cannot merge,
+# but NOT DRAFT: a draft reads CLEAN or BEHIND, so isDraft is the only signal.
 for p in rows:
-    print("%s\t%s\t%s" % (p.get("number"), p.get("headRefOid") or "",
-                          p.get("mergeStateStatus") or "UNKNOWN"))
+    print("%s\t%s\t%s\t%s" % (p.get("number"), p.get("headRefOid") or "",
+                              p.get("mergeStateStatus") or "UNKNOWN",
+                              1 if p.get("isDraft") else 0))
 ' 2>/dev/null) || {
     echo "lead-sweep: cannot parse the open PR list" >&2
     exit 2
   }
 
-  while IFS=$'\t' read -r num sha ms; do
+  while IFS=$'\t' read -r num sha ms is_draft; do
     [ -n "${num:-}" ] || continue
-    # `ms` is the last field, so a Windows python3 leaves its CRLF's CR on it
-    # (the tests run under WSL, which would never show this). Without the
-    # strip, DIRTY\r matches neither the state names nor UNKNOWN and the head
-    # silently falls back to "waiting on the gate" on the host that runs the
+    # `is_draft` is the last field, so a Windows python3 leaves its CRLF's CR on
+    # it (the tests run under WSL, which would never show this). Strip both:
+    # a `1\r` would fall through to "not a draft" on the host that runs the
     # sweep.
     ms="${ms%$'\r'}"
+    is_draft="${is_draft%$'\r'}"
+    # A draft is never gated (the cron filters it out) and never merge-eligible,
+    # whatever local-ci status its head still carries, so it never spends the
+    # reviewed-PR budget and is never reported as waiting.
+    if [ "$is_draft" = 1 ]; then
+      draft_line "$num" "${sha:0:12}" "$ms"
+      drafts=$((drafts + 1))
+      continue
+    fi
     read -r lc lc_age <<<"$(local_ci_state "$(statuses_for "$sha")")"
     case "$lc" in
       none|pending)
@@ -417,8 +446,8 @@ for p in rows:
     esac
   done <<<"$lines"
 
-  printf 'pass: waiting=%s failed=%s eligible=%s deferred=%s budget=%s\n' \
-    "$waiting" "$failed" "$eligible" "$deferred" "$BUDGET"
+  printf 'pass: waiting=%s failed=%s eligible=%s deferred=%s draft=%s budget=%s\n' \
+    "$waiting" "$failed" "$eligible" "$deferred" "$drafts" "$BUDGET"
   exit 0
 }
 
@@ -440,18 +469,29 @@ run_merge() {
     echo "refused PR #$n: the sweep lock is not held (run ops/bin/lead-sweep)" >&2
     exit 2
   fi
-  local meta sha state ms lc lc_age
+  local meta sha state ms is_draft lc lc_age
   meta=$("$GH_BIN" pr view "$n" \
-    --json number,headRefOid,state,mergeStateStatus 2>/dev/null) || {
+    --json number,headRefOid,state,mergeStateStatus,isDraft 2>/dev/null) || {
     echo "refused PR #$n: cannot read the PR" >&2
     exit 2
   }
-  read -r sha state ms <<<"$(printf '%s' "$meta" | python3 -c '
+  read -r sha state ms is_draft <<<"$(printf '%s' "$meta" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-print("%s\t%s\t%s" % (d.get("headRefOid") or "", d.get("state") or "", d.get("mergeStateStatus") or "UNKNOWN"))
+print("%s\t%s\t%s\t%s" % (d.get("headRefOid") or "", d.get("state") or "",
+                          d.get("mergeStateStatus") or "UNKNOWN",
+                          1 if d.get("isDraft") else 0))
 ' 2>/dev/null)"
+  is_draft="${is_draft%$'\r'}"
   [ -n "${sha:-}" ] || { echo "refused PR #$n: cannot read the head" >&2; exit 2; }
+
+  # Drafts stay unmergeable whichever status the head carries, and GitHub reads
+  # a draft's mergeStateStatus as CLEAN/BEHIND, so the DRAFT arm of the case
+  # below never fires in practice (t_82150b6b).
+  if [ "$is_draft" = 1 ]; then
+    echo "refused PR #$n: head ${sha:0:12} is a draft; the author must mark it ready for review"
+    exit 1
+  fi
 
   read -r lc lc_age <<<"$(local_ci_state "$(statuses_for "$sha")")"
   if [ "$lc" != success ]; then
