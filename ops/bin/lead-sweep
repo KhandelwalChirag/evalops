@@ -14,6 +14,10 @@
 # here serialised against the gate cron's lock, so a pass spent its whole
 # budget waiting and was killed before it could report.
 #
+# A head the author still has to act on — a draft, or a conflict with master —
+# is reported as failed instead of waiting on the gate: no amount of waiting
+# makes it mergeable (t_7899a214, t_0f35b8f1).
+#
 # Usage:
 #   ops/bin/lead-sweep                    # take the lock and run the sweep
 #   ops/bin/lead-sweep --probe            # report free / held, never run, never take
@@ -300,25 +304,47 @@ print("%s\t%d" % (state, age))
 # Why a head with this mergeStateStatus can never be gated. Prints the reason
 # and returns 0 for the states that are the author's to resolve; returns 1 for
 # states the 10-minute gate can still cover (CLEAN/BEHIND/UNKNOWN/...).
-# A DIRTY/DRAFT head will not become gated however long the pass waits, so
-# reporting it as "waiting" hides the rebase from the reviewer.
+# A DIRTY head will not become gated however long the pass waits, so reporting
+# it as "waiting" hides the rebase from the reviewer.
 # BLOCKED is deliberately not here: this repo's only required check is
 # `local-ci`, so a fresh head with no status is BLOCKED until the gate posts
 # one (#88: BLOCKED, statusCheckRollup=[]). Calling that unmergeable would
 # mark every new PR dirty; for an ungated head BLOCKED is the waiting state.
+# DRAFT is not here either — it is read from isDraft, see report_draft below.
 unmergeable_reason() {
   case "$1" in
     DIRTY)   printf 'conflicts with master — author must rebase' ;;
-    DRAFT)   printf 'still a draft — author must mark it ready for review' ;;
     *) return 1 ;;
   esac
 }
 
+# A draft is invisible in mergeStateStatus whenever GitHub's precedence lets a
+# stronger state win: live #75 is isDraft=true with mergeStateStatus=DIRTY, and
+# live #87 was isDraft=true with mergeStateStatus=BEHIND while the pass printed
+# "waiting on the gate". A pass that reads only mergeStateStatus therefore sends
+# the reviewer to rebase (or to wait for a gate) a pull request the author has
+# not opened for review.
+#
+# Precedence, decided once and documented here: draft outranks the gate state
+# AND the conflict state. A draft merges under no status at all, so the gate
+# result cannot change the reviewer's action; the DIRTY conflict is still
+# appended when both apply, because the author has to fix both and one pass
+# should say so. Reported as failed, never for a reviewed slot: a draft is not
+# a review candidate.
+report_draft() {
+  local num="$1" sha="$2" ms="$3" line
+  line=$(printf 'PR #%s %s draft: author must mark it ready for review' "$num" "${sha:0:12}")
+  if [ "$ms" = DIRTY ]; then
+    line="$line (also conflicts with master — author must rebase)"
+  fi
+  printf '%s\n' "$line"
+}
+
 # Read-only: what this pass would review, and what waits for the gate.
 run_plan() {
-  local json lines num sha ms lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0
+  local json lines num sha ms draft lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0
   json=$("$GH_BIN" pr list --state open --limit 20 \
-    --json number,headRefOid,mergeStateStatus,state 2>/dev/null) || {
+    --json number,headRefOid,mergeStateStatus,state,isDraft 2>/dev/null) || {
     echo "lead-sweep: cannot list open PRs with $GH_BIN" >&2
     exit 2
   }
@@ -328,24 +354,35 @@ try:
     rows = json.load(sys.stdin) or []
 except Exception:
     rows = []
-# mergeStateStatus carries DRAFT/BEHIND/DIRTY/BLOCKED for a head that cannot
-# merge; isDraft is not read separately for that reason.
+# mergeStateStatus alone cannot spot a draft: GitHub lets BEHIND and DIRTY win
+# over DRAFT (#75: isDraft=true, mergeStateStatus=DIRTY), so isDraft is carried
+# as its own field. A gh that omits it reads as "not a draft", which is what the
+# old field list meant; the DRAFT state name still catches that case below.
 for p in rows:
-    print("%s\t%s\t%s" % (p.get("number"), p.get("headRefOid") or "",
-                          p.get("mergeStateStatus") or "UNKNOWN"))
+    print("%s\t%s\t%s\t%s" % (p.get("number"), p.get("headRefOid") or "",
+                              p.get("mergeStateStatus") or "UNKNOWN",
+                              "true" if p.get("isDraft") else "false"))
 ' 2>/dev/null) || {
     echo "lead-sweep: cannot parse the open PR list" >&2
     exit 2
   }
 
-  while IFS=$'\t' read -r num sha ms; do
+  while IFS=$'\t' read -r num sha ms draft; do
     [ -n "${num:-}" ] || continue
-    # `ms` is the last field, so a Windows python3 leaves its CRLF's CR on it
-    # (the tests run under WSL, which would never show this). Without the
-    # strip, DIRTY\r matches neither the state names nor UNKNOWN and the head
-    # silently falls back to "waiting on the gate" on the host that runs the
-    # sweep.
+    # A Windows python3 leaves its CRLF's CR on the LAST field of each line (the
+    # tests run under WSL, which would never show this). While `ms` was last the
+    # CR landed on it; `draft` is last now. Strip both: a `true\r` would read as
+    # not-a-draft and silently restore the very bug this field fixes, and a
+    # `DIRTY\r` matches neither the state names nor UNKNOWN.
     ms="${ms%$'\r'}"
+    draft="${draft%$'\r'}"
+    # Draft first, before the gate read: a draft is not a review candidate, so
+    # it costs no statuses call and no reviewed slot.
+    if [ "$draft" = true ] || [ "$ms" = DRAFT ]; then
+      report_draft "$num" "$sha" "$ms"
+      failed=$((failed + 1))
+      continue
+    fi
     read -r lc lc_age <<<"$(local_ci_state "$(statuses_for "$sha")")"
     case "$lc" in
       none|pending)
@@ -376,7 +413,8 @@ for p in rows:
             printf 'PR #%s %s behind: run gh pr update-branch %s, then wait for the gate\n' \
               "$num" "${sha:0:12}" "$num"
             waiting=$((waiting + 1)) ;;
-          DIRTY|BLOCKED|DRAFT)
+          DIRTY|BLOCKED)
+            # No DRAFT arm: a draft is reported above, before the gate is read.
             printf 'PR #%s %s %s: not mergeable until it is resolved\n' "$num" "${sha:0:12}" "$ms"
             failed=$((failed + 1)); reviewed=$((reviewed + 1)) ;;
           *)

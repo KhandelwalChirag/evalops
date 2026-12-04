@@ -398,6 +398,8 @@ SH
 # #86 (DIRTY, no local-ci status) as waiting forever, so the reviewer never
 # learned the author had to rebase. Both unmergeable heads are failures and
 # neither consumes a reviewed-PR slot (`failed` only, budget unchanged).
+# t_0f35b8f1 moved the draft to its own class (asserted exactly here, since a
+# `mergeStateStatus: DRAFT` head is still a draft the author must open).
 test_plan_reports_unmergeable_heads_not_waiting() {
   local name=test_plan_reports_unmergeable_heads_not_waiting
   local dir="$TMPROOT/dirty"
@@ -432,14 +434,17 @@ PY
   local rc=$?
   [ "$rc" = 0 ] || { bad "$name" "plan exited $rc: $(cat "$dir/plan.out")"; return; }
 
-  local dirty waiting
+  local dirty draft waiting
   dirty=$(grep -c 'dirty:' "$dir/plan.out" || true)
-  [ "$dirty" = 2 ] \
-    || { bad "$name" "expected 2 dirty lines, got $dirty: $(cat "$dir/plan.out")"; return; }
+  [ "$dirty" = 1 ] \
+    || { bad "$name" "expected 1 dirty line, got $dirty: $(cat "$dir/plan.out")"; return; }
   grep -qE "^PR #86 ${sha_dirty:0:12} dirty: conflicts with master" "$dir/plan.out" \
     || { bad "$name" "DIRTY head not reported as a conflict on master: $(cat "$dir/plan.out")"; return; }
-  grep -qE "^PR #87 ${sha_draft:0:12} dirty:" "$dir/plan.out" \
-    || { bad "$name" "DRAFT head not reported as dirty: $(cat "$dir/plan.out")"; return; }
+  draft=$(grep -c ' draft: author must mark it ready for review' "$dir/plan.out" || true)
+  [ "$draft" = 1 ] \
+    || { bad "$name" "expected 1 draft line, got $draft: $(cat "$dir/plan.out")"; return; }
+  grep -qxE "PR #87 ${sha_draft:0:12} draft: author must mark it ready for review" "$dir/plan.out" \
+    || { bad "$name" "DRAFT head not reported as a draft: $(cat "$dir/plan.out")"; return; }
   waiting=$(grep -c 'waiting on the gate' "$dir/plan.out" || true)
   [ "$waiting" = 0 ] \
     || { bad "$name" "unmergeable heads still reported waiting: $(cat "$dir/plan.out")"; return; }
@@ -466,6 +471,133 @@ PY
   ok "$name"
 }
 
+# Named acceptance test from t_0f35b8f1: a draft whose mergeStateStatus is not
+# DRAFT must still be reported as a draft. GitHub's precedence lets BEHIND and
+# DIRTY win over DRAFT, and `gh pr list` was not asked for isDraft at all, so
+# live #75 (isDraft=true, DIRTY) printed only the conflict and live #87
+# (isDraft=true, BEHIND) printed "waiting on the gate" and then "behind: run gh
+# pr update-branch" — sending the reviewer to rebase a pull request the author
+# had not opened for review. A draft outranks the gate state, keeps the conflict
+# on the same line when it also conflicts, and consumes no reviewed slot.
+test_plan_reports_draft_heads_as_draft() {
+  local name=test_plan_reports_draft_heads_as_draft
+  local dir="$TMPROOT/draft"
+  local state="$dir/state"
+  mkdir -p "$dir/bin" "$dir/statuses" "$state"
+
+  cat >"$dir/bin/gh" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_GH_LOG"], "a") as fh:
+    fh.write(" ".join(args) + "\n")
+prs = json.load(open(os.environ["FAKE_GH_PRS"]))
+if args[:2] == ["pr", "list"]:
+    print(json.dumps(prs))
+elif args[:1] == ["api"]:
+    sha = args[1].split("/commits/")[1].split("/")[0]
+    path = os.path.join(os.environ["FAKE_GH_STATUS_DIR"], sha + ".json")
+    print(open(path).read() if os.path.exists(path) else "[]")
+else:
+    sys.stderr.write("fake gh: unhandled %s\n" % " ".join(args))
+    sys.exit(9)
+PY
+  chmod +x "$dir/bin/gh"
+
+  local sha_conflict=1111222233334444555566667777888899990000  # 75: draft + DIRTY
+  local sha_behind=2222333344445555666677778888999900001111    # 87: draft + BEHIND
+  local sha_draftms=5555666677778888999900001111222233334444   # 76: no isDraft key
+  local sha_blocked=3333444455556666777788889999000011112222   # 88: BLOCKED, waiting
+  local sha_dirty=4444555566667777888899990000111122223333     # 86: DIRTY, not a draft
+  local sha_green=6666777788889999000011112222333344445555     # 84: clean + green
+
+  printf '[{"number": 75, "headRefOid": "%s", "mergeStateStatus": "DIRTY", "isDraft": true, "state": "OPEN"},\n {"number": 87, "headRefOid": "%s", "mergeStateStatus": "BEHIND", "isDraft": true, "state": "OPEN"},\n {"number": 76, "headRefOid": "%s", "mergeStateStatus": "DRAFT", "state": "OPEN"},\n {"number": 88, "headRefOid": "%s", "mergeStateStatus": "BLOCKED", "isDraft": false, "state": "OPEN"},\n {"number": 86, "headRefOid": "%s", "mergeStateStatus": "DIRTY", "isDraft": false, "state": "OPEN"},\n {"number": 84, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"}]' \
+    "$sha_conflict" "$sha_behind" "$sha_draftms" "$sha_blocked" "$sha_dirty" "$sha_green" \
+    >"$dir/heads.json"
+
+  # Only the clean head carries a gate result; the drafts and the unmergeable
+  # heads must not need one to be classified.
+  printf '[{"context": "local-ci", "state": "success", "created_at": "2026-12-04T18:00:00Z"}]' \
+    >"$dir/statuses/$sha_green.json"
+
+  # A budget of ONE, with three drafts ahead of the green head: the drafts must
+  # not eat the slot, so the green head is still named (not deferred).
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/heads.json" FAKE_GH_LOG="$dir/gh.log" \
+    FAKE_GH_STATUS_DIR="$dir/statuses" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan --budget 1 >"$dir/plan.out" 2>&1
+  local rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "plan exited $rc: $(cat "$dir/plan.out")"; return; }
+
+  # The list call has to ask for isDraft; without it every later assertion here
+  # would pass only by accident of the stub.
+  grep -qxF 'pr list --state open --limit 20 --json number,headRefOid,mergeStateStatus,state,isDraft' \
+    "$dir/gh.log" 2>/dev/null \
+    || { bad "$name" "gh pr list does not request isDraft: $(cat "$dir/gh.log" 2>/dev/null)"; return; }
+
+  # Draft + DIRTY: the draft class, with the conflict kept on the same line.
+  grep -qxF "PR #75 ${sha_conflict:0:12} draft: author must mark it ready for review (also conflicts with master — author must rebase)" \
+    "$dir/plan.out" \
+    || { bad "$name" "draft+DIRTY head lost its class or its conflict: $(cat "$dir/plan.out")"; return; }
+  # Draft + BEHIND, nothing else: neither waiting nor behind.
+  grep -qxF "PR #87 ${sha_behind:0:12} draft: author must mark it ready for review" "$dir/plan.out" \
+    || { bad "$name" "draft+BEHIND head not reported as a draft: $(cat "$dir/plan.out")"; return; }
+  # mergeStateStatus: DRAFT with isDraft absent from the response still a draft.
+  grep -qxF "PR #76 ${sha_draftms:0:12} draft: author must mark it ready for review" "$dir/plan.out" \
+    || { bad "$name" "DRAFT-by-mergeStateStatus head not reported as a draft: $(cat "$dir/plan.out")"; return; }
+  grep -q 'PR #87 .*waiting on the gate' "$dir/plan.out" \
+    && { bad "$name" "draft head still reported waiting: $(cat "$dir/plan.out")"; return; }
+  grep -q 'PR #87 .*behind' "$dir/plan.out" \
+    && { bad "$name" "draft head still reported behind: $(cat "$dir/plan.out")"; return; }
+  grep -q 'still a draft' "$dir/plan.out" \
+    && { bad "$name" "old 'dirty: still a draft' wording survived: $(cat "$dir/plan.out")"; return; }
+
+  # No regression of t_7899a214: a non-draft DIRTY head keeps its conflict
+  # reason, and BLOCKED-with-no-status stays waiting.
+  grep -qxF "PR #86 ${sha_dirty:0:12} dirty: conflicts with master — author must rebase" "$dir/plan.out" \
+    || { bad "$name" "DIRTY head lost its conflict reason: $(cat "$dir/plan.out")"; return; }
+  grep -qxF "PR #88 ${sha_blocked:0:12} waiting on the gate: no live local-ci status" "$dir/plan.out" \
+    || { bad "$name" "BLOCKED head is no longer left waiting: $(cat "$dir/plan.out")"; return; }
+
+  # The green head still gets the single reviewed slot (three drafts ahead).
+  grep -qxF "PR #84 ${sha_green:0:12} merge-eligible: local-ci success (review, then ops/bin/lead-sweep --merge 84)" \
+    "$dir/plan.out" \
+    || { bad "$name" "drafts consumed the reviewed slot: $(cat "$dir/plan.out")"; return; }
+  grep -qxF 'pass: waiting=1 failed=4 eligible=1 deferred=0 budget=1' "$dir/plan.out" \
+    || { bad "$name" "unexpected tally: $(grep '^pass:' "$dir/plan.out")"; return; }
+
+  # The Windows host runs python3 in text mode, so every line lead-sweep parses
+  # ends CRLF and the CR lands on the LAST field — `draft` now that it was
+  # appended. Without the strip, `true\r` is not `true` and every draft falls
+  # back to the gate wait on the one host that runs the sweep. Emulate that
+  # interpreter so this case fails on Linux too instead of only in production.
+  local real_py
+  real_py=$(command -v python3)
+  cat >"$dir/bin/python3" <<EOF
+#!/usr/bin/env bash
+"$real_py" "\$@" | while IFS= read -r line; do printf '%s\r\n' "\$line"; done
+exit "\${PIPESTATUS[0]}"
+EOF
+  chmod +x "$dir/bin/python3"
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/heads.json" FAKE_GH_LOG="$dir/gh-crlf.log" \
+    FAKE_GH_STATUS_DIR="$dir/statuses" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan --budget 1 >"$dir/crlf.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "CRLF plan exited $rc: $(cat "$dir/crlf.out")"; return; }
+  local crlf_draft
+  crlf_draft=$(grep -c ' draft: author must mark it ready for review' "$dir/crlf.out" || true)
+  [ "$crlf_draft" = 3 ] \
+    || { bad "$name" "CRLF: expected 3 draft lines, got $crlf_draft: $(cat "$dir/crlf.out")"; return; }
+  grep -qxF "PR #75 ${sha_conflict:0:12} draft: author must mark it ready for review (also conflicts with master — author must rebase)" \
+    "$dir/crlf.out" \
+    || { bad "$name" "CRLF: draft field not stripped: $(cat "$dir/crlf.out")"; return; }
+  grep -qxF 'pass: waiting=1 failed=4 eligible=1 deferred=0 budget=1' "$dir/crlf.out" \
+    || { bad "$name" "CRLF: unexpected tally: $(grep '^pass:' "$dir/crlf.out")"; return; }
+
+  ok "$name"
+}
+
 # ------------------------------------------------------------------------ run
 
 echo "== lead-sweep acceptance =="
@@ -477,6 +609,7 @@ test_probe_is_read_only
 test_owner_file_records_profile_pid_and_start
 test_prompt_does_not_gate
 test_plan_reports_unmergeable_heads_not_waiting
+test_plan_reports_draft_heads_as_draft
 
 # A shell-level error (renamed function, typo'd command) usually surfaces on
 # stderr of a run whose assertions still happen to pass. Fail the suite on it.
