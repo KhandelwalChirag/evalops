@@ -87,10 +87,16 @@ def usage_from_sse(payload: bytes) -> Optional[dict[str, int]]:
             usage = chunk["usage"]
     if usage is None:
         return None
-    return {
-        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-        "completion_tokens": int(usage.get("completion_tokens") or 0),
-    }
+    counts: list[int] = []
+    for key in ("prompt_tokens", "completion_tokens"):
+        value = usage.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            # A usage object that omits one of the two counts is not partial
+            # truth: coercing the missing side to 0 would record and price a
+            # measured zero for a number the upstream never reported.
+            return None
+        counts.append(value)
+    return {"prompt_tokens": counts[0], "completion_tokens": counts[1]}
 
 
 def _free_port() -> int:
@@ -285,6 +291,52 @@ class Gateway:
             )
         return True, "", remaining_completion
 
+    def _upstream_request(
+        self, method: str, url: str, headers: dict[str, str], body: bytes
+    ) -> urllib.request.Request:
+        request = urllib.request.Request(url=url, data=body or None, method=method)
+        for key, value in headers.items():
+            if key.lower() in _HOP_BY_HOP:
+                continue
+            if key.lower() == "authorization" and self.config.upstream_api_key:
+                continue
+            request.add_header(key, value)
+        if self.config.upstream_api_key:
+            request.add_header("Authorization", f"Bearer {self.config.upstream_api_key}")
+        if body:
+            request.add_header("Content-Type", "application/json")
+        return request
+
+    def _send(
+        self, request: urllib.request.Request
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Send one upstream attempt and return (status, headers, body)."""
+        try:
+            response = urllib.request.urlopen(request, timeout=self.config.timeout_s)
+            payload = response.read()
+            headers = {
+                k: v
+                for k, v in response.headers.items()
+                if k.lower() not in _HOP_BY_HOP
+            }
+            return response.status, headers, payload
+        except urllib.error.HTTPError as exc:
+            return (
+                exc.code,
+                {"Content-Type": exc.headers.get("Content-Type", "application/json")},
+                exc.read(),
+            )
+        except urllib.error.URLError as exc:
+            payload = json.dumps(
+                {
+                    "error": {
+                        "message": f"benchy gateway: upstream unreachable: {exc.reason}",
+                        "type": "upstream_unreachable",
+                    }
+                }
+            ).encode()
+            return 502, {"Content-Type": "application/json"}, payload
+
     def forward(
         self, method: str, path: str, headers: dict[str, str], body: bytes
     ) -> tuple[int, dict[str, str], bytes, dict[str, Any], bool]:
@@ -293,6 +345,9 @@ class Gateway:
             request_body = json.loads(body.decode("utf-8")) if body else {}
         except (json.JSONDecodeError, UnicodeDecodeError):
             request_body = {}
+
+        usage_option_injected = False
+        client_stream_options: Any = None
 
         if path.rstrip("/").endswith("/chat/completions"):
             allowed, reason, remaining = self._budget_check(request_body)
@@ -319,53 +374,49 @@ class Gateway:
             # Streaming responses only carry token accounting when the request
             # asks for it (OpenAI-compatible ``stream_options``). Without this
             # the gateway has no usage to record and must fall back to unknown.
-            if request_body.get("stream"):
-                options = request_body.get("stream_options")
-                if not isinstance(options, dict):
-                    options = {}
-                if "include_usage" not in options:
-                    options["include_usage"] = True
-                    request_body["stream_options"] = options
-                    mutated = True
+            # Remember what the client sent: an upstream that predates the
+            # parameter rejects it with a 400, and that must not fail the call.
+            client_stream_options = request_body.get("stream_options")
+            if request_body.get("stream") and not (
+                isinstance(client_stream_options, dict)
+                and "include_usage" in client_stream_options
+            ):
+                options = (
+                    dict(client_stream_options)
+                    if isinstance(client_stream_options, dict)
+                    else {}
+                )
+                options["include_usage"] = True
+                request_body["stream_options"] = options
+                mutated = True
+                usage_option_injected = True
 
             if mutated:
                 body = json.dumps(request_body).encode("utf-8")
 
         url = self.target_url(path)
-        request = urllib.request.Request(url=url, data=body or None, method=method)
-        for key, value in headers.items():
-            if key.lower() in _HOP_BY_HOP:
-                continue
-            if key.lower() == "authorization" and self.config.upstream_api_key:
-                continue
-            request.add_header(key, value)
-        if self.config.upstream_api_key:
-            request.add_header("Authorization", f"Bearer {self.config.upstream_api_key}")
-        if body:
-            request.add_header("Content-Type", "application/json")
+        request = self._upstream_request(method, url, headers, body)
 
         started = time.time()
         streamed = bool(request_body.get("stream"))
-        try:
-            response = urllib.request.urlopen(request, timeout=self.config.timeout_s)
-            payload = response.read()
-            status = response.status
-            resp_headers = {
-                k: v
-                for k, v in response.headers.items()
-                if k.lower() not in _HOP_BY_HOP
-            }
-        except urllib.error.HTTPError as exc:
-            payload = exc.read()
-            status = exc.code
-            resp_headers = {"Content-Type": exc.headers.get("Content-Type", "application/json")}
-        except urllib.error.URLError as exc:
-            payload = json.dumps(
-                {"error": {"message": f"benchy gateway: upstream unreachable: {exc.reason}",
-                           "type": "upstream_unreachable"}}
-            ).encode()
-            status = 502
-            resp_headers = {"Content-Type": "application/json"}
+        status, resp_headers, payload = self._send(request)
+        if (
+            usage_option_injected
+            and status == 400
+            and b"stream_options" in payload
+        ):
+            # The upstream does not accept stream_options. Retry exactly once
+            # without it; accounting then falls back to unknown usage instead of
+            # turning a measurement into an HTTP 400.
+            retry_body = dict(request_body)
+            if isinstance(client_stream_options, dict):
+                retry_body["stream_options"] = client_stream_options
+            else:
+                retry_body.pop("stream_options", None)
+            body = json.dumps(retry_body).encode("utf-8")
+            request = self._upstream_request(method, url, headers, body)
+            status, resp_headers, payload = self._send(request)
+            request_body = retry_body
 
         if "text/event-stream" in str(resp_headers.get("Content-Type") or "").lower():
             streamed = True

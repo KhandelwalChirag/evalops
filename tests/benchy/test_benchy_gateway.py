@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from benchy.domain import ModelRef
-from benchy.gateway import Gateway, GatewayConfig
+from benchy.gateway import Gateway, GatewayConfig, usage_from_sse
 
 # OpenAI-compatible streams put the accounting in the last data chunk when the
 # request asks for it. Content deltas come first; the usage chunk has no choices.
@@ -24,6 +24,15 @@ STREAM_WITH_USAGE = (
     b'data: {"id":"chatcmpl-test","choices":[{"delta":{"content":"ok"}}]}\n\n'
     b'data: {"id":"chatcmpl-test","choices":[],'
     b'"usage":{"prompt_tokens":7618,"completion_tokens":73}}\n\n'
+    b"data: [DONE]\n\n"
+)
+
+# Some upstreams send a usage object that is missing one of the two counts.
+# Recording the missing count as a measured zero would price an unknown, so the
+# gateway must treat the whole usage object as unusable.
+STREAM_WITH_PARTIAL_USAGE = (
+    b'data: {"id":"chatcmpl-test","choices":[{"delta":{"content":"ok"}}]}\n\n'
+    b'data: {"id":"chatcmpl-test","choices":[],"usage":{"prompt_tokens":7618}}\n\n'
     b"data: [DONE]\n\n"
 )
 
@@ -38,6 +47,24 @@ class _Capture(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
         self.server.bodies.append(body)
+        if getattr(self.server, "reject_stream_options", False) and "stream_options" in body:
+            # OpenAI-compatible upstreams that predate stream_options reject it
+            # with a 400 that names the offending parameter. A gateway must not
+            # let that turn into a failed measurement.
+            payload = json.dumps(
+                {
+                    "error": {
+                        "message": "Unsupported parameter: 'stream_options' is not supported",
+                        "type": "invalid_request_error",
+                    }
+                }
+            ).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if body.get("stream"):
             payload = STREAM_WITH_USAGE
             content_type = "text/event-stream"
@@ -225,3 +252,111 @@ def test_streaming_request_asks_the_upstream_for_usage(tmp_path, upstream):
     assert logged["streamed"] is True
     assert logged["prompt_tokens"] == 7618
     assert logged["completion_tokens"] == 73
+
+
+@pytest.fixture()
+def strict_upstream():
+    """An upstream that rejects ``stream_options`` with a named 400."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Capture)
+    server.bodies = []
+    server.reject_stream_options = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize(
+    "partial_usage",
+    [
+        {"prompt_tokens": 7618},
+        {"completion_tokens": 73},
+        {"prompt_tokens": 7618, "completion_tokens": None},
+    ],
+)
+def test_partial_usage_chunk_is_not_coerced_to_a_measured_zero(tmp_path, partial_usage):
+    """A usage object missing a count is unusable: never record the gap as zero."""
+    payload = (
+        b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+        b"data: "
+        + json.dumps({"choices": [], "usage": partial_usage}).encode()
+        + b"\n\ndata: [DONE]\n\n"
+    )
+    assert usage_from_sse(payload) is None
+
+    model = ModelRef(endpoint_id="mep_unknown", model_id="mystery-model", price_known=False)
+    gateway = Gateway(
+        GatewayConfig(
+            run_id="run_test",
+            trial_id="trial_test",
+            model=model,
+            upstream_base_url="http://127.0.0.1:9",
+            log_path=tmp_path / "gateway.jsonl",
+        )
+    )
+    record = gateway.record(
+        path="/v1/chat/completions",
+        request_body={
+            "model": "mystery-model",
+            "messages": [{"role": "user", "content": "x" * 40_000}],
+            "stream": True,
+        },
+        response_payload=payload,
+        status=200,
+        duration_s=0.5,
+        streamed=True,
+    )
+    # Neither count is provider truth, so neither is recorded as a measurement.
+    assert record.prompt_tokens == 0
+    assert record.completion_tokens == 0
+    assert record.price_known is False
+    assert record.cost_status == "UNKNOWN"
+    assert gateway.stats.unknown_price_calls == 1
+
+
+def test_stream_options_rejected_by_upstream_is_retried_once_without_it(
+    tmp_path, strict_upstream
+):
+    """An upstream that predates stream_options must not fail the measurement."""
+    gateway = _gateway(strict_upstream, tmp_path, max_completion_tokens=2_000_000)
+    url = gateway.start() + "/chat/completions"
+    try:
+        assert _post(url, {"model": "test-model", "messages": [], "stream": True}) == 200
+    finally:
+        gateway.stop()
+
+    assert len(strict_upstream.bodies) == 2
+    assert strict_upstream.bodies[0]["stream_options"] == {"include_usage": True}
+    assert "stream_options" not in strict_upstream.bodies[1]
+    assert strict_upstream.bodies[1]["stream"] is True
+    assert gateway.stats.calls == 1
+    assert gateway.stats.errors == 0
+    rows = (tmp_path / "gateway.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 1
+    logged = json.loads(rows[0])
+    assert logged["status"] == 200
+    assert logged["streamed"] is True
+
+
+def test_non_streaming_request_body_is_unchanged(tmp_path, upstream):
+    """Only streaming calls negotiate usage; a JSON call goes out as sent."""
+    gateway = _gateway(upstream, tmp_path)
+    url = gateway.start() + "/chat/completions"
+    try:
+        assert _post(
+            url,
+            {
+                "model": "test-model",
+                "messages": [],
+                "max_tokens": 64,
+                "temperature": 0.2,
+            },
+        ) == 200
+    finally:
+        gateway.stop()
+
+    body = upstream.bodies[0]
+    assert "stream_options" not in body
+    assert body["max_tokens"] == 64
+    assert body["temperature"] == 0.2
