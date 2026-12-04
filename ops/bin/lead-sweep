@@ -300,13 +300,16 @@ print("%s\t%d" % (state, age))
 # Why a head with this mergeStateStatus can never be gated. Prints the reason
 # and returns 0 for the states that are the author's to resolve; returns 1 for
 # states the 10-minute gate can still cover (CLEAN/BEHIND/UNKNOWN/...).
-# A DIRTY/DRAFT/BLOCKED head will not become gated however long the pass
-# waits, so reporting it as "waiting" hides the rebase from the reviewer.
+# A DIRTY/DRAFT head will not become gated however long the pass waits, so
+# reporting it as "waiting" hides the rebase from the reviewer.
+# BLOCKED is deliberately not here: this repo's only required check is
+# `local-ci`, so a fresh head with no status is BLOCKED until the gate posts
+# one (#88: BLOCKED, statusCheckRollup=[]). Calling that unmergeable would
+# mark every new PR dirty; for an ungated head BLOCKED is the waiting state.
 unmergeable_reason() {
   case "$1" in
     DIRTY)   printf 'conflicts with master — author must rebase' ;;
     DRAFT)   printf 'still a draft — author must mark it ready for review' ;;
-    BLOCKED) printf 'merge is blocked — author must resolve the blocking review' ;;
     *) return 1 ;;
   esac
 }

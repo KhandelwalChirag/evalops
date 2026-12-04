@@ -446,6 +446,23 @@ PY
   grep -qE '^pass: waiting=0 failed=2 eligible=0 deferred=0 budget=3$' "$dir/plan.out" \
     || { bad "$name" "unexpected tally: $(grep '^pass:' "$dir/plan.out")"; return; }
 
+  # BLOCKED is not the same animal. This repo's only required check is
+  # `local-ci`, so a fresh head with no status is BLOCKED until the gate posts
+  # one (PR #88: BLOCKED, statusCheckRollup=[]). It must stay waiting, or every
+  # newly opened PR would be reported as dirty.
+  local sha_blocked=aaaabbbbccccddddeeeeffff0000111122223333
+  printf '[{"number": 88, "headRefOid": "%s", "mergeStateStatus": "BLOCKED", "isDraft": false, "state": "OPEN"}]' \
+    "$sha_blocked" >"$dir/blocked.json"
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/blocked.json" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan >"$dir/blocked.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "blocked-plan exited $rc: $(cat "$dir/blocked.out")"; return; }
+  grep -qE "^PR #88 ${sha_blocked:0:12} waiting on the gate: no live local-ci status$" "$dir/blocked.out" \
+    || { bad "$name" "BLOCKED head was not left waiting: $(cat "$dir/blocked.out")"; return; }
+  grep -qE '^pass: waiting=1 failed=0 eligible=0 deferred=0 budget=3$' "$dir/blocked.out" \
+    || { bad "$name" "BLOCKED head changed the tally: $(grep '^pass:' "$dir/blocked.out")"; return; }
+
   ok "$name"
 }
 
