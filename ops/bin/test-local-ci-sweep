@@ -544,14 +544,16 @@ GITSTUB3
   fresh_case() {  # fresh_case <pr>
     local wt="$S/root/.worktrees/ci-pr-$1"
     rm -rf "$S/lock"; mkdir -p "$wt/ops/bin"; : > "$GH_LOG"; : > "$UV_LOG"
-    # The gate runs ops/bin/test-local-ci-sweep (t_d33e630c) and
-    # ops/bin/test-lead-sweep (t_59e508a6) from the PR worktree before pytest.
-    # These nested gates are fixtures with an empty worktree: a passing
-    # stand-in for both keeps either step from recursing into this suite (or
-    # failing on a worktree that has no ops/), so the cases below still assert
-    # the bound/TERM/verdict logic and nothing else.
+    # The gate runs ops/bin/test-local-ci-sweep (t_d33e630c),
+    # ops/bin/test-lead-sweep (t_59e508a6) and ops/bin/test-watchdog-worktrees
+    # (t_14614c93) from the PR worktree before pytest. These nested gates are
+    # fixtures with an empty worktree: a passing stand-in for each keeps the
+    # step from recursing into this suite (or failing on a worktree that has no
+    # ops/), so the cases below still assert the bound/TERM/verdict logic and
+    # nothing else.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -738,9 +740,11 @@ UVSWEEP
       "$sha" "$pr" > "$S/pr-$pr.json"
     rm -rf "$S/lock" "$wt"; mkdir -p "$wt/ops/bin"
     # Stand-in for the lock suite (already covered above) so the nested gate
-    # cannot recurse into this file or spend its ~35 s; the sweep suite is the
-    # step under test here.
+    # cannot recurse into this file or spend its ~35 s, and for the
+    # worktree-sweep suite (t_14614c93) so this case measures the sweep step
+    # only; the sweep suite is the step under test here.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
     cat > "$wt/ops/bin/test-lead-sweep" <<SWEEPSUITE
@@ -796,6 +800,122 @@ SWEEPSUITE
 }
 
 test_gate_runs_the_sweep_suite
+
+# ---------------------------------------------------------------------------
+# 23) test_gate_runs_the_watchdog_worktree_suite
+# ---------------------------------------------------------------------------
+# The gate must RUN ops/bin/test-watchdog-worktrees, not merely have it in the
+# tree (t_14614c93). That suite is the acceptance test for the watchdog's
+# orphan-worktree sweep, and the sweep itself runs from cron every ~10 minutes
+# against the live board: an unpinned regression there moves live worktrees, not
+# a fixture. Before this case the gate never invoked it, so a PR could delete
+# `worktree_sweep` and still go green -- the same hole t_d33e630c and t_59e508a6
+# closed for the other two suites. Driven with a suite stub and a gate stub, so
+# no real sweep runs and the nested gate cannot recurse into this file.
+test_gate_runs_the_watchdog_worktree_suite() {
+  local S="$T/watchdoggate"
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci"
+  local GH_LOG="$S/gh.calls" UV_LOG="$S/uv.calls" WD_LOG="$S/wd.calls"
+
+  cat > "$S/home/.local/bin/gh" <<'GHWD'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHWD
+  # uv stub: setup gates pass and `run pytest` records that the gate got there,
+  # so a red at watchdogselftest can be told apart from a red at pytest.
+  cat > "$S/home/.local/bin/uv" <<'UVWD'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest") echo "3 passed in 0.10s"; exit 0 ;;
+  "run python") exit 0 ;;
+esac
+exit 0
+UVWD
+  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  # run_case <pr> <worktree-suite-exit> <sha>
+  run_case() {
+    local pr="$1" suite_rc="$2" sha="$3"
+    local wt="$S/root/.worktrees/ci-pr-$pr"
+    printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+      "$sha" "$pr" > "$S/pr-$pr.json"
+    rm -rf "$S/lock" "$wt"; mkdir -p "$wt/ops/bin"
+    # Stand-ins for the two suites already covered above, so this case measures
+    # the worktree-sweep step and does not spend ~35 s or recurse.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
+    # The worktree-sweep suite stand-in records that it ran and returns the
+    # verdict the case wants.
+    cat > "$wt/ops/bin/test-watchdog-worktrees" <<WDSUITE
+#!/bin/sh
+printf 'ran\n' >> "\$FAKE_WD_LOG"
+exit $suite_rc
+WDSUITE
+    chmod +x "$wt/ops/bin/test-local-ci-sweep" \
+      "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-watchdog-worktrees"
+    : > "$GH_LOG"; : > "$UV_LOG"; : > "$WD_LOG"
+    HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
+      FAKE_WD_LOG="$WD_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+      LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+      bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
+  }
+
+  local SHA_RED=cccccccc11111111111111111111111111111111
+  local SHA_OK=dddddddd2222222222222222222222222222222222
+
+  echo "  a) acceptance: a RED worktree-sweep suite fails the gate at watchdogselftest, no pytest"
+  run_case 801 1 "$SHA_RED"; local rc=$?
+  check watchdogselftest-red-exit 1 "$rc"
+  local line; line=$(grep -F "statuses/$SHA_RED" "$GH_LOG" 2>/dev/null | tail -1)
+  check_has watchdogselftest-red-status "state=failure" "$line"
+  check_has watchdogselftest-red-description "local gates failed: watchdogselftest" "$line"
+  local LOGF="$S/root/ops/reports/ci/pr-801-${SHA_RED:0:12}.log"
+  check_has watchdogselftest-red-log "=== watchdogselftest exit=1 ===" "$(cat "$LOGF" 2>/dev/null)"
+  check watchdogselftest-red-ran-suite 1 "$(grep -c . "$WD_LOG" 2>/dev/null)"
+  check watchdogselftest-red-no-pytest 0 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check watchdogselftest-red-lock-released gone "$lk"
+
+  echo "  b) a green worktree-sweep suite lets the gate reach pytest and post success"
+  run_case 802 0 "$SHA_OK"; local rc2=$?
+  check watchdogselftest-green-exit 0 "$rc2"
+  check_has watchdogselftest-green-status "state=success" \
+    "$(grep -F "statuses/$SHA_OK" "$GH_LOG" 2>/dev/null | tail -1)"
+  check_has watchdogselftest-green-log "=== watchdogselftest exit=0 ===" \
+    "$(cat "$S/root/ops/reports/ci/pr-802-${SHA_OK:0:12}.log" 2>/dev/null)"
+  check watchdogselftest-green-pytest 1 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+}
+
+test_gate_runs_the_watchdog_worktree_suite
+
+# ---------------------------------------------------------------------------
+# 24) test_gate_wires_the_watchdog_suite_before_pytest
+# ---------------------------------------------------------------------------
+# Cheap pin on the wiring itself: the gate script must name the suite and must
+# run it BEFORE the ~12-minute pytest gate, so a regression here costs seconds,
+# not a full suite. A grep, not another nested run: case 23 already proves
+# "suite fails -> red gate", this proves the step exists and is ordered, which
+# is exactly what a deleted `run_gate` line breaks.
+echo "24) the gate script runs the worktree-sweep suite before pytest"
+GATE_SRC=$(cat "$LOCALCI")
+check_has gate-runs-watchdogselftest 'run_gate "watchdogselftest"' "$GATE_SRC"
+check_has gate-watchdogselftest-suite 'bash ops/bin/test-watchdog-worktrees' "$GATE_SRC"
+WS_LINE=$(printf '%s\n' "$GATE_SRC" | grep -nF 'run_gate "watchdogselftest"' | head -1 | cut -d: -f1)
+PY_LINE=$(printf '%s\n' "$GATE_SRC" | grep -nF 'run_gate "pytest"' | head -1 | cut -d: -f1)
+if [ -n "$WS_LINE" ] && [ -n "$PY_LINE" ] && [ "$WS_LINE" -lt "$PY_LINE" ]; then
+  WS_ORDER=yes
+else
+  WS_ORDER=no
+fi
+check gate-watchdogselftest-before-pytest yes "$WS_ORDER"
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
