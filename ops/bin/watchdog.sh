@@ -149,7 +149,7 @@ task_row() {
 # Move the worktrees in <root>/.worktrees whose git admin dir is gone, skipping
 # any whose card is still live, and report what happened in one line.
 worktree_sweep() {
-  local root="${1:-$PWD}" d base rows line id status now skip
+  local root="${1:-$PWD}" d base rows line id now skip
   local rid rstatus rpid rlock rexp moved=0 listed="" skipped=""
   now=$(date +%s)
   [ -d "$root/.worktrees" ] || return 0
@@ -159,7 +159,7 @@ worktree_sweep() {
     # Healthy worktree: git resolves its admin dir, so there is nothing to do.
     git -C "$d" rev-parse --git-dir >/dev/null 2>&1 && continue
     base=$(basename "$d")
-    id="" status="" skip=""
+    id="" skip=""
     rows=$(task_row "$d")
     if [ -n "$rows" ]; then
       # Every row that names this directory gets a vote, and ONE live row is
@@ -168,12 +168,12 @@ worktree_sweep() {
       while IFS= read -r line; do
         [ -n "$line" ] || continue
         IFS='|' read -r rid rstatus rpid rlock rexp <<<"$line"
-        [ -n "$id" ] || { id="$rid"; status="$rstatus"; }
+        [ -n "$id" ] || id="$rid"
         case "$rstatus" in
           running|review)
             if { [ -n "$rpid" ] && pid_alive "$rpid"; } ||
                { [ -n "$rlock" ] && { [ "${rexp:-0}" -gt "$now" ] 2>/dev/null; }; }; then
-              id="$rid" status="$rstatus" skip="$rstatus"
+              id="$rid" skip="$rstatus"
               break
             fi ;;
         esac
