@@ -40,13 +40,14 @@ the rework head -- the normal send-back cycle -- on the stale approval.
 
 A verdict is not inferred from vocabulary. A comment counts only when it states
 the outcome: an approval in a heading (`## Review ...: APPROVED`), in a
-`Verdict:`/`Decision:`/`Outcome:`/`Sign-off:` line, or in a sentence saying the
-change was "reviewed ... approved"; a refusal phrase ("request changes", "not
-approved") is a verdict too. An ordinary handoff -- "implemented the fix, the
-acceptance criteria are covered, the approved path is exercised" -- mentions both
-words and states no verdict, so it is neither evidence nor a veto. Fenced code
-blocks are ignored, so quoting an earlier approval does not re-approve a head.
-That is the difference between a review and a comment about a review.
+`Verdict:`/`Decision:`/`Outcome:`/`Sign-off:` line, or in a sentence the
+reviewer opens with ("Reviewed the diff and approved it"). A refusal phrase
+("request changes", "not approved") is a verdict too. An ordinary handoff --
+"implemented the fix, the acceptance criteria are covered, the approved path is
+exercised" -- mentions both words and states no verdict, so it is neither
+evidence nor a veto; neither is a comment that merely *quotes* this rule. Fenced
+code blocks are ignored, so quoting an earlier approval does not re-approve a
+head. That is the difference between a review and a comment about a review.
 
 Trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox, and the
 merger's own enforcement surface) need `qa` evidence on top: an approving qa
@@ -130,7 +131,9 @@ VERDICT = re.compile(
     r"(verdict|decision|outcome|sign[\s-]?off|recommendation)\b",
     re.I,
 )
-REVIEWED_APPROVED = re.compile(r"\breviewed\b[^\n]{0,160}?\bapproved\b", re.I)
+REVIEWED_APPROVED = re.compile(
+    r"^\s*(?:[-*+]\s*)?(?:I\s+(?:have\s+)?)?reviewed\b[^\n]{0,160}?\bapproved\b", re.I
+)
 FENCE = re.compile(r"^```[^\n]*\n.*?^```[ \t]*$", re.S | re.M)
 
 
