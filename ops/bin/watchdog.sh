@@ -79,9 +79,14 @@ pid_alive() {
   local pid="${1:-}"
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   [ "$pid" -gt 0 ] || return 1
+  # `</dev/null` on the external probes is not cosmetic: this function is called
+  # from a loop over board rows, and on git-bash `wsl.exe` reads and drains the
+  # loop's stdin, which silently swallowed every remaining row (t_6cd6a4eb,
+  # found in review). The caller also snapshots its rows first; both guards stay,
+  # because either one alone would let a future caller reintroduce the drain.
   kill -0 "$pid" 2>/dev/null && return 0
-  ps -W 2>/dev/null | awk -v p="$pid" 'NR > 1 && $4 == p { found = 1 } END { exit !found }' && return 0
-  command -v wsl >/dev/null 2>&1 && wsl bash -c "kill -0 $pid" >/dev/null 2>&1 && return 0
+  ps -W 2>/dev/null </dev/null | awk -v p="$pid" 'NR > 1 && $4 == p { found = 1 } END { exit !found }' && return 0
+  command -v wsl >/dev/null 2>&1 && wsl bash -c "kill -0 $pid" </dev/null >/dev/null 2>&1 && return 0
   return 1
 }
 
@@ -151,6 +156,7 @@ task_row() {
 worktree_sweep() {
   local root="${1:-$PWD}" d base rows line id now skip
   local rid rstatus rpid rlock rexp moved=0 listed="" skipped=""
+  local -a rowlines
   now=$(date +%s)
   [ -d "$root/.worktrees" ] || return 0
   for d in "$root"/.worktrees/*/; do
@@ -165,8 +171,18 @@ worktree_sweep() {
       # Every row that names this directory gets a vote, and ONE live row is
       # enough to keep it: a stale duplicate of the path must never move the
       # directory out from under the card that is still using it (t_6cd6a4eb).
+      #
+      # Snapshot the rows into an array BEFORE judging any of them. A loop that
+      # reads the rows from its own stdin (`while … done <<<"$rows"`) loses every
+      # remaining row the moment a probe consumes stdin: on git-bash `wsl.exe`
+      # drains it, so a dead row processed first hid the live row and the live
+      # card's worktree was still moved. pid_alive also closes its probes' stdin;
+      # both guards stay because either alone breaks if the other changes.
+      rowlines=()
       while IFS= read -r line; do
-        [ -n "$line" ] || continue
+        [ -n "$line" ] && rowlines+=("$line")
+      done <<<"$rows"
+      for line in "${rowlines[@]}"; do
         IFS='|' read -r rid rstatus rpid rlock rexp <<<"$line"
         [ -n "$id" ] || id="$rid"
         case "$rstatus" in
@@ -177,7 +193,7 @@ worktree_sweep() {
               break
             fi ;;
         esac
-      done <<<"$rows"
+      done
     else
       # No row names this directory. Absence of a card is not evidence that the
       # directory is unused: keep it while anything under it was touched inside

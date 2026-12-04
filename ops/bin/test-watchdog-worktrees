@@ -302,6 +302,38 @@ check "m: every row dead -> one dot-prefixed copy" "1" \
   "$(ls -d "$ROOT/.worktrees/.stale-t_dupdead-"* 2>/dev/null | wc -l | tr -d ' ')"
 
 # ---------------------------------------------------------------------------
+# n) The shape the ordering in task_row CANNOT help with: two rows in the SAME
+#    status name one directory, the dead one sorts first. Judging the first row
+#    runs the liveness probes, and on git-bash the `wsl` probe used to drain the
+#    loop's stdin -- every remaining row vanished, so the live row never got its
+#    vote and the live worktree was still moved. Case l passes without this
+#    because 'running' sorts ahead of 'done'; here only a stdin-independent
+#    loop can see the second row.
+# ---------------------------------------------------------------------------
+newroot n
+broken t_nodup
+age "$ROOT/.worktrees/t_nodup"
+board <<EOF
+t_aadead|running|$(win_path "$ROOT/.worktrees/t_nodup")|999999||$(( $(date +%s) - 600 ))
+t_zzlive|running|$(win_path "$ROOT/.worktrees/t_nodup")|$LIVE_PID||
+EOF
+# The drain needs a `wsl` binary to exist, and WSL itself has none -- so on the
+# WSL backend the old loop would pass this by accident. A shim that reads stdin
+# exactly like wsl.exe does keeps the case RED on both backends, instead of
+# pinning the invariant only on the host that happens to have the bug today.
+SHIM="$T/shim"; mkdir -p "$SHIM"
+printf '#!/usr/bin/env bash\ncat >/dev/null 2>&1\nexit 1\n' > "$SHIM/wsl"
+chmod +x "$SHIM/wsl"
+OUT=$(env -u HERMES_KANBAN_DB -u WATCHDOG_ROOT PATH="$SHIM:$PATH" \
+  WATCHDOG_ROOT="$ROOT" WATCHDOG_KANBAN_DB="$DB" \
+  bash "$WATCHDOG" --worktrees-only 2>&1); RC=$?
+check "n: same-status duplicate, dead row first -> silent" "" "$OUT"
+check "n: same-status duplicate, dead row first -> kept" "yes" \
+  "$([ -d "$ROOT/.worktrees/t_nodup" ] && echo yes || echo no)"
+check "n: same-status duplicate, dead row first -> nothing moved aside" "0" \
+  "$(ls -d "$ROOT/.worktrees/.stale-t_nodup-"* 2>/dev/null | wc -l | tr -d ' ')"
+
+# ---------------------------------------------------------------------------
 # j) Path spellings: the board's C:\... row, git-bash's /c/... and WSL's
 #    /mnt/c/... must all resolve to the same key, trailing slash or not.
 # ---------------------------------------------------------------------------
