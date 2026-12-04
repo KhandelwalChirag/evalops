@@ -1,0 +1,13 @@
+# Keep the working tree LF on every host.
+#
+# The launch gates execute shell scripts with bash (`bash -n install.sh`,
+# `ops/bin/local-ci.sh`, `scripts/release/build_release.sh`). On a Windows host
+# with `core.autocrlf=true` those files were materialized with CRLF, so bash
+# died on `syntax error near unexpected token $'in\r'` and the launch set went
+# 10 failed / 15 passed for a reason unrelated to the change under test.
+# Forcing LF here makes the checkout correct instead of merely avoided.
+* text=auto eol=lf
+
+# Interpreter-read scripts: force LF even when a host or editor marks them
+# as text with a different eol preference.
+*.sh text eol=lf
