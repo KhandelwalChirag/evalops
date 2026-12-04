@@ -20,7 +20,12 @@
 #   5. if the head falls BEHIND between gate start and green, discard the result
 #      (`stale-green discarded <sha>`), do not merge, and re-pick next pass.
 #      A staled green is never reported as "waiting on CI" -- that is what hid
-#      the deadlock.
+#      the deadlock;
+#   6. a green with no review on record is not merged. POLICY section 2 requires
+#      a review against the card's acceptance criteria and section 3 adds the qa
+#      sign-off on trust-sensitive paths, so `merge_pr` refuses with
+#      `review missing: ...` and the pass drains the next candidate instead of
+#      re-picking the same PR on every tick. See review-evidence.py.
 #
 # The suite takes ~15 min, longer than this 10-min cron, so an overlapping tick
 # is normal and must be a silent no-op: the cron wrapper reports any non-zero
@@ -39,6 +44,9 @@
 #   LOCAL_CI_SWEEP_LOG               skip/merge/stale log (default <root>/ops/reports/ci/sweep.log)
 #   LOCAL_CI_GATE                    gate to run (default <root>/ops/bin/local-ci.sh)
 #   LOCAL_CI_LOCK_LIB                lock helpers (default: sibling local-ci-lock.sh)
+#   LOCAL_CI_REVIEW_EVIDENCE         review gate helper (default: sibling review-evidence.py)
+#   LOCAL_CI_KANBAN_DB               board DB read for card review notes (default
+#                                    /mnt/c/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/kanban.db)
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 ROOT="${LOCAL_CI_ROOT:-/mnt/c/Users/hkhan/evalops}"
@@ -57,6 +65,9 @@ MODE=run
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
 [ -f "$LOCK_LIB" ] || LOCK_LIB="$ROOT/ops/bin/local-ci-lock.sh"
+REVIEW_HELPER="${LOCAL_CI_REVIEW_EVIDENCE:-$SELF_DIR/review-evidence.py}"
+[ -f "$REVIEW_HELPER" ] || REVIEW_HELPER="$ROOT/ops/bin/review-evidence.py"
+KANBAN_DB="${LOCAL_CI_KANBAN_DB:-/mnt/c/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/kanban.db}"
 # shellcheck source=local-ci-lock.sh
 . "$LOCK_LIB" 2>/dev/null || { echo "local-ci-sweep: cannot load $LOCK_LIB" >&2; exit 2; }
 
@@ -162,20 +173,56 @@ except Exception:
 print(state)' "$PENDING_STALE_MIN" 2>/dev/null
 }
 
-# merge_pr <pr> <gated-sha>: merge only a green that is still the head and not
-# BEHIND. --match-head-commit closes the last microsecond of that race.
+# review_evidence <pr> <sha>: what review backs this exact head?
+# POLICY section 2 requires a review against the card's acceptance criteria and
+# section 3 adds a qa sign-off on trust-sensitive paths. Both are decided by
+# review-evidence.py; this function only feeds it the PR (title/body/files/
+# reviews) and the board DB, and normalises any failure to "missing-review":
+# an unreadable record must block a merge, not wave it through.
+# Prints "<verdict><TAB><detail>"; verdict is ok, missing-review or missing-qa.
+review_evidence() {
+  local pr="$1" sha="$2" json ev
+  json=$(gh pr view "$pr" --json title,body,files,reviews 2>/dev/null) || json=""
+  ev=$(printf '%s' "$json" | python3 "$REVIEW_HELPER" "$sha" "$KANBAN_DB" 2>/dev/null)
+  case "$ev" in
+    ok|ok$'\t'*|missing-qa$'\t'*|missing-review) printf '%s\n' "$ev" ;;
+    *) printf 'missing-review\t\n' ;;
+  esac
+}
+
+# merge_pr <pr> <gated-sha>: merge only a green that is still the head, not
+# BEHIND, and backed by a recorded review. --match-head-commit closes the last
+# microsecond of that race.
+# Returns 0 when merged, when the merge was attempted, or when the green was
+# stale; 3 when the only thing missing is the review record, so a caller that has
+# not started a gate can move on to the next candidate instead of ending the pass
+# on a PR that would be re-picked first on every tick.
 merge_pr() {
-  local pr="$1" sha="$2" view got gstate
+  local pr="$1" sha="$2" view got gstate ev verdict detail
   view=$(view_pr "$pr"); got=${view%% *}; gstate=${view#* }
   if [ "$got" != "$sha" ] || [ "$gstate" = BEHIND ] || [ "$gstate" = DIRTY ]; then
     log "stale-green discarded $sha"
     return 0
   fi
+  ev=$(review_evidence "$pr" "$sha")
+  verdict=${ev%%$'\t'*}
+  detail=${ev#*$'\t'}
+  case "$verdict" in
+    ok)
+      log "review ok: PR #$pr at ${sha:0:12}; authorised by $detail" ;;
+    missing-qa)
+      log "review missing: PR #$pr green at $sha, no qa sign-off for trust-sensitive paths ($detail)"
+      return 3 ;;
+    *)
+      log "review missing: PR #$pr green at $sha, no review on record"
+      return 3 ;;
+  esac
   if gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then
     log "merged PR #$pr at ${sha:0:12}"
   else
     log "merge failed for PR #$pr at ${sha:0:12}; re-pick next pass"
   fi
+  return 0
 }
 
 CANDIDATES=$(gh pr list --state open --limit 100 \
@@ -234,7 +281,11 @@ for PR in $PICKS; do
 
   if [ "$STATE" = success ]; then
     log "PR #$PR head ${SHA:0:12} already green; merging"
-    merge_pr "$PR" "$SHA"
+    merge_pr "$PR" "$SHA"; mrc=$?
+    # Review missing is not this PR's turn to hold the pass: no gate was started,
+    # so draining the next candidate is still one atomic step. Ending here would
+    # let an unreviewed green monopolise every tick (it sorts oldest first).
+    [ "$mrc" = 3 ] && continue
     exit 0
   fi
 
@@ -271,6 +322,9 @@ for PR in $PICKS; do
     log "stale-green discarded $SHA"
     exit 0
   fi
+  # A green that loses its review at the last step (rc=3) ends the pass on
+  # purpose: the 15-minute gate was already spent and the status is recorded, so
+  # the next tick takes the already-green branch above instead of gating again.
   merge_pr "$PR" "$SHA"
   exit 0
 done

@@ -11,6 +11,15 @@
    spend the budget; everything past it prints as `deferred`.
 3. For each `merge-eligible` PR:
    - read the linked card and the diff (`gh pr diff <n>`);
+   - record the review on the card: one comment that names you as the reviewer,
+     gives the verdict, and says the acceptance criteria were checked. The
+     10-minute `local-ci-sweep` merges green heads on its own and now refuses
+     one with no review on record (`review missing: PR #<n> green at <sha>`);
+     a card note plus a green head is the normal merge path. The newest
+     review-shaped note governs, so a send-back comment revokes an earlier
+     approval and the rework head needs a fresh approval. Trust-sensitive paths
+     (verifier, evidence, gateway, auth, cost, sandbox, and the merger's own
+     scripts) also need the `qa` sign-off;
    - if the review checklist passes on the exact head SHA, run
      `ops/bin/lead-sweep --merge <n>`. It re-reads `local-ci` on the head it is
      about to squash and refuses a red, stale, behind, draft, or conflicting
