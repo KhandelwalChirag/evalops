@@ -647,6 +647,25 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
     }
 
 
+def reproduce_command(run: Run) -> str:
+    """The full ``benchy run start`` invocation that recreates this measurement.
+
+    Model refs and the trial count are part of the measurement: ``benchy run
+    start`` requires ``--model``, and ``--trials`` changes the denominator, so a
+    line without them cannot reproduce the run. Endpoint credentials
+    (``api_key_ref`` env names) never appear here — model ids only.
+    """
+    model_ids = list(dict.fromkeys(arm.model.model_id for arm in run.spec.arms))
+    benchmark_id = run.spec.arms[0].benchmark_version_id if run.spec.arms else ""
+    return (
+        f"benchy run start --harness {run.spec.harness_manifest_id} "
+        f"--benchmark {benchmark_id} "
+        f"--tasks {','.join(run.spec.task_ids)} "
+        f"--model {','.join(model_ids)} "
+        f"--trials {run.spec.trials_per_task}"
+    )
+
+
 def render_markdown(summary: dict[str, Any], run: Run) -> str:
     d = summary["denominator"]
     cost = summary["cost"]
@@ -880,9 +899,7 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
     lines.append("")
     lines.append("```bash")
     lines.append(f"benchy verify <bundle-dir>")
-    lines.append(f"benchy run start --harness {summary['run']['harness_manifest_id']} "
-                 f"--benchmark {summary['run']['benchmark_version_id']} "
-                 f"--tasks {','.join(summary['run']['task_ids'])}")
+    lines.append(reproduce_command(run))
     lines.append("```")
     lines.append("")
     lines.append("_Reproduction uses the same frozen manifest, benchmark digest, model id, "
@@ -1059,9 +1076,7 @@ class EvidenceService:
         )
         (bundle / "reproduce.txt").write_text(
             "benchy verify .\n"
-            f"benchy run start --harness {run.spec.harness_manifest_id} "
-            f"--benchmark {run.spec.arms[0].benchmark_version_id if run.spec.arms else ''} "
-            f"--tasks {','.join(run.spec.task_ids)}\n",
+            f"{reproduce_command(run)}\n",
             encoding="utf-8",
         )
         # Optional attestation: only when BENCHY_SIGNING_HMAC_KEY is configured.

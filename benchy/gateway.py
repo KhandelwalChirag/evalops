@@ -62,6 +62,37 @@ def estimate_prompt_tokens(messages: Any) -> int:
     return max(1, chars // 4)
 
 
+def usage_from_sse(payload: bytes) -> Optional[dict[str, int]]:
+    """Return the provider's ``usage`` from an OpenAI-compatible SSE stream.
+
+    A streamed call carries no JSON body; the accounting (when the upstream is
+    asked with ``stream_options.include_usage``) arrives in the final ``data:``
+    chunk. Return ``None`` when the stream contains no usage at all — the caller
+    must then record unknown usage rather than estimate a completion count from
+    bytes that are protocol framing, not model output.
+    """
+    usage: Optional[dict[str, Any]] = None
+    for line in payload.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:"):].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+    if usage is None:
+        return None
+    return {
+        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "completion_tokens": int(usage.get("completion_tokens") or 0),
+    }
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -268,6 +299,7 @@ class Gateway:
             if not allowed:
                 return self._budget_response(reason, request_body)
 
+            mutated = False
             # Clamp the completion budget without altering provider semantics:
             # the client's own max_tokens is a request, the cap is policy. When
             # the client sends none, inject the per-call ceiling (or what is
@@ -282,6 +314,21 @@ class Gateway:
                 not isinstance(max_tokens, int) or max_tokens <= 0 or max_tokens > limit
             ):
                 request_body["max_tokens"] = limit
+                mutated = True
+
+            # Streaming responses only carry token accounting when the request
+            # asks for it (OpenAI-compatible ``stream_options``). Without this
+            # the gateway has no usage to record and must fall back to unknown.
+            if request_body.get("stream"):
+                options = request_body.get("stream_options")
+                if not isinstance(options, dict):
+                    options = {}
+                if "include_usage" not in options:
+                    options["include_usage"] = True
+                    request_body["stream_options"] = options
+                    mutated = True
+
+            if mutated:
                 body = json.dumps(request_body).encode("utf-8")
 
         url = self.target_url(path)
@@ -319,6 +366,9 @@ class Gateway:
             ).encode()
             status = 502
             resp_headers = {"Content-Type": "application/json"}
+
+        if "text/event-stream" in str(resp_headers.get("Content-Type") or "").lower():
+            streamed = True
 
         self.record(
             path=path,
@@ -374,10 +424,20 @@ class Gateway:
         except (json.JSONDecodeError, UnicodeDecodeError):
             response_json = {}
         usage = response_json.get("usage") if isinstance(response_json, dict) else None
+        if not isinstance(usage, dict) and streamed:
+            # SSE body: the final data chunk carries provider usage when the
+            # upstream honoured ``stream_options.include_usage``.
+            usage = usage_from_sse(response_payload)
         if isinstance(usage, dict):
             prompt_tokens = int(usage.get("prompt_tokens") or 0)
             completion_tokens = int(usage.get("completion_tokens") or 0)
-        if not prompt_tokens and not completion_tokens:
+        elif streamed:
+            # No usage at all in a streamed response: token counts are unknown.
+            # Never estimate a completion count from SSE framing, and never
+            # price an unknown as a known zero.
+            prompt_tokens = 0
+            completion_tokens = 0
+        else:
             prompt_tokens = estimate_prompt_tokens(
                 request_body.get("messages") or request_body.get("prompt") or ""
             )
