@@ -1,6 +1,6 @@
 {
   "name": "harness-matrix",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "One real artifact task per harness cell for the real harness E2E matrix.",
   "requirements": {
     "cpus": 1,

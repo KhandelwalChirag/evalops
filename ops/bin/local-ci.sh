@@ -21,9 +21,10 @@
 #   LOCAL_CI_LOCK_LIB           lock helpers (default: sibling local-ci-lock.sh)
 #   LOCAL_CI_LOCK_OWNER         run id of a lock the caller already holds (sweep)
 #   LOCAL_CI_PYTEST_TIMEOUT     bound on `pytest -q` in seconds (default 2700).
-#                               Exit 124 is a bound, not a red test: it is
-#                               recorded as a `failure` status, never left
-#                               `pending` (t_34f22cb3).
+#                               124 (TERM stopped it) and 137 (the SIGKILL
+#                               backstop had to) are a bound, not a red test:
+#                               both are recorded as a `failure` status, never
+#                               left `pending` (t_34f22cb3, t_ae7736eb).
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -35,6 +36,11 @@ LOCK="${LOCAL_CI_LOCK:-/tmp/benchy-local-ci.lock}"
 GH_BIN="${LOCAL_CI_GH:-gh}"
 HEARTBEAT_SECONDS="${LOCAL_CI_HEARTBEAT_SECONDS:-60}"
 PYTEST_TIMEOUT="${LOCAL_CI_PYTEST_TIMEOUT:-2700}"
+# `timeout` sends TERM and then waits: a suite that ignores TERM, or cannot act
+# on it (blocked in a C-level call), used to hold the bound open until the cron
+# job's own kill an hour later -- the PR sat on `pending` all day (t_ae7736eb).
+# -k SIGKILLs the tree 30 s after the bound so the pass always ends itself.
+PYTEST_KILL_AFTER=30
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
@@ -186,27 +192,50 @@ if ! run_gate "venv" uv venv --python 3.12; then
   FAILED="venv"
 elif ! run_gate "install" uv pip install -e ".[dev]"; then
   FAILED="install"
+elif ! run_gate "lockselftest" env -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
+    -u LOCAL_CI_LOCK_SINCE -u LOCAL_CI_LOCK_HOST -u LOCAL_CI_ROOT \
+    -u LOCAL_CI_SWEEP_LOG bash ops/bin/test-local-ci-sweep; then
+  # The lock/sweep suite asserts the lock-identity and bound rules this gate
+  # itself depends on, so a regression has to cost the PR its green, not wait
+  # for an operator to run it by hand (t_d33e630c). It runs the worktree's own
+  # copies (resolved from the test file's dir) and takes ~35 s, so it comes
+  # before the 12-minute suite. The env scrub matters: the sweep hands its pass
+  # identity to this gate as LOCAL_CI_LOCK_OWNER/..., and the suite's nested
+  # local-ci runs would inherit it, skip their own acquire and fail 28 cases.
+  # Its cases use mktemp with a private LOCAL_CI_LOCK/LOCAL_CI_ROOT, so the
+  # real lock and sweep.log stay untouched.
+  FAILED="lockselftest"
 else
   # The gate host must be able to build the harness image, so a missing Docker
   # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
   # this gate's process tree (timeout -> uv -> pytest), so the security gate
   # below, and a bare `pytest` in the checkout, keep skip-not-fail. The gate
   # still runs inside run_gate under the bound: exit 124 keeps its failure
-  # verdict and the TERM trap still interrupts `wait` (t_48169610).
-  if run_gate "pytest" env BENCHY_REQUIRE_DOCKER=1 timeout "$PYTEST_TIMEOUT" uv run pytest -q; then
+  # verdict and the TERM trap still interrupts `wait` (t_48169610). -k 30 is the
+  # SIGKILL backstop, so a suite that ignores TERM cannot outlive the bound.
+  if run_gate "pytest" env BENCHY_REQUIRE_DOCKER=1 \
+      timeout -k "$PYTEST_KILL_AFTER" "$PYTEST_TIMEOUT" uv run pytest -q; then
     if ! run_gate "security" uv run python scripts/security_audit.py; then
       FAILED="security"
     fi
   else
     rc=$?
     FAILED="pytest"
-    # 124 is `timeout` stopping a hung suite: a bound, not a red test. Record
-    # it as a failure verdict so the head never sits on `pending`.
-    [ "$rc" = 124 ] && TIMED_OUT="$PYTEST_TIMEOUT"
+    # 124 is `timeout` stopping a hung suite, 137 is the -k backstop having to
+    # SIGKILL it: both are a bound, not a red test. Record the bound as a
+    # failure verdict so the head never sits on `pending`. 137 needs the note:
+    # `timeout` is the process-group leader it kills, so the backstop ends
+    # `timeout` itself and the shell reports SIGKILL (t_ae7736eb).
+    case "$rc" in
+      124) TIMED_OUT="$PYTEST_TIMEOUT" ;;
+      137) TIMED_OUT="$PYTEST_TIMEOUT"; SIGKILLED=1 ;;
+    esac
   fi
 fi
 if [ -n "$TIMED_OUT" ]; then
   echo "gates timed out after ${TIMED_OUT}s in $FAILED" >>"$LOG"
+  [ "${SIGKILLED:-}" = 1 ] && \
+    echo "the suite ignored TERM; SIGKILL backstop ${PYTEST_KILL_AFTER}s later" >>"$LOG"
 fi
 
 echo "finished $(date -Is)" >>"$LOG"

@@ -513,6 +513,10 @@ case "${1:-} ${2:-}" in
   "run pytest")
     case "${FAKE_UV_MODE:-ok}" in
       hang) sleep 60 ;;
+      # A suite that ignores TERM, the case the --kill-after backstop exists
+      # for (t_ae7736eb). `exec` makes the stub one process so the test's own
+      # safety kill reaps it, and SIG_IGN survives the exec.
+      ignore-term) echo $$ > "${FAKE_UV_PID_FILE:-/dev/null}"; trap '' TERM; exec sleep 60 ;;
       red)  echo "1 failed, 2 passed in 0.10s"; exit 1 ;;
       *)    echo "3 passed in 0.10s" ;;
     esac
@@ -538,7 +542,14 @@ GITSTUB3
       LOCAL_CI_PYTEST_TIMEOUT="$3" bash "$LOCALCI" "$1" >"$5" 2>&1
   }
   fresh_case() {  # fresh_case <pr>
-    rm -rf "$S/lock"; mkdir -p "$S/root/.worktrees/ci-pr-$1"; : > "$GH_LOG"; : > "$UV_LOG"
+    local wt="$S/root/.worktrees/ci-pr-$1"
+    rm -rf "$S/lock"; mkdir -p "$wt/ops/bin"; : > "$GH_LOG"; : > "$UV_LOG"
+    # The gate runs ops/bin/test-local-ci-sweep from the PR worktree before
+    # pytest (t_d33e630c). These nested gates are fixtures with an empty
+    # worktree: a passing stand-in keeps the step from recursing into this
+    # suite (or failing on a worktree that has no ops/), so the cases below
+    # still assert the bound/TERM/verdict logic and nothing else.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -632,6 +643,50 @@ SLOWGATE
   check sweep-term-exit 143 "$rc"
   [ -d "$W/lock" ] && lk=present || lk=gone
   check sweep-term-lock-released gone "$lk"
+
+  echo "  f) acceptance: a suite that ignores TERM is ended by the SIGKILL backstop"
+  # `timeout` sends TERM and then waits a full 30 s more before SIGKILLing the
+  # tree (--kill-after, t_ae7736eb). Before that, a child that ignores TERM --
+  # or cannot act on it, e.g. blocked in a C call -- held the bound open until
+  # the cron job's own kill, and the PR sat on `pending` for an hour. The stub
+  # suite below traps TERM, so only the backstop can end it; the verdict must
+  # still be "gates timed out" and the lock must still be released.
+  fresh_case 505
+  local SHA_IGN=eeeeeeeeffff0000111122223333444455556666
+  printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/505"}\n' \
+    "$SHA_IGN" > "$S/pr-505.json"
+  local t0 t1 elapsed rc505
+  t0=$(date +%s)
+  # `timeout 45` is this test's own safety kill. The fixed script ends itself at
+  # bound + backstop (2 + 30 = 32 s); a pre-fix script hangs, so the wrapper
+  # turns that RED into a recorded failure instead of a hanging suite.
+  timeout 45 env HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
+    FAKE_PR_JSON="$S/pr-505.json" FAKE_UV_MODE=ignore-term \
+    FAKE_UV_PID_FILE="$S/uv505.pid" \
+    LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+    LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+    LOCAL_CI_PYTEST_TIMEOUT=2 bash "$LOCALCI" 505 >"$S/t505.out" 2>&1
+  rc505=$?
+  t1=$(date +%s); elapsed=$((t1 - t0))
+  # Reap the TERM-proof stub a pre-fix script leaves behind (the safety kill
+  # sends TERM, which it ignores, and only `timeout`'s own bound waits on it).
+  [ -f "$S/uv505.pid" ] && kill -KILL "$(cat "$S/uv505.pid" 2>/dev/null)" 2>/dev/null
+  echo "     (elapsed ${elapsed}s, exit $rc505)"
+  check kill-exit 1 "$rc505"
+  local line505
+  line505=$(status_line "$SHA_IGN")
+  check_has kill-status "state=failure" "$line505"
+  check_has kill-description "gates timed out after 2s" "$line505"
+  local LOG505="$S/root/ops/reports/ci/pr-505-${SHA_IGN:0:12}.log"
+  check_has kill-log "gates timed out after 2s" "$(cat "$LOG505" 2>/dev/null)"
+  # 137, not 124: `timeout` is the process-group leader it SIGKILLs, so when
+  # the backstop is needed the kill also ends `timeout`. The gate must read
+  # that as the same bound (see the log line the case asserts above).
+  check_has kill-log-sigkilled "=== pytest exit=137 ===" "$(cat "$LOG505" 2>/dev/null)"
+  [ "$elapsed" -ge 30 ] && [ "$elapsed" -le 40 ] && inb=1 || inb=0
+  check kill-bounded "1" "$inb"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check kill-lock-released gone "$lk"
 }
 
 test_gate_bound_and_signals

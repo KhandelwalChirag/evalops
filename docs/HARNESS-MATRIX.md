@@ -69,6 +69,32 @@ The fixture tasks are in `benchy/fixtures/harness_matrix/`. Each writes
 `greeting.txt` and is scored by a POSIX `sh verify.sh`, so a Node-only image
 does not need Python in the verifier.
 
+All three greeting tasks hold one contract: `greeting.txt` must contain exactly
+`hello, benchy`, optionally followed by one trailing newline (every harness file
+writer emits that newline; the fixture model's artefact is 14 bytes,
+`sha256 fa2fce95…`). The `BENCHY_TASK_ID=write-greeting` line in the instruction
+is a task reference for the deterministic fixture model — the only way the
+fixture model can pick its action, because the entrypoint passes just
+`{instruction}` to the harness — and it says explicitly that it is not file
+content. The earlier instruction asked the agent to append that marker line while
+the gold and verifier ignored it, so a literal agent failed and the `$(cat)`
+comparison accepted any number of trailing newlines;
+`tests/benchy/test_harness_matrix_greeting_contract.py` now holds the three
+surfaces together. Changing a fixture's bytes requires bumping `version` in
+`suite.json`: the matrix registers that version (and refuses to run when the key
+is missing, blank or padded, instead of falling back to a default) and
+`register_local_suite` derives the `bmkv_` id from the suite path and version
+only, so without a bump the previous benchmark-version row is rewritten in place.
+
+Both the `bmkv_…` id and the digest are **path-bound**: the id hashes the
+resolved suite path plus the version, and the digest covers `provenance.source`
+= `local:<resolved suite path>`. A gate or matrix run therefore records the id
+of the checkout it ran in, and the same version in another checkout (a worktree
+vs the main clone) yields a different id and digest with identical task bytes.
+That is expected, not a regression: `bmkv_…` ids in gate artefacts and card
+evidence identify the checkout that measured them, so quote the task
+fingerprints or the artefact digests when comparing across checkouts.
+
 ## Known failures and limits (honest gaps)
 
 - **Aider source-tree build was not run live.** The matrix installs the exact
