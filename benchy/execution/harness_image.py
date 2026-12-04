@@ -28,6 +28,7 @@ actionable failure path for an unavailable base image or a failed build.
 
 from __future__ import annotations
 
+import base64
 import re
 import shlex
 import subprocess
@@ -296,11 +297,20 @@ def _pypi_install_command(
         binary=binary,
     )
     # `{site}` is substituted at image build time by the small Python writer.
+    # The launcher is base64-encoded: docker parses every newline of a
+    # Dockerfile as an instruction separator, so embedding this multi-line
+    # Python payload literally inside the RUN splits it into bogus instructions
+    # ("unknown instruction: sys.path.insert(0,") and the image never builds.
+    # Base64 keeps the RUN a single line; `{site}` still survives until the
+    # concrete site-packages path is known inside the image.
+    encoded_launcher = base64.b64encode(launcher_src.encode("utf-8")).decode("ascii")
     writer = (
-        '"$PY" -c \'import pathlib,sys; site=sys.argv[1]; '
+        '"$PY" -c \'import base64,pathlib,sys; '
         'path=pathlib.Path("/usr/local/libexec/benchy-harness"); '
-        'path.write_text(sys.argv[2].replace("{site}", repr(site))); '
-        'path.chmod(0o755)\' "$SITE" ' + shlex.quote(launcher_src)
+        'src=base64.b64decode(sys.argv[1]).decode().replace("{site}", repr(sys.argv[2])); '
+        'path.write_text(src); path.chmod(0o755)\' '
+        + shlex.quote(encoded_launcher)
+        + ' "$SITE"'
     )
     return (
         _python_bootstrap()
@@ -548,6 +558,13 @@ def render_harness_dockerfile(
     run = install.command
     if install.runtime_check:
         run += f" && {install.runtime_check}"
+    if "\n" in run or "\r" in run:
+        raise HarnessImageError(
+            "the harness install command contains a newline; docker parses each "
+            "Dockerfile line as an instruction, so the RUN payload must be a "
+            "single line. Encode embedded payloads (see _pypi_install_command) "
+            "instead of emitting raw newlines."
+        )
     lines.append(f"RUN {run}")
     # Give the container back to the task image's exec user: the harness layer
     # adds tooling, it must never escalate the agent to root.

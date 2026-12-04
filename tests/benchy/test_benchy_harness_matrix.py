@@ -1,16 +1,30 @@
 """Contracts for the real harness E2E matrix.
 
-These are offline tests: no Docker daemon, no model provider, no package
-install. The live matrix itself is bounded and runs in the nightly CI job; these
+Most of this file is offline: no model provider, no package install, no Docker
+daemon. The live matrix itself is bounded and runs in the nightly CI job; these
 tests keep the runner honest even when that job cannot run.
+
+One test needs a Docker daemon: ``test_harness_images_build_from_the_emitted_dockerfile``
+runs a real ``docker build`` of the emitted mini-swe-agent Dockerfile against a
+hermetic stub index, so a broken RUN payload fails this suite instead of only
+surfacing as an INFRA_ENV exclusion in the nightly matrix. On a host with no
+daemon that one test skips with a reason naming the missing prerequisite (and a
+warning in the summary, because ``-q`` otherwise shows it only as a skipped
+count); ``BENCHY_REQUIRE_DOCKER=1`` turns the missing daemon into a failure for
+a gate that must not accept a silent skip.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
+import uuid
+import warnings
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -293,3 +307,206 @@ def test_derived_image_build_sets_ownership_labels(monkeypatch, tmp_path):
     assert "benchy.managed=true" in labels
     assert "benchy.harness-image=true" in labels
     assert argv[argv.index("-f") + 1] == str(context / "Dockerfile")
+
+
+# -- the emitted Dockerfile must actually build ------------------------------
+
+_DOCKERFILE_INSTRUCTIONS = frozenset(
+    {
+        "ADD",
+        "ARG",
+        "CMD",
+        "COPY",
+        "ENTRYPOINT",
+        "ENV",
+        "EXPOSE",
+        "FROM",
+        "HEALTHCHECK",
+        "LABEL",
+        "MAINTAINER",
+        "ONBUILD",
+        "RUN",
+        "SHELL",
+        "STOPSIGNAL",
+        "USER",
+        "VOLUME",
+        "WORKDIR",
+    }
+)
+
+
+def _install_for(runner, cell_id: str):
+    from benchy.execution import harness_image
+
+    cell = next(cell for cell in runner.cells() if cell.id == cell_id)
+    install = harness_image.plan_harness_install(cell.manifest(), source_available=False)
+    assert install is not None
+    return cell, install
+
+
+def test_emitted_dockerfile_is_one_instruction_per_line(runner):
+    """Docker parses newlines as instruction separators, so a RUN payload that
+    embeds a multi-line shell string fails with ``unknown instruction``. That is
+    the nightly harness-matrix INFRA_ENV: the launcher source (written by
+    ``_pypi_install_command``) used to carry raw newlines inside a quoted
+    argument, splitting one RUN into bogus instructions."""
+    from benchy.execution import harness_image
+
+    for cell_id in ("mini-swe-agent-no-git", "aider-git-tag-install"):
+        cell, install = _install_for(runner, cell_id)
+        dockerfile = harness_image.render_harness_dockerfile(cell.base_image, install)
+        for number, line in enumerate(dockerfile.splitlines(), start=1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            instruction = line.split(None, 1)[0].upper()
+            assert instruction in _DOCKERFILE_INSTRUCTIONS, (
+                f"{cell_id}: Dockerfile line {number} is not an instruction "
+                f"({instruction!r}); docker fails with 'unknown instruction'"
+            )
+
+
+def test_render_rejects_a_multiline_run_payload():
+    """The guard turns a would-be docker parse error into an actionable failure."""
+    from benchy.execution import harness_image
+
+    install = harness_image.HarnessInstallPlan(kind="pip", command="echo one\necho two")
+    with pytest.raises(harness_image.HarnessImageError, match="newline"):
+        harness_image.render_harness_dockerfile("python:3.12-slim", install)
+
+
+_BUILD_TEST_NAME = "test_harness_images_build_from_the_emitted_dockerfile"
+_REQUIRE_DOCKER_FLAG = "BENCHY_REQUIRE_DOCKER"
+
+
+def _require_docker() -> bool:
+    return os.environ.get(_REQUIRE_DOCKER_FLAG, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _docker_missing_reason() -> str | None:
+    """Why the Docker-gated build test cannot run here, or ``None`` when it can."""
+    if shutil.which("docker") is None:
+        return "the 'docker' executable is not on PATH"
+    try:
+        proc = subprocess.run(
+            ["docker", "version", "--format", "{{.Server.Version}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception as exc:  # noqa: BLE001 - availability probe
+        return f"'docker version' could not be executed ({type(exc).__name__}: {exc})"
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+        detail = f" ({lines[-1]})" if lines else ""
+        return f"'docker version' reached no daemon{detail}"
+    return None
+
+
+_DOCKER_MISSING = _docker_missing_reason()
+
+_DOCKER_SKIP_REASON = (
+    f"{_BUILD_TEST_NAME} needs a running Docker daemon and none is available: "
+    f"{_DOCKER_MISSING}"
+    if _DOCKER_MISSING is not None
+    else ""
+)
+
+if _DOCKER_MISSING is not None:
+    # `-q` renders a skip as a bare "1 skipped"; warn so the missing prerequisite
+    # is named in the summary even when the reviewer does not pass `-rs`.
+    warnings.warn(
+        f"SKIPPED {_DOCKER_SKIP_REASON}"
+        + ("" if _require_docker() else f"; set {_REQUIRE_DOCKER_FLAG}=1 to make this fatal"),
+        pytest.PytestWarning,
+        stacklevel=1,
+    )
+
+
+def _write_stub_wheel(directory: Path, name: str, version: str) -> None:
+    """A dependency-free wheel so pip installs hermetically from a stub index."""
+    module = name.replace("-", "_")
+    dist_info = f"{module}-{version}.dist-info"
+    with zipfile.ZipFile(directory / f"{module}-{version}-py3-none-any.whl", "w") as wheel:
+        wheel.writestr(
+            f"{dist_info}/METADATA",
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+        )
+        wheel.writestr(
+            f"{dist_info}/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: benchy-stub\n"
+            "Root-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        wheel.writestr(f"{dist_info}/RECORD", "")
+
+
+@pytest.mark.skipif(
+    _DOCKER_MISSING is not None and not _require_docker(), reason=_DOCKER_SKIP_REASON
+)
+def test_harness_images_build_from_the_emitted_dockerfile(runner, tmp_path):
+    """Build the emitted mini-swe-agent Dockerfile against a stub package index.
+
+    Needs a running Docker daemon; without one this test skips with a reason
+    naming the daemon as the missing prerequisite.
+
+    No network: pip resolves ``mini-swe-agent==2.4.6`` and ``mcp`` from a local
+    find-links directory, so this fails the normal suite whenever the emitted
+    RUN payload stops being a valid Dockerfile instruction, instead of only
+    surfacing as an INFRA_ENV exclusion in the nightly matrix.
+    """
+    from benchy.execution import harness_image
+
+    if _DOCKER_MISSING is not None:
+        # Only reachable when BENCHY_REQUIRE_DOCKER asked for a hard failure.
+        pytest.fail(f"{_REQUIRE_DOCKER_FLAG} is set but this test cannot run: {_DOCKER_MISSING}")
+
+    cell, install = _install_for(runner, "mini-swe-agent-no-git")
+    assert install.package == "mini-swe-agent" and install.version == "2.4.6"
+
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    _write_stub_wheel(stub, "mini-swe-agent", "2.4.6")
+    _write_stub_wheel(stub, "mcp", "0.0.1")
+
+    dockerfile = harness_image.render_harness_dockerfile(cell.base_image, install)
+    # Redirect pip at the stub index without editing the RUN payload under test.
+    assert dockerfile.count("RUN ") == 1
+    dockerfile = dockerfile.replace(
+        "RUN ",
+        "COPY stub /stub\nENV PIP_NO_INDEX=1 PIP_FIND_LINKS=/stub\nRUN ",
+        1,
+    )
+    (tmp_path / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+
+    tag = f"benchy-harness-stub-build-{uuid.uuid4().hex[:10]}"
+    try:
+        proc = subprocess.run(
+            [
+                "docker",
+                "build",
+                "--progress=plain",
+                "-t",
+                tag,
+                "-f",
+                str(tmp_path / "Dockerfile"),
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        assert proc.returncode == 0, (proc.stdout + proc.stderr)[-4000:]
+        installed = subprocess.run(
+            ["docker", "run", "--rm", "--entrypoint", "sh", tag, "-c", "command -v mini"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert installed.returncode == 0, installed.stderr
+        assert installed.stdout.strip() == "/usr/local/bin/mini"
+    finally:
+        subprocess.run(
+            ["docker", "image", "rm", "-f", tag],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
