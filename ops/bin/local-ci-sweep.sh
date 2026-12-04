@@ -113,6 +113,10 @@ if ! lc_acquire "$LOCK"; then
   exit 0
 fi
 PASS_RUN="$LC_RUN"
+# EXIT-only on purpose: bash runs an EXIT trap on an untrapped SIGTERM, so a
+# killed pass still releases the lock. Installing a TERM trap here would instead
+# DEFER it until the (possibly hung) gate child finishes -- the opposite of the
+# bound this pass now relies on.
 trap cleanup_pass EXIT
 # Redirected: a background child that inherits stdout keeps a `$( )` caller
 # waiting for EOF long after the pass has finished (the heartbeat sleeps 60 s).
