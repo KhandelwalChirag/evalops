@@ -1032,6 +1032,21 @@ NOTE
 
 I request changes: the verifier isolation test does not fail without the fix.
 NOTE
+  cat > "$S/note-handoff.txt" <<'NOTE'
+## Split done — A and B are open as drafts. Ready for qa.
+
+### Round-1 defects, and where each fix now lives
+1. Stale approval survives a later refusal: the newest verdict now governs.
+2. is_approval() now requires APPROVE + acceptance-criteria wording, which is
+   exactly POLICY section 2's sentence.
+NOTE
+  cat > "$S/note-impl.txt" <<'NOTE'
+Implemented the fix; the acceptance criteria are covered by the new tests.
+The suite now exercises the approved path and the stale-review path.
+NOTE
+  cat > "$S/note-plain.txt" <<'NOTE'
+Round 2 review fixes pushed; nothing else changed.
+NOTE
   echo "  a) green, no review: refused, logged, and the pass drains the next PR"
   reset23
   prs_list 201 202
@@ -1193,6 +1208,44 @@ NOTE
   check_has gate-qa-merge "pr merge 212" "$(cat "$S/gh.calls")"
   check_has gate-qa-evidence "authorised by qa sign-off: card note t_3eec0012/" \
     "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  # Round 2 (execution lens) defect: a handoff that merely discusses the review
+  # was read as evidence, so the sweep merged a head nobody had reviewed.
+  echo "  m) a card handoff that discusses approval is not evidence: no merge"
+  reset23
+  local H214=6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f
+  prs_list 214
+  pr_fixture 214 "$H214" "[t_3eec0014] split handoff" '[]' '[]'
+  add_note t_3eec0014 lead "$S/note-handoff.txt"
+  out=$(sweep23)
+  check no-merge-handoff 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has handoff-missing-log \
+    "review missing: PR #214 green at $H214, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  n) an implementer handoff on the card is not evidence: no merge"
+  reset23
+  local H215=7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a
+  prs_list 215
+  pr_fixture 215 "$H215" "[t_3eec0015] implemented" '[]' '[]'
+  add_note t_3eec0015 dev1 "$S/note-impl.txt"
+  out=$(sweep23)
+  check no-merge-impl-handoff 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has impl-handoff-log \
+    "review missing: PR #215 green at $H215, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  o) an approval followed by a plain handoff still merges (no veto)"
+  reset23
+  local H216=8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b
+  prs_list 216
+  pr_fixture 216 "$H216" "[t_3eec0016] reviewed then pushed" '[]' '[]'
+  add_note t_3eec0016 dev1 "$S/note-dev1.txt"
+  add_note t_3eec0016 dev1 "$S/note-plain.txt"
+  out=$(sweep23)
+  check_has handoff-no-veto-merge "pr merge 216" "$(cat "$S/gh.calls")"
+  check_has handoff-no-veto-evidence \
+    "authorised by card note t_3eec0016/" "$(cat "$S/sweep.log" 2>/dev/null)"
 }
 test_merge_requires_a_recorded_review
 

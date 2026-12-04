@@ -16,8 +16,10 @@
      10-minute `local-ci-sweep` merges green heads on its own and now refuses
      one with no review on record (`review missing: PR #<n> green at <sha>`);
      a card note plus a green head is the normal merge path. The newest
-     review-shaped note governs, so a send-back comment revokes an earlier
-     approval and the rework head needs a fresh approval. Trust-sensitive paths
+     review verdict governs, so a send-back comment revokes an earlier
+     approval and the rework head needs a fresh approval; put the verdict in
+     the heading or a `Verdict:` line, because a handoff that merely mentions
+     the review is not evidence. Trust-sensitive paths
      (verifier, evidence, gateway, auth, cost, sandbox, and the merger's own
      scripts) also need the `qa` sign-off;
    - if the review checklist passes on the exact head SHA, run
