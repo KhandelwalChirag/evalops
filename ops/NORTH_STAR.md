@@ -24,7 +24,10 @@ it as measured.
 
 ## Measured 2026-12-04 — first real-agent PASS
 
-`run_a049b1ef3021a426`: task `matrix-opencode-greeting`, harness `opencode` 1.19.5,
+`run_a049b1ef3021a426`: task `matrix-opencode-greeting`, harness manifest
+`harn_matrix_opencode-npm-pin-model` (`opencode` 1.19.5, content hash
+`da50ce43f924d81db02b51969b33eeb3a89ccd86f3f9110dcd6e87a7f710d6fb`,
+`model_agnostic: true`, derived from `harn_matrix_opencode-npm-pin`),
 model `mep_12a5eb9b944e::nvidia/nemotron-3-ultra-550b-a55b` (provider `nvidia-nim`,
 Docker runtime, 1 trial / 1 attempt / 0 retries). `status=COMPLETED`,
 `scored=1 passed=1 failed=0 excluded=0 score=1.0`, `exclusions=[]`. Verifier ran
@@ -32,6 +35,14 @@ twice with identical `sha256`, gateway statuses `[200,200,200]`. Bundle digest
 `349d5d8fae3187e084054ada6360de604a075f17f704291148e608e5253e1ec2`, `benchy verify`
 offline: `OK`, 10 artifacts checked. Cost is `UNKNOWN` — the endpoint exposes no
 price, and it was not rendered as $0.00.
+
+Harness caveat: that manifest is **not on `master`**. It was registered from a local
+fixture copy (`source: local:…/.worktrees/t_89365f0d/benchy/fixtures/harness_matrix`),
+because master's frozen `harn_matrix_opencode-npm-pin` (content hash
+`232025c78586…`) still hardcodes `"model": "benchy/fixture-model"` in its opencode
+config. A real model becomes addressable through the **shipped** matrix harness only
+when `t_1dc8d0c3` (dev1) lands; the PASS above is real, but it is not yet reproducible
+from `master` alone.
 
 The 2026-12-02 baseline of 0 was correct: the only earlier PASS
 (`run_007b49a308eef640`) ran `mep_benchy_fake::fixture-model` (`fake://benchy`), which
