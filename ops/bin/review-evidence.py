@@ -8,7 +8,7 @@ Reads `gh pr view <n> --json title,body,files,reviews` on stdin and prints
   ok              card note <task>/<comment-id> by <author>
   ok              qa sign-off: <evidence>
   missing-qa      <comma-separated trust-sensitive paths>
-  missing-review  (empty detail)
+  missing-review  <why> (diagnostic: no approval, a refusal, or unreadable input)
 
 Exit status: 0 for ok, 1 for missing-review, 2 for missing-qa. Every verdict
 still prints its line, so a caller that parses stdout is unaffected, and a
