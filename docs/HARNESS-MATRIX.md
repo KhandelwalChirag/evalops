@@ -81,9 +81,19 @@ the gold and verifier ignored it, so a literal agent failed and the `$(cat)`
 comparison accepted any number of trailing newlines;
 `tests/benchy/test_harness_matrix_greeting_contract.py` now holds the three
 surfaces together. Changing a fixture's bytes requires bumping `version` in
-`suite.json`: the matrix registers that version and `register_local_suite`
-derives the `bmkv_` id from the suite path and version only, so without a bump
-the previous benchmark-version row is rewritten in place.
+`suite.json`: the matrix registers that version (and refuses to run when the key
+is missing, blank or padded, instead of falling back to a default) and
+`register_local_suite` derives the `bmkv_` id from the suite path and version
+only, so without a bump the previous benchmark-version row is rewritten in place.
+
+Both the `bmkv_…` id and the digest are **path-bound**: the id hashes the
+resolved suite path plus the version, and the digest covers `provenance.source`
+= `local:<resolved suite path>`. A gate or matrix run therefore records the id
+of the checkout it ran in, and the same version in another checkout (a worktree
+vs the main clone) yields a different id and digest with identical task bytes.
+That is expected, not a regression: `bmkv_…` ids in gate artefacts and card
+evidence identify the checkout that measured them, so quote the task
+fingerprints or the artefact digests when comparing across checkouts.
 
 ## Known failures and limits (honest gaps)
 

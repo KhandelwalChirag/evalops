@@ -19,6 +19,7 @@ marked as a task reference so a literal agent does not write it into the file.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -31,6 +32,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = REPO_ROOT / "benchy" / "fixtures" / "harness_matrix"
 GREETING = "hello, benchy"
 DIRECTIVE = f"Create a file named greeting.txt containing exactly: {GREETING}"
+# The 14-byte artefact every harness file writer produces (gold + one newline).
+# Quoted in docs/HARNESS-MATRIX.md; asserted here so the doc cannot drift.
+FOURTEEN_BYTE_DIGEST = (
+    "fa2fce952ba1c5a1f9765ab940cfc0684c9d0cded459c96a19fbb2d257b3d1c4"
+)
 FIXTURE_FILES = (
     "aider-git.json",
     "mini-no-git.json",
@@ -148,6 +154,15 @@ def test_missing_file_fails(task: dict, tmp_path: Path) -> None:
     assert "FAIL" in result.stdout
 
 
+def test_documented_fourteen_byte_digest(task: dict) -> None:
+    """docs/HARNESS-MATRIX.md quotes this digest; hold the doc to the fixture."""
+    gold = task["secrets"]["gold_files"]["greeting.txt"].rstrip("\n").encode()
+    digest = hashlib.sha256(gold + b"\n").hexdigest()
+    assert digest == FOURTEEN_BYTE_DIGEST
+    doc = (REPO_ROOT / "docs" / "HARNESS-MATRIX.md").read_text(encoding="utf-8")
+    assert FOURTEEN_BYTE_DIGEST[:8] in doc, "the doc must quote the asserted digest"
+
+
 # -- benchmark version -------------------------------------------------------
 
 
@@ -162,3 +177,33 @@ def test_matrix_registers_the_suite_version() -> None:
     suite = json.loads((FIXTURE_ROOT / "suite.json").read_text(encoding="utf-8"))
     assert module.matrix_suite_version() == suite["version"]
     assert suite["version"] != "1.0.0"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({}, id="missing-key"),
+        pytest.param({"version": ""}, id="empty-string"),
+        pytest.param({"version": "   "}, id="blank-string"),
+        pytest.param({"version": " 1.1.0"}, id="leading-space"),
+        pytest.param({"version": "1.1.0 "}, id="trailing-space"),
+        pytest.param({"version": 1.1}, id="non-string"),
+        pytest.param({"version": None}, id="null"),
+    ],
+)
+def test_matrix_suite_version_refuses_a_missing_version(
+    tmp_path: Path, payload: dict
+) -> None:
+    """No fallback: a default would rewrite the previous ``bmkv_`` row in place."""
+    module = _script_module()
+    path = tmp_path / "suite.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="version"):
+        module.matrix_suite_version(path)
+
+
+def test_matrix_suite_version_returns_the_declared_version(tmp_path: Path) -> None:
+    module = _script_module()
+    path = tmp_path / "suite.json"
+    path.write_text(json.dumps({"version": "2.4.6"}), encoding="utf-8")
+    assert module.matrix_suite_version(path) == "2.4.6"

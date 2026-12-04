@@ -61,9 +61,21 @@ def matrix_suite_version(path: Path = SUITE_PATH) -> str:
     path and this version only, so the version has to move whenever the task
     bytes move; otherwise a content change rewrites the previous ``bmkv_`` row
     in place instead of adding a new benchmark version.
+
+    A missing, blank, padded or non-string ``version`` raises instead of
+    falling back to a default: a fallback would resolve to the previous
+    version's ``bmkv_`` row and silently rewrite it with the new task bytes —
+    the exact in-place rewrite that bumping the version exists to prevent.
     """
     suite = json.loads(path.read_text(encoding="utf-8"))
-    return str(suite.get("version") or "1.0.0")
+    version = suite.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError(f"suite file has no usable 'version' key: {path}")
+    if version != version.strip():
+        raise ValueError(
+            f"suite version has surrounding whitespace: {version!r} in {path}"
+        )
+    return version
 
 
 @dataclass(frozen=True)
