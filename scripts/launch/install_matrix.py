@@ -13,6 +13,11 @@ Usage:
     python scripts/launch/install_matrix.py --check --platform wsl --json
 
 Exit codes: 0 = every required check passed, 1 = at least one gate failed.
+
+The checker also reports a CRLF checkout (`checkout_line_endings_lf`) before
+blaming the script: a Windows checkout with ``core.autocrlf=true`` and no
+``.gitattributes`` materializes ``install.sh`` with CRLF, which bash reports as
+a syntax error with no hint about the real cause.
 """
 
 from __future__ import annotations
@@ -31,6 +36,9 @@ SUPPORTED_PLATFORMS = ("linux", "wsl", "macos")
 SUPPORTED_PYTHONS = ((3, 11), (3, 12), (3, 13))
 INSTALL_SCRIPT = ROOT / "install.sh"
 PYPROJECT = ROOT / "pyproject.toml"
+# Trees whose files bash/sh interpret directly. A CRLF checkout breaks every
+# one of them, so report it as a checkout defect instead of a syntax error.
+INTERPRETER_ROOTS = (ROOT / "scripts", ROOT / "ops" / "bin")
 
 
 def detect_platform() -> str:
@@ -118,6 +126,51 @@ def _docs_contract() -> tuple[bool, list[str]]:
     return not missing, missing
 
 
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:  # tests point INSTALL_SCRIPT at a tmp file
+        return str(path)
+
+
+def _interpreter_paths() -> tuple[Path, ...]:
+    """Every file this gate or a sibling gate hands to bash/sh."""
+    paths: list[Path] = [INSTALL_SCRIPT]
+    for root in INTERPRETER_ROOTS:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and (root.name == "bin" or path.suffix == ".sh"):
+                paths.append(path)
+    unique: list[Path] = []
+    for path in paths:
+        if path not in unique:
+            unique.append(path)
+    return tuple(unique)
+
+
+def _checkout_line_endings() -> tuple[bool, str]:
+    """Fail loudly on a CRLF checkout instead of a bare ``bash -n`` error."""
+    paths = _interpreter_paths()
+    offenders: dict[str, int] = {}
+    for path in paths:
+        if not path.exists():
+            continue
+        crlf = path.read_bytes().count(b"\r\n")
+        if crlf:
+            offenders[_display_path(path)] = crlf
+    if offenders:
+        detail = ", ".join(
+            f"{name} ({count} CRLF lines)" for name, count in sorted(offenders.items())
+        )
+        return False, (
+            f"CRLF checkout detected: {detail}. Re-checkout the tree after "
+            "'.gitattributes' lands, or create the worktree with "
+            "`git -c core.autocrlf=false worktree add`."
+        )
+    return True, f"{len(paths)} interpreter-read files use LF"
+
+
 def check(*, platform_override: str = "auto") -> dict[str, Any]:
     actual_platform = detect_platform()
     expected = actual_platform if platform_override == "auto" else platform_override
@@ -128,6 +181,7 @@ def check(*, platform_override: str = "auto") -> dict[str, Any]:
     contract_ok, missing_contract = _install_contract()
     pyproject_ok, pyproject_detail = _pyproject_contract()
     docs_ok, missing_docs = _docs_contract()
+    line_endings_ok, line_endings_detail = _checkout_line_endings()
 
     checks = {
         "platform_supported": platform_ok,
@@ -135,14 +189,16 @@ def check(*, platform_override: str = "auto") -> dict[str, Any]:
         "python_supported": python_ok,
         "git_available": _which("git"),
         "bash_available": _which("bash"),
+        "checkout_line_endings_lf": line_endings_ok,
         "install_script_parses": syntax_ok,
         "install_fallbacks_present": contract_ok,
         "pyproject_supported": pyproject_ok,
         "launch_gate_docs_present": docs_ok,
     }
     required = ("platform_supported", "python_supported", "git_available",
-                "bash_available", "install_script_parses", "install_fallbacks_present",
-                "pyproject_supported", "launch_gate_docs_present")
+                "bash_available", "checkout_line_endings_lf", "install_script_parses",
+                "install_fallbacks_present", "pyproject_supported",
+                "launch_gate_docs_present")
     ok = all(bool(checks[name]) for name in required)
     return {
         "ok": ok,
@@ -155,6 +211,7 @@ def check(*, platform_override: str = "auto") -> dict[str, Any]:
         "checks": checks,
         "detail": {
             "bash_syntax": syntax_detail,
+            "line_endings": line_endings_detail,
             "missing_install_contract": missing_contract,
             "missing_docs_terms": missing_docs,
             "pyproject": pyproject_detail,

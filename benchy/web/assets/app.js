@@ -49,6 +49,8 @@ const state = {
   lastSeq: 0,
   refreshTimer: null,
   runRefreshTimer: null,
+  finalizeTimer: null,
+  finalizePolls: 0,
   runClockTimer: null,
   selectedTrial: null,
   filter: "all",
@@ -885,6 +887,7 @@ async function renderRun(runId, openTrialId = null) {
   ]);
   if (!pageHost(gen)) return;
   state.run = run; state.trials = trialsData.items; state.events = eventsData.items;
+  state.finalizePolls = 0;
   state.lastSeq = eventsData.items.length ? eventsData.items[eventsData.items.length - 1].seq : 0;
   state.artifacts = artifacts.artifacts || [];
   state.selectedTrial = openTrialId || state.selectedTrial || (state.trials.find((t) => t.state === "RUNNING") || state.trials[0])?.trial_id || null;
@@ -1004,7 +1007,7 @@ function renderRunShell(gen = state.generation) {
     <div class="run-head">
       <div>
         <div class="eyebrow">Run command</div>
-        <div class="flex center gap-10 wrap"><h1 class="run-id">${esc(run.run_id)}</h1>${badge(run.status)}${run.bundle && run.bundle.verified ? '<span class="badge pass">evidence verified</span>' : ""}</div>
+        <div class="flex center gap-10 wrap"><h1 class="run-id">${esc(run.run_id)}</h1>${badge(run.status)}${run.bundle && run.bundle.verified ? '<span class="badge pass" data-run-verified>evidence verified</span>' : ""}</div>
         <div class="run-meta">
           <span><span class="kicker">harness</span> ${esc(run.harness?.name || "—")} <span class="faint">${short(run.harness?.content_hash, 10)}</span></span>
           <span><span class="kicker">benchmark</span> ${(run.benchmarks && run.benchmarks.length > 1 ? run.benchmarks.map((b) => b.benchmark_id.replace("bmk_", "")).join(" + ") : (run.benchmark?.benchmark_id || "—"))} <span class="faint">${run.benchmarks && run.benchmarks.length > 1 ? `${run.benchmarks.length} versions` : "@" + esc(run.benchmark?.version || "")}</span></span>
@@ -1396,6 +1399,7 @@ const SSE_KINDS = ["trial.state", "trial.result", "trial.excluded", "trial.inter
 function connectStream(runId) {
   closeStream();
   if (!runId) return;
+  const gen = state.generation;
   const es = new EventSource(`${API}/runs/${encodeURIComponent(runId)}/stream?after=${state.lastSeq}`);
   state.stream = es;
   const handle = (e) => {
@@ -1417,34 +1421,65 @@ function connectStream(runId) {
     scheduleRunRefresh(runId);
   };
   SSE_KINDS.forEach((kind) => es.addEventListener(kind, handle));
-  es.addEventListener("stream.end", () => { closeStream(); });
+  es.addEventListener("stream.end", () => {
+    // The stream closes the moment the run is terminal, but finalize() writes
+    // the report and exports the evidence bundle *after* the status flips.
+    // Re-read once on end so the terminal page is rendered from a finalized
+    // run (refreshRunNow keeps polling while the bundle is still missing).
+    closeStream();
+    refreshRunNow(runId, gen);
+  });
   es.onerror = () => { /* EventSource reconnects automatically with Last-Event-ID semantics via query. */ };
 }
 
 function closeStream() {
   if (state.stream) { try { state.stream.close(); } catch {} state.stream = null; }
   clearTimeout(state.runRefreshTimer);
+  clearTimeout(state.finalizeTimer);
+}
+
+const RUN_TERMINAL_STATES = ["COMPLETED", "FAILED", "CANCELLED"];
+const FINALIZE_POLL_INTERVAL_MS = 500;
+const FINALIZE_POLL_LIMIT = 60;
+
+/* finalize() marks the run terminal first, then renders the report and exports
+   and verifies the evidence bundle. A poll that lands in that window renders a
+   terminal run with no bundle, and the event stream has already ended, so
+   waiting on the first terminal poll alone leaves the page without the
+   "evidence verified" badge until a manual reload. Poll until the bundle lands;
+   a FAILED run legitimately never gets one, so it is not retried. */
+function awaitingEvidenceBundle(run) {
+  return (run.status === "COMPLETED" || run.status === "CANCELLED") && !run.bundle;
+}
+
+async function refreshRunNow(runId, gen) {
+  if (gen !== state.generation || state.run?.run_id !== runId) return;
+  try {
+    const [run, trials] = await Promise.all([api(`/runs/${encodeURIComponent(runId)}`), api(`/runs/${encodeURIComponent(runId)}/trials?limit=2000`)]);
+    if (gen !== state.generation || state.run?.run_id !== runId) return;
+    state.run = run; state.trials = trials.items;
+    const terminal = RUN_TERMINAL_STATES.includes(run.status);
+    if (state.tab === "evidence" || terminal) {
+      const evidence = await api(`/runs/${encodeURIComponent(runId)}/evidence`).catch(() => ({ artifacts: [] }));
+      if (gen !== state.generation || state.run?.run_id !== runId) return;
+      state.artifacts = evidence.artifacts || [];
+    }
+    if (!state.selectedTrial) state.selectedTrial = state.trials[0]?.trial_id || null;
+    if (terminal && awaitingEvidenceBundle(run) && state.finalizePolls < FINALIZE_POLL_LIMIT) {
+      state.finalizePolls += 1;
+      clearTimeout(state.finalizeTimer);
+      state.finalizeTimer = setTimeout(() => refreshRunNow(runId, gen), FINALIZE_POLL_INTERVAL_MS);
+    } else if (terminal) {
+      closeStream();
+    }
+    renderRunShell(gen);
+  } catch { /* stream survives a transient API error */ }
 }
 
 function scheduleRunRefresh(runId) {
   clearTimeout(state.runRefreshTimer);
   const gen = state.generation;
-  state.runRefreshTimer = setTimeout(async () => {
-    if (gen !== state.generation || state.run?.run_id !== runId) return;
-    try {
-      const [run, trials] = await Promise.all([api(`/runs/${encodeURIComponent(runId)}`), api(`/runs/${encodeURIComponent(runId)}/trials?limit=2000`)]);
-      if (gen !== state.generation || state.run?.run_id !== runId) return;
-      state.run = run; state.trials = trials.items;
-      if (state.tab === "evidence" || ["COMPLETED", "FAILED", "CANCELLED"].includes(run.status)) {
-        const evidence = await api(`/runs/${encodeURIComponent(runId)}/evidence`).catch(() => ({ artifacts: [] }));
-        if (gen !== state.generation || state.run?.run_id !== runId) return;
-        state.artifacts = evidence.artifacts || [];
-      }
-      if (!state.selectedTrial) state.selectedTrial = state.trials[0]?.trial_id || null;
-      if (["COMPLETED", "FAILED", "CANCELLED"].includes(run.status)) closeStream();
-      renderRunShell(gen);
-    } catch { /* stream survives a transient API error */ }
-  }, 350);
+  state.runRefreshTimer = setTimeout(() => refreshRunNow(runId, gen), 350);
 }
 
 /* ------------------------------------------------------------------ */
