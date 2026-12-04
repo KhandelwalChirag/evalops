@@ -5,7 +5,7 @@ Six numbers decide priority. Nothing else is a reason to start work.
 | Metric | Definition | Baseline 2026-12-02 | Target |
 |---|---|---|---|
 | Verified trial | A trial with a bundle that `benchy verify` accepts | demo only | every scored trial |
-| Real-agent PASS | Scored PASS on a healthy task with a real model | 0 | 1, then 10 |
+| Real-agent PASS | Scored PASS on a healthy task with a real model | 0 | 1 (2026-12-04) → 10 |
 | Onboarding success | Unseen repos that reach a frozen manifest without a human fix | unmeasured | >70% |
 | Time to first trial | Repo URL → first completed trial | unmeasured | <15 min |
 | Exclusion integrity | Exclusions with class + reason + evidence | enforced by tests | 100% |
@@ -16,3 +16,19 @@ explicitly unknown for 100% of calls; zero silent exclusions.
 
 Update this file when a number is measured. Never estimate a metric and present
 it as measured.
+
+## Measured 2026-12-04 — first real-agent PASS
+
+`run_a049b1ef3021a426`: task `matrix-opencode-greeting`, harness `opencode` 1.19.5,
+model `mep_12a5eb9b944e::nvidia/nemotron-3-ultra-550b-a55b` (provider `nvidia-nim`,
+Docker runtime, 1 trial / 1 attempt / 0 retries). `status=COMPLETED`,
+`scored=1 passed=1 failed=0 excluded=0 score=1.0`, `exclusions=[]`. Verifier ran
+twice with identical `sha256`, gateway statuses `[200,200,200]`. Bundle digest
+`349d5d8fae3187e084054ada6360de604a075f17f704291148e608e5253e1ec2`, `benchy verify`
+offline: `OK`, 10 artifacts checked. Cost is `UNKNOWN` — the endpoint exposes no
+price, and it was not rendered as $0.00.
+
+The 2026-12-02 baseline of 0 was correct: the only earlier PASS
+(`run_007b49a308eef640`) ran `mep_benchy_fake::fixture-model` (`fake://benchy`), which
+is not a real model. Still unmeasured: time to first trial, onboarding success, and
+the "every scored trial" verified-bundle target (this is 1 trial, not a rate).
