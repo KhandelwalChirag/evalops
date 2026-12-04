@@ -39,15 +39,20 @@ reviewed. Filtering to approvals first and taking the newest of those would merg
 the rework head -- the normal send-back cycle -- on the stale approval.
 
 A verdict is not inferred from vocabulary. A comment counts only when it states
-the outcome: an approval in a heading (`## Review ...: APPROVED`), in a
+the outcome: the approval verb ("approve"/"approved", never the noun "approval")
+in a heading (`## Review ...: APPROVED`), in a
 `Verdict:`/`Decision:`/`Outcome:`/`Sign-off:` line, or in a sentence the
-reviewer opens with ("Reviewed the diff and approved it"). A refusal phrase
-("request changes", "not approved") is a verdict too. An ordinary handoff --
-"implemented the fix, the acceptance criteria are covered, the approved path is
-exercised" -- mentions both words and states no verdict, so it is neither
-evidence nor a veto; neither is a comment that merely *quotes* this rule. Fenced
-code blocks are ignored, so quoting an earlier approval does not re-approve a
-head. That is the difference between a review and a comment about a review.
+reviewer opens with ("Reviewed the diff and approved it"). A refusal is stated
+the same way -- a hold phrase in a heading, in a verdict line, or opening a
+refusal sentence ("I request changes: ...") -- so an approval that mentions the
+previous round ("the changes requested in round 1 are addressed") is not read as
+a refusal. An ordinary handoff -- "implemented the fix, the acceptance criteria
+are covered, the approved path is exercised" -- mentions the words and states no
+verdict, so it is neither evidence nor a veto; neither is a comment that merely
+*quotes* this rule, and a comment that disclaims being a review ("nothing here is
+a review of this head") is never evidence. Fenced code blocks are ignored, so
+quoting an earlier approval does not re-approve a head. That is the difference
+between a review and a comment about a review.
 
 Trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox, and the
 merger's own enforcement surface) need `qa` evidence on top: an approving qa
@@ -84,17 +89,23 @@ TRUST_PREFIXES = (
     "benchy/auth.py",
     "benchy/costing.py",
     "benchy/gateway.py",
+    "benchy/guardian.py",
+    "benchy/http_security.py",
+    "benchy/network_policy.py",
     "benchy/verification.py",
     "benchy/artifacts.py",
     "benchy/hashing.py",
     "benchy/secrets.py",
     "benchy/signing.py",
+    "benchy/execution/",
+    "benchy/fixtures/",
     "evalops/core/evidence.py",
     "evalops/core/hashing.py",
     "evalops/core/secretstore.py",
     "evalops/gateway/",
     "evalops/orchestrator/verify.py",
     "evalops/orchestrator/artifact_verify.py",
+    "scripts/security_audit.py",
     "tests/benchy/test_benchy_auth.py",
     "tests/benchy/test_benchy_cost.py",
     "tests/benchy/test_benchy_evidence.py",
@@ -110,16 +121,28 @@ TRUST_PREFIXES = (
 )
 
 CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
-APPROVE = re.compile(r"\bapprov(?:e|ed|es|al)\b", re.I)
+# The approval VERB only. The noun "approval" is what a comment *about* the rule
+# uses ("the gate requires an approval word", "approval should stay manual"), and
+# that must never authorise a merge.
+APPROVE = re.compile(r"\bapprov(?:e|ed)\b", re.I)
 CRITERIA = re.compile(
     r"acceptance[\s-]*(?:criteria|criterion|mapping|check|test|case)", re.I
 )
-# A comment can contain "approve" and still refuse the change ("not approved",
-# "request changes"). Those never count as evidence, and as the newest verdict
-# they veto an older approval.
+# A comment can contain a hold phrase and still approve the change ("the changes
+# requested in round 1 are all addressed"). HOLD is vocabulary; verdict_refuses()
+# decides whether the refusal is actually *stated*.
 HOLD = re.compile(
-    r"request(?:ed|ing)?\s+changes|changes\s+requested|not\s+approv|no\s+approval"
-    r"|withheld|withholding|withhold\s+approval|approve\s+after",
+    r"request(?:ed|ing)?\s+changes|changes\s+(?:are\s+)?requested|not\s+approv"
+    r"|no\s+approval|withheld|withholding|withhold\s+approval",
+    re.I,
+)
+# A disclaimer: the comment says of itself that it is not a review. It is never
+# evidence, whatever else it contains.
+NOT_A_REVIEW = re.compile(
+    r"\b(?:not|never)\s+(?:a|an)\s+review\b"
+    r"|nothing\s+(?:here|below)\s+is\s+a\s+review"
+    r"|no\s+review\s+of\s+(?:this|the)\b"
+    r"|\bnot\s+reviewed\b",
     re.I,
 )
 # A verdict is stated, not implied: in a heading, in one of these labelled lines,
@@ -133,6 +156,16 @@ VERDICT = re.compile(
 )
 REVIEWED_APPROVED = re.compile(
     r"^\s*(?:[-*+]\s*)?(?:I\s+(?:have\s+)?)?reviewed\b[^\n]{0,160}?\bapproved\b", re.I
+)
+# A refusal must open its own sentence/line; mentioning the previous round's
+# "changes requested" in prose is not a refusal of this head.
+REFUSAL = re.compile(
+    r"^\s*(?:[-*+]\s*)?(?:\*\*)?\s*(?:I\s+)?(?:hereby\s+|must\s+|will\s+|would\s+|am\s+)?"
+    r"(?:request(?:ing)?\s+changes|changes\s+(?:are\s+)?requested"
+    r"|not\s+approv|do\s+not\s+approve|withhold(?:ing)?\s+(?:my\s+)?approval"
+    r"|withheld\s+(?:my\s+)?approval|send(?:ing)?\s+(?:this|it)\s+back"
+    r"|sent\s+(?:this|it)\s+back)\b",
+    re.I,
 )
 FENCE = re.compile(r"^```[^\n]*\n.*?^```[ \t]*$", re.S | re.M)
 
@@ -148,11 +181,34 @@ def prose(body):
 
 
 def verdict_approves(text):
-    """Does any single line state an approval *as a verdict*?"""
+    """Does any single line state an approval *as a verdict*?
+
+    The approval must be the verb ("approve"/"approved") in a heading or a
+    labelled verdict line, or a sentence opened with "Reviewed ... approved".
+    The noun "approval" is vocabulary used by comments *about* the rule -- "the
+    gate requires an approval word", "approval should stay a manual step" -- and
+    is not an approval of anything.
+    """
     for line in text.splitlines():
         if not APPROVE.search(line):
             continue
         if HEADING.search(line) or VERDICT.search(line) or REVIEWED_APPROVED.search(line):
+            return True
+    return False
+
+
+def verdict_refuses(text):
+    """Does any single line state a refusal *as a verdict*?
+
+    A hold phrase anywhere in prose is not a refusal: an approval that says "the
+    changes requested in round 1 are all addressed" still approves this head.
+    The refusal has to sit in a heading, a labelled verdict line, or open its own
+    sentence ("I request changes: ...").
+    """
+    for line in text.splitlines():
+        if not HOLD.search(line):
+            continue
+        if HEADING.search(line) or VERDICT.search(line) or REFUSAL.search(line):
             return True
     return False
 
@@ -168,18 +224,20 @@ def verdict_shape(author, body):
     if author not in REVIEWERS:
         return False
     text = prose(body)
-    if HOLD.search(text):
-        return True
-    return verdict_approves(text)
+    return verdict_refuses(text) or verdict_approves(text)
 
 
 def is_approval(author, body):
     text = prose(body)
     if not verdict_shape(author, body):
         return False
-    if not (APPROVE.search(text) and CRITERIA.search(text)):
+    if NOT_A_REVIEW.search(text):
         return False
-    return HOLD.search(text) is None
+    if verdict_refuses(text):
+        return False
+    if not CRITERIA.search(text):
+        return False
+    return verdict_approves(text)
 
 
 def linked_card(pr):
@@ -264,7 +322,7 @@ def main():
     try:
         pr = json.load(sys.stdin)
     except Exception:
-        return emit("missing-review", "")
+        return emit("missing-review", "unreadable PR record")
 
     files = []
     for entry in pr.get("files") or []:
@@ -279,7 +337,11 @@ def main():
     # The newest review verdict governs, whoever wrote it: a refusal after an
     # approval is a refusal, not a stale pass.
     if newest is not None and not is_approval(newest[1], newest[2]):
-        return emit("missing-review", "")
+        return emit(
+            "missing-review",
+            "newest card verdict %s/%s by %s is not an approval"
+            % (card, newest[0], newest[1]),
+        )
 
     if trust:
         qa_latest = next((n for n in notes if n[1] == "qa"), None)
@@ -295,7 +357,12 @@ def main():
         return emit("ok", "approving PR review by %s" % approvals[-1])
     if newest is not None:
         return emit("ok", "card note %s/%s by %s" % (card, newest[0], newest[1]))
-    return emit("missing-review", "")
+    if not card:
+        return emit("missing-review", "no linked card id in the PR title or body")
+    return emit(
+        "missing-review",
+        "no approving PR review on this head and no approving verdict on card %s" % card,
+    )
 
 
 if __name__ == "__main__":
