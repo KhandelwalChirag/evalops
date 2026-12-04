@@ -185,8 +185,9 @@ review_evidence() {
   json=$(gh pr view "$pr" --json title,body,files,reviews 2>/dev/null) || json=""
   ev=$(printf '%s' "$json" | python3 "$REVIEW_HELPER" "$sha" "$KANBAN_DB" 2>/dev/null)
   case "$ev" in
-    ok|ok$'\t'*|missing-qa$'\t'*|missing-review) printf '%s\n' "$ev" ;;
-    *) printf 'missing-review\t\n' ;;
+    ok|ok$'\t'*|missing-qa$'\t'*|missing-review|missing-review$'\t'*)
+      printf '%s\n' "$ev" ;;
+    *) printf 'missing-review\tunreadable review record\n' ;;
   esac
 }
 
@@ -214,7 +215,7 @@ merge_pr() {
       log "review missing: PR #$pr green at $sha, no qa sign-off for trust-sensitive paths ($detail)"
       return 3 ;;
     *)
-      log "review missing: PR #$pr green at $sha, no review on record"
+      log "review missing: PR #$pr green at $sha, no review on record${detail:+ ($detail)}"
       return 3 ;;
   esac
   if gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then

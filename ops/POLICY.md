@@ -32,8 +32,11 @@ which exits non-zero when the record is missing). The newest review verdict on
 the card governs: a later request-changes note revokes an earlier approval, so
 re-approve the head you actually reviewed. A verdict is stated: an approval in
 a heading or a `Verdict:`/`Sign-off:` line, or a sentence saying the change was
-reviewed and approved. A handoff that only mentions review or acceptance
-criteria is neither evidence nor a veto. The merger's own files
+reviewed and approved. Use the verb (`APPROVED`, "I approve this change"): a
+note *about* the rule ("the gate requires an approval") approves nothing, and a
+comment that disclaims being a review is never evidence. A handoff that only
+mentions review or acceptance criteria is neither evidence nor a veto. The
+merger's own files
 (`ops/bin/review-evidence.py`, `ops/bin/local-ci-sweep.sh`,
 `ops/bin/local-ci-lock.sh`, `ops/bin/test-local-ci-sweep`, `ops/POLICY.md`) are
 trust-sensitive too, so a lead-only note cannot authorise deleting the gate.

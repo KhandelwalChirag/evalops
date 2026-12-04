@@ -1121,6 +1121,33 @@ NOTE
   cat > "$S/note-plain.txt" <<'NOTE'
 Round 2 review fixes pushed; nothing else changed.
 NOTE
+  cat > "$S/note-disclaimer.txt" <<'NOTE'
+## Approval evidence in the sweep
+
+Fixes #67: the merge gate now reads a card note. Acceptance criteria are
+listed in the card; nothing here is a review of this head.
+NOTE
+  cat > "$S/note-decision.txt" <<'NOTE'
+**Decision:** the gate requires an approval word in a heading, and the acceptance criteria are checked by the reviewing agent, not the author.
+NOTE
+  cat > "$S/note-opinion.txt" <<'NOTE'
+Verdict: approval should stay a manual step. Acceptance criteria are covered by the new tests in section 23.
+NOTE
+  cat > "$S/note-rework.txt" <<'NOTE'
+## Review round 2 (execution lens): APPROVED
+
+The changes requested in round 1 are all addressed on this head. Acceptance
+criteria checked one by one; I did not edit the deliverable.
+NOTE
+  cat > "$S/note-withheld.txt" <<'NOTE'
+## QA sign-off: APPROVED
+
+Earlier I withheld approval until the evidence test existed; it does now.
+Acceptance criteria checked one by one against the trust-sensitive diff.
+NOTE
+  cat > "$S/note-changes-handoff.txt" <<'NOTE'
+Round 2 pushed: the changes requested by qa are implemented.
+NOTE
   echo "  a) green, no review: refused, logged, and the pass drains the next PR"
   reset23
   prs_list 201 202
@@ -1320,6 +1347,93 @@ NOTE
   check_has handoff-no-veto-merge "pr merge 216" "$(cat "$S/gh.calls")"
   check_has handoff-no-veto-evidence \
     "authorised by card note t_3eec0016/" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  # Round 3 (contract lens) defect 1: prose *about* the rule satisfied the
+  # verdict shapes, so a handoff authorised its own merge.
+  echo "  p) a handoff that disclaims being a review does not merge"
+  reset23
+  local H217=9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c
+  prs_list 217
+  pr_fixture 217 "$H217" "[t_3eec0021] approval evidence" '[]' '[]'
+  add_note t_3eec0021 lead "$S/note-disclaimer.txt"
+  out=$(sweep23)
+  check no-merge-disclaimer 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has disclaimer-missing-log \
+    "review missing: PR #217 green at $H217, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  p2) a Decision line that states the rule does not merge"
+  reset23
+  local H218=adadadadadadadadadadadadadadadadadadadad
+  prs_list 218
+  pr_fixture 218 "$H218" "[t_3eec0022] policy decision" '[]' '[]'
+  add_note t_3eec0022 lead "$S/note-decision.txt"
+  out=$(sweep23)
+  check no-merge-decision 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has decision-missing-log \
+    "review missing: PR #218 green at $H218, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  p3) a Verdict line that gives an opinion about approval does not merge"
+  reset23
+  local H219=bebebebebebebebebebebebebebebebebebebebe
+  prs_list 219
+  pr_fixture 219 "$H219" "[t_3eec0023] opinion" '[]' '[]'
+  add_note t_3eec0023 dev1 "$S/note-opinion.txt"
+  out=$(sweep23)
+  check no-merge-opinion 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has opinion-missing-log \
+    "review missing: PR #219 green at $H219, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  # Defect 2: a refusal had to be stated too, or a normal rework approval read
+  # as one. These three are the recovery path the gate documents.
+  echo "  q) a round-2 approval that names round 1's requested changes merges"
+  reset23
+  local H220=cfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcf
+  prs_list 220
+  pr_fixture 220 "$H220" "[t_3eec0024] rework approved" '[]' '[]'
+  add_note t_3eec0024 qa "$S/note-rework.txt"
+  out=$(sweep23)
+  check_has rework-approval-merge "pr merge 220" "$(cat "$S/gh.calls")"
+  check_has rework-approval-evidence \
+    "authorised by card note t_3eec0024/" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  r) an approval that mentions an earlier withheld sign-off merges a trust path"
+  reset23
+  local H221=d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0
+  prs_list 221
+  pr_fixture 221 "$H221" "[t_3eec0025] sandbox policy" \
+    '[{"path":"benchy/network_policy.py"}]' '[]'
+  add_note t_3eec0025 qa "$S/note-withheld.txt"
+  out=$(sweep23)
+  check_has withheld-approval-merge "pr merge 221" "$(cat "$S/gh.calls")"
+  check_has withheld-approval-evidence \
+    "authorised by qa sign-off: card note t_3eec0025/" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  s) a later plain handoff mentioning 'changes requested' does not veto"
+  reset23
+  local H222=d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1
+  prs_list 222
+  pr_fixture 222 "$H222" "[t_3eec0026] changes prose" '[]' '[]'
+  add_note t_3eec0026 dev1 "$S/note-dev1.txt"
+  add_note t_3eec0026 dev1 "$S/note-changes-handoff.txt"
+  out=$(sweep23)
+  check_has changes-prose-merge "pr merge 222" "$(cat "$S/gh.calls")"
+
+  # Defect 3: the sandbox/auth surface must be covered by real paths.
+  echo "  t) benchy/network_policy.py on a lead note is missing-qa, named end to end"
+  reset23
+  local H223=d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2
+  prs_list 223
+  pr_fixture 223 "$H223" "[t_3eec0027] egress policy" \
+    '[{"path":"benchy/network_policy.py"}]' '[]'
+  add_note t_3eec0027 lead "$S/note-dev1.txt"
+  out=$(sweep23)
+  check no-merge-sandbox-lead 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has sandbox-qa-named \
+    "review missing: PR #223 green at $H223, no qa sign-off for trust-sensitive paths (benchy/network_policy.py)" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
 }
 test_merge_requires_a_recorded_review
 
