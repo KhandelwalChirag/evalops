@@ -701,16 +701,32 @@ def reproduce_command(run: Run) -> str:
 
     Model refs and the trial count are part of the measurement: ``benchy run
     start`` requires ``--model``, and ``--trials`` changes the denominator, so a
-    line without them cannot reproduce the run. Endpoint credentials
-    (``api_key_ref`` env names) never appear here — model ids only.
+    line without them cannot reproduce the run.
+
+    Every model is qualified with the endpoint id recorded in the run spec
+    (``endpoint::model``). A bare model id is resolved against the oldest
+    endpoint that offers it, so on a host with two endpoints for the same model
+    id a replay would silently switch provider, ``base_url`` or pricing. Legacy
+    arms without a recorded endpoint id fall back to the bare model id. Endpoint
+    credentials (``api_key_ref`` env names) never appear here — endpoint ids
+    only.
     """
-    model_ids = list(dict.fromkeys(arm.model.model_id for arm in run.spec.arms))
+    model_refs = list(
+        dict.fromkeys(
+            (
+                f"{arm.model.endpoint_id}::{arm.model.model_id}"
+                if arm.model.endpoint_id
+                else arm.model.model_id
+            )
+            for arm in run.spec.arms
+        )
+    )
     benchmark_id = run.spec.arms[0].benchmark_version_id if run.spec.arms else ""
     return (
         f"benchy run start --harness {run.spec.harness_manifest_id} "
         f"--benchmark {benchmark_id} "
         f"--tasks {','.join(run.spec.task_ids)} "
-        f"--model {','.join(model_ids)} "
+        f"--model {','.join(model_refs)} "
         f"--trials {run.spec.trials_per_task}"
     )
 
