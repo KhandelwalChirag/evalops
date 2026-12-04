@@ -484,5 +484,157 @@ GATESTUB
 
 test_behind_head_is_updated_before_gating
 
+# ---------------------------------------------------------------------------
+# 21) test_gate_bound_and_signals
+# ---------------------------------------------------------------------------
+# A hung suite must cost a bounded time and leave a resolved status, and a
+# signal must not strand either the status or the lock (t_34f22cb3).
+test_gate_bound_and_signals() {
+  local S="$T/bounds"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci" "$ST"
+  local GH_LOG="$S/gh.calls" UV_LOG="$S/uv.calls"
+
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB3'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHSTUB3
+  # uv stub: the two setup gates pass, then `run pytest` hangs, goes red, or
+  # passes on demand. `sleep 60` is far beyond the 2 s bound used below.
+  cat > "$S/home/.local/bin/uv" <<'UVSTUB3'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest")
+    case "${FAKE_UV_MODE:-ok}" in
+      hang) sleep 60 ;;
+      red)  echo "1 failed, 2 passed in 0.10s"; exit 1 ;;
+      *)    echo "3 passed in 0.10s" ;;
+    esac
+    exit 0 ;;
+  "run python") exit 0 ;;
+esac
+exit 0
+UVSTUB3
+  cat > "$S/home/.local/bin/git" <<'GITSTUB3'
+#!/bin/sh
+exit 0
+GITSTUB3
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  # run_gate_case <pr> <mode> <timeout-s> <sha> <outfile>
+  run_gate_case() {
+    printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+      "$4" "$1" > "$S/pr-$1.json"
+    HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
+      FAKE_PR_JSON="$S/pr-$1.json" FAKE_UV_MODE="$2" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+      LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+      LOCAL_CI_PYTEST_TIMEOUT="$3" bash "$LOCALCI" "$1" >"$5" 2>&1
+  }
+  fresh_case() {  # fresh_case <pr>
+    rm -rf "$S/lock"; mkdir -p "$S/root/.worktrees/ci-pr-$1"; : > "$GH_LOG"; : > "$UV_LOG"
+  }
+  status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
+
+  local SHA_T=aaaaaaaabbbbccccddddeeeeffff000011112222
+  local SHA_S=bbbbbbbbccccddddeeeeffff1111222233334444
+  local SHA_OK=ccccccccddddeeeeffff11112222333344445555
+  local SHA_RED=ddddddddeeeeffff111122223333444455556666
+
+  echo "  a) acceptance: a suite past the bound maps 124 to a failure status"
+  fresh_case 501
+  run_gate_case 501 hang 2 "$SHA_T" "$S/t501.out"; rc=$?
+  check bound-exit 1 "$rc"
+  line=$(status_line "$SHA_T")
+  check_has bound-status "state=failure" "$line"
+  check_has bound-description "gates timed out after 2s" "$line"
+  local LOGF="$S/root/ops/reports/ci/pr-501-${SHA_T:0:12}.log"
+  check_has bound-log "gates timed out after 2s" "$(cat "$LOGF" 2>/dev/null)"
+  check_has bound-log-124 "=== pytest exit=124 ===" "$(cat "$LOGF" 2>/dev/null)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check bound-lock-released gone "$lk"
+
+  echo "  b) acceptance: kill -TERM mid-suite releases the lock, resolves pending"
+  fresh_case 502
+  printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/502"}\n' \
+    "$SHA_S" > "$S/pr-502.json"
+  HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_PR_JSON="$S/pr-502.json" \
+    FAKE_UV_MODE=hang LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+    LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+    LOCAL_CI_PYTEST_TIMEOUT=60 bash "$LOCALCI" 502 >"$S/t502.out" 2>&1 &
+  local gp=$!
+  # Wait until the suite actually started, so the kill lands mid-run.
+  for _ in $(seq 1 200); do grep -q 'run pytest' "$UV_LOG" 2>/dev/null && break; sleep 0.1; done
+  kill -TERM "$gp" 2>/dev/null
+  wait "$gp"; rc=$?
+  check term-exit 143 "$rc"
+  line=$(status_line "$SHA_S")
+  check_has term-status "state=failure" "$line"
+  check_has term-description "interrupted by signal" "$line"
+  check term-last-not-pending 0 "$(printf '%s' "$line" | grep -c 'state=pending' || true)"
+  check_has term-log "interrupted by signal" \
+    "$(cat "$S/root/ops/reports/ci/pr-502-${SHA_S:0:12}.log" 2>/dev/null)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check term-lock-released gone "$lk"
+
+  echo "  c) a normal run still posts success"
+  fresh_case 503
+  run_gate_case 503 ok 2 "$SHA_OK" "$S/t503.out"; rc=$?
+  check normal-exit 0 "$rc"
+  check_has normal-status "state=success" "$(status_line "$SHA_OK")"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check normal-lock-released gone "$lk"
+
+  echo "  d) a genuine red still posts failure with the test summary"
+  fresh_case 504
+  run_gate_case 504 red 2 "$SHA_RED" "$S/t504.out"; rc=$?
+  check red-exit 1 "$rc"
+  line=$(status_line "$SHA_RED")
+  check_has red-status "state=failure" "$line"
+  check_has red-description "local gates failed: pytest" "$line"
+  check_has red-summary "1 failed, 2 passed" \
+    "$(cat "$S/root/ops/reports/ci/pr-504-${SHA_RED:0:12}.log" 2>/dev/null)"
+
+  echo "  e) kill -TERM a sweep mid-gate: the pass lock is released"
+  local W="$S/sweep"
+  rm -rf "$W"; mkdir -p "$W/state" "$W/root" "$W/home/.local/bin" "$W/bin"
+  printf '[{"number":701,"updatedAt":"2026-12-04T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$W/state/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$SHA_OK" > "$W/state/view.json"
+  cat > "$W/home/.local/bin/gh" <<'GHSTUB4'
+#!/bin/sh
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "api repos/"*|"pr merge") exit 0 ;;
+  *) exit 1 ;;
+esac
+GHSTUB4
+  cat > "$W/bin/slowgate" <<'SLOWGATE'
+#!/bin/sh
+echo $$ > "$FAKE_GATE_PID_FILE"
+sleep 60
+SLOWGATE
+  chmod +x "$W/home/.local/bin/gh" "$W/bin/slowgate"
+  HOME="$W/home" FAKE_STATE="$W/state" FAKE_GATE_PID_FILE="$W/gate.pid" \
+    LOCAL_CI_ROOT="$W/root" LOCAL_CI_SWEEP_LOG="$W/sweep.log" LOCAL_CI_LOCK="$W/lock" \
+    LOCAL_CI_GATE="$W/bin/slowgate" bash "$SWEEP" >"$W/out" 2>&1 &
+  local sp=$!
+  for _ in $(seq 1 200); do [ -f "$W/gate.pid" ] && break; sleep 0.1; done
+  kill -TERM "$sp" 2>/dev/null
+  wait "$sp"; rc=$?
+  kill -TERM "$(cat "$W/gate.pid" 2>/dev/null)" 2>/dev/null || true
+  check sweep-term-exit 143 "$rc"
+  [ -d "$W/lock" ] && lk=present || lk=gone
+  check sweep-term-lock-released gone "$lk"
+}
+
+test_gate_bound_and_signals
+
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
