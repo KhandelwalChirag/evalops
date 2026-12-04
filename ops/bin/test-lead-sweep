@@ -486,6 +486,79 @@ SH
   ok "$name"
 }
 
+# Named acceptance test from t_7899a214: a head that can never be gated must
+# not be reported as "waiting on the gate". The first post-#85 sweep showed
+# #86 (DIRTY, no local-ci status) as waiting forever, so the reviewer never
+# learned the author had to rebase. Both unmergeable heads are failures and
+# neither consumes a reviewed-PR slot (`failed` only, budget unchanged).
+test_plan_reports_unmergeable_heads_not_waiting() {
+  local name=test_plan_reports_unmergeable_heads_not_waiting
+  local dir="$TMPROOT/dirty"
+  local state="$dir/state"
+  mkdir -p "$dir/bin" "$dir/statuses" "$state"
+
+  cat >"$dir/bin/gh" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+prs = json.load(open(os.environ["FAKE_GH_PRS"]))
+if args[:2] == ["pr", "list"]:
+    print(json.dumps(prs))
+elif args[:1] == ["api"]:
+    sha = args[1].split("/commits/")[1].split("/")[0]
+    path = os.path.join(os.environ["FAKE_GH_STATUS_DIR"], sha + ".json")
+    print(open(path).read() if os.path.exists(path) else "[]")
+else:
+    sys.stderr.write("fake gh: unhandled %s\n" % " ".join(args))
+    sys.exit(9)
+PY
+  chmod +x "$dir/bin/gh"
+
+  local sha_dirty=1111111122222222333333334444444455555555
+  local sha_draft=6666666677777777888888889999999900000000
+  printf '[{"number": 86, "headRefOid": "%s", "mergeStateStatus": "DIRTY", "isDraft": false, "state": "OPEN"},\n {"number": 87, "headRefOid": "%s", "mergeStateStatus": "DRAFT", "isDraft": true, "state": "OPEN"}]' \
+    "$sha_dirty" "$sha_draft" >"$dir/heads.json"
+
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/heads.json" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan >"$dir/plan.out" 2>&1
+  local rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "plan exited $rc: $(cat "$dir/plan.out")"; return; }
+
+  local dirty waiting
+  dirty=$(grep -c 'dirty:' "$dir/plan.out" || true)
+  [ "$dirty" = 2 ] \
+    || { bad "$name" "expected 2 dirty lines, got $dirty: $(cat "$dir/plan.out")"; return; }
+  grep -qE "^PR #86 ${sha_dirty:0:12} dirty: conflicts with master" "$dir/plan.out" \
+    || { bad "$name" "DIRTY head not reported as a conflict on master: $(cat "$dir/plan.out")"; return; }
+  grep -qE "^PR #87 ${sha_draft:0:12} dirty:" "$dir/plan.out" \
+    || { bad "$name" "DRAFT head not reported as dirty: $(cat "$dir/plan.out")"; return; }
+  waiting=$(grep -c 'waiting on the gate' "$dir/plan.out" || true)
+  [ "$waiting" = 0 ] \
+    || { bad "$name" "unmergeable heads still reported waiting: $(cat "$dir/plan.out")"; return; }
+  grep -qE '^pass: waiting=0 failed=2 eligible=0 deferred=0 budget=3$' "$dir/plan.out" \
+    || { bad "$name" "unexpected tally: $(grep '^pass:' "$dir/plan.out")"; return; }
+
+  # BLOCKED is not the same animal. This repo's only required check is
+  # `local-ci`, so a fresh head with no status is BLOCKED until the gate posts
+  # one (PR #88: BLOCKED, statusCheckRollup=[]). It must stay waiting, or every
+  # newly opened PR would be reported as dirty.
+  local sha_blocked=aaaabbbbccccddddeeeeffff0000111122223333
+  printf '[{"number": 88, "headRefOid": "%s", "mergeStateStatus": "BLOCKED", "isDraft": false, "state": "OPEN"}]' \
+    "$sha_blocked" >"$dir/blocked.json"
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/blocked.json" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan >"$dir/blocked.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "blocked-plan exited $rc: $(cat "$dir/blocked.out")"; return; }
+  grep -qE "^PR #88 ${sha_blocked:0:12} waiting on the gate: no live local-ci status$" "$dir/blocked.out" \
+    || { bad "$name" "BLOCKED head was not left waiting: $(cat "$dir/blocked.out")"; return; }
+  grep -qE '^pass: waiting=1 failed=0 eligible=0 deferred=0 budget=3$' "$dir/blocked.out" \
+    || { bad "$name" "BLOCKED head changed the tally: $(grep '^pass:' "$dir/blocked.out")"; return; }
+
+  ok "$name"
+}
+
 # ------------------------------------------------------------------------ run
 
 echo "== lead-sweep acceptance =="
@@ -497,6 +570,7 @@ test_probe_is_read_only
 test_owner_file_records_profile_pid_and_start
 test_dead_owner_pid_breaks_immediately
 test_prompt_does_not_gate
+test_plan_reports_unmergeable_heads_not_waiting
 
 # A shell-level error (renamed function, typo'd command) usually surfaces on
 # stderr of a run whose assertions still happen to pass. Fail the suite on it.

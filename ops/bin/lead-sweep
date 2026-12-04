@@ -323,9 +323,26 @@ print("%s\t%d" % (state, age))
 ' "$PENDING_STALE_MIN" 2>/dev/null || printf 'none\t0\n'
 }
 
+# Why a head with this mergeStateStatus can never be gated. Prints the reason
+# and returns 0 for the states that are the author's to resolve; returns 1 for
+# states the 10-minute gate can still cover (CLEAN/BEHIND/UNKNOWN/...).
+# A DIRTY/DRAFT head will not become gated however long the pass waits, so
+# reporting it as "waiting" hides the rebase from the reviewer.
+# BLOCKED is deliberately not here: this repo's only required check is
+# `local-ci`, so a fresh head with no status is BLOCKED until the gate posts
+# one (#88: BLOCKED, statusCheckRollup=[]). Calling that unmergeable would
+# mark every new PR dirty; for an ungated head BLOCKED is the waiting state.
+unmergeable_reason() {
+  case "$1" in
+    DIRTY)   printf 'conflicts with master — author must rebase' ;;
+    DRAFT)   printf 'still a draft — author must mark it ready for review' ;;
+    *) return 1 ;;
+  esac
+}
+
 # Read-only: what this pass would review, and what waits for the gate.
 run_plan() {
-  local json lines num sha ms lc lc_age reviewed=0 eligible=0 waiting=0 failed=0 deferred=0
+  local json lines num sha ms lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0
   json=$("$GH_BIN" pr list --state open --limit 20 \
     --json number,headRefOid,mergeStateStatus,state 2>/dev/null) || {
     echo "lead-sweep: cannot list open PRs with $GH_BIN" >&2
@@ -349,15 +366,30 @@ for p in rows:
 
   while IFS=$'\t' read -r num sha ms; do
     [ -n "${num:-}" ] || continue
+    # `ms` is the last field, so a Windows python3 leaves its CRLF's CR on it
+    # (the tests run under WSL, which would never show this). Without the
+    # strip, DIRTY\r matches neither the state names nor UNKNOWN and the head
+    # silently falls back to "waiting on the gate" on the host that runs the
+    # sweep.
+    ms="${ms%$'\r'}"
     read -r lc lc_age <<<"$(local_ci_state "$(statuses_for "$sha")")"
     case "$lc" in
-      none)
-        # No gate result yet: the cron will gate it. Nothing to do, nothing
-        # to wait for -- waiting here is what killed the pass.
-        printf 'PR #%s %s waiting on the gate: no live local-ci status\n' "$num" "${sha:0:12}"
-        waiting=$((waiting + 1)) ;;
-      pending)
-        printf 'PR #%s %s waiting on the gate: local-ci pending %sm\n' "$num" "${sha:0:12}" "$lc_age"
+      none|pending)
+        # An unmergeable head can never be gated, so "waiting on the gate" is
+        # a lie that never resolves (t_7899a214: a DIRTY head with no status
+        # reported waiting forever). Report it as the author's to fix instead.
+        if reason="$(unmergeable_reason "$ms")"; then
+          printf 'PR #%s %s dirty: %s\n' "$num" "${sha:0:12}" "$reason"
+          failed=$((failed + 1))
+          continue
+        fi
+        # Gate-able head, no live result yet: the cron will gate it. Nothing
+        # to do, nothing to wait for -- waiting here is what killed the pass.
+        if [ "$lc" = none ]; then
+          printf 'PR #%s %s waiting on the gate: no live local-ci status\n' "$num" "${sha:0:12}"
+        else
+          printf 'PR #%s %s waiting on the gate: local-ci pending %sm\n' "$num" "${sha:0:12}" "$lc_age"
+        fi
         waiting=$((waiting + 1)) ;;
       success)
         if [ "$reviewed" -ge "$BUDGET" ]; then
