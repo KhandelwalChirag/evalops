@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -176,7 +177,7 @@ def test_launch_post_links_evidence_and_limits() -> None:
 def test_example_report_matches_the_committed_bundle() -> None:
     text = (DOCS / "EXAMPLE-REPORT.md").read_text(encoding="utf-8")
     assert "run_f76354d9ed14a6e5" in text
-    assert "1d173d8187fb4f714e8178c5003b438c9a8a4280b3c6f4cd80e62c755df665fe" in text
+    assert "113f341be295d7e801aec213f946156f7ecfb278a7912795216a4aa607067fad" in text
 
     report = json.loads((EXAMPLE_BUNDLE / "report.json").read_text(encoding="utf-8"))
     denominator = report["denominator"]
@@ -195,6 +196,69 @@ def test_example_report_matches_the_committed_bundle() -> None:
     assert report["verification"]["repeats_per_trial"] == 2
     assert report["cost"]["price_known"] is False
     assert report["cost"]["unknown_price_calls"] == 27
+
+
+def _bundle_run(bundle: Path) -> dict:
+    report = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
+    return report["run"]
+
+
+def _recorded_reproduce_command(bundle: Path) -> str:
+    """The reproduce command implied by the bundle's recorded run summary."""
+    run = _bundle_run(bundle)
+    model_refs = list(
+        dict.fromkeys(
+            (
+                f"{model['endpoint_id']}::{model['model_id']}"
+                if model.get("endpoint_id")
+                else model["model_id"]
+            )
+            for model in run["models"]
+        )
+    )
+    return (
+        f"benchy run start --harness {run['harness_manifest_id']} "
+        f"--benchmark {run['benchmark_version_id']} "
+        f"--tasks {','.join(run['task_ids'])} "
+        f"--model {','.join(model_refs)} "
+        f"--trials {run['trials_per_task']}"
+    )
+
+
+def test_committed_bundles_document_a_replayable_command() -> None:
+    """reproduce.txt and report.md must carry the flags the recorded run needs.
+
+    ``benchy run start`` requires ``--model`` (argparse exits 2 without it) and
+    ``--trials`` changes the denominator, so a line missing either cannot replay
+    the measurement. The pre-2026-12-04 bundles shipped exactly such a line
+    because this contract only checked ids, digests, and the denominator.
+    """
+    from benchy.cli import build_parser
+
+    parser = build_parser()
+    for bundle in (EXAMPLE_BUNDLE, WEBSITE_DEMO):
+        run = _bundle_run(bundle)
+        expected = _recorded_reproduce_command(bundle)
+        assert "env://" not in expected
+        assert "api_key_ref" not in expected
+
+        assert (bundle / "reproduce.txt").read_text(encoding="utf-8").splitlines() == [
+            "benchy verify .",
+            expected,
+        ], f"{bundle.name}/reproduce.txt does not carry the replayable command"
+        for name in ("report.md", "report.html"):
+            assert expected in (bundle / name).read_text(encoding="utf-8"), (
+                f"{bundle.name}/{name} does not document the replayable command"
+            )
+
+        # Prove the published line is accepted by the real parser: this is the
+        # exact check that failed (exit 2) on the drift this test guards.
+        args = parser.parse_args(shlex.split(expected)[1:])
+        assert args.harness == run["harness_manifest_id"]
+        assert args.benchmark == run["benchmark_version_id"]
+        assert args.tasks == ",".join(run["task_ids"])
+        assert args.model == expected.split("--model ")[1].split(" ")[0]
+        assert args.trials == run["trials_per_task"]
 
 
 def _verify(bundle: Path, tmp_path: Path) -> dict:

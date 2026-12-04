@@ -41,6 +41,12 @@ on 2026-11-13. It is the built-in fixture benchmark
 (`terminal-bench-lite 2.0.0`, deterministic `fixture-model`), not a real model
 leaderboard entry. It contains no secrets.
 
+On 2026-12-04 the human reports and `reproduce.txt` in the committed copy were
+re-rendered to carry the required `--model` / `--trials` flags (the generator
+has emitted them since the reproduce-command fix). Measured evidence blobs are
+unchanged, the manifest was re-sealed, and the bundle digest moved from
+`ce56a532…` to `562463ff…`.
+
 The copied bundle verifies with:
 
 ```bash
