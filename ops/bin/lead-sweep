@@ -111,15 +111,40 @@ log() {
   printf '%s lead-sweep[%s] %s\n' "$(now_iso)" "$$" "$*" >>"$LOG" 2>/dev/null || true
 }
 
-# Read one field out of the lock's owner file. Empty when absent.
-owner_field() {
-  [ -f "$OWNER" ] || return 0
-  sed -n "s/^$1=//p" "$OWNER" 2>/dev/null | head -1
+# Read one field out of the owner file of lock dir $1. Empty when absent.
+owner_field_in() {
+  [ -f "$1/owner" ] || return 0
+  sed -n "s/^$2=//p" "$1/owner" 2>/dev/null | head -1
 }
 
-# Prints the path when the lock dir is older than $1 minutes; empty otherwise.
+owner_field() { owner_field_in "$LOCK" "$1"; }
+
+# Prints the path when the lock dir $1 is older than STALE_MIN minutes; empty
+# otherwise.
 older_than() {
-  find "$LOCK" -maxdepth 0 -mmin "+$1" 2>/dev/null
+  find "$1" -maxdepth 0 -mmin "+$STALE_MIN" 2>/dev/null
+}
+
+# Prints why the lock dir $1 is abandoned and returns 0; returns 1 when it is
+# held. A dead owner pid wins over age: a sweep killed with SIGKILL cannot run
+# its EXIT trap, so its lock would otherwise cost the next window the whole
+# STALE_MIN cut-off. Pid reuse is safe here: a recycled pid looks alive and the
+# age rule decides, which is the old behaviour.
+abandon_reason() {
+  local dir="$1" pid
+  pid="$(owner_field_in "$dir" pid)"
+  case "$pid" in
+    ''|*[!0-9]*) pid="" ;;
+  esac
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    printf 'dead-owner pid=%s' "$pid"
+    return 0
+  fi
+  if [ -n "$(older_than "$dir")" ]; then
+    printf 'stale-age'
+    return 0
+  fi
+  return 1
 }
 
 lock_description() {
@@ -156,24 +181,25 @@ acquire() {
     return 0
   fi
 
-  # Someone holds it. Abandoned only when the directory is older than
-  # STALE_MIN minutes; a running sweep touches its lock every 20s, so a live
-  # sweep is never stale.
-  if [ -n "$(older_than "$STALE_MIN")" ]; then
-    local victim="$LOCK.stale.$$" desc
+  # Someone holds it, or a killed sweep left it behind. Break only what
+  # abandon_reason() calls abandoned: a live sweep touches its lock every 20s
+  # and its owner pid is alive, so a live lock fails both tests.
+  local reason victim desc
+  if reason="$(abandon_reason "$LOCK")"; then
+    victim="$LOCK.stale.$$"
     desc="$(lock_description)"
     # Rename, don't rm: only one of two racing breakers can win the rename,
-    # and a fresh lock that slipped in between is put back untouched.
+    # and a lock a live sweep slipped in between is put back untouched.
     if mv "$LOCK" "$victim" 2>/dev/null; then
-      if [ -z "$(find "$victim" -maxdepth 0 -mmin "+$STALE_MIN" 2>/dev/null)" ]; then
+      if ! reason="$(abandon_reason "$victim")"; then
         mv "$victim" "$LOCK" 2>/dev/null || true
         HELD_MSG="$desc"
         log "held (raced a fresh lock onto the stale path)"
         return 1
       fi
       rm -rf "$victim"
-      printf 'broke stale lock: %s\n' "${desc#held by }"
-      log "broke stale lock: ${desc#held by }"
+      printf 'broke stale lock: %s (reason=%s)\n' "${desc#held by }" "$reason"
+      log "broke stale lock: ${desc#held by } (reason=$reason)"
       if mkdir "$LOCK" 2>/dev/null; then
         write_owner
         log "acquired mode=$MODE after breaking stale lock"
@@ -297,9 +323,26 @@ print("%s\t%d" % (state, age))
 ' "$PENDING_STALE_MIN" 2>/dev/null || printf 'none\t0\n'
 }
 
+# Why a head with this mergeStateStatus can never be gated. Prints the reason
+# and returns 0 for the states that are the author's to resolve; returns 1 for
+# states the 10-minute gate can still cover (CLEAN/BEHIND/UNKNOWN/...).
+# A DIRTY/DRAFT head will not become gated however long the pass waits, so
+# reporting it as "waiting" hides the rebase from the reviewer.
+# BLOCKED is deliberately not here: this repo's only required check is
+# `local-ci`, so a fresh head with no status is BLOCKED until the gate posts
+# one (#88: BLOCKED, statusCheckRollup=[]). Calling that unmergeable would
+# mark every new PR dirty; for an ungated head BLOCKED is the waiting state.
+unmergeable_reason() {
+  case "$1" in
+    DIRTY)   printf 'conflicts with master — author must rebase' ;;
+    DRAFT)   printf 'still a draft — author must mark it ready for review' ;;
+    *) return 1 ;;
+  esac
+}
+
 # Read-only: what this pass would review, and what waits for the gate.
 run_plan() {
-  local json lines num sha ms lc lc_age reviewed=0 eligible=0 waiting=0 failed=0 deferred=0
+  local json lines num sha ms lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0
   json=$("$GH_BIN" pr list --state open --limit 20 \
     --json number,headRefOid,mergeStateStatus,state 2>/dev/null) || {
     echo "lead-sweep: cannot list open PRs with $GH_BIN" >&2
@@ -323,15 +366,30 @@ for p in rows:
 
   while IFS=$'\t' read -r num sha ms; do
     [ -n "${num:-}" ] || continue
+    # `ms` is the last field, so a Windows python3 leaves its CRLF's CR on it
+    # (the tests run under WSL, which would never show this). Without the
+    # strip, DIRTY\r matches neither the state names nor UNKNOWN and the head
+    # silently falls back to "waiting on the gate" on the host that runs the
+    # sweep.
+    ms="${ms%$'\r'}"
     read -r lc lc_age <<<"$(local_ci_state "$(statuses_for "$sha")")"
     case "$lc" in
-      none)
-        # No gate result yet: the cron will gate it. Nothing to do, nothing
-        # to wait for -- waiting here is what killed the pass.
-        printf 'PR #%s %s waiting on the gate: no live local-ci status\n' "$num" "${sha:0:12}"
-        waiting=$((waiting + 1)) ;;
-      pending)
-        printf 'PR #%s %s waiting on the gate: local-ci pending %sm\n' "$num" "${sha:0:12}" "$lc_age"
+      none|pending)
+        # An unmergeable head can never be gated, so "waiting on the gate" is
+        # a lie that never resolves (t_7899a214: a DIRTY head with no status
+        # reported waiting forever). Report it as the author's to fix instead.
+        if reason="$(unmergeable_reason "$ms")"; then
+          printf 'PR #%s %s dirty: %s\n' "$num" "${sha:0:12}" "$reason"
+          failed=$((failed + 1))
+          continue
+        fi
+        # Gate-able head, no live result yet: the cron will gate it. Nothing
+        # to do, nothing to wait for -- waiting here is what killed the pass.
+        if [ "$lc" = none ]; then
+          printf 'PR #%s %s waiting on the gate: no live local-ci status\n' "$num" "${sha:0:12}"
+        else
+          printf 'PR #%s %s waiting on the gate: local-ci pending %sm\n' "$num" "${sha:0:12}" "$lc_age"
+        fi
         waiting=$((waiting + 1)) ;;
       success)
         if [ "$reviewed" -ge "$BUDGET" ]; then
@@ -429,7 +487,7 @@ case "$MODE" in
     # Read-only: a probe never takes the lock and never disturbs a live sweep.
     if [ -d "$LOCK" ]; then
       lock_description
-      if [ -n "$(older_than "$STALE_MIN")" ]; then
+      if [ -n "$(older_than "$LOCK")" ]; then
         echo "(lock is older than ${STALE_MIN}m; a run would break it)"
       fi
       exit 0
