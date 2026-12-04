@@ -49,11 +49,14 @@ Observed output on 2026-12-04:
 }
 ```
 
-On 2026-12-04 the human reports (`report.md`, `report.html`) and `reproduce.txt`
-in this bundle were re-rendered to carry the replayable `--model` / `--trials`
-command; the measured evidence (`report.json`, `events.jsonl`, `artifacts/`) is
-byte-for-byte unchanged, and the manifest was re-sealed (the pre-refresh digest
-was `1d173d81…`). Earlier verification output is recorded in
+On 2026-12-04 the reproduce line was updated inside the committed renders
+(`report.md`, `report.html`) and in `reproduce.txt` so it carries the replayable
+`--model` / `--trials` command; no other rendered content changed.
+`report.json`, `events.jsonl` and every non-report artifact blob in `artifacts/`
+are byte-for-byte identical to the previous bundle; the two `kind: "report"`
+blobs (`report.md`, `report.html`) were replaced because the reproduce line is
+rendered into them, and the manifest was re-sealed (the pre-refresh digest was
+`1d173d81…`). Earlier verification output is recorded in
 [`DOCS-VERIFICATION.md`](DOCS-VERIFICATION.md).
 
 The bundle is unsigned, which is the default for v1 bundles; verification still
@@ -111,11 +114,13 @@ is unknown; the authoritative line is the cost-truth block, which says
   Terminal-Bench task can run in a single container.
 
 Provenance: generated on the host home
-`/tmp/opencode/benchy-real-20261114`; the full run remains in that home. The
-measured evidence here (`report.json`, `events.jsonl`, `artifacts/`) is copied
-byte-for-byte; the human reports and `reproduce.txt` were re-rendered on
-2026-12-04 so the documented command carries the required `--model` and
-`--trials` flags. The original run summary is in that home's `RUN-REPORT.md`.
+`/tmp/opencode/benchy-real-20261114`; the full run remains in that home.
+`report.json`, `events.jsonl` and every non-report artifact blob are copied
+byte-for-byte; on 2026-12-04 the reproduce line was updated inside the committed
+`report.md`/`report.html` (the two `kind: "report"` blobs were replaced for that
+reason) and in `reproduce.txt` so the documented command carries the required
+`--model` and `--trials` flags, and the manifest was re-sealed. The original run
+summary is in that home's `RUN-REPORT.md`.
 
 ---
 

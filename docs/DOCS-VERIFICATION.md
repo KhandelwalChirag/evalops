@@ -38,13 +38,17 @@ busy required port, and the docs tell the reader to choose another port.
 | `benchy verify website/demo/bundle --json` | Exit `0`; `"ok": true`, `artifacts_checked: 18`, digest `ce56a532…`; unsigned bundle warning only. | command output |
 | `benchy verify docs/example-run/cargo-flight-dispatch-canary --json` | Exit `0`; `"ok": true`, `artifacts_checked: 14`, digest `1d173d81…`; unsigned warning only. | command output |
 
-> **2026-12-04 refresh.** The committed bundles' human reports and
-> `reproduce.txt` were re-rendered to carry the replayable `--model` /
-> `--trials` command (the generator emits it since the reproduce-command fix);
-> measured evidence blobs are unchanged and the manifests were re-sealed.
-> Re-verified on 2026-12-04: both bundles `ok: true` with 18 / 14 artifacts and
-> digests `562463ff…` / `113f341b…`. The digests in the table above are the
-> 2026-11-16 values.
+> **2026-12-04 refresh.** The reproduce line was updated inside the committed
+> bundles' renders (`report.md`, `report.html`) and in `reproduce.txt` to carry
+> the replayable `--model` / `--trials` command (the generator emits it since the
+> reproduce-command fix). In both bundles `report.json`, `events.jsonl` and every
+> non-report artifact blob are byte-identical to the previous revision; the two
+> `kind: "report"` blobs were replaced because the reproduce line is rendered
+> into them, and the manifests were re-sealed. `verification.json.verified_at`
+> still records each bundle's original creation time; only `bundle_digest` was
+> refreshed. Re-verified on 2026-12-04: both bundles `ok: true` with 18 / 14
+> artifacts and digests `562463ff…` / `113f341b…`. The digests in the table above
+> are the 2026-11-16 values.
 
 ## 3. Guided setup API (asynchronous)
 
