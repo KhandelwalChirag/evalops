@@ -149,8 +149,12 @@ NOT_A_REVIEW = re.compile(
 # or in a sentence saying the change was reviewed and approved. Everything else
 # is prose *about* a review -- a handoff, a status note -- and is ignored.
 HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
+# A labelled line must start with the label, optionally qualified by the
+# reviewer or "final"/"overall": "QA sign-off: APPROVED" and "Final verdict:" are
+# verdict lines; "labelled verdict line" in prose about this rule is not.
 VERDICT = re.compile(
-    r"^\s*(?:[-*+]\s*)?(?:\*\*)?\s*(?:[A-Za-z][\w-]*\s+)?"
+    r"^\s*(?:[-*+]\s*)?(?:\*\*)?\s*"
+    r"(?:(?:qa|lead|dev[12]|chief|final|overall)\s+)?"
     r"(verdict|decision|outcome|sign[\s-]?off|recommendation)\b",
     re.I,
 )

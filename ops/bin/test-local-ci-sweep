@@ -971,6 +971,19 @@ Acceptance criteria checked one by one."
   note t_3eec0026 dev1 "Round 2 pushed: the changes requested by qa are implemented."
   ask "$H" "$(prjson '[t_3eec0026] x' '[]' '[]')"
   check_has helper-changes-prose-no-veto "$(printf 'ok\tcard note t_3eec0026/')" "$OUT"
+
+  # Self-review of the round-4 handoff: prose that DESCRIBES the rule was read as
+  # a refusal because a "labelled verdict line" is not a line that starts with
+  # the label. A handoff about the rule must neither approve nor veto.
+  echo "  z) prose describing the refusal rule is neither an approval nor a veto"
+  note t_3eec0028 lead "The helper accepts a labelled verdict line, or a sentence that opens with it (\"I request changes: ...\"). Acceptance criteria are explained in section 22."
+  ask "$H" "$(prjson '[t_3eec0028] x' '[]' '[]')"
+  check_missing helper-rule-prose
+  note t_3eec0028 dev1 "## Review — round 1 (artifact lens): APPROVED
+
+Acceptance criteria checked one by one."
+  ask "$H" "$(prjson '[t_3eec0028] x' '[]' '[]')"
+  check_has helper-rule-prose-does-not-veto "$(printf 'ok\tcard note t_3eec0028/')" "$OUT"
 }
 
 test_gate_bound_and_signals
