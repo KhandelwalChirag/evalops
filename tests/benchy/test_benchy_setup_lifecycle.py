@@ -428,6 +428,49 @@ def test_duplicate_copies_inputs_but_not_links_jobs_or_secrets(
     assert again.json()["session_id"] == repeat.json()["session_id"]
 
 
+def test_duplicate_created_at_never_precedes_source(
+    api_client, context, builtins, monkeypatch
+):
+    """A copy must never be stamped earlier than the session it was copied from.
+
+    The host clock can step backwards under load (NTP/hypervisor resync), so the
+    duplicate path must not trust a fresh read over a source timestamp that is
+    already later. Pin the clock to a second read 1 s earlier than the first and
+    require the copy to clamp up to the source value, not round to a whole
+    second.
+    """
+    from benchy import setup as setup_module
+
+    first_read = 2_000_000.25
+    reads = {"n": 0}
+
+    def rewinding_clock():
+        reads["n"] += 1
+        return first_read if reads["n"] == 1 else first_read - 1.0
+
+    monkeypatch.setattr(setup_module, "now", rewinding_clock)
+    source = _create(
+        api_client,
+        builtins,
+        provider="openai-compatible",
+        base_url="https://api.example.invalid/v1",
+        api_key="sk-duplicate-clock-step",
+    )
+    assert source["created_at"] == first_read
+
+    duplicated = api_client.post(
+        f"/api/v1/setup/sessions/{source['session_id']}:duplicate", json={}
+    )
+    assert duplicated.status_code == 201, duplicated.text
+    copy = duplicated.json()
+
+    assert copy["created_at"] >= source["created_at"]
+    # Clamped to the source timestamp exactly: no rounding to whole seconds.
+    assert copy["created_at"] == source["created_at"]
+    assert copy["created_at"] % 1 != 0
+    assert copy["updated_at"] >= copy["created_at"]
+
+
 def test_duplicate_of_started_session_has_no_run(api_client, context, builtins):
     started = _started_session(api_client, context, builtins)
     copy = api_client.post(
