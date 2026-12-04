@@ -542,7 +542,14 @@ GITSTUB3
       LOCAL_CI_PYTEST_TIMEOUT="$3" bash "$LOCALCI" "$1" >"$5" 2>&1
   }
   fresh_case() {  # fresh_case <pr>
-    rm -rf "$S/lock"; mkdir -p "$S/root/.worktrees/ci-pr-$1"; : > "$GH_LOG"; : > "$UV_LOG"
+    local wt="$S/root/.worktrees/ci-pr-$1"
+    rm -rf "$S/lock"; mkdir -p "$wt/ops/bin"; : > "$GH_LOG"; : > "$UV_LOG"
+    # The gate runs ops/bin/test-local-ci-sweep from the PR worktree before
+    # pytest (t_d33e630c). These nested gates are fixtures with an empty
+    # worktree: a passing stand-in keeps the step from recursing into this
+    # suite (or failing on a worktree that has no ops/), so the cases below
+    # still assert the bound/TERM/verdict logic and nothing else.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
