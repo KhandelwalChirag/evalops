@@ -28,10 +28,12 @@
      `stale-green discarded <sha>` line is not "waiting on CI";
    - a green head is only merged with a review on record: an approving PR
      review on that exact head, or a card comment that approves and states the
-     acceptance criteria were checked. The sweep logs
+     acceptance criteria were checked. The newest review-shaped card comment
+     governs, so a send-back note revokes an earlier approval and the rework
+     head needs a fresh one. The sweep logs
      `review missing: PR #<n> green at <sha>` and leaves the PR open when there
      is none, and trust-sensitive paths (verifier, evidence, gateway, auth,
-     cost, sandbox) also need the `qa` sign-off;
+     cost, sandbox, and the merger's own scripts) also need the `qa` sign-off;
    - otherwise comment a specific change list and leave it open.
 4. Run `hermes kanban dispatch` once.
 5. Reply with: merged PRs, PRs with a gate running, PRs sent back for changes,

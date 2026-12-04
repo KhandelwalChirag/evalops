@@ -594,6 +594,11 @@ PY
   local H207=7777777777777777777777777777777777777777
   local H208=8888888888888888888888888888888888888888
   local H206X=9999999999999999999999999999999999999999
+  local H209=1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a
+  local H210=2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b
+  local H211=3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c
+  local H212=4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d
+  local H213=5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e
 
   cat > "$S/note-dev1.txt" <<'NOTE'
 ## Review — round 1 (artifact lens): APPROVED
@@ -713,6 +718,95 @@ NOTE
   check no-merge-changes 0 "$(grep -c 'pr merge' "$S/gh.calls")"
   check_has changes-log "review missing: PR #208 green at $H208, no review on record" \
     "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  i) the newest review-shaped note governs: a refusal revokes an earlier approval"
+  reset21
+  prs_list 209
+  pr_fixture 209 "$H209" "[t_3eec0009] head pushed after round 1" '[]' '[]'
+  add_note t_3eec0009 dev1 "$S/note-dev1.txt"
+  add_note t_3eec0009 lead "$S/note-changes.txt"
+  out=$(sweep21)
+  check no-merge-revoked 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has revoked-log "review missing: PR #209 green at $H209, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  i2) a newer approval after the refusal authorises the merge"
+  add_note t_3eec0009 lead "$S/note-dev1.txt"
+  out=$(sweep21)
+  check_has revoked-then-approved "pr merge 209" "$(cat "$S/gh.calls")"
+  check_has revoked-then-approved-evidence "authorised by card note t_3eec0009/" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  i3) a PR approval superseded by a request-changes on the same head is a refusal"
+  reset21
+  prs_list 213
+  pr_fixture 213 "$H213" "[t_3eec0013] approved then refused" '[]' \
+    "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H213\"}},{\"state\":\"CHANGES_REQUESTED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H213\"}}]"
+  out=$(sweep21)
+  check no-merge-pr-superseded 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has pr-superseded-log "review missing: PR #213 green at $H213, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  j) evalops/core/secretstore.py: lead note refused, qa note merged"
+  reset21
+  prs_list 210
+  pr_fixture 210 "$H210" "[t_3eec0010] gold store" \
+    '[{"path":"evalops/core/secretstore.py"}]' '[]'
+  add_note t_3eec0010 lead "$S/note-dev1.txt"
+  out=$(sweep21)
+  check no-merge-secretstore 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has secretstore-qa-named \
+    "review missing: PR #210 green at $H210, no qa sign-off for trust-sensitive paths (evalops/core/secretstore.py)" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  add_note t_3eec0010 qa "$S/note-qa.txt"
+  out=$(sweep21)
+  check_has secretstore-qa-merge "pr merge 210" "$(cat "$S/gh.calls")"
+  check_has secretstore-qa-evidence "authorised by qa sign-off: card note t_3eec0010/" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  k) benchy/hashing.py + its test: lead note refused, qa note merged"
+  reset21
+  prs_list 211
+  pr_fixture 211 "$H211" "[t_3eec0011] canonical hashing" \
+    '[{"path":"benchy/hashing.py"},{"path":"tests/benchy/test_benchy_hashing.py"}]' '[]'
+  add_note t_3eec0011 lead "$S/note-dev1.txt"
+  out=$(sweep21)
+  check no-merge-hashing 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has hashing-qa-named \
+    "no qa sign-off for trust-sensitive paths (benchy/hashing.py,tests/benchy/test_benchy_hashing.py)" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  add_note t_3eec0011 qa "$S/note-qa.txt"
+  out=$(sweep21)
+  check_has hashing-qa-merge "pr merge 211" "$(cat "$S/gh.calls")"
+
+  echo "  l) the gate's own enforcement surface needs qa: lead note refused, qa note merged"
+  reset21
+  prs_list 212
+  pr_fixture 212 "$H212" "[t_3eec0012] harden the review gate" \
+    '[{"path":"ops/bin/review-evidence.py"},{"path":"ops/POLICY.md"}]' '[]'
+  add_note t_3eec0012 lead "$S/note-dev1.txt"
+  out=$(sweep21)
+  check no-merge-gate-lead 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has gate-qa-named \
+    "review missing: PR #212 green at $H212, no qa sign-off for trust-sensitive paths (ops/bin/review-evidence.py,ops/POLICY.md)" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  add_note t_3eec0012 qa "$S/note-qa.txt"
+  out=$(sweep21)
+  check_has gate-qa-merge "pr merge 212" "$(cat "$S/gh.calls")"
+  check_has gate-qa-evidence "authorised by qa sign-off: card note t_3eec0012/" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  m) every named trust path is classified trust-sensitive (the list cannot shrink)"
+  local HELPER="$HERE/review-evidence.py" p out
+  for p in benchy/hashing.py benchy/artifacts.py benchy/signing.py benchy/secrets.py \
+           evalops/core/secretstore.py evalops/core/hashing.py \
+           tests/test_trust.py tests/benchy/test_benchy_hashing.py \
+           ops/bin/review-evidence.py ops/bin/local-ci-sweep.sh \
+           ops/bin/local-ci-lock.sh ops/bin/test-local-ci-sweep ops/POLICY.md; do
+    out=$(printf '{"title":"[t_3eec0999] probe","body":"","files":[{"path":"%s"}],"reviews":[]}' "$p" \
+      | python3 "$HELPER" "$H209" "$DB")
+    check "trust-path $p" "missing-qa" "${out%%$'\t'*}"
+  done
 }
 
 test_behind_head_is_updated_before_gating

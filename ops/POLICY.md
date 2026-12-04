@@ -13,8 +13,9 @@ A PR may merge only when all of the following are true:
 1. `local-ci` is **success** on the exact head SHA. GitHub Actions is disabled
    on this repo (account billing); its red runs are not a gate.
 2. `lead` reviewed the diff against the card's acceptance criteria.
-3. For trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox),
-   `qa` also reviewed and a test proves the invariant.
+3. For trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox,
+   and the merger's own scripts), `qa` also reviewed and a test proves the
+   invariant.
 4. No `needs-human` label and no open blocking comment.
 5. The PR is small enough to review: under ~400 changed lines, one concern.
 
@@ -27,6 +28,11 @@ review on record`), and trust-sensitive paths additionally need the `qa`
 sign-off. Accepted evidence is an approving PR review on that exact head, or a
 card comment by `lead`/`qa`/`dev1`/`dev2`/`chief` that approves the change and
 states the acceptance criteria were checked (`ops/bin/review-evidence.py`).
+The newest review-shaped comment on the card governs: a later request-changes
+note revokes an earlier approval, so re-approve the head you actually reviewed.
+The merger's own files (`ops/bin/review-evidence.py`, `ops/bin/local-ci-sweep.sh`,
+`ops/bin/local-ci-lock.sh`, `ops/bin/test-local-ci-sweep`, `ops/POLICY.md`) are
+trust-sensitive too, so a lead-only note cannot authorise deleting the gate.
 Record the review on the card before the head goes green; the sweep does not
 infer it from a green check.
 
