@@ -226,6 +226,100 @@ test_owner_file_records_profile_pid_and_start() {
   ok "$name"
 }
 
+# A sweep killed with SIGKILL cannot run its EXIT trap, so its lock outlives
+# its owner. The owner file names the pid, so the next window must be able to
+# tell "held" from "abandoned" without waiting out the 45 minute cut-off.
+test_dead_owner_pid_breaks_immediately() {
+  local name=test_dead_owner_pid_breaks_immediately
+  local dir="$TMPROOT/dead-owner"
+  mkdir -p "$dir"
+
+  # A pid that is certainly not running: reap a child we just started, then
+  # confirm the kernel agrees it is gone (a recycled pid would look alive).
+  local dead="" try
+  for try in $(seq 1 20); do
+    ( exit 0 ) &
+    dead=$!
+    wait "$dead" 2>/dev/null
+    kill -0 "$dead" 2>/dev/null || break
+    dead=""
+  done
+  [ -n "$dead" ] || { bad "$name" "could not obtain a dead pid"; return; }
+
+  # 1. A lock created just now whose owner pid is dead is broken at once, the
+  #    break names the reason, and the run proceeds.
+  local dead_state="$dir/dead"
+  mkdir -p "$dead_state/lead-sweep.lock"
+  printf 'profile=lead\npid=%s\nsince=2000-01-01T00:00:00+0000\n' "$dead" \
+    >"$dead_state/lead-sweep.lock/owner"
+  LEAD_SWEEP_STATE="$dead_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/dead.out" 2>&1
+  local rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "dead-owner run exited $rc: $(cat "$dir/dead.out")"; return; }
+  grep -q "^broke stale lock: .*reason=dead-owner pid=$dead" "$dir/dead.out" \
+    || { bad "$name" "dead-owner lock not broken with a reason: $(cat "$dir/dead.out")"; return; }
+  grep -qx 'acquired' "$dir/dead.out" \
+    || { bad "$name" "run did not proceed after breaking dead-owner lock"; return; }
+  grep -q "broke stale lock: .*reason=dead-owner pid=$dead" \
+    "$dead_state/lead-sweep.log" 2>/dev/null \
+    || { bad "$name" "dead-owner break not logged: $(cat "$dead_state/lead-sweep.log" 2>/dev/null)"; return; }
+  [ ! -d "$dead_state/lead-sweep.lock" ] \
+    || { bad "$name" "lock left behind after dead-owner break"; return; }
+
+  # 2. A lock created just now whose owner pid is alive is respected: the
+  #    liveness check must never break a live sweep's lock.
+  local live_state="$dir/live"
+  mkdir -p "$live_state/lead-sweep.lock"
+  printf 'profile=lead\npid=%s\nsince=2000-01-01T00:00:00+0000\n' "$$" \
+    >"$live_state/lead-sweep.lock/owner"
+  LEAD_SWEEP_STATE="$live_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/live.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "live-owner run exited $rc: $(cat "$dir/live.out")"; return; }
+  grep -qE "^held by lead pid [0-9]+ since " "$dir/live.out" \
+    || { bad "$name" "live lock not respected: $(cat "$dir/live.out")"; return; }
+  [ -d "$live_state/lead-sweep.lock" ] \
+    || { bad "$name" "live lock was broken by a runner that did not own it"; return; }
+  grep -q 'broke stale lock' "$live_state/lead-sweep.log" 2>/dev/null \
+    && { bad "$name" "live lock break was logged"; return; }
+  rm -rf "$live_state/lead-sweep.lock"
+
+  # 3. No owner file: nothing to prove the owner is dead, so the 45 minute age
+  #    rule still decides — fresh is held, stale is broken.
+  local blind_state="$dir/blind"
+  mkdir -p "$blind_state/lead-sweep.lock"
+  LEAD_SWEEP_STATE="$blind_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/blind.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "ownerless fresh run exited $rc"; return; }
+  grep -qE "^held by unknown pid unknown since " "$dir/blind.out" \
+    || { bad "$name" "ownerless fresh lock not held: $(cat "$dir/blind.out")"; return; }
+  grep -q 'broke stale lock' "$dir/blind.out" \
+    && { bad "$name" "ownerless fresh lock was broken by the liveness rule"; return; }
+  touch -d "@$(( $(date +%s) - 50 * 60 ))" "$blind_state/lead-sweep.lock"
+  LEAD_SWEEP_STATE="$blind_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/blind-stale.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "ownerless stale run exited $rc"; return; }
+  grep -q 'broke stale lock' "$dir/blind-stale.out" \
+    || { bad "$name" "ownerless stale lock not broken by the age rule: $(cat "$dir/blind-stale.out")"; return; }
+  grep -qx 'acquired' "$dir/blind-stale.out" \
+    || { bad "$name" "run did not proceed after breaking ownerless stale lock"; return; }
+
+  # 4. An owner pid that is alive but stuck (heartbeat frozen) is not the
+  #    liveness check's call: the existing age rule still breaks it.
+  local stuck_state="$dir/stuck"
+  mkdir -p "$stuck_state/lead-sweep.lock"
+  printf 'profile=lead\npid=%s\nsince=2000-01-01T00:00:00+0000\n' "$$" \
+    >"$stuck_state/lead-sweep.lock/owner"
+  touch -d "@$(( $(date +%s) - 50 * 60 ))" "$stuck_state/lead-sweep.lock"
+  LEAD_SWEEP_STATE="$stuck_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/stuck.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "stuck-owner run exited $rc"; return; }
+  grep -q '^broke stale lock: .*reason=stale-age' "$dir/stuck.out" \
+    || { bad "$name" "stuck owner's stale lock not broken by age: $(cat "$dir/stuck.out")"; return; }
+  grep -qx 'acquired' "$dir/stuck.out" \
+    || { bad "$name" "run did not proceed after the age break"; return; }
+
+  ok "$name"
+}
+
 # ------------------------------------------------------------------------ run
 
 echo "== lead-sweep acceptance =="
@@ -235,6 +329,7 @@ test_run_mode_runs_prompt_under_lock
 test_lock_released_when_sweep_is_killed
 test_probe_is_read_only
 test_owner_file_records_profile_pid_and_start
+test_dead_owner_pid_breaks_immediately
 
 # A shell-level error (renamed function, typo'd command) usually surfaces on
 # stderr of a run whose assertions still happen to pass. Fail the suite on it.
