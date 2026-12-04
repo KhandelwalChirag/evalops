@@ -137,12 +137,19 @@ post_status() {
 # the gates are launched in the background and reaped with `wait`, which a
 # signal does interrupt. Resolve the status before exiting; the EXIT trap then
 # releases the lock as for any other path.
+#
+# `error`, never `failure` (t_33fbea74): a killed run is not a measurement --
+# the same principle as VERIFIER_UNSTABLE (AGENTS trust invariant 3). A
+# `failure` here is indistinguishable from a red suite, so local-ci-sweep
+# treated the head as measured and never gated it again; PR #91's head was
+# pinned that way. `error` is "this run did not finish", which the sweep
+# re-gates on the next pass (bounded: 2 consecutive errors -> gate-error-loop).
 GATE_PID=""
 interrupted() {
   if [ -n "${GATE_PID:-}" ]; then kill "$GATE_PID" 2>/dev/null || true; fi
   if [ -n "${SHA:-}" ]; then
     echo "interrupted by signal before the verdict" >>"$LOG"
-    post_status failure "local gates interrupted by signal (${SHA:0:12})"
+    post_status error "local gates interrupted by signal (${SHA:0:12})"
     echo "INTERRUPTED PR #$PR $SHA"
   fi
   exit 143

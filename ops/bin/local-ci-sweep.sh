@@ -131,10 +131,20 @@ d = json.load(sys.stdin)
 print(d["headRefOid"], d.get("mergeStateStatus") or "UNKNOWN")' 2>/dev/null
 }
 
-# status_of <sha>: newest `local-ci` state on that commit, or "none". A
-# `pending` older than PENDING_STALE_MIN is an abandoned run (killed cron,
-# timeout) and counts as none -- treating it as "already checked" would skip
-# that PR forever. "?" means the read failed, which is not the same as none.
+# status_of <sha>: the `local-ci` verdict on that commit, or "none" when the
+# head is re-gateable. A `pending` older than PENDING_STALE_MIN is an abandoned
+# run (killed cron, timeout) and counts as none -- treating it as "already
+# checked" would skip that PR forever. "?" means the read failed, which is not
+# the same as none.
+#
+# `error` is NOT a result (t_33fbea74). It is what a killed/bounded run posts
+# ("interrupted by signal", "cannot create worktree", "head moved"), and a
+# crash is not a measurement -- the same principle as VERIFIER_UNSTABLE (AGENTS
+# trust invariant 3). The head stays re-gateable, but bounded: 2 consecutive
+# `error` runs on one SHA is a loop, reported as `gate-error-loop` and left for
+# a human/agent instead of being retried forever. `failure` remains terminal: a
+# red suite is a result and re-running it is the opposite of what the queue
+# needs (PR #46).
 status_of() {
   local rows rc
   rows=$(gh api "repos/$REPO/commits/$1/statuses?per_page=100" 2>/dev/null); rc=$?
@@ -147,19 +157,40 @@ try:
     rows = json.load(sys.stdin) or []
 except Exception:
     rows = []
+def age(r):
+    try:
+        ts = datetime.strptime(r["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        return time.time() - ts
+    except Exception:
+        return 0.0
+def order(r):
+    try:
+        return datetime.strptime(r["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return 0.0
 rows = [r for r in rows if (r.get("context") or "") == "local-ci"]
 if not rows:
     print("none"); raise SystemExit
-rows.sort(key=lambda r: r.get("created_at") or "")
-r = rows[-1]
-state = r.get("state") or "none"
-try:
-    ts = datetime.strptime(r["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
-    if state == "pending" and time.time() - ts >= stale:
-        state = "none"
-except Exception:
-    pass
-print(state)' "$PENDING_STALE_MIN" 2>/dev/null
+rows.sort(key=order)
+newest = rows[-1]
+if (newest.get("state") or "") == "pending":
+    # A fresh pending is a run happening now; an abandoned one is re-gateable.
+    print("pending" if age(newest) < stale else "none")
+    raise SystemExit
+term = [r for r in rows if (r.get("state") or "") != "pending"]
+if not term:
+    print("none"); raise SystemExit
+state = term[-1].get("state") or "none"
+if state == "error":
+    errors = 0
+    for r in reversed(term):
+        if (r.get("state") or "") == "error":
+            errors += 1
+        else:
+            break
+    print("gate-error-loop" if errors >= 2 else "none")
+else:
+    print(state)' "$PENDING_STALE_MIN" 2>/dev/null
 }
 
 # merge_pr <pr> <gated-sha>: merge only a green that is still the head and not
@@ -225,10 +256,17 @@ for PR in $PICKS; do
   STATE=$(status_of "$SHA")
   case "$STATE" in
     # A red head is waiting on its author and a live pending is already being
-    # gated, so neither is ours to act on now. Skipping them (rather than ending
-    # the pass) keeps the queue draining behind them.
-    pending|failure|error|'?')
+    # gated, so neither is ours to act on now. A read failure is not a result
+    # either. Skipping them (rather than ending the pass) keeps the queue
+    # draining behind them. `error` is deliberately absent: a killed/crashed
+    # run is not a measurement, so that head falls through and is re-gated.
+    pending|failure|'?')
       log "PR #$PR head ${SHA:0:12}: local-ci is $STATE; not gating"
+      continue ;;
+    # Two `error` runs on one SHA means re-gating loops: stop retrying and
+    # leave the head for a human/agent (t_33fbea74).
+    gate-error-loop)
+      log "PR #$PR head ${SHA:0:12} gate-error-loop: 2 consecutive errors; not gating"
       continue ;;
   esac
 
