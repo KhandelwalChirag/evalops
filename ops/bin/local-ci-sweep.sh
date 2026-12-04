@@ -274,5 +274,9 @@ for PR in $PICKS; do
   merge_pr "$PR" "$SHA"
   exit 0
 done
-log "local-ci: no actionable PR"
+  # Idle ticks are the common case (drafts only, or everything freshly gated).
+  # Record it but keep it off the chat: a 10-minute cron announcing "nothing to do"
+  # every tick trains everyone to ignore the channel.
+  printf '%s %s
+' "$(date -Is)" "local-ci: no actionable PR" >> "$SWEEP_LOG" 2>/dev/null || true
 exit 0
