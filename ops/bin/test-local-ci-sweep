@@ -1163,6 +1163,9 @@ NOTE
   cat > "$S/note-changes-handoff.txt" <<'NOTE'
 Round 2 pushed: the changes requested by qa are implemented.
 NOTE
+  cat > "$S/note-rule-prose.txt" <<'NOTE'
+The helper accepts a labelled verdict line, or a sentence that opens with it ("I request changes: ..."). Acceptance criteria are explained in section 22.
+NOTE
   echo "  a) green, no review: refused, logged, and the pass drains the next PR"
   reset23
   prs_list 201 202
@@ -1435,6 +1438,16 @@ NOTE
   add_note t_3eec0026 dev1 "$S/note-changes-handoff.txt"
   out=$(sweep23)
   check_has changes-prose-merge "pr merge 222" "$(cat "$S/gh.calls")"
+
+  echo "  s2) a handoff that describes the rule does not veto a real verdict"
+  reset23
+  local H224=d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3
+  prs_list 224
+  pr_fixture 224 "$H224" "[t_3eec0028] rule prose" '[]' '[]'
+  add_note t_3eec0028 dev1 "$S/note-dev1.txt"
+  add_note t_3eec0028 lead "$S/note-rule-prose.txt"
+  out=$(sweep23)
+  check_has rule-prose-merge "pr merge 224" "$(cat "$S/gh.calls")"
 
   # Defect 3: the sandbox/auth surface must be covered by real paths.
   echo "  t) benchy/network_policy.py on a lead note is missing-qa, named end to end"
