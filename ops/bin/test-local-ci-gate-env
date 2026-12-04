@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Test the environment the local-ci gate hands to pytest.
+#
+# The gate host must be able to build the harness image: without that, the
+# Docker-gated build test only skips and the gate still reports green. The
+# pytest invocation therefore exports BENCHY_REQUIRE_DOCKER=1, scoped to that
+# one command so no other gate sees it.
+#
+# Runs inside WSL. Every external command the gate calls is stubbed (gh, uv,
+# docker) and the checkout is a throwaway local clone, so this test never
+# reaches GitHub, a real venv, or a real Docker daemon. The pytest step runs the
+# real test file (only that file) against the shared venv so the skip-vs-fail
+# contract is exercised, not simulated.
+#   cd <repo> && wsl bash ops/bin/test-local-ci-gate-env
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+LOCALCI="$HERE/local-ci.sh"
+REPO=$(cd -- "$HERE/../.." && pwd)
+for f in "$LOCALCI" "$REPO/tests/benchy/test_benchy_harness_matrix.py"; do
+  [ -f "$f" ] || { echo "FAIL: missing $f"; exit 1; }
+done
+bash -n "$LOCALCI" || { echo "FAIL: syntax error in $LOCALCI"; exit 1; }
+# The shared venv lives at a checkout root; from ops/bin that is one level up,
+# and from a worktree it is further up. Walk to it so this test also runs from
+# a linked worktree.
+find_python() {
+  local d="$HERE"
+  while [ "$d" != "/" ] && [ -n "$d" ]; do
+    [ -x "$d/.venv/bin/python" ] && { printf '%s' "$d/.venv/bin/python"; return 0; }
+    d=$(dirname -- "$d")
+  done
+  return 1
+}
+PYTHON="${BENCHY_TEST_PYTHON:-$(find_python)}"
+[ -n "$PYTHON" ] && [ -x "$PYTHON" ] || { echo "FAIL: no python at ${PYTHON:-<none>} (set BENCHY_TEST_PYTHON)"; exit 1; }
+
+pass=0; fail=0
+check() {
+  if [ "$2" = "$3" ]; then echo "  ok   $1 -> $3"; pass=$((pass+1));
+  else echo "  FAIL $1 -> expected [$2] got [$3]"; fail=$((fail+1)); fi
+}
+check_has() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then echo "  ok   $1 contains [$2]"; pass=$((pass+1));
+  else echo "  FAIL $1 -> [$3] does not contain [$2]"; fail=$((fail+1)); fi
+}
+check_lacks() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then echo "  FAIL $1 -> must not contain [$2]"; fail=$((fail+1));
+  else echo "  ok   $1 lacks [$2]"; pass=$((pass+1)); fi
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/lc-env.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/home/.local/bin" "$T/bin" "$T/root"
+
+# A local origin holding one PR ref at this checkout's HEAD. The gate fetches
+# that ref and gates a worktree of it, so the checked-out pytest file is the
+# one under test.
+SHA=$(git -C "$REPO" rev-parse HEAD)
+git init -q --bare "$T/origin"
+git -C "$REPO" push -q "$T/origin" "HEAD:refs/pull/777/head" || {
+  echo "FAIL: cannot seed local origin"; exit 1; }
+git init -q "$T/root"
+git -C "$T/root" remote add origin "$T/origin"
+
+cat > "$T/home/.local/bin/gh" <<'GHSTUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_GH_JSON" ;;
+  *) exit 0 ;;
+esac
+GHSTUB
+cat > "$T/home/.local/bin/docker" <<'DOCKERSTUB'
+#!/bin/sh
+# Earlier on PATH than the host's docker: the build test sees an executable but
+# 'docker version' reaches no daemon, which is the docker-less gate host case.
+exit 1
+DOCKERSTUB
+# uv: record the suite env, then exec the real command so the pytest child runs
+# for real. `venv`/`pip` are no-ops -- the shared venv is used.
+cat > "$T/home/.local/bin/uv" <<'UVSTUB'
+#!/bin/sh
+printf '%s|%s\n' "${1:-}" "${BENCHY_REQUIRE_DOCKER-unset}" >> "$FAKE_UV_LOG"
+case "${1:-}" in
+  venv|pip) exit 0 ;;
+  run) shift; exec "$@" ;;
+  *) exit 1 ;;
+esac
+UVSTUB
+# pytest: run only the file under test, from the checkout, with the worktree's
+# own package first on sys.path. The gate's `-q` is forwarded.
+cat > "$T/home/.local/bin/pytest" <<PYTESTSTUB
+#!/bin/sh
+printf 'pytest|%s\n' "\${BENCHY_REQUIRE_DOCKER-unset}" >> "\$FAKE_UV_LOG"
+exec env PYTHONPATH="\$PWD\${PYTHONPATH:+:\$PYTHONPATH}" "$PYTHON" -m pytest \
+  tests/benchy/test_benchy_harness_matrix.py "\$@"
+PYTESTSTUB
+chmod +x "$T/home/.local/bin/gh" "$T/home/.local/bin/docker" \
+  "$T/home/.local/bin/uv" "$T/home/.local/bin/pytest"
+# The security gate is not the subject here; give the uv stub a python so a
+# green run (flag-off case) does not die on `python: not found`.
+cat > "$T/home/.local/bin/python" <<PYTHONSHIM
+#!/bin/sh
+exec "$PYTHON" "\$@"
+PYTHONSHIM
+chmod +x "$T/home/.local/bin/python"
+
+printf '{"headRefOid":"%s","headRefName":"wt/env","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/777"}\n' \
+  "$SHA" > "$T/pr.json"
+export FAKE_GH_LOG="$T/gh.calls" FAKE_UV_LOG="$T/uv.calls" FAKE_GH_JSON="$T/pr.json"
+: > "$FAKE_GH_LOG"; : > "$FAKE_UV_LOG"
+
+echo "1) the pytest gate fails (not skips) when Docker is unusable"
+HOME="$T/home" LOCAL_CI_ROOT="$T/root" LOCAL_CI_LOCK="$T/lock" \
+  LOCAL_CI_GH="$T/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+  bash "$LOCALCI" 777 >"$T/gate.out" 2>"$T/gate.err"
+rc=$?
+UVLOG=$(cat "$FAKE_UV_LOG" 2>/dev/null)
+GATELOG=$(cat "$T/root/ops/reports/ci/pr-777-${SHA:0:12}.log" 2>/dev/null)
+
+check gate-exit-when-red 1 "$rc"
+check_has venv-does-not-see-flag "venv|unset" "$UVLOG"
+check_has install-does-not-see-flag "pip|unset" "$UVLOG"
+check_has pytest-sees-flag "run|1" "$UVLOG"
+check_has pytest-child-sees-flag "pytest|1" "$UVLOG"
+check_has gate-log-pytest-red "=== pytest exit=1 ===" "$GATELOG"
+check_has gate-log-one-failed "1 failed" "$GATELOG"
+check_has gate-log-flag-reason \
+  "BENCHY_REQUIRE_DOCKER is set but this test cannot run:" "$GATELOG"
+check_lacks gate-log-not-skipped "1 skipped" "$GATELOG"
+check_has gate-posted-failure "state=failure" "$(cat "$FAKE_GH_LOG" 2>/dev/null)"
+
+echo "2) a bare pytest in a checkout keeps skip-not-fail (flag is not global)"
+git -C "$T/root" fetch -q origin "+refs/pull/777/head:refs/remotes/origin/pr/777"
+git -C "$T/root" -c core.autocrlf=false worktree add -q --detach "$T/bare" \
+  origin/pr/777
+BARE_OUT=$(cd "$T/bare" && PATH="$T/home/.local/bin:$PATH" \
+  PYTHONPATH="$T/bare" "$PYTHON" -m pytest -q \
+  tests/benchy/test_benchy_harness_matrix.py 2>&1)
+BARE_RC=$?
+check bare-exit "$BARE_RC" 0
+check_has bare-skipped "1 skipped" "$BARE_OUT"
+check_lacks bare-not-failed "failed" "$BARE_OUT"
+
+echo "== pass=$pass fail=$fail"
+[ "$fail" = 0 ]
