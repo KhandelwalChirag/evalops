@@ -187,7 +187,13 @@ if ! run_gate "venv" uv venv --python 3.12; then
 elif ! run_gate "install" uv pip install -e ".[dev]"; then
   FAILED="install"
 else
-  if run_gate "pytest" timeout "$PYTEST_TIMEOUT" uv run pytest -q; then
+  # The gate host must be able to build the harness image, so a missing Docker
+  # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
+  # this gate's process tree (timeout -> uv -> pytest), so the security gate
+  # below, and a bare `pytest` in the checkout, keep skip-not-fail. The gate
+  # still runs inside run_gate under the bound: exit 124 keeps its failure
+  # verdict and the TERM trap still interrupts `wait` (t_48169610).
+  if run_gate "pytest" env BENCHY_REQUIRE_DOCKER=1 timeout "$PYTEST_TIMEOUT" uv run pytest -q; then
     if ! run_gate "security" uv run python scripts/security_audit.py; then
       FAILED="security"
     fi
