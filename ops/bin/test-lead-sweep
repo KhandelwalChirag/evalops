@@ -226,6 +226,99 @@ test_owner_file_records_profile_pid_and_start() {
   ok "$name"
 }
 
+# A sweep killed with SIGKILL cannot run its EXIT trap, so its lock outlives
+# its owner. The owner file names the pid, so the next window must be able to
+# tell "held" from "abandoned" without waiting out the 45 minute cut-off.
+test_dead_owner_pid_breaks_immediately() {
+  local name=test_dead_owner_pid_breaks_immediately
+  local dir="$TMPROOT/dead-owner"
+  mkdir -p "$dir"
+
+  # A pid that is certainly not running: reap a child we just started, then
+  # confirm the kernel agrees it is gone (a recycled pid would look alive).
+  local dead="" try
+  for try in $(seq 1 20); do
+    ( exit 0 ) &
+    dead=$!
+    wait "$dead" 2>/dev/null
+    kill -0 "$dead" 2>/dev/null || break
+    dead=""
+  done
+  [ -n "$dead" ] || { bad "$name" "could not obtain a dead pid"; return; }
+
+  # 1. A lock created just now whose owner pid is dead is broken at once, the
+  #    break names the reason, and the run proceeds.
+  local dead_state="$dir/dead"
+  mkdir -p "$dead_state/lead-sweep.lock"
+  printf 'profile=lead\npid=%s\nsince=2000-01-01T00:00:00+0000\n' "$dead" \
+    >"$dead_state/lead-sweep.lock/owner"
+  LEAD_SWEEP_STATE="$dead_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/dead.out" 2>&1
+  local rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "dead-owner run exited $rc: $(cat "$dir/dead.out")"; return; }
+  grep -q "^broke stale lock: .*reason=dead-owner pid=$dead" "$dir/dead.out" \
+    || { bad "$name" "dead-owner lock not broken with a reason: $(cat "$dir/dead.out")"; return; }
+  grep -qx 'acquired' "$dir/dead.out" \
+    || { bad "$name" "run did not proceed after breaking dead-owner lock"; return; }
+  grep -q "broke stale lock: .*reason=dead-owner pid=$dead" \
+    "$dead_state/lead-sweep.log" 2>/dev/null \
+    || { bad "$name" "dead-owner break not logged: $(cat "$dead_state/lead-sweep.log" 2>/dev/null)"; return; }
+  [ ! -d "$dead_state/lead-sweep.lock" ] \
+    || { bad "$name" "lock left behind after dead-owner break"; return; }
+
+  # 2. A lock created just now whose owner pid is alive is respected: the
+  #    liveness check must never break a live sweep's lock.
+  local live_state="$dir/live"
+  mkdir -p "$live_state/lead-sweep.lock"
+  printf 'profile=lead\npid=%s\nsince=2000-01-01T00:00:00+0000\n' "$$" \
+    >"$live_state/lead-sweep.lock/owner"
+  LEAD_SWEEP_STATE="$live_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/live.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "live-owner run exited $rc: $(cat "$dir/live.out")"; return; }
+  grep -qE "^held by lead pid [0-9]+ since " "$dir/live.out" \
+    || { bad "$name" "live lock not respected: $(cat "$dir/live.out")"; return; }
+  [ -d "$live_state/lead-sweep.lock" ] \
+    || { bad "$name" "live lock was broken by a runner that did not own it"; return; }
+  grep -q 'broke stale lock' "$live_state/lead-sweep.log" 2>/dev/null \
+    && { bad "$name" "live lock break was logged"; return; }
+  rm -rf "$live_state/lead-sweep.lock"
+
+  # 3. No owner file: nothing to prove the owner is dead, so the 45 minute age
+  #    rule still decides — fresh is held, stale is broken.
+  local blind_state="$dir/blind"
+  mkdir -p "$blind_state/lead-sweep.lock"
+  LEAD_SWEEP_STATE="$blind_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/blind.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "ownerless fresh run exited $rc"; return; }
+  grep -qE "^held by unknown pid unknown since " "$dir/blind.out" \
+    || { bad "$name" "ownerless fresh lock not held: $(cat "$dir/blind.out")"; return; }
+  grep -q 'broke stale lock' "$dir/blind.out" \
+    && { bad "$name" "ownerless fresh lock was broken by the liveness rule"; return; }
+  touch -d "@$(( $(date +%s) - 50 * 60 ))" "$blind_state/lead-sweep.lock"
+  LEAD_SWEEP_STATE="$blind_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/blind-stale.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "ownerless stale run exited $rc"; return; }
+  grep -q 'broke stale lock' "$dir/blind-stale.out" \
+    || { bad "$name" "ownerless stale lock not broken by the age rule: $(cat "$dir/blind-stale.out")"; return; }
+  grep -qx 'acquired' "$dir/blind-stale.out" \
+    || { bad "$name" "run did not proceed after breaking ownerless stale lock"; return; }
+
+  # 4. An owner pid that is alive but stuck (heartbeat frozen) is not the
+  #    liveness check's call: the existing age rule still breaks it.
+  local stuck_state="$dir/stuck"
+  mkdir -p "$stuck_state/lead-sweep.lock"
+  printf 'profile=lead\npid=%s\nsince=2000-01-01T00:00:00+0000\n' "$$" \
+    >"$stuck_state/lead-sweep.lock/owner"
+  touch -d "@$(( $(date +%s) - 50 * 60 ))" "$stuck_state/lead-sweep.lock"
+  LEAD_SWEEP_STATE="$stuck_state" LEAD_SWEEP_HOLD=0 "$SWEEP" --noop >"$dir/stuck.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "stuck-owner run exited $rc"; return; }
+  grep -q '^broke stale lock: .*reason=stale-age' "$dir/stuck.out" \
+    || { bad "$name" "stuck owner's stale lock not broken by age: $(cat "$dir/stuck.out")"; return; }
+  grep -qx 'acquired' "$dir/stuck.out" \
+    || { bad "$name" "run did not proceed after the age break"; return; }
+  ok "$name"
+}
+
 # Named acceptance test from t_73fcf32d: the sweep reviews and merges, the
 # 10-minute cron gates. The prompt's per-PR loop must not invoke the gate, a
 # pass over heads with no `local-ci` status must do zero gate work, a green
@@ -393,6 +486,79 @@ SH
   ok "$name"
 }
 
+# Named acceptance test from t_7899a214: a head that can never be gated must
+# not be reported as "waiting on the gate". The first post-#85 sweep showed
+# #86 (DIRTY, no local-ci status) as waiting forever, so the reviewer never
+# learned the author had to rebase. Both unmergeable heads are failures and
+# neither consumes a reviewed-PR slot (`failed` only, budget unchanged).
+test_plan_reports_unmergeable_heads_not_waiting() {
+  local name=test_plan_reports_unmergeable_heads_not_waiting
+  local dir="$TMPROOT/dirty"
+  local state="$dir/state"
+  mkdir -p "$dir/bin" "$dir/statuses" "$state"
+
+  cat >"$dir/bin/gh" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+prs = json.load(open(os.environ["FAKE_GH_PRS"]))
+if args[:2] == ["pr", "list"]:
+    print(json.dumps(prs))
+elif args[:1] == ["api"]:
+    sha = args[1].split("/commits/")[1].split("/")[0]
+    path = os.path.join(os.environ["FAKE_GH_STATUS_DIR"], sha + ".json")
+    print(open(path).read() if os.path.exists(path) else "[]")
+else:
+    sys.stderr.write("fake gh: unhandled %s\n" % " ".join(args))
+    sys.exit(9)
+PY
+  chmod +x "$dir/bin/gh"
+
+  local sha_dirty=1111111122222222333333334444444455555555
+  local sha_draft=6666666677777777888888889999999900000000
+  printf '[{"number": 86, "headRefOid": "%s", "mergeStateStatus": "DIRTY", "isDraft": false, "state": "OPEN"},\n {"number": 87, "headRefOid": "%s", "mergeStateStatus": "DRAFT", "isDraft": true, "state": "OPEN"}]' \
+    "$sha_dirty" "$sha_draft" >"$dir/heads.json"
+
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/heads.json" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan >"$dir/plan.out" 2>&1
+  local rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "plan exited $rc: $(cat "$dir/plan.out")"; return; }
+
+  local dirty waiting
+  dirty=$(grep -c 'dirty:' "$dir/plan.out" || true)
+  [ "$dirty" = 2 ] \
+    || { bad "$name" "expected 2 dirty lines, got $dirty: $(cat "$dir/plan.out")"; return; }
+  grep -qE "^PR #86 ${sha_dirty:0:12} dirty: conflicts with master" "$dir/plan.out" \
+    || { bad "$name" "DIRTY head not reported as a conflict on master: $(cat "$dir/plan.out")"; return; }
+  grep -qE "^PR #87 ${sha_draft:0:12} dirty:" "$dir/plan.out" \
+    || { bad "$name" "DRAFT head not reported as dirty: $(cat "$dir/plan.out")"; return; }
+  waiting=$(grep -c 'waiting on the gate' "$dir/plan.out" || true)
+  [ "$waiting" = 0 ] \
+    || { bad "$name" "unmergeable heads still reported waiting: $(cat "$dir/plan.out")"; return; }
+  grep -qE '^pass: waiting=0 failed=2 eligible=0 deferred=0 budget=3$' "$dir/plan.out" \
+    || { bad "$name" "unexpected tally: $(grep '^pass:' "$dir/plan.out")"; return; }
+
+  # BLOCKED is not the same animal. This repo's only required check is
+  # `local-ci`, so a fresh head with no status is BLOCKED until the gate posts
+  # one (PR #88: BLOCKED, statusCheckRollup=[]). It must stay waiting, or every
+  # newly opened PR would be reported as dirty.
+  local sha_blocked=aaaabbbbccccddddeeeeffff0000111122223333
+  printf '[{"number": 88, "headRefOid": "%s", "mergeStateStatus": "BLOCKED", "isDraft": false, "state": "OPEN"}]' \
+    "$sha_blocked" >"$dir/blocked.json"
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/blocked.json" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan >"$dir/blocked.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "blocked-plan exited $rc: $(cat "$dir/blocked.out")"; return; }
+  grep -qE "^PR #88 ${sha_blocked:0:12} waiting on the gate: no live local-ci status$" "$dir/blocked.out" \
+    || { bad "$name" "BLOCKED head was not left waiting: $(cat "$dir/blocked.out")"; return; }
+  grep -qE '^pass: waiting=1 failed=0 eligible=0 deferred=0 budget=3$' "$dir/blocked.out" \
+    || { bad "$name" "BLOCKED head changed the tally: $(grep '^pass:' "$dir/blocked.out")"; return; }
+
+  ok "$name"
+}
+
 # ------------------------------------------------------------------------ run
 
 echo "== lead-sweep acceptance =="
@@ -402,7 +568,9 @@ test_run_mode_runs_prompt_under_lock
 test_lock_released_when_sweep_is_killed
 test_probe_is_read_only
 test_owner_file_records_profile_pid_and_start
+test_dead_owner_pid_breaks_immediately
 test_prompt_does_not_gate
+test_plan_reports_unmergeable_heads_not_waiting
 
 # A shell-level error (renamed function, typo'd command) usually surfaces on
 # stderr of a run whose assertions still happen to pass. Fail the suite on it.
