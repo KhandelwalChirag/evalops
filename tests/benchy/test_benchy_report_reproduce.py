@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from benchy.domain import Arm, ModelRef, Run, RunSpec
+from benchy.domain import Arm, ModelEndpoint, ModelInfo, ModelRef, Run, RunSpec
 from benchy.report import build_summary, render_markdown, reproduce_command
 from benchy.states import RunStatus
 
@@ -43,12 +43,90 @@ def test_reproduce_command_names_every_model_and_the_trial_count() -> None:
     command = reproduce_command(_run(trials=3))
 
     assert command.startswith("benchy run start --harness harn_test")
-    assert "--model model-a,model-b" in command
+    # Each model is qualified with the endpoint the arm was resolved on.
+    assert "--model mep_0::model-a,mep_1::model-b" in command
     assert "--trials 3" in command
     assert "--tasks task-a,task-b" in command
     # Endpoint credential references never leak into a shareable report line.
     assert "NIM_API_KEY" not in command
     assert "env://" not in command
+
+
+def test_reproduce_command_dedupes_identical_endpoint_model_pairs() -> None:
+    run = _run(models=("model-a", "model-b"))
+    # Two arms on the same endpoint and model are one ``--model`` entry.
+    run.spec.arms.append(
+        Arm(
+            benchmark_version_id="bmkv_test",
+            model=ModelRef(endpoint_id="mep_0", model_id="model-a"),
+        )
+    )
+
+    assert "--model mep_0::model-a,mep_1::model-b " in reproduce_command(run)
+
+
+def test_reproduce_command_qualifies_each_model_with_its_recorded_endpoint(
+    context, run_factory
+) -> None:
+    # Two endpoints offer the same model id at different base URLs and prices.
+    # A bare model ref resolves against the oldest one, so only the qualified
+    # ref can replay the second arm on the endpoint recorded in its evidence.
+    older = ModelEndpoint(
+        endpoint_id="mep_dup_older",
+        project_id=context.project.project_id,
+        provider="provider-a",
+        base_url="https://a.provider.test/v1",
+        api_key_ref="env://A_KEY",
+        label="older duplicate",
+        models=[ModelInfo(model_id="vendor/dupe", label="dupe")],
+        pricing={"known": True, "input_per_1m": 1.0, "output_per_1m": 2.0, "source": "manual"},
+        created_at=1000.0,
+    )
+    newer = ModelEndpoint(
+        endpoint_id="mep_dup_newer",
+        project_id=context.project.project_id,
+        provider="provider-b",
+        base_url="https://b.provider.test/v1",
+        api_key_ref="env://B_KEY",
+        label="newer duplicate",
+        models=[ModelInfo(model_id="vendor/dupe", label="dupe")],
+        pricing={"known": True, "input_per_1m": 3.0, "output_per_1m": 4.0, "source": "manual"},
+        created_at=2000.0,
+    )
+    # Saved newest-first so ordering cannot come from insertion order.
+    for endpoint in (newer, older):
+        context.store.save_endpoint(endpoint)
+
+    run = run_factory(
+        models=["mep_dup_older::vendor/dupe", "mep_dup_newer::vendor/dupe"],
+        start=False,
+    )
+    stored = context.store.get_run(run.run_id)
+    assert [arm.model.endpoint_id for arm in stored.spec.arms] == [
+        "mep_dup_older",
+        "mep_dup_newer",
+    ]
+
+    command = reproduce_command(stored)
+    refs = command.split("--model ", 1)[1].split(" ")[0].split(",")
+    assert refs == ["mep_dup_older::vendor/dupe", "mep_dup_newer::vendor/dupe"]
+
+    for arm in stored.spec.arms:
+        ref = f"{arm.model.endpoint_id}::{arm.model.model_id}"
+        resolved = context.store.resolve_model(ref, context.project.project_id)
+        assert resolved.endpoint_id == arm.model.endpoint_id
+        assert resolved.base_url == arm.model.base_url
+        assert resolved.input_per_1m == arm.model.input_per_1m
+
+    # The hazard the qualification removes: the bare id lands on the oldest
+    # endpoint, which is not where the second arm ran.
+    bare = context.store.resolve_model("vendor/dupe", context.project.project_id)
+    assert bare.endpoint_id == "mep_dup_older"
+    assert stored.spec.arms[1].model.base_url == "https://b.provider.test/v1"
+    # Endpoint ids may appear; endpoint credentials may not.
+    assert "env://" not in command
+    assert "A_KEY" not in command
+    assert "B_KEY" not in command
 
 
 def test_reproduce_command_is_stable_for_a_stored_run() -> None:
@@ -62,7 +140,8 @@ def test_bundle_report_and_reproduce_txt_carry_the_full_invocation(context, run_
     context.worker.drain(timeout_s=60)
     final = context.store.get_run(run.run_id)
     expected = reproduce_command(final)
-    assert "--model fixture-model" in expected
+    arm = final.spec.arms[0]
+    assert f"--model {arm.model.endpoint_id}::{arm.model.model_id}" in expected
     assert "--trials 1" in expected
 
     bundle = Path(final.recovery["bundle"]["path"])

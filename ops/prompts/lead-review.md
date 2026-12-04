@@ -5,30 +5,37 @@
 > run `ops/bin/lead-sweep --probe` first and stop on `held by`.
 
 1. If `ops/STOP` exists, stop.
-2. `gh pr list --state open --limit 20`.
-3. For each PR:
-   - the required gate is **`local-ci`**, not GitHub Actions. Actions is
-     disabled on this repo because of account billing; its red runs are noise.
-   - read the linked card and the diff (`gh pr diff`);
-   - if the head SHA has no `local-ci` status, run
-     `wsl bash /mnt/c/Users/hkhan/evalops/ops/bin/local-ci.sh <n>` and wait for
-     it to finish (about 12 minutes). It posts `local-ci` success/failure.
-   - if `local-ci` is pending, **wait**: the gate is single-flight, so a busy
-     lock means another run is in progress, not a missing gate. Never `--admin`
-     past it. A `pending` older than ~20 minutes has no live run behind it:
-     treat it as absent and run `ops/bin/local-ci.sh <n>` again.
-   - if `local-ci` is failure, comment the failing gate from
-     `ops/reports/ci/pr-<n>-<sha>.log`.
-   - merge only a green on the **exact head SHA you just read**, and only while
-     that head is not `BEHIND`. `master` requires an up-to-date branch, so a
-     green on a BEHIND head is already dead — run `gh pr update-branch` and let
-     the sweep gate the new head instead of merging;
-   - the local-ci sweep (`ops/bin/local-ci-sweep.sh`) serializes
-     gate-then-merge and discards a green that fell BEHIND mid-gate; a
-     `stale-green discarded <sha>` line is not "waiting on CI";
+2. Run `ops/bin/lead-sweep --plan`. It is read-only: it reads the `local-ci`
+   status the 10-minute gate sweep posted and prints at most **3** PRs to
+   review. PRs waiting on the gate cost nothing to report, so they do not
+   spend the budget; everything past it prints as `deferred`.
+3. For each `merge-eligible` PR:
+   - read the linked card and the diff (`gh pr diff <n>`);
+   - if the review checklist passes on the exact head SHA, run
+     `ops/bin/lead-sweep --merge <n>`. It re-reads `local-ci` on the head it is
+     about to squash and refuses a red, stale, behind, draft, or conflicting
+     head. Never `--admin` past it;
    - otherwise comment a specific change list and leave it open.
-4. Run `hermes kanban dispatch` once.
-5. Reply with: merged PRs, PRs with a gate running, PRs sent back for changes,
-   and PRs whose green was discarded as stale.
+4. For each `gate failed` PR, comment the failing gate from
+   `ops/reports/ci/pr-<n>-<sha>.log` and leave it open.
+5. `waiting on the gate` needs no action: the 10-minute `local-ci-sweep` cron
+   gates one head per tick. A PR the plan reports as `behind` needs one
+   `gh pr update-branch <n>` — the new head is then gated by that cron, so
+   report it as waiting and move on.
+6. Run `hermes kanban dispatch` once.
+7. Reply with merged PRs, PRs waiting on the gate, gate failures, deferred
+   PRs, and PRs sent back for changes. Post that report and stop. A pass
+   covers at most three reviewed PRs: the report is the deliverable, draining
+   the queue is not.
 
-Do not create new cards in this sweep. Do not merge red or pending checks.
+Do not create new cards in this sweep. Do not merge red, pending, or
+success-on-a-stale-head work.
+
+**Never gate from this sweep.** The 10-minute `local-ci-sweep` cron owns the
+gate, and running it here serialises against that cron's lock: the pass then
+spends its whole budget waiting on a gate that was already running, and gets
+killed before it reports. If a head ever genuinely needs a by-hand gate outside
+this loop, the only correct copy is the ops-run checkout,
+`/mnt/c/Users/hkhan/evalops-ops-run` — never the shared
+`/mnt/c/Users/hkhan/evalops` checkout, whose copy of the gate predates the
+stale-head guard, the timeout bound, and the SIGKILL backstop.
