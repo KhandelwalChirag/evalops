@@ -33,10 +33,20 @@ Evidence forms, in the order they are preferred:
      says the change is approved and that the acceptance criteria were checked.
      The comment's author is the reviewer the log names.
 
-The *newest* review-shaped comment on the card governs: a later request-changes
-note revokes an earlier approval, because the head that follows a refusal has not
-been reviewed. Filtering to approvals first and taking the newest of those would
-merge the rework head -- the normal send-back cycle -- on the stale approval.
+The *newest review verdict* on the card governs: a later request-changes note
+revokes an earlier approval, because the head that follows a refusal has not been
+reviewed. Filtering to approvals first and taking the newest of those would merge
+the rework head -- the normal send-back cycle -- on the stale approval.
+
+A verdict is not inferred from vocabulary. A comment counts only when it states
+the outcome: an approval in a heading (`## Review ...: APPROVED`), in a
+`Verdict:`/`Decision:`/`Outcome:`/`Sign-off:` line, or in a sentence saying the
+change was "reviewed ... approved"; a refusal phrase ("request changes", "not
+approved") is a verdict too. An ordinary handoff -- "implemented the fix, the
+acceptance criteria are covered, the approved path is exercised" -- mentions both
+words and states no verdict, so it is neither evidence nor a veto. Fenced code
+blocks are ignored, so quoting an earlier approval does not re-approve a head.
+That is the difference between a review and a comment about a review.
 
 Trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox, and the
 merger's own enforcement surface) need `qa` evidence on top: an approving qa
@@ -103,15 +113,25 @@ APPROVE = re.compile(r"\bapprov(?:e|ed|es|al)\b", re.I)
 CRITERIA = re.compile(
     r"acceptance[\s-]*(?:criteria|criterion|mapping|check|test|case)", re.I
 )
-REVIEW = re.compile(r"\breview", re.I)
 # A comment can contain "approve" and still refuse the change ("not approved",
-# "request changes"). Those never count as evidence, and as the newest
-# review-shaped comment they veto an older approval.
+# "request changes"). Those never count as evidence, and as the newest verdict
+# they veto an older approval.
 HOLD = re.compile(
     r"request(?:ed|ing)?\s+changes|changes\s+requested|not\s+approv|no\s+approval"
     r"|withheld|withholding|withhold\s+approval|approve\s+after",
     re.I,
 )
+# A verdict is stated, not implied: in a heading, in one of these labelled lines,
+# or in a sentence saying the change was reviewed and approved. Everything else
+# is prose *about* a review -- a handoff, a status note -- and is ignored.
+HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
+VERDICT = re.compile(
+    r"^\s*(?:[-*+]\s*)?(?:\*\*)?\s*(?:[A-Za-z][\w-]*\s+)?"
+    r"(verdict|decision|outcome|sign[\s-]?off|recommendation)\b",
+    re.I,
+)
+REVIEWED_APPROVED = re.compile(r"\breviewed\b[^\n]{0,160}?\bapproved\b", re.I)
+FENCE = re.compile(r"^```[^\n]*\n.*?^```[ \t]*$", re.S | re.M)
 
 
 def emit(verdict, detail):
@@ -119,25 +139,44 @@ def emit(verdict, detail):
     return {"ok": 0, "missing-qa": 2}.get(verdict, 1)
 
 
-def review_shape(author, body):
-    """Is this reviewer comment about the change at all?
+def prose(body):
+    """Drop fenced code blocks: a quoted approval is not a verdict on this head."""
+    return FENCE.sub("", body or "")
+
+
+def verdict_approves(text):
+    """Does any single line state an approval *as a verdict*?"""
+    for line in text.splitlines():
+        if not APPROVE.search(line):
+            continue
+        if HEADING.search(line) or VERDICT.search(line) or REVIEWED_APPROVED.search(line):
+            return True
+    return False
+
+
+def verdict_shape(author, body):
+    """Is this reviewer comment a verdict on the change?
 
     Shape, not approval: a later refusal must displace an earlier approval, so
-    every comment that talks like a review is kept and the newest one decides.
+    every verdict-shaped comment is kept and the newest one decides. A comment
+    that merely mentions "review" or "acceptance criteria" is a handoff, not a
+    verdict: it neither authorises nor vetoes a merge.
     """
-    body = body or ""
     if author not in REVIEWERS:
         return False
-    return any(rx.search(body) for rx in (REVIEW, APPROVE, CRITERIA, HOLD))
+    text = prose(body)
+    if HOLD.search(text):
+        return True
+    return verdict_approves(text)
 
 
 def is_approval(author, body):
-    body = body or ""
-    if not review_shape(author, body):
+    text = prose(body)
+    if not verdict_shape(author, body):
         return False
-    if not (APPROVE.search(body) and CRITERIA.search(body)):
+    if not (APPROVE.search(text) and CRITERIA.search(text)):
         return False
-    return HOLD.search(body) is None
+    return HOLD.search(text) is None
 
 
 def linked_card(pr):
@@ -193,7 +232,7 @@ def _snapshot(db_path):
 
 
 def card_notes(db_path, card):
-    """Review-shaped card comments, newest first (highest id first)."""
+    """Verdict-shaped card comments, newest first (highest id first)."""
     if not card or not db_path or not os.path.exists(db_path):
         return []
     try:
@@ -213,7 +252,7 @@ def card_notes(db_path, card):
         return []
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return [row for row in rows if review_shape(row[1], row[2])]
+    return [row for row in rows if verdict_shape(row[1], row[2])]
 
 
 def main():
@@ -234,8 +273,8 @@ def main():
     notes = card_notes(db_path, card)
     newest = notes[0] if notes else None
 
-    # The newest review-shaped comment governs, whoever wrote it: a refusal
-    # after an approval is a refusal, not a stale pass.
+    # The newest review verdict governs, whoever wrote it: a refusal after an
+    # approval is a refusal, not a stale pass.
     if newest is not None and not is_approval(newest[1], newest[2]):
         return emit("missing-review", "")
 
