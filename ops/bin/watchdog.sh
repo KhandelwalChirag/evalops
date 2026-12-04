@@ -116,6 +116,24 @@ elif [ -n "${ci:-}" ]; then
   fi
 fi
 
+# Orphaned task worktrees block the dispatcher. `git worktree add <dir>` refuses
+# when <dir> already exists, the worker retries, and after two failures the card
+# auto-blocks (t_3eec7ff3 and t_d7eba5a1 both died this way on 2026-12-04). A dir
+# whose .git file does not resolve cannot be a live worktree -- git itself refuses
+# to operate on it -- so move it aside rather than delete it, and let the next
+# dispatch recreate it.
+if [ -d .worktrees ]; then
+  moved=0
+  for d in .worktrees/*/; do
+    [ -e "$d/.git" ] || continue
+    if ! git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
+      dest=".worktrees/.stale-$(basename "$d")-$(date +%Y%m%d-%H%M%S)"
+      mv "$d" "$dest" 2>/dev/null && moved=$((moved + 1))
+    fi
+  done
+  [ "$moved" -gt 0 ] && add "Moved ${moved} orphaned task worktree(s) aside (.git does not resolve)"
+fi
+
 # Queue pump — respect the running cap from ops/BUDGET.md (5 running cards).
 # --max passes the remaining headroom: without it a single pass spawns every
 # ready card at once, so completing one parent can burst the board from 3 to 7
