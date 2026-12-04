@@ -743,30 +743,33 @@ PY
   prjson() {  # prjson <title> <files-json> <reviews-json>
     printf '{"title":"%s","body":"","files":%s,"reviews":%s}' "$1" "$2" "$3"
   }
-  verdict_of() { printf '%s' "${1%%$'\t'*}"; }
+  verdict_of() { printf '%s' "${1%%$'	'*}"; }
+  # missing-review now carries a reason in the detail (the required verdict is
+  # still the first field), so the cases assert the verdict, not the whole line.
+  check_missing() { check "$1" "missing-review" "$(verdict_of "$OUT")"; }
 
   local OUT RC v
 
   echo "  a) an APPROVED PR review on this exact head is ok"
   ask "$H" "$(prjson '[t_3eec0001] x' '[]' \
     "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H\"}}]")"
-  check helper-pr-approval "$(printf 'ok\tapproving PR review by alice')" "$OUT"
+  check helper-pr-approval "$(printf 'ok	approving PR review by alice')" "$OUT"
   check helper-pr-approval-rc 0 "$RC"
 
   echo "  b) an approval of an earlier revision does not authorise this head"
   ask "$H" "$(prjson '[t_3eec0002] x' '[]' \
     "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$X\"}}]")"
-  check helper-stale-approval "missing-review	" "$OUT"
+  check_missing helper-stale-approval
   check helper-stale-approval-rc 1 "$RC"
 
   echo "  c) APPROVED then CHANGES_REQUESTED on the same head is a refusal"
   ask "$H" "$(prjson '[t_3eec0003] x' '[]' \
     "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H\"}},{\"state\":\"CHANGES_REQUESTED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H\"}}]")"
-  check helper-superseded-approval "missing-review	" "$OUT"
+  check_missing helper-superseded-approval
 
   echo "  d) no review and no card note: missing-review, exit 1"
   ask "$H" "$(prjson '[t_3eec0004] x' '[]' '[]')"
-  check helper-no-evidence "missing-review	" "$OUT"
+  check_missing helper-no-evidence
   check helper-no-evidence-rc 1 "$RC"
 
   echo "  e) a card note that approves and names the criteria is ok, and names its author"
@@ -785,7 +788,7 @@ Acceptance criteria checked."
   note t_3eec0006 lead "Review round 2 — acceptance criteria checked, not approved.
 I request changes: the test does not fail without the fix."
   ask "$H" "$(prjson '[t_3eec0006] x' '[]' '[]')"
-  check helper-newest-refusal "$(printf 'missing-review	')" "$OUT"
+  check_missing helper-newest-refusal
   check helper-newest-refusal-rc 1 "$RC"
   note t_3eec0006 dev1 "## Review round 3: APPROVED
 
@@ -796,7 +799,7 @@ Acceptance criteria checked again."
   echo "  g) an approval written by a non-reviewer profile is not evidence"
   note t_3eec0007 marketeer "Approved. Acceptance criteria checked."
   ask "$H" "$(prjson '[t_3eec0007] x' '[]' '[]')"
-  check helper-non-reviewer "missing-review	" "$OUT"
+  check_missing helper-non-reviewer
 
   echo "  h) a trust-sensitive path on a lead note: missing-qa names the path, exit 2"
   note t_3eec0008 lead "## Review: APPROVED
@@ -820,18 +823,20 @@ Acceptance criteria checked."
 
   echo "  k) unreadable inputs fail closed"
   OUT=$(printf 'not json' | python3 "$HELPER" "$H" "$DB" 2>/dev/null); RC=$?
-  check helper-bad-json "missing-review	" "$OUT"
+  check_missing helper-bad-json
   check helper-bad-json-rc 1 "$RC"
   OUT=$(printf '%s' "$(prjson '[t_3eec0011] x' '[]' '[]')" \
     | python3 "$HELPER" "$H" "$D/no-such.db" 2>/dev/null); RC=$?
-  check helper-missing-db "missing-review	" "$OUT"
+  check_missing helper-missing-db
 
   echo "  l) each named trust path classifies as missing-qa (the list cannot shrink)"
-  for v in benchy/auth.py benchy/costing.py benchy/gateway.py benchy/verification.py \
+  for v in benchy/auth.py benchy/costing.py benchy/gateway.py benchy/guardian.py \
+           benchy/http_security.py benchy/network_policy.py benchy/verification.py \
            benchy/artifacts.py benchy/hashing.py benchy/secrets.py benchy/signing.py \
+           benchy/execution/harness_image.py benchy/fixtures/demo_harness/harness.py \
            evalops/core/evidence.py evalops/core/hashing.py evalops/core/secretstore.py \
            evalops/gateway/relay.py evalops/orchestrator/verify.py \
-           evalops/orchestrator/artifact_verify.py \
+           evalops/orchestrator/artifact_verify.py scripts/security_audit.py \
            tests/benchy/test_benchy_auth.py tests/benchy/test_benchy_cost.py \
            tests/benchy/test_benchy_evidence.py tests/benchy/test_benchy_gateway.py \
            tests/benchy/test_benchy_hashing.py tests/test_gateway.py tests/test_trust.py \
@@ -840,7 +845,21 @@ Acceptance criteria checked."
     ask "$H" "$(prjson '[t_3eec0012] x' "[{\"path\":\"$v\"}]" '[]')"
     check "trust-path $v" "missing-qa" "$(verdict_of "$OUT")"
   done
-  echo "  m) a sandbox path is trust-sensitive by name, not by list membership"
+  # POLICY section 3's sandbox/auth surface, asserted on paths that exist: a
+  # case over a made-up path proves the substring rule and nothing about coverage.
+  echo "  m) the sandbox/auth paths are real and each is trust-sensitive"
+  for v in benchy/network_policy.py benchy/http_security.py benchy/guardian.py \
+           benchy/execution/harness_image.py benchy/fixtures/demo_harness/harness.py \
+           scripts/security_audit.py; do
+    if [ -e "$HERE/../../$v" ]; then
+      echo "  ok   real trust path $v"; pass=$((pass+1))
+    else
+      echo "  FAIL real trust path $v does not exist"; fail=$((fail+1))
+    fi
+    ask "$H" "$(prjson '[t_3eec0013] x' "[{\"path\":\"$v\"}]" '[]')"
+    check "trust-sensitive real path $v" "missing-qa" "$(verdict_of "$OUT")"
+  done
+  echo "  m2) a sandbox path is trust-sensitive by name, not by list membership"
   ask "$H" "$(prjson '[t_3eec0013] x' '[{"path":"benchy/runtime/sandbox_docker.py"}]' '[]')"
   check helper-sandbox "missing-qa" "$(verdict_of "$OUT")"
 
@@ -854,21 +873,21 @@ Acceptance criteria checked."
 2. is_approval() now requires APPROVE + acceptance-criteria wording, which is
    exactly POLICY section 2's sentence."
   ask "$H" "$(prjson '[t_3eec0014] x' '[]' '[]')"
-  check helper-handoff-not-a-review "$(printf 'missing-review\t')" "$OUT"
+  check_missing helper-handoff-not-a-review
   check helper-handoff-not-a-review-rc 1 "$RC"
 
   echo "  o) an implementer handoff is not a review, even with both words"
   note t_3eec0015 dev1 "Implemented the fix; the acceptance criteria are covered by the new tests.
 The suite now exercises the approved path and the stale-review path."
   ask "$H" "$(prjson '[t_3eec0015] x' '[]' '[]')"
-  check helper-implementer-handoff "$(printf 'missing-review\t')" "$OUT"
+  check_missing helper-implementer-handoff
   check helper-implementer-handoff-rc 1 "$RC"
 
   echo "  o2) an implementer handoff citing earlier reviews is still not a review"
   note t_3eec0016 dev1 "Round 2 pushed. Both earlier review notes were approved, and the
 acceptance criteria are the ones listed in the card."
   ask "$H" "$(prjson '[t_3eec0016] x' '[]' '[]')"
-  check helper-cited-review-handoff "$(printf 'missing-review\t')" "$OUT"
+  check_missing helper-cited-review-handoff
 
   echo "  p) a plain 'review fixes pushed' note does not veto an earlier approval"
   note t_3eec0017 dev1 "## Review — round 1 (artifact lens): APPROVED
@@ -893,14 +912,63 @@ Acceptance criteria checked.
 
 Pushed the fix.'
   ask "$H" "$(prjson '[t_3eec0019] x' '[]' '[]')"
-  check helper-quoted-approval "$(printf 'missing-review\t')" "$OUT"
+  check_missing helper-quoted-approval
   check helper-quoted-approval-rc 1 "$RC"
 
   echo "  s) a comment that only quotes the verdict rule is not a verdict"
   note t_3eec0020 lead 'The card describes the rule: one sentence saying the change was "reviewed … approved" together with the acceptance criteria counts as a verdict.'
   ask "$H" "$(prjson '[t_3eec0020] x' '[]' '[]')"
-  check helper-quoted-rule "$(printf 'missing-review\t')" "$OUT"
+  check_missing helper-quoted-rule
   check helper-quoted-rule-rc 1 "$RC"
+
+  # Round 3 (contract lens) defects. 1) Prose *about* the rule satisfied the
+  # shapes, so a handoff authorised its own merge.
+  echo "  t) a handoff titled 'Approval evidence' that disclaims being a review is not evidence"
+  note t_3eec0021 lead "## Approval evidence in the sweep
+
+Fixes #67: the merge gate now reads a card note. Acceptance criteria are
+listed in the card; nothing here is a review of this head."
+  ask "$H" "$(prjson '[t_3eec0021] x' '[]' '[]')"
+  check_missing helper-disclaimer-handoff
+  check helper-disclaimer-handoff-rc 1 "$RC"
+
+  echo "  u) a Decision line stating the rule is not an approval of this change"
+  note t_3eec0022 lead "**Decision:** the gate requires an approval word in a heading, and the acceptance criteria are checked by the reviewing agent, not the author."
+  ask "$H" "$(prjson '[t_3eec0022] x' '[]' '[]')"
+  check_missing helper-policy-decision
+  check helper-policy-decision-rc 1 "$RC"
+
+  echo "  v) a Verdict line stating an opinion about approval is not an approval"
+  note t_3eec0023 dev1 "Verdict: approval should stay a manual step. Acceptance criteria are covered by the new tests in section 23."
+  ask "$H" "$(prjson '[t_3eec0023] x' '[]' '[]')"
+  check_missing helper-verdict-opinion
+  check helper-verdict-opinion-rc 1 "$RC"
+
+  # 2) A refusal had to be *stated* too, or a normal rework approval read as one.
+  echo "  w) a round-2 approval that names round 1's requested changes is an approval"
+  note t_3eec0024 qa "## Review round 2 (execution lens): APPROVED
+
+The changes requested in round 1 are all addressed on this head. Acceptance
+criteria checked one by one; I did not edit the deliverable."
+  ask "$H" "$(prjson '[t_3eec0024] x' '[]' '[]')"
+  check_has helper-rework-approval "$(printf 'ok\tcard note t_3eec0024/')" "$OUT"
+  check helper-rework-approval-rc 0 "$RC"
+
+  echo "  x) an approval that mentions an earlier withheld sign-off is an approval"
+  note t_3eec0025 qa "## QA sign-off: APPROVED
+
+Earlier I withheld approval until the evidence test existed; it does now.
+Acceptance criteria checked one by one."
+  ask "$H" "$(prjson '[t_3eec0025] x' '[]' '[]')"
+  check_has helper-withheld-then-approved "$(printf 'ok\tcard note t_3eec0025/')" "$OUT"
+
+  echo "  y) a later plain handoff mentioning 'changes requested' does not veto an approval"
+  note t_3eec0026 dev1 "## Review — round 1 (artifact lens): APPROVED
+
+Acceptance criteria checked one by one."
+  note t_3eec0026 dev1 "Round 2 pushed: the changes requested by qa are implemented."
+  ask "$H" "$(prjson '[t_3eec0026] x' '[]' '[]')"
+  check_has helper-changes-prose-no-veto "$(printf 'ok\tcard note t_3eec0026/')" "$OUT"
 }
 
 test_gate_bound_and_signals
