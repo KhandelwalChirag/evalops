@@ -161,6 +161,54 @@ def test_plan_marks_a_missing_base_image_for_pull(runner, monkeypatch):
     assert all("will pull" in cell["reason"] for cell in payload["cells"])
 
 
+def test_opencode_config_resolves_any_model_id_not_just_the_fixture(runner):
+    """The emitted provider config must be model-agnostic.
+
+    ``OPENCODE_CONFIG_CONTENT`` is substituted per trial by
+    ``benchy.executor._substitute``. If it hardcodes ``fixture-model``, opencode
+    cannot resolve a real ``--model`` ref and exits 1 before a single gateway
+    call (run_8c9e268d8060d5bd), so the frozen matrix harness is unusable for
+    any non-fixture model.
+    """
+    from benchy.executor import _substitute
+
+    cell = next(item for item in runner.cells() if item.id == "opencode-npm-pin")
+    raw = cell.manifest()["entrypoint"]["env"]["OPENCODE_CONFIG_CONTENT"]
+    assert "{model}" in raw
+    assert "fixture-model" not in raw
+
+    def render(model_id: str) -> dict:
+        return json.loads(
+            _substitute(
+                raw,
+                {
+                    "model": model_id,
+                    "base_url": "http://127.0.0.1:8788/v1",
+                    "api_key": "benchy-gateway",
+                },
+            )
+        )
+
+    real_id = "nvidia/nemotron-3-ultra-550b-a55b"
+    config = render(real_id)
+    models = config["provider"]["benchy"]["models"]
+    assert list(models) == [real_id]
+    assert models[real_id] == {"name": real_id, "tool_call": True}
+    assert config["model"] == f"benchy/{real_id}"
+    assert config["provider"]["benchy"]["options"] == {
+        "baseURL": "http://127.0.0.1:8788/v1",
+        "apiKey": "benchy-gateway",
+    }
+
+    # The nightly matrix still runs the fixture model through the same record;
+    # substituting it must reproduce the config that cell has always used.
+    fixture = render("fixture-model")
+    assert fixture["model"] == "benchy/fixture-model"
+    assert fixture["provider"]["benchy"]["models"] == {
+        "fixture-model": {"name": "fixture-model", "tool_call": True}
+    }
+
+
 def test_cell_selection_is_explicit_and_typos_fail(runner):
     assert [cell.id for cell in runner.select_cells(runner.cells(), [])] == [
         cell.id for cell in runner.cells()

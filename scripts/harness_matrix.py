@@ -231,9 +231,15 @@ def _aider_cell() -> Cell:
 
 def _opencode_cell() -> Cell:
     version = "1.19.5"
+    # The provider config must stay model-agnostic: the executor substitutes
+    # {model}/{base_url}/{api_key} per trial from the run's selected model, so a
+    # real ``--model`` ref (e.g. nvidia/nemotron-3-ultra-550b-a55b) resolves
+    # instead of failing in opencode before the first gateway call. The nightly
+    # matrix still passes ``fixture-model``, which renders the same config this
+    # cell has always used.
     config = {
         "$schema": "https://opencode.ai/config.json",
-        "model": "benchy/fixture-model",
+        "model": "benchy/{model}",
         "provider": {
             "benchy": {
                 "npm": "@ai-sdk/openai-compatible",
@@ -243,8 +249,8 @@ def _opencode_cell() -> Cell:
                     "apiKey": "{api_key}",
                 },
                 "models": {
-                    "fixture-model": {
-                        "name": "fixture-model",
+                    "{model}": {
+                        "name": "{model}",
                         "tool_call": True,
                     }
                 },
