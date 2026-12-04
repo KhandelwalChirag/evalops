@@ -356,7 +356,16 @@ printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 cmd="${1:-} ${2:-}"
 case "$cmd" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    # Per-PR view/review fixtures keep multi-PR cases honest: view.N.json and
+    # review.N.json win over the shared view.json/review.json when they exist.
+    n="${3:-0}"
+    if [ -f "$FAKE_STATE/view.$n.json" ]; then v="$FAKE_STATE/view.$n.json"; else v="$FAKE_STATE/view.json"; fi
+    if [ -f "$FAKE_STATE/review.$n.json" ]; then r="$FAKE_STATE/review.$n.json"; else r="$FAKE_STATE/review.json"; fi
+    case "$*" in
+      *reviews*) cat "$r" 2>/dev/null || exit 1 ;;
+      *) cat "$v" 2>/dev/null || exit 1 ;;
+    esac ;;
   "pr update-branch")
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
     cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
@@ -389,6 +398,7 @@ GATESTUB
   sweep2() {
     HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_KANBAN_DB="$S/no-board.db" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" \
       FAKE_LOCK_LOG="$S/lock.state" bash "$SWEEP"
@@ -412,6 +422,10 @@ GATESTUB
   printf '[{"number":101,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":105,"updatedAt":"2026-12-03T02:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
   printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_OLD" > "$ST/view.json"
   printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_NEW" > "$ST/view.updated.json"
+  # Merging now requires a review on record; this pass is about the head race,
+  # so the review is provided explicitly on the head the update produced.
+  printf '{"title":"[t_3eec2000] head race","body":"","files":[],"reviews":[{"state":"APPROVED","author":{"login":"lead"},"commit":{"oid":"%s"}}]}\n' \
+    "$H_NEW" > "$ST/review.json"
   out=$(sweep2); rc=$?
   check behind-exit 0 "$rc"
   check_has behind-update-branch "pr update-branch 101" "$(cat "$S/gh.calls")"
@@ -431,6 +445,8 @@ GATESTUB
   printf '[{"number":102,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
   printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_GREEN" > "$ST/view.json"
   printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_GREEN.json"
+  printf '{"title":"[t_3eec2001] already green","body":"","files":[],"reviews":[{"state":"APPROVED","author":{"login":"lead"},"commit":{"oid":"%s"}}]}\n' \
+    "$H_GREEN" > "$ST/review.json"
   out=$(sweep2); rc=$?
   check green-exit 0 "$rc"
   check green-no-gate 0 "$(grep -c . "$S/gate.calls")"
@@ -482,7 +498,225 @@ GATESTUB
   check red-lock-released gone "$rlk"
 }
 
+# ---------------------------------------------------------------------------
+# 21) test_merge_requires_a_recorded_review
+# ---------------------------------------------------------------------------
+# The sweep merged PR #67 (a `scripts/` + `tests/` change) with no approving
+# review on the PR; POLICY section 2 held only because a card comment happened
+# to record the review. A green head with no review must now stay open, a
+# recorded review must authorise the merge, and trust-sensitive paths need the
+# qa sign-off that section 3 names.
+test_merge_requires_a_recorded_review() {
+  local S="$T/sweep21" ST="$T/sweep21/state" DB="$T/sweep21/kanban.db"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/root"
+
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB3'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+cmd="${1:-} ${2:-}"
+case "$cmd" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    n="${3:-0}"
+    if [ -f "$FAKE_STATE/view.$n.json" ]; then v="$FAKE_STATE/view.$n.json"; else v="$FAKE_STATE/view.json"; fi
+    if [ -f "$FAKE_STATE/review.$n.json" ]; then r="$FAKE_STATE/review.$n.json"; else r="$FAKE_STATE/review.json"; fi
+    case "$*" in
+      *reviews*) cat "$r" 2>/dev/null || exit 1 ;;
+      *) cat "$v" 2>/dev/null || exit 1 ;;
+    esac ;;
+  "pr merge") exit 0 ;;
+  "api repos/"*)
+    sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
+    if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
+    printf '[]\n'; exit 0 ;;
+  *) exit 1 ;;
+esac
+GHSTUB3
+  cat > "$S/home/.local/bin/git" <<'GITSTUB3'
+#!/bin/sh
+exit 1
+GITSTUB3
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/git"
+
+  # The board DB is a fixture, not the live board: a test must never authorise a
+  # merge from a real card's comments.
+  python3 - "$DB" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("create table task_comments (id integer primary key autoincrement,"
+            " task_id text, author text, body text, created_at integer)")
+con.commit(); con.close()
+PY
+
+  add_note() {  # add_note <task> <author> <body-file>
+    python3 - "$DB" "$1" "$2" "$3" <<'PY'
+import sqlite3, sys
+db, task, author, path = sys.argv[1:5]
+body = open(path, encoding="utf-8").read()
+con = sqlite3.connect(db)
+con.execute("insert into task_comments (task_id, author, body, created_at)"
+            " values (?,?,?,1796317206)", (task, author, body))
+con.commit(); con.close()
+PY
+  }
+  prs_list() {  # prs_list <pr> [<pr>...] -- equal updatedAt, so input order is stable
+    { printf '['
+      sep=""
+      for n in "$@"; do
+        printf '%s{"number":%s,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}' \
+          "$sep" "$n"
+        sep=","
+      done
+      printf ']\n'
+    } > "$ST/prs.json"
+  }
+  pr_fixture() {  # pr_fixture <pr> <sha> <title> <files-json> <reviews-json>
+    printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$2" > "$ST/view.$1.json"
+    printf '{"title":"%s","body":"","files":%s,"reviews":%s}\n' "$3" "$4" "$5" > "$ST/review.$1.json"
+    printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' \
+      > "$ST/statuses.$2.json"
+  }
+  sweep21() {
+    HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_KANBAN_DB="$DB" \
+      FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" bash "$SWEEP"
+  }
+  reset21() {
+    rm -rf "$ST" "$S/lock" "$S/sweep.log"
+    mkdir -p "$ST"; : > "$S/gh.calls"
+  }
+  local H201=aa11111111111111111111111111111111111111
+  local H202=bb22222222222222222222222222222222222222
+  local H203=cc33333333333333333333333333333333333333
+  local H204=dd44444444444444444444444444444444444444
+  local H205=ee55555555555555555555555555555555555555
+  local H206=ff66666666666666666666666666666666666666
+  local H207=7777777777777777777777777777777777777777
+  local H208=8888888888888888888888888888888888888888
+  local H206X=9999999999999999999999999999999999999999
+
+  cat > "$S/note-dev1.txt" <<'NOTE'
+## Review — round 1 (artifact lens): APPROVED
+
+I reviewed the diff cold, then reproduced both directions. Acceptance criteria
+checked one by one; the named acceptance test fails without the fix and passes
+with it. Verdict: approve.
+NOTE
+  cat > "$S/note-67.txt" <<'NOTE'
+## Review — round 1 (artifact lens): APPROVED
+
+Reviewed PR cold from the diff first, then reproduced both directions
+independently. I did not edit the deliverable.
+
+### Acceptance mapping
+1. Fresh worktree yields 0 CRLF — proven.
+2. The named test is green in that fresh worktree — 12 passed.
+
+### Non-blocking notes
+- make is absent on this host, so the gate was its exact pytest set.
+
+**Verdict: approve.**
+NOTE
+  cat > "$S/note-qa.txt" <<'NOTE'
+## QA sign-off: APPROVED
+
+Independently re-ran the evidence verification against the head, reviewed the
+trust-sensitive diff, and checked the acceptance criteria for the invariant.
+NOTE
+  cat > "$S/note-changes.txt" <<'NOTE'
+## Review round 1 — acceptance criteria checked, but not approved
+
+I request changes: the verifier isolation test does not fail without the fix.
+NOTE
+
+  echo "  a) green, no review: refused, logged, and the pass drains the next PR"
+  reset21
+  prs_list 201 202
+  pr_fixture 201 "$H201" "[t_3eec0001] no review recorded" '[]' '[]'
+  pr_fixture 202 "$H202" "[t_3eec0002] reviewed on the PR" '[]' \
+    "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"lead\"},\"commit\":{\"oid\":\"$H202\"}}]"
+  out=$(sweep21); rc=$?
+  check review-missing-exit 0 "$rc"
+  check_has review-missing-log "review missing: PR #201 green at $H201, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  check no-merge-unreviewed 0 "$(grep -c 'pr merge 201' "$S/gh.calls")"
+  check_has review-missing-drains "pr merge 202" "$(cat "$S/gh.calls")"
+  check_has review-ok-log "review ok: PR #202" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  b) same PR after a card note naming the reviewer and the criteria: merged"
+  reset21
+  prs_list 201
+  pr_fixture 201 "$H201" "[t_3eec0001] no review recorded" '[]' '[]'
+  add_note t_3eec0001 dev1 "$S/note-dev1.txt"
+  out=$(sweep21)
+  check_has card-note-merge "pr merge 201" "$(cat "$S/gh.calls")"
+  check_has card-note-evidence "authorised by card note t_3eec0001/" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has card-note-match-head "--match-head-commit $H201" "$(cat "$S/gh.calls")"
+
+  echo "  c) trust-sensitive path with a dev1 note only: refused, qa sign-off named"
+  reset21
+  prs_list 203
+  pr_fixture 203 "$H203" "[t_3eec0003] verifier hardening" \
+    '[{"path":"benchy/verification.py"}]' '[]'
+  add_note t_3eec0003 dev1 "$S/note-dev1.txt"
+  out=$(sweep21)
+  check no-merge-trust 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has trust-qa-named \
+    "review missing: PR #203 green at $H203, no qa sign-off for trust-sensitive paths (benchy/verification.py)" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  d) #67-style history (scripts/ + tests/, card note, green head): merged"
+  reset21
+  prs_list 204
+  pr_fixture 204 "$H204" "[t_3eec0004] force LF checkouts" \
+    '[{"path":".gitattributes"},{"path":"scripts/launch/install_matrix.py"},{"path":"tests/launch/test_install_matrix.py"}]' '[]'
+  add_note t_3eec0004 dev1 "$S/note-67.txt"
+  out=$(sweep21)
+  check_has style67-merge "pr merge 204" "$(cat "$S/gh.calls")"
+  check_has style67-evidence "authorised by card note t_3eec0004/" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  e) an approving PR review on the exact head authorises the merge"
+  reset21
+  prs_list 205
+  pr_fixture 205 "$H205" "[t_3eec0005] reviewed on the PR" '[]' \
+    "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H205\"}}]"
+  out=$(sweep21)
+  check_has pr-approval-merge "pr merge 205" "$(cat "$S/gh.calls")"
+  check_has pr-approval-evidence "authorised by approving PR review by alice" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  f) an approval of an earlier revision does not authorise this head"
+  reset21
+  prs_list 206
+  pr_fixture 206 "$H206" "[t_3eec0006] pushed after review" '[]' \
+    "[{\"state\":\"APPROVED\",\"author\":{\"login\":\"alice\"},\"commit\":{\"oid\":\"$H206X\"}}]"
+  out=$(sweep21)
+  check no-merge-stale-approval 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has stale-approval-log "review missing: PR #206 green at $H206, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  g) a qa note authorises a trust-sensitive path"
+  reset21
+  prs_list 207
+  pr_fixture 207 "$H207" "[t_3eec0007] evidence path" \
+    '[{"path":"evalops/core/evidence.py"}]' '[]'
+  add_note t_3eec0007 qa "$S/note-qa.txt"
+  out=$(sweep21)
+  check_has qa-note-merge "pr merge 207" "$(cat "$S/gh.calls")"
+  check_has qa-note-evidence "authorised by qa sign-off: card note t_3eec0007/" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  h) a 'request changes' note is not an approval"
+  reset21
+  prs_list 208
+  pr_fixture 208 "$H208" "[t_3eec0008] rework wanted" '[]' '[]'
+  add_note t_3eec0008 lead "$S/note-changes.txt"
+  out=$(sweep21)
+  check no-merge-changes 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has changes-log "review missing: PR #208 green at $H208, no review on record" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+}
+
 test_behind_head_is_updated_before_gating
+test_merge_requires_a_recorded_review
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]

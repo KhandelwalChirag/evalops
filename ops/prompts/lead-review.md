@@ -26,6 +26,12 @@
    - the local-ci sweep (`ops/bin/local-ci-sweep.sh`) serializes
      gate-then-merge and discards a green that fell BEHIND mid-gate; a
      `stale-green discarded <sha>` line is not "waiting on CI";
+   - a green head is only merged with a review on record: an approving PR
+     review on that exact head, or a card comment that approves and states the
+     acceptance criteria were checked. The sweep logs
+     `review missing: PR #<n> green at <sha>` and leaves the PR open when there
+     is none, and trust-sensitive paths (verifier, evidence, gateway, auth,
+     cost, sandbox) also need the `qa` sign-off;
    - otherwise comment a specific change list and leave it open.
 4. Run `hermes kanban dispatch` once.
 5. Reply with: merged PRs, PRs with a gate running, PRs sent back for changes,

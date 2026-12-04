@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Decide whether a PR head has review evidence on record (POLICY section 2/3).
+
+Reads `gh pr view <n> --json title,body,files,reviews` on stdin and prints
+"<verdict>\\t<detail>":
+
+  ok              approving PR review by <login>
+  ok              card note <task>/<comment-id> by <author>
+  ok              qa sign-off: <evidence>
+  missing-qa      <comma-separated trust-sensitive paths>
+  missing-review  (empty detail)
+
+Why this exists (t_3eec7ff3): the sweep merged PR #67 -- a `scripts/` + `tests/`
+change -- with no approving review on the PR. POLICY section 2 was satisfied only
+because a card comment happened to record the review the night before; nothing in
+the merger required it. Autonomy is fine, unrecorded autonomy is not, so the
+record is now a precondition and the evidence that satisfied it is logged.
+
+Evidence forms, in the order they are preferred:
+
+  a) an APPROVED review on the PR whose `commit.oid` is *this* head. A review of
+     an earlier revision does not authorise a later push.
+  b) a comment on the PR's linked card -- the `t_xxxxxxxx` id in the PR title or
+     body -- written by a reviewer profile (lead, qa, dev1, dev2, chief) that
+     says the change is approved and that the acceptance criteria were checked.
+     The comment's author is the reviewer the log names.
+
+Trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox) need
+`qa` evidence on top: an approving qa review or a qa card note. A lead/dev note
+alone is refused and the refusal names the missing sign-off.
+
+Card notes are read from the Kanban board DB read-only, so a wrong path can never
+create an empty database. Every read failure (gh down, DB moved) degrades to
+"missing-review": this gate fails closed, and a merge blocked by an unreadable
+record is visible in the sweep log instead of silent.
+"""
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+
+REVIEWERS = ("lead", "qa", "dev1", "dev2", "chief")
+
+# POLICY section 3's trust-sensitive surface, as it exists in this tree. A path
+# prefix match keeps the list honest: `benchy/auth.py` is covered, a new
+# `benchy/authz.py` is not silently claimed to be. Any path naming a sandbox is
+# treated as trust-sensitive too.
+TRUST_PREFIXES = (
+    "benchy/auth.py",
+    "benchy/costing.py",
+    "benchy/gateway.py",
+    "benchy/verification.py",
+    "evalops/core/evidence.py",
+    "evalops/gateway/",
+    "evalops/orchestrator/verify.py",
+    "evalops/orchestrator/artifact_verify.py",
+    "tests/benchy/test_benchy_auth.py",
+    "tests/benchy/test_benchy_cost.py",
+    "tests/benchy/test_benchy_evidence.py",
+    "tests/benchy/test_benchy_gateway.py",
+    "tests/test_gateway.py",
+)
+
+CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
+APPROVE = re.compile(r"\bapprov(?:e|ed|es|al)\b", re.I)
+CRITERIA = re.compile(r"acceptance[\s-]*(?:criteria|criterion|mapping|check|test)", re.I)
+REVIEW = re.compile(r"\breview", re.I)
+# A comment can contain "approve" and still refuse the change ("not approved",
+# "request changes"). Those never count as evidence.
+HOLD = re.compile(
+    r"request(?:ed|ing)?\s+changes|changes\s+requested|not\s+approv|no\s+approval"
+    r"|withheld|withholding|withhold\s+approval|approve\s+after",
+    re.I,
+)
+
+
+def emit(verdict, detail):
+    print("%s\t%s" % (verdict, detail))
+    return 0
+
+
+def is_review(author, body):
+    body = body or ""
+    if author not in REVIEWERS:
+        return False
+    if not (REVIEW.search(body) and APPROVE.search(body) and CRITERIA.search(body)):
+        return False
+    return HOLD.search(body) is None
+
+
+def linked_card(pr):
+    for text in (pr.get("title") or "", pr.get("body") or ""):
+        m = CARD_ID.search(text)
+        if m:
+            return m.group(0)
+    return ""
+
+
+def approving_logins(pr, sha):
+    logins = []
+    for review in pr.get("reviews") or []:
+        if (review.get("state") or "").upper() != "APPROVED":
+            continue
+        oid = (review.get("commit") or {}).get("oid") or ""
+        if oid != sha:
+            continue
+        login = ((review.get("author") or {}).get("login") or "").strip()
+        if login:
+            logins.append(login)
+    return logins
+
+
+def _snapshot(db_path):
+    """Copy the board DB and its WAL into a private temp directory.
+
+    The board lives on a Windows mount (`/mnt/c/...`) when the sweep runs under
+    WSL, and opening it there fails with "disk I/O error": SQLite's locking does
+    not work over 9p, and `immutable=1` would ignore the WAL and hide a review
+    written minutes ago. A private copy answers both: the WAL is replayed
+    locally, and nothing ever writes to the live board.
+
+    Returns (temp_dir, db_copy). The caller removes temp_dir.
+    """
+    tmp = tempfile.mkdtemp(prefix="benchy-kb.")
+    copy = os.path.join(tmp, "kanban.db")
+    shutil.copyfile(db_path, copy)
+    wal = db_path + "-wal"
+    if os.path.exists(wal):
+        shutil.copyfile(wal, copy + "-wal")
+    return tmp, copy
+
+
+def card_notes(db_path, card):
+    if not card or not db_path or not os.path.exists(db_path):
+        return []
+    try:
+        tmp, copy = _snapshot(db_path)
+    except Exception:
+        return []
+    try:
+        con = sqlite3.connect(copy)
+        try:
+            rows = con.execute(
+                "select id, author, body from task_comments where task_id = ? order by id desc",
+                (card,),
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return []
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return [row for row in rows if is_review(row[1], row[2])]
+
+
+def main():
+    sha = sys.argv[1]
+    db_path = sys.argv[2] if len(sys.argv) > 2 else ""
+    try:
+        pr = json.load(sys.stdin)
+    except Exception:
+        return emit("missing-review", "")
+
+    files = []
+    for entry in pr.get("files") or []:
+        if isinstance(entry, dict):
+            files.append(entry.get("path") or "")
+    trust = [p for p in files if p.startswith(TRUST_PREFIXES) or "sandbox" in p.lower()]
+    card = linked_card(pr)
+    approvals = approving_logins(pr, sha)
+    notes = card_notes(db_path, card)
+
+    if trust:
+        qa_login = next((l for l in approvals if l.lower().split("-")[0] == "qa"), "")
+        qa_note = next((n for n in notes if n[1] == "qa"), None)
+        if qa_login:
+            return emit("ok", "qa sign-off: approving PR review by %s" % qa_login)
+        if qa_note:
+            return emit("ok", "qa sign-off: card note %s/%s by qa" % (card, qa_note[0]))
+        return emit("missing-qa", ",".join(trust))
+
+    if approvals:
+        return emit("ok", "approving PR review by %s" % approvals[-1])
+    if notes:
+        note = notes[0]
+        return emit("ok", "card note %s/%s by %s" % (card, note[0], note[1]))
+    return emit("missing-review", "")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -21,6 +21,15 @@ A PR may merge only when all of the following are true:
 If required checks are unavailable, the card uses a `local-only` contract and
 `lead` must run the equivalent gates locally and record the commands in the PR.
 
+The `local-ci` sweep enforces items 2 and 3 mechanically: a green head with no
+review on record is not merged (`review missing: PR #<n> green at <sha>, no
+review on record`), and trust-sensitive paths additionally need the `qa`
+sign-off. Accepted evidence is an approving PR review on that exact head, or a
+card comment by `lead`/`qa`/`dev1`/`dev2`/`chief` that approves the change and
+states the acceptance criteria were checked (`ops/bin/review-evidence.py`).
+Record the review on the card before the head goes green; the sweep does not
+infer it from a green check.
+
 Never merge with a red, pending, missing, skipped, or neutral required check.
 Never merge a PR that edits its own tests to pass.
 
