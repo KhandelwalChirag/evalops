@@ -883,6 +883,12 @@ Pushed the fix.'
   ask "$H" "$(prjson '[t_3eec0019] x' '[]' '[]')"
   check helper-quoted-approval "$(printf 'missing-review\t')" "$OUT"
   check helper-quoted-approval-rc 1 "$RC"
+
+  echo "  s) a comment that only quotes the verdict rule is not a verdict"
+  note t_3eec0020 lead 'The card describes the rule: one sentence saying the change was "reviewed … approved" together with the acceptance criteria counts as a verdict.'
+  ask "$H" "$(prjson '[t_3eec0020] x' '[]' '[]')"
+  check helper-quoted-rule "$(printf 'missing-review\t')" "$OUT"
+  check helper-quoted-rule-rc 1 "$RC"
 }
 
 test_gate_bound_and_signals
