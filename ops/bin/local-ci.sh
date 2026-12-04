@@ -166,6 +166,13 @@ cd "$WT" || exit 2
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$ROOT/.uv-cache}"
 export UV_PROJECT_ENVIRONMENT="$WT/.venv"
 
+# Private scratch for the lead-sweep acceptance suite. Its cases must not see
+# the caller's TMPDIR, and must never fall back to the real
+# <state>/lead-sweep.lock that a live sweep may be holding. Inside $WT so the
+# worktree cleanup removes it with everything else.
+SWEEP_SELFTEST_DIR="$WT/.sweepselftest"
+mkdir -p "$SWEEP_SELFTEST_DIR/tmp" "$SWEEP_SELFTEST_DIR/state" 2>/dev/null || true
+
 run_gate() {
   local name="$1"; shift
   echo "=== $name ===" >>"$LOG"
@@ -205,6 +212,21 @@ elif ! run_gate "lockselftest" env -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
   # Its cases use mktemp with a private LOCAL_CI_LOCK/LOCAL_CI_ROOT, so the
   # real lock and sweep.log stay untouched.
   FAILED="lockselftest"
+elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
+    -u LEAD_SWEEP_REPO -u LEAD_SWEEP_PROFILE -u LEAD_SWEEP_PROMPT \
+    -u LEAD_SWEEP_HERMES -u LEAD_SWEEP_STALE_MINUTES \
+    TMPDIR="$SWEEP_SELFTEST_DIR/tmp" LEAD_SWEEP_STATE="$SWEEP_SELFTEST_DIR/state" \
+    bash ops/bin/test-lead-sweep; then
+  # ops/bin/test-lead-sweep is the acceptance suite for the lead review sweep:
+  # it pins that ops/prompts/lead-review.md does not run this gate (the
+  # regression that had the 2-hourly lead cron killed twice by its own timeout)
+  # and that lead-sweep --plan/--merge keep their contracts. Nothing invoked it,
+  # so a PR could break either and still go green (t_59e508a6). ~15 s, no
+  # network, no gh (the suite stubs it on PATH), no Docker. An unavailable
+  # suite is a red gate, never a skip -- a skipped check is the bug. The env
+  # scrub keeps a caller's LEAD_SWEEP_* out of the suite, and the private
+  # TMPDIR/state keep it off the real <state>/lead-sweep.lock a live sweep holds.
+  FAILED="sweepselftest"
 else
   # The gate host must be able to build the harness image, so a missing Docker
   # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
