@@ -111,15 +111,40 @@ log() {
   printf '%s lead-sweep[%s] %s\n' "$(now_iso)" "$$" "$*" >>"$LOG" 2>/dev/null || true
 }
 
-# Read one field out of the lock's owner file. Empty when absent.
-owner_field() {
-  [ -f "$OWNER" ] || return 0
-  sed -n "s/^$1=//p" "$OWNER" 2>/dev/null | head -1
+# Read one field out of the owner file of lock dir $1. Empty when absent.
+owner_field_in() {
+  [ -f "$1/owner" ] || return 0
+  sed -n "s/^$2=//p" "$1/owner" 2>/dev/null | head -1
 }
 
-# Prints the path when the lock dir is older than $1 minutes; empty otherwise.
+owner_field() { owner_field_in "$LOCK" "$1"; }
+
+# Prints the path when the lock dir $1 is older than STALE_MIN minutes; empty
+# otherwise.
 older_than() {
-  find "$LOCK" -maxdepth 0 -mmin "+$1" 2>/dev/null
+  find "$1" -maxdepth 0 -mmin "+$STALE_MIN" 2>/dev/null
+}
+
+# Prints why the lock dir $1 is abandoned and returns 0; returns 1 when it is
+# held. A dead owner pid wins over age: a sweep killed with SIGKILL cannot run
+# its EXIT trap, so its lock would otherwise cost the next window the whole
+# STALE_MIN cut-off. Pid reuse is safe here: a recycled pid looks alive and the
+# age rule decides, which is the old behaviour.
+abandon_reason() {
+  local dir="$1" pid
+  pid="$(owner_field_in "$dir" pid)"
+  case "$pid" in
+    ''|*[!0-9]*) pid="" ;;
+  esac
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    printf 'dead-owner pid=%s' "$pid"
+    return 0
+  fi
+  if [ -n "$(older_than "$dir")" ]; then
+    printf 'stale-age'
+    return 0
+  fi
+  return 1
 }
 
 lock_description() {
@@ -156,24 +181,25 @@ acquire() {
     return 0
   fi
 
-  # Someone holds it. Abandoned only when the directory is older than
-  # STALE_MIN minutes; a running sweep touches its lock every 20s, so a live
-  # sweep is never stale.
-  if [ -n "$(older_than "$STALE_MIN")" ]; then
-    local victim="$LOCK.stale.$$" desc
+  # Someone holds it, or a killed sweep left it behind. Break only what
+  # abandon_reason() calls abandoned: a live sweep touches its lock every 20s
+  # and its owner pid is alive, so a live lock fails both tests.
+  local reason victim desc
+  if reason="$(abandon_reason "$LOCK")"; then
+    victim="$LOCK.stale.$$"
     desc="$(lock_description)"
     # Rename, don't rm: only one of two racing breakers can win the rename,
-    # and a fresh lock that slipped in between is put back untouched.
+    # and a lock a live sweep slipped in between is put back untouched.
     if mv "$LOCK" "$victim" 2>/dev/null; then
-      if [ -z "$(find "$victim" -maxdepth 0 -mmin "+$STALE_MIN" 2>/dev/null)" ]; then
+      if ! reason="$(abandon_reason "$victim")"; then
         mv "$victim" "$LOCK" 2>/dev/null || true
         HELD_MSG="$desc"
         log "held (raced a fresh lock onto the stale path)"
         return 1
       fi
       rm -rf "$victim"
-      printf 'broke stale lock: %s\n' "${desc#held by }"
-      log "broke stale lock: ${desc#held by }"
+      printf 'broke stale lock: %s (reason=%s)\n' "${desc#held by }" "$reason"
+      log "broke stale lock: ${desc#held by } (reason=$reason)"
       if mkdir "$LOCK" 2>/dev/null; then
         write_owner
         log "acquired mode=$MODE after breaking stale lock"
@@ -461,7 +487,7 @@ case "$MODE" in
     # Read-only: a probe never takes the lock and never disturbs a live sweep.
     if [ -d "$LOCK" ]; then
       lock_description
-      if [ -n "$(older_than "$STALE_MIN")" ]; then
+      if [ -n "$(older_than "$LOCK")" ]; then
         echo "(lock is older than ${STALE_MIN}m; a run would break it)"
       fi
       exit 0
