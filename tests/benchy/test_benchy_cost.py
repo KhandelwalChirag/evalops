@@ -13,7 +13,7 @@ from benchy.costing import (
 )
 from benchy.domain import Budget
 from benchy.preflight import preflight
-from benchy.report import build_summary
+from benchy.report import build_summary, render_markdown
 from benchy.states import FailureClass
 
 
@@ -72,6 +72,18 @@ def test_cost_status_model_distinguishes_unknown_from_known_free():
             unknown_price_calls=1,
             cost_usd=0.0,
             fallback=CostStatus.KNOWN_FREE.value,
+        )
+        == CostStatus.UNKNOWN.value
+    )
+    # A priced call whose streamed response carried no usage has unknown token
+    # counts: the price is known but the spend is not, so it is UNKNOWN, not $0.
+    assert (
+        observed_cost_status(
+            calls=1,
+            unknown_price_calls=0,
+            unknown_usage_calls=1,
+            cost_usd=0.0,
+            fallback=CostStatus.KNOWN.value,
         )
         == CostStatus.UNKNOWN.value
     )
@@ -140,6 +152,83 @@ def test_unknown_price_run_is_unknown_never_dollar_zero(context, run_factory, ap
     assert trial["cost_status"] == CostStatus.UNKNOWN.value
     assert trial["cost_usd"] == 0.0
     assert trial["prompt_tokens"] > 0
+
+
+def test_streamed_no_usage_on_a_priced_model_reports_unknown_not_dollar_zero(
+    context, run_factory
+):
+    """A priced model whose stream carried no usage must not render $0.0000.
+
+    This walks the real chain: a gateway ledger row with ``usage_known=false``
+    -> trial gateway stats -> Trial.cost_status -> build_summary ->
+    report.md. The row's own ``cost_status`` says KNOWN on purpose: only the
+    unknown-usage state can turn the report honest.
+    """
+    run = run_factory(models=["fixture-model"], tasks=["write-greeting"])
+    trial = context.store.list_trials(run.run_id)[0]
+    log_dir = context.settings.run_dir(run.run_id) / "trials" / trial.trial_id
+    log_dir.mkdir(parents=True, exist_ok=True)
+    row = {
+        "ts": 0.0,
+        "run_id": run.run_id,
+        "trial_id": trial.trial_id,
+        "model": trial.model_id,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost_usd": 0.0,
+        "price_known": True,
+        "cost_status": CostStatus.KNOWN.value,
+        "usage_known": False,
+        "status": 200,
+        "streamed": True,
+        "duration_s": 0.1,
+        "path": "/v1/chat/completions",
+        "request_sha": "",
+        "response_sha": "",
+        "error": "",
+        "budget_exceeded": "",
+    }
+    (log_dir / "gateway.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    stats = context.executor._gateway_stats(trial)
+    assert stats["calls"] == 1
+    assert stats["unknown_usage_calls"] == 1
+    assert stats["unknown_price_calls"] == 0
+    assert stats["price_known"] is True
+    assert stats["cost_status"] == CostStatus.UNKNOWN.value
+    assert stats["usd_cap_enforceable"] is False
+
+    verification = dict(trial.verification or {})
+    verification["gateway"] = stats
+    context.store.set_trial_state(
+        trial.trial_id, trial.state, verification=verification
+    )
+    trial = context.store.get_trial(trial.trial_id)
+    assert trial.cost_status == CostStatus.UNKNOWN.value
+
+    stored_run = context.store.get_run(run.run_id)
+    summary = build_summary(context.store, context.settings, stored_run)
+    cost = summary["cost"]
+    assert cost["cost_status"] == CostStatus.UNKNOWN.value
+    assert cost["display"] == "unknown"
+    assert cost["unknown_usage_calls"] == 1
+    assert cost["price_known"] is True
+    assert cost["usage_known"] is False
+    assert cost["usd_is_lower_bound"] is True
+    assert summary["cost_dashboard"]["budget"]["usd_cap_enforceable"] is False
+    assert summary["cost_dashboard"]["tokens"]["prompt_tokens"] == 0
+    assert summary["integrity"]["unknown_usage_priced_as_known_zero"] == 0
+    assert summary["integrity"]["cost_status_conflicts"] == 0
+
+    md = render_markdown(summary, stored_run)
+    cost_section = md.split("## Cost truth")[1].split("##")[0]
+    assert "Cost status: **UNKNOWN**" in cost_section
+    assert "Evaluated agent: **unknown**" in cost_section
+    assert "Evaluated agent: **$0.0000**" not in md
+    per_task_section = md.split("## Per-task")[1].split("## Cost truth")[0]
+    assert "$0.0000" not in per_task_section
+    assert "Unknown-usage calls: 1" in cost_section
+    assert "not $0.00" in cost_section
 
 
 # ---------------------------------------------------------------- known free

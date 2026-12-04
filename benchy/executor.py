@@ -1073,6 +1073,7 @@ class TrialExecutor:
                     "completion_tokens": call.get("completion_tokens", 0),
                     "cost_usd": call.get("cost_usd", 0.0),
                     "price_known": call.get("price_known", True),
+                    "usage_known": call.get("usage_known", True),
                     "cost_status": call.get("cost_status", CostStatus.UNKNOWN.value),
                     "status": status,
                     "duration_s": call.get("duration_s", 0.0),
@@ -1088,8 +1089,11 @@ class TrialExecutor:
                     "prompt_tokens": call.get("prompt_tokens", 0),
                     "completion_tokens": call.get("completion_tokens", 0),
                     "price_known": call.get("price_known", True),
+                    "usage_known": call.get("usage_known", True),
                     "cost_status": call.get("cost_status", CostStatus.UNKNOWN.value),
-                    "usd_cap_enforceable": bool(call.get("price_known", True)),
+                    "usd_cap_enforceable": bool(
+                        call.get("price_known", True) and call.get("usage_known", True)
+                    ),
                 },
             )
 
@@ -1116,15 +1120,21 @@ class TrialExecutor:
                 gateway["unknown_completion_tokens"] = int(
                     gateway.get("unknown_completion_tokens", 0)
                 ) + int(call.get("completion_tokens") or 0)
+            if not call.get("usage_known", True):
+                gateway["unknown_usage_calls"] = int(gateway.get("unknown_usage_calls", 0)) + 1
             gateway["cost_usd"] = round(float(gateway.get("cost_usd", 0.0)) + float(call.get("cost_usd") or 0.0), 6)
             gateway["price_known"] = int(gateway.get("unknown_price_calls", 0)) == 0
             gateway["cost_status"] = observed_cost_status(
                 calls=int(gateway.get("calls", 0)),
                 unknown_price_calls=int(gateway.get("unknown_price_calls", 0)),
+                unknown_usage_calls=int(gateway.get("unknown_usage_calls", 0)),
                 cost_usd=float(gateway.get("cost_usd", 0.0)),
                 fallback=str(call.get("cost_status") or CostStatus.UNKNOWN.value),
             )
-            gateway["usd_cap_enforceable"] = int(gateway.get("unknown_price_calls", 0)) == 0
+            gateway["usd_cap_enforceable"] = (
+                int(gateway.get("unknown_price_calls", 0)) == 0
+                and int(gateway.get("unknown_usage_calls", 0)) == 0
+            )
             verification["gateway"] = gateway
             self.store.set_trial_state(
                 trial.trial_id,
@@ -1145,6 +1155,7 @@ class TrialExecutor:
         completion = 0
         cost = 0.0
         unknown = 0
+        unknown_usage = 0
         unknown_prompt = 0
         unknown_completion = 0
         errors = 0
@@ -1167,13 +1178,17 @@ class TrialExecutor:
                     unknown += 1
                     unknown_prompt += int(row.get("prompt_tokens") or 0)
                     unknown_completion += int(row.get("completion_tokens") or 0)
+                if not row.get("usage_known", True):
+                    # A streamed call that carried no usage object. Its token
+                    # counts (and therefore cost) are unknown, not zero.
+                    unknown_usage += 1
                 if row.get("cost_status"):
                     fallback_status = str(row["cost_status"])
                 if status >= 400:
                     errors += 1
                 if row.get("budget_exceeded"):
                     budget_exceeded = True
-        if unknown:
+        if unknown or unknown_usage:
             fallback_status = CostStatus.UNKNOWN.value
         elif calls == 0:
             fallback_status = str(
@@ -1183,6 +1198,7 @@ class TrialExecutor:
         cost_status = observed_cost_status(
             calls=calls,
             unknown_price_calls=unknown,
+            unknown_usage_calls=unknown_usage,
             cost_usd=cost,
             fallback=fallback_status,
         )
@@ -1192,10 +1208,11 @@ class TrialExecutor:
             "completion_tokens": completion,
             "cost_usd": round(cost, 6),
             "unknown_price_calls": unknown,
+            "unknown_usage_calls": unknown_usage,
             "unknown_prompt_tokens": unknown_prompt,
             "unknown_completion_tokens": unknown_completion,
             "cost_status": cost_status,
-            "usd_cap_enforceable": unknown == 0,
+            "usd_cap_enforceable": unknown == 0 and unknown_usage == 0,
             "errors": errors,
             "statuses": statuses,
             "budget_exceeded": budget_exceeded,

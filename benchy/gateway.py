@@ -62,6 +62,43 @@ def estimate_prompt_tokens(messages: Any) -> int:
     return max(1, chars // 4)
 
 
+def usage_from_sse(payload: bytes) -> Optional[dict[str, int]]:
+    """Return the provider's ``usage`` from an OpenAI-compatible SSE stream.
+
+    A streamed call carries no JSON body; the accounting (when the upstream is
+    asked with ``stream_options.include_usage``) arrives in the final ``data:``
+    chunk. Return ``None`` when the stream contains no usage at all — the caller
+    must then record unknown usage rather than estimate a completion count from
+    bytes that are protocol framing, not model output.
+    """
+    usage: Optional[dict[str, Any]] = None
+    for line in payload.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:"):].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+    if usage is None:
+        return None
+    counts: list[int] = []
+    for key in ("prompt_tokens", "completion_tokens"):
+        value = usage.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            # A usage object that omits one of the two counts is not partial
+            # truth: coercing the missing side to 0 would record and price a
+            # measured zero for a number the upstream never reported.
+            return None
+        counts.append(value)
+    return {"prompt_tokens": counts[0], "completion_tokens": counts[1]}
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -109,6 +146,9 @@ class CallRecord:
     error: str = ""
     budget_exceeded: str = ""
     cost_status: str = CostStatus.UNKNOWN.value
+    # False when a streamed call carried no usable ``usage`` object. The token
+    # counts are then genuinely unknown, not a measured zero.
+    usage_known: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -121,6 +161,7 @@ class CallRecord:
             "cost_usd": self.cost_usd,
             "price_known": self.price_known,
             "cost_status": self.cost_status,
+            "usage_known": self.usage_known,
             "status": self.status,
             "duration_s": round(self.duration_s, 4),
             "path": self.path,
@@ -139,6 +180,7 @@ class GatewayStats:
     completion_tokens: int = 0
     cost_usd: float = 0.0
     unknown_price_calls: int = 0
+    unknown_usage_calls: int = 0
     cost_status: str = CostStatus.UNKNOWN.value
     errors: int = 0
     budget_exceeded: bool = False
@@ -151,8 +193,11 @@ class GatewayStats:
             "completion_tokens": self.completion_tokens,
             "cost_usd": round(self.cost_usd, 6),
             "unknown_price_calls": self.unknown_price_calls,
+            "unknown_usage_calls": self.unknown_usage_calls,
             "cost_status": self.cost_status,
-            "usd_cap_enforceable": self.unknown_price_calls == 0,
+            "usd_cap_enforceable": (
+                self.unknown_price_calls == 0 and self.unknown_usage_calls == 0
+            ),
             "errors": self.errors,
             "budget_exceeded": self.budget_exceeded,
             "budget_reason": self.budget_reason,
@@ -254,6 +299,52 @@ class Gateway:
             )
         return True, "", remaining_completion
 
+    def _upstream_request(
+        self, method: str, url: str, headers: dict[str, str], body: bytes
+    ) -> urllib.request.Request:
+        request = urllib.request.Request(url=url, data=body or None, method=method)
+        for key, value in headers.items():
+            if key.lower() in _HOP_BY_HOP:
+                continue
+            if key.lower() == "authorization" and self.config.upstream_api_key:
+                continue
+            request.add_header(key, value)
+        if self.config.upstream_api_key:
+            request.add_header("Authorization", f"Bearer {self.config.upstream_api_key}")
+        if body:
+            request.add_header("Content-Type", "application/json")
+        return request
+
+    def _send(
+        self, request: urllib.request.Request
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Send one upstream attempt and return (status, headers, body)."""
+        try:
+            response = urllib.request.urlopen(request, timeout=self.config.timeout_s)
+            payload = response.read()
+            headers = {
+                k: v
+                for k, v in response.headers.items()
+                if k.lower() not in _HOP_BY_HOP
+            }
+            return response.status, headers, payload
+        except urllib.error.HTTPError as exc:
+            return (
+                exc.code,
+                {"Content-Type": exc.headers.get("Content-Type", "application/json")},
+                exc.read(),
+            )
+        except urllib.error.URLError as exc:
+            payload = json.dumps(
+                {
+                    "error": {
+                        "message": f"benchy gateway: upstream unreachable: {exc.reason}",
+                        "type": "upstream_unreachable",
+                    }
+                }
+            ).encode()
+            return 502, {"Content-Type": "application/json"}, payload
+
     def forward(
         self, method: str, path: str, headers: dict[str, str], body: bytes
     ) -> tuple[int, dict[str, str], bytes, dict[str, Any], bool]:
@@ -263,11 +354,15 @@ class Gateway:
         except (json.JSONDecodeError, UnicodeDecodeError):
             request_body = {}
 
+        usage_option_injected = False
+        client_stream_options: Any = None
+
         if path.rstrip("/").endswith("/chat/completions"):
             allowed, reason, remaining = self._budget_check(request_body)
             if not allowed:
                 return self._budget_response(reason, request_body)
 
+            mutated = False
             # Clamp the completion budget without altering provider semantics:
             # the client's own max_tokens is a request, the cap is policy. When
             # the client sends none, inject the per-call ceiling (or what is
@@ -282,43 +377,57 @@ class Gateway:
                 not isinstance(max_tokens, int) or max_tokens <= 0 or max_tokens > limit
             ):
                 request_body["max_tokens"] = limit
+                mutated = True
+
+            # Streaming responses only carry token accounting when the request
+            # asks for it (OpenAI-compatible ``stream_options``). Without this
+            # the gateway has no usage to record and must fall back to unknown.
+            # Remember what the client sent: an upstream that predates the
+            # parameter rejects it with a 400, and that must not fail the call.
+            client_stream_options = request_body.get("stream_options")
+            if request_body.get("stream") and not (
+                isinstance(client_stream_options, dict)
+                and "include_usage" in client_stream_options
+            ):
+                options = (
+                    dict(client_stream_options)
+                    if isinstance(client_stream_options, dict)
+                    else {}
+                )
+                options["include_usage"] = True
+                request_body["stream_options"] = options
+                mutated = True
+                usage_option_injected = True
+
+            if mutated:
                 body = json.dumps(request_body).encode("utf-8")
 
         url = self.target_url(path)
-        request = urllib.request.Request(url=url, data=body or None, method=method)
-        for key, value in headers.items():
-            if key.lower() in _HOP_BY_HOP:
-                continue
-            if key.lower() == "authorization" and self.config.upstream_api_key:
-                continue
-            request.add_header(key, value)
-        if self.config.upstream_api_key:
-            request.add_header("Authorization", f"Bearer {self.config.upstream_api_key}")
-        if body:
-            request.add_header("Content-Type", "application/json")
+        request = self._upstream_request(method, url, headers, body)
 
         started = time.time()
         streamed = bool(request_body.get("stream"))
-        try:
-            response = urllib.request.urlopen(request, timeout=self.config.timeout_s)
-            payload = response.read()
-            status = response.status
-            resp_headers = {
-                k: v
-                for k, v in response.headers.items()
-                if k.lower() not in _HOP_BY_HOP
-            }
-        except urllib.error.HTTPError as exc:
-            payload = exc.read()
-            status = exc.code
-            resp_headers = {"Content-Type": exc.headers.get("Content-Type", "application/json")}
-        except urllib.error.URLError as exc:
-            payload = json.dumps(
-                {"error": {"message": f"benchy gateway: upstream unreachable: {exc.reason}",
-                           "type": "upstream_unreachable"}}
-            ).encode()
-            status = 502
-            resp_headers = {"Content-Type": "application/json"}
+        status, resp_headers, payload = self._send(request)
+        if (
+            usage_option_injected
+            and status == 400
+            and b"stream_options" in payload
+        ):
+            # The upstream does not accept stream_options. Retry exactly once
+            # without it; accounting then falls back to unknown usage instead of
+            # turning a measurement into an HTTP 400.
+            retry_body = dict(request_body)
+            if isinstance(client_stream_options, dict):
+                retry_body["stream_options"] = client_stream_options
+            else:
+                retry_body.pop("stream_options", None)
+            body = json.dumps(retry_body).encode("utf-8")
+            request = self._upstream_request(method, url, headers, body)
+            status, resp_headers, payload = self._send(request)
+            request_body = retry_body
+
+        if "text/event-stream" in str(resp_headers.get("Content-Type") or "").lower():
+            streamed = True
 
         self.record(
             path=path,
@@ -368,16 +477,28 @@ class Gateway:
     ) -> CallRecord:
         prompt_tokens = 0
         completion_tokens = 0
+        usage_known = True
         response_json: dict[str, Any] = {}
         try:
             response_json = json.loads(response_payload.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             response_json = {}
         usage = response_json.get("usage") if isinstance(response_json, dict) else None
+        if not isinstance(usage, dict) and streamed:
+            # SSE body: the final data chunk carries provider usage when the
+            # upstream honoured ``stream_options.include_usage``.
+            usage = usage_from_sse(response_payload)
         if isinstance(usage, dict):
             prompt_tokens = int(usage.get("prompt_tokens") or 0)
             completion_tokens = int(usage.get("completion_tokens") or 0)
-        if not prompt_tokens and not completion_tokens:
+        elif streamed:
+            # No usage at all in a streamed response: token counts are unknown.
+            # Never estimate a completion count from SSE framing, and never
+            # price an unknown as a known zero.
+            prompt_tokens = 0
+            completion_tokens = 0
+            usage_known = False
+        else:
             prompt_tokens = estimate_prompt_tokens(
                 request_body.get("messages") or request_body.get("prompt") or ""
             )
@@ -405,6 +526,11 @@ class Gateway:
                 + completion_tokens / 1_000_000 * model_ref.output_per_1m,
                 6,
             )
+        record_status = status_value
+        if not usage_known:
+            # The price may be known, but the token counts are not: pricing an
+            # unknown usage at zero would claim a measured cost of $0.00.
+            record_status = CostStatus.UNKNOWN.value
         if status >= 500 or status == 429:
             # A rejected call still has a real (usually empty) usage record; the
             # Guardian uses the status, not an invented token count.
@@ -431,7 +557,8 @@ class Gateway:
                 else ""
             ),
             budget_exceeded=budget_reason,
-            cost_status=status_value,
+            cost_status=record_status,
+            usage_known=usage_known,
         )
         self._append(record, request_body, response_payload)
         with self._lock:
@@ -441,9 +568,12 @@ class Gateway:
             self.stats.cost_usd = round(self.stats.cost_usd + cost, 6)
             if not price_known:
                 self.stats.unknown_price_calls += 1
+            if not usage_known:
+                self.stats.unknown_usage_calls += 1
             self.stats.cost_status = observed_cost_status(
                 calls=self.stats.calls,
                 unknown_price_calls=self.stats.unknown_price_calls,
+                unknown_usage_calls=self.stats.unknown_usage_calls,
                 cost_usd=self.stats.cost_usd,
                 fallback=status_value,
             )
@@ -483,6 +613,7 @@ class Gateway:
                     },
                     "cost_usd": record.cost_usd,
                     "price_known": record.price_known,
+                    "usage_known": record.usage_known,
                     "status": record.status,
                 }
                 with open(self._transcript_path, "a", encoding="utf-8") as f:
@@ -562,6 +693,7 @@ class RunBudget:
     completion_tokens: int = 0
     calls: int = 0
     unknown_price_calls: int = 0
+    unknown_usage_calls: int = 0
     cost_status: str = CostStatus.UNKNOWN.value
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
@@ -573,9 +705,12 @@ class RunBudget:
             self.completion_tokens += int(call.get("completion_tokens", 0))
             if not call.get("price_known", True):
                 self.unknown_price_calls += 1
+            if not call.get("usage_known", True):
+                self.unknown_usage_calls += 1
             self.cost_status = observed_cost_status(
                 calls=self.calls,
                 unknown_price_calls=self.unknown_price_calls,
+                unknown_usage_calls=self.unknown_usage_calls,
                 cost_usd=self.spent_usd,
                 fallback=str(call.get("cost_status") or CostStatus.UNKNOWN.value),
             )
@@ -593,6 +728,9 @@ class RunBudget:
                 "completion_tokens": self.completion_tokens,
                 "calls": self.calls,
                 "unknown_price_calls": self.unknown_price_calls,
+                "unknown_usage_calls": self.unknown_usage_calls,
                 "cost_status": self.cost_status,
-                "usd_cap_enforceable": self.unknown_price_calls == 0,
+                "usd_cap_enforceable": (
+                    self.unknown_price_calls == 0 and self.unknown_usage_calls == 0
+                ),
             }

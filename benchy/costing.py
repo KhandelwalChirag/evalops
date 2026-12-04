@@ -133,13 +133,19 @@ def observed_cost_status(
     unknown_price_calls: int,
     cost_usd: float,
     fallback: str = CostStatus.UNKNOWN.value,
+    unknown_usage_calls: int = 0,
 ) -> str:
     """Classify an observed call ledger (trial, run, or gateway log).
 
     ``fallback`` is used when there were no calls at all: the run has no
     observed spend, so the model's price status is the honest answer.
+    ``unknown_usage_calls`` counts calls whose token usage the upstream never
+    reported. Their cost cannot be derived from the price, so the total is a
+    lower bound even when every price is known: ``UNKNOWN``, never ``$0.00``.
     """
     if int(unknown_price_calls or 0) > 0:
+        return CostStatus.UNKNOWN.value
+    if int(unknown_usage_calls or 0) > 0:
         return CostStatus.UNKNOWN.value
     if int(calls or 0) <= 0:
         return normalize_status(fallback)
