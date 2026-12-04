@@ -504,6 +504,12 @@ args = sys.argv[1:]
 prs = json.load(open(os.environ["FAKE_GH_PRS"]))
 if args[:2] == ["pr", "list"]:
     print(json.dumps(prs))
+elif args[:2] == ["pr", "view"]:
+    print(json.dumps([p for p in prs if p["number"] == int(args[2])][0]))
+elif args[:2] == ["pr", "merge"]:
+    with open(os.environ["FAKE_GH_LOG"], "a") as fh:
+        fh.write(" ".join(args) + "\n")
+    print("ok")
 elif args[:1] == ["api"]:
     sha = args[1].split("/commits/")[1].split("/")[0]
     path = os.path.join(os.environ["FAKE_GH_STATUS_DIR"], sha + ".json")
@@ -527,16 +533,18 @@ PY
 
   local dirty waiting
   dirty=$(grep -c 'dirty:' "$dir/plan.out" || true)
-  [ "$dirty" = 2 ] \
-    || { bad "$name" "expected 2 dirty lines, got $dirty: $(cat "$dir/plan.out")"; return; }
+  [ "$dirty" = 1 ] \
+    || { bad "$name" "expected 1 dirty line, got $dirty: $(cat "$dir/plan.out")"; return; }
   grep -qE "^PR #86 ${sha_dirty:0:12} dirty: conflicts with master" "$dir/plan.out" \
     || { bad "$name" "DIRTY head not reported as a conflict on master: $(cat "$dir/plan.out")"; return; }
-  grep -qE "^PR #87 ${sha_draft:0:12} dirty:" "$dir/plan.out" \
-    || { bad "$name" "DRAFT head not reported as dirty: $(cat "$dir/plan.out")"; return; }
+  # A DRAFT merge-state head is a draft, not a DIRTY head (t_82150b6b gives
+  # drafts their own bucket and reason).
+  grep -qE "^PR #87 ${sha_draft:0:12} draft: author must mark it ready for review$" "$dir/plan.out" \
+    || { bad "$name" "DRAFT head not reported as a draft: $(cat "$dir/plan.out")"; return; }
   waiting=$(grep -c 'waiting on the gate' "$dir/plan.out" || true)
   [ "$waiting" = 0 ] \
     || { bad "$name" "unmergeable heads still reported waiting: $(cat "$dir/plan.out")"; return; }
-  grep -qE '^pass: waiting=0 failed=2 eligible=0 deferred=0 budget=3$' "$dir/plan.out" \
+  grep -qE '^pass: waiting=0 failed=1 eligible=0 deferred=0 draft=1 budget=3$' "$dir/plan.out" \
     || { bad "$name" "unexpected tally: $(grep '^pass:' "$dir/plan.out")"; return; }
 
   # BLOCKED is not the same animal. This repo's only required check is
@@ -553,8 +561,125 @@ PY
   [ "$rc" = 0 ] || { bad "$name" "blocked-plan exited $rc: $(cat "$dir/blocked.out")"; return; }
   grep -qE "^PR #88 ${sha_blocked:0:12} waiting on the gate: no live local-ci status$" "$dir/blocked.out" \
     || { bad "$name" "BLOCKED head was not left waiting: $(cat "$dir/blocked.out")"; return; }
-  grep -qE '^pass: waiting=1 failed=0 eligible=0 deferred=0 budget=3$' "$dir/blocked.out" \
+  grep -qE '^pass: waiting=1 failed=0 eligible=0 deferred=0 draft=0 budget=3$' "$dir/blocked.out" \
     || { bad "$name" "BLOCKED head changed the tally: $(grep '^pass:' "$dir/blocked.out")"; return; }
+
+  ok "$name"
+}
+
+# Named acceptance test from t_82150b6b: a draft head is reported as a draft and
+# never as "waiting on the gate". `local-ci-sweep.sh` filters drafts out
+# (`not r.get("isDraft")`), so no tick will ever gate one: waiting is a state
+# that cannot resolve, and the pass' budget accounting counted it as progress.
+# `isDraft` is the only signal for it — GitHub reports CLEAN/BEHIND for a draft
+# (PR #92/#90 at 22:07 on 2026-12-04), never mergeStateStatus=DRAFT.
+test_plan_reports_drafts_as_drafts() {
+  local name=test_plan_reports_drafts_as_drafts
+  local dir="$TMPROOT/drafts"
+  local state="$dir/state"
+  mkdir -p "$dir/bin" "$dir/statuses" "$state"
+
+  cat >"$dir/bin/gh" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+prs = json.load(open(os.environ["FAKE_GH_PRS"]))
+if args[:2] == ["pr", "list"]:
+    print(json.dumps(prs))
+elif args[:2] == ["pr", "view"]:
+    print(json.dumps([p for p in prs if p["number"] == int(args[2])][0]))
+elif args[:2] == ["pr", "merge"]:
+    with open(os.environ["FAKE_GH_LOG"], "a") as fh:
+        fh.write(" ".join(args) + "\n")
+    print("ok")
+elif args[:1] == ["api"]:
+    sha = args[1].split("/commits/")[1].split("/")[0]
+    path = os.path.join(os.environ["FAKE_GH_STATUS_DIR"], sha + ".json")
+    print(open(path).read() if os.path.exists(path) else "[]")
+else:
+    sys.stderr.write("fake gh: unhandled %s\n" % " ".join(args))
+    sys.exit(9)
+PY
+  chmod +x "$dir/bin/gh"
+
+  local sha_draft=1212121234343434565656567878787890909090
+  local sha_behind=1313131345454545676767678989898901010101
+  local sha_plain=1414141456565656787878789090909012121212
+  local sha_dirty=1515151567676767898989890101010123232323
+  local sha_green=1616161678787878909090901212121234343434
+  {
+    printf '['
+    printf '{"number": 92, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": true, "state": "OPEN"},' "$sha_draft"
+    printf '{"number": 90, "headRefOid": "%s", "mergeStateStatus": "BEHIND", "isDraft": true, "state": "OPEN"},' "$sha_behind"
+    printf '{"number": 91, "headRefOid": "%s", "mergeStateStatus": "BLOCKED", "isDraft": false, "state": "OPEN"},' "$sha_plain"
+    printf '{"number": 93, "headRefOid": "%s", "mergeStateStatus": "DIRTY", "isDraft": true, "state": "OPEN"},' "$sha_dirty"
+    printf '{"number": 94, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": true, "state": "OPEN"}' "$sha_green"
+    printf ']'
+  } >"$dir/prs.json"
+
+  # A green gate on a head that became a draft after it was gated: it is still
+  # a draft and must never reach the merge-eligible bucket.
+  printf '[{"context": "local-ci", "state": "success", "created_at": "2026-12-04T18:00:00Z"}]' \
+    >"$dir/statuses/$sha_green.json"
+
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/prs.json" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    FAKE_GH_LOG="$dir/gh-plan.log" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan >"$dir/plan.out" 2>&1
+  local rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "plan exited $rc: $(cat "$dir/plan.out")"; return; }
+
+  # 1. A draft with no status is its own bucket, with its own reason.
+  grep -qxE "PR #92 ${sha_draft:0:12} draft: author must mark it ready for review" "$dir/plan.out" \
+    || { bad "$name" "draft not reported as a draft: $(cat "$dir/plan.out")"; return; }
+  # 2. A draft that is also BEHIND prints both facts in one line.
+  grep -qxE "PR #90 ${sha_behind:0:12} draft, behind: author must mark it ready for review, then run gh pr update-branch 90" "$dir/plan.out" \
+    || { bad "$name" "draft+behind did not print both facts: $(cat "$dir/plan.out")"; return; }
+  # 2b. A draft that conflicts says so too.
+  grep -qxE "PR #93 ${sha_dirty:0:12} draft, dirty: author must mark it ready for review, after rebasing onto master" "$dir/plan.out" \
+    || { bad "$name" "draft+dirty did not print both facts: $(cat "$dir/plan.out")"; return; }
+  # 3. A non-draft head with no status still waits for the gate.
+  grep -qxE "PR #91 ${sha_plain:0:12} waiting on the gate: no live local-ci status" "$dir/plan.out" \
+    || { bad "$name" "plain ungated head stopped waiting: $(cat "$dir/plan.out")"; return; }
+  # 4. A green draft is still a draft: the merge-eligible bucket never holds one.
+  grep -qxE "PR #94 ${sha_green:0:12} draft: author must mark it ready for review" "$dir/plan.out" \
+    || { bad "$name" "green draft not reported as a draft: $(cat "$dir/plan.out")"; return; }
+  if grep -q 'merge-eligible' "$dir/plan.out"; then
+    bad "$name" "a draft reached the merge-eligible bucket: $(grep 'merge-eligible' "$dir/plan.out")"
+    return
+  fi
+
+  # 5. Counters: four drafts, one waiter, nothing else — and they add up to the
+  #    number of PRs listed, so no PR is counted twice or dropped.
+  grep -qxE '^pass: waiting=1 failed=0 eligible=0 deferred=0 draft=4 budget=3$' "$dir/plan.out" \
+    || { bad "$name" "unexpected tally: $(grep '^pass:' "$dir/plan.out")"; return; }
+  local prs sum
+  prs=$(grep -c '^PR #' "$dir/plan.out" || true)
+  sum=$(grep '^pass:' "$dir/plan.out" | grep -oE '[a-z]+=[0-9]+' \
+    | awk -F= '$1 != "budget" {s += $2} END {print s + 0}')
+  [ "$sum" = "$prs" ] \
+    || { bad "$name" "counters sum to $sum but $prs PRs were listed: $(cat "$dir/plan.out")"; return; }
+
+  # 6. The merge path refuses it too: `--merge` re-reads the PR under the lock
+  #    and a green head that is a draft never becomes a merge.
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=6 "$SWEEP" --noop >"$dir/holder.out" 2>&1 &
+  local holder=$!
+  local i=0
+  while [ ! -f "$state/lead-sweep.lock/owner" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/prs.json" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    FAKE_GH_LOG="$dir/gh-merge.log" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --merge 94 >"$dir/merge.out" 2>&1
+  local rc_merge=$?
+  kill "$holder" 2>/dev/null
+  wait "$holder" 2>/dev/null
+  [ "$rc_merge" = 1 ] \
+    || { bad "$name" "--merge on a draft exited $rc_merge, expected 1: $(cat "$dir/merge.out")"; return; }
+  grep -qx "refused PR #94: head ${sha_green:0:12} is a draft; the author must mark it ready for review" "$dir/merge.out" \
+    || { bad "$name" "draft merge not refused by name: $(cat "$dir/merge.out")"; return; }
+  if [ -f "$dir/gh-merge.log" ] && grep -q '^pr merge' "$dir/gh-merge.log"; then
+    bad "$name" "merged a draft: $(cat "$dir/gh-merge.log")"; return
+  fi
 
   ok "$name"
 }
@@ -571,6 +696,7 @@ test_owner_file_records_profile_pid_and_start
 test_dead_owner_pid_breaks_immediately
 test_prompt_does_not_gate
 test_plan_reports_unmergeable_heads_not_waiting
+test_plan_reports_drafts_as_drafts
 
 # A shell-level error (renamed function, typo'd command) usually surfaces on
 # stderr of a run whose assertions still happen to pass. Fail the suite on it.
