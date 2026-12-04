@@ -2,14 +2,19 @@
 
 Six numbers decide priority. Nothing else is a reason to start work.
 
-| Metric | Definition | Baseline 2026-12-02 | Target |
+| Metric | Definition | Latest measurement (date, evidence) | Target |
 |---|---|---|---|
-| Verified trial | A trial with a bundle that `benchy verify` accepts | demo only | every scored trial |
-| Real-agent PASS | Scored PASS on a healthy task with a real model | 0 | 1 (2026-12-04) → 10 |
+| Verified trial | A trial with a bundle that `benchy verify` accepts | demo only (2026-12-02) | every scored trial |
+| Real-agent PASS | Scored PASS on a healthy task with a real model | 1 (2026-12-04, `run_a049b1ef3021a426`) | 1, then 10 |
 | Onboarding success | Unseen repos that reach a frozen manifest without a human fix | unmeasured | >70% |
 | Time to first trial | Repo URL → first completed trial | unmeasured | <15 min |
 | Exclusion integrity | Exclusions with class + reason + evidence | enforced by tests | 100% |
-| External proof | Public repos onboarded / case studies with bundles | 0 | 3 / 1 |
+| External proof | Public repos onboarded / case studies with bundles | 0 (2026-12-02) | 3 / 1 |
+
+The third column used to be frozen at `Baseline 2026-12-02`. It now records the
+latest measurement and the date (and run) it came from, so a measured value
+replaces a stale baseline without being confused with the target. A row that
+still says `unmeasured` has no measurement behind it.
 
 Secondary: CI green on `master` for 14 consecutive days; cost status known or
 explicitly unknown for 100% of calls; zero silent exclusions.
