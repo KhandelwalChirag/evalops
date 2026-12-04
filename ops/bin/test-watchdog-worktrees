@@ -262,6 +262,46 @@ check "i: WATCHDOG_KANBAN_DB wins over HERMES_KANBAN_DB" \
   "Moved 1 orphaned task worktree(s) aside (.git does not resolve): t_prio" "$OUT"
 
 # ---------------------------------------------------------------------------
+# l) Two rows name one directory: a dead card stored FIRST, a live retry
+#    second. `workspace_path` has no unique index and kanban_create accepts an
+#    explicit path, so the shape is reachable; `limit 1` used to read the dead
+#    row (rowid order) and move the live card's worktree out from under it.
+#    Liveness can only be judged per row, so every row must be weighed.
+# ---------------------------------------------------------------------------
+newroot l
+broken t_dup
+age "$ROOT/.worktrees/t_dup"
+board <<EOF
+t_dup|done|$(win_path "$ROOT/.worktrees/t_dup")|||
+t_dup_retry|running|$(win_path "$ROOT/.worktrees/t_dup")|$LIVE_PID||
+EOF
+run
+check "l: live row beats an earlier dead row naming the same dir -> silent" "" "$OUT"
+check "l: duplicate path with a live row -> kept" "yes" \
+  "$([ -d "$ROOT/.worktrees/t_dup" ] && echo yes || echo no)"
+check "l: duplicate path with a live row -> nothing moved aside" "0" \
+  "$(ls -d "$ROOT/.worktrees/.stale-t_dup-"* 2>/dev/null | wc -l | tr -d ' ')"
+
+# ---------------------------------------------------------------------------
+# m) The mirror image: every row that names the directory is dead, so weighing
+#    all rows must still allow the move -- the fix is "one live row saves it",
+#    not "a duplicated path is never swept", which would keep orphans forever.
+# ---------------------------------------------------------------------------
+newroot m
+broken t_dupdead
+age "$ROOT/.worktrees/t_dupdead"
+board <<EOF
+t_dupdead|done|$(win_path "$ROOT/.worktrees/t_dupdead")|||
+t_dupdead_retry|running|$(win_path "$ROOT/.worktrees/t_dupdead")|999999||$(( $(date +%s) - 600 ))
+EOF
+run
+check_has "m: every row dead -> still swept" "Moved 1 orphaned task worktree(s) aside" "$OUT"
+check "m: every row dead -> moved aside" "no" \
+  "$([ -d "$ROOT/.worktrees/t_dupdead" ] && echo yes || echo no)"
+check "m: every row dead -> one dot-prefixed copy" "1" \
+  "$(ls -d "$ROOT/.worktrees/.stale-t_dupdead-"* 2>/dev/null | wc -l | tr -d ' ')"
+
+# ---------------------------------------------------------------------------
 # j) Path spellings: the board's C:\... row, git-bash's /c/... and WSL's
 #    /mnt/c/... must all resolve to the same key, trailing slash or not.
 # ---------------------------------------------------------------------------
