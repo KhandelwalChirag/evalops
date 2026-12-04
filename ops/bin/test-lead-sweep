@@ -226,6 +226,173 @@ test_owner_file_records_profile_pid_and_start() {
   ok "$name"
 }
 
+# Named acceptance test from t_73fcf32d: the sweep reviews and merges, the
+# 10-minute cron gates. The prompt's per-PR loop must not invoke the gate, a
+# pass over heads with no `local-ci` status must do zero gate work, a green
+# head must be merged by the pass, and a pass must stop after three reviewed
+# PRs and report the rest as deferred.
+test_prompt_does_not_gate() {
+  local name=test_prompt_does_not_gate
+  local dir="$TMPROOT/nogate"
+  local state="$dir/state"
+  local prompt="$HERE/../prompts/lead-review.md"
+  mkdir -p "$dir/bin" "$dir/statuses" "$state"
+
+  # 1. The per-PR loop (step 3 up to step 4) never invokes the gate, and the
+  #    prompt never names the stale shared checkout's copy of it.
+  local loop
+  loop=$(awk '/^3\./{f=1} /^4\./{f=0} f' "$prompt" 2>/dev/null)
+  [ -n "$loop" ] || { bad "$name" "cannot find the per-PR loop in $prompt"; return; }
+  if printf '%s' "$loop" | grep -q 'local-ci\.sh'; then
+    bad "$name" "prompt step 3 still invokes the gate: $(printf '%s' "$loop" | grep 'local-ci\.sh' | head -1)"
+    return
+  fi
+  if grep -qF '/mnt/c/Users/hkhan/evalops/ops/bin/local-ci.sh' "$prompt"; then
+    bad "$name" "prompt names the stale shared checkout's local-ci.sh"
+    return
+  fi
+  # Behaviour is only half of it: the sweep script itself must have no gate
+  # invocation at all, in any form (the PATH stub below catches a bare
+  # `local-ci.sh`, this catches an absolute path).
+  if grep -q 'local-ci\.sh' "$SWEEP"; then
+    bad "$name" "lead-sweep invokes the gate: $(grep 'local-ci\.sh' "$SWEEP" | head -1)"
+    return
+  fi
+
+  # A `gh` that answers list/view/api from fixtures and records every call.
+  cat >"$dir/bin/gh" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_GH_LOG"], "a") as fh:
+    fh.write(" ".join(args) + "\n")
+prs = json.load(open(os.environ["FAKE_GH_PRS"]))
+if args[:2] == ["pr", "list"]:
+    print(json.dumps(prs))
+elif args[:2] == ["pr", "view"]:
+    print(json.dumps([p for p in prs if p["number"] == int(args[2])][0]))
+elif args[:2] in (["pr", "merge"], ["pr", "update-branch"]):
+    print("ok")
+elif args[:1] == ["api"]:
+    sha = args[1].split("/commits/")[1].split("/")[0]
+    path = os.path.join(os.environ["FAKE_GH_STATUS_DIR"], sha + ".json")
+    print(open(path).read() if os.path.exists(path) else "[]")
+else:
+    sys.stderr.write("fake gh: unhandled %s\n" % " ".join(args))
+    sys.exit(9)
+PY
+  chmod +x "$dir/bin/gh"
+
+  # A gate that leaves a fingerprint, so "zero gate invocations" is provable.
+  cat >"$dir/bin/local-ci.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'gate %s\n' "$*" >>"${FAKE_GATE_LOG:-/dev/null}"
+exit 0
+SH
+  chmod +x "$dir/bin/local-ci.sh"
+
+  local sha_a=aaaa111122223333444455556666777788889999
+  local sha_b=bbbb111122223333444455556666777788889999
+  local sha_c=cccc111122223333444455556666777788889999
+  local sha_d=dddd111122223333444455556666777788889999
+  printf '[{"number": 41, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"},\n {"number": 42, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"},\n {"number": 43, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"}]' \
+    "$sha_a" "$sha_b" "$sha_c" >"$dir/three.json"
+
+  # 2. Three open PRs, no `local-ci` status on any head: nothing is gated,
+  #    nothing is merged, all three are reported as waiting.
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/three.json" FAKE_GH_LOG="$dir/gh-waiting.log" \
+    FAKE_GH_STATUS_DIR="$dir/statuses" FAKE_GATE_LOG="$dir/gate.log" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan >"$dir/waiting.out" 2>&1
+  local rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "plan exited $rc: $(cat "$dir/waiting.out")"; return; }
+  local waiting
+  waiting=$(grep -c 'waiting on the gate' "$dir/waiting.out" || true)
+  [ "$waiting" = 3 ] \
+    || { bad "$name" "expected 3 waiting, got $waiting: $(cat "$dir/waiting.out")"; return; }
+  [ ! -f "$dir/gate.log" ] \
+    || { bad "$name" "plan ran the gate: $(cat "$dir/gate.log")"; return; }
+  if [ -f "$dir/gh-waiting.log" ] && grep -q '^pr merge ' "$dir/gh-waiting.log"; then
+    bad "$name" "plan merged a waiting PR: $(cat "$dir/gh-waiting.log")"; return
+  fi
+
+  # 3. A head carrying `local-ci: success` is merged by the pass — and only
+  #    while the sweep lock is held, so the pass merges under single flight.
+  printf '[{"number": 44, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"}]' \
+    "$sha_b" >"$dir/green.json"
+  printf '[{"context": "local-ci", "state": "success", "created_at": "2026-12-04T18:00:00Z"}]' \
+    >"$dir/statuses/$sha_b.json"
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=8 "$SWEEP" --noop >"$dir/holder.out" 2>&1 &
+  local holder=$!
+  local i=0
+  while [ ! -f "$state/lead-sweep.lock/owner" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/green.json" FAKE_GH_LOG="$dir/gh-merge.log" \
+    FAKE_GH_STATUS_DIR="$dir/statuses" FAKE_GATE_LOG="$dir/gate-merge.log" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --merge 44 >"$dir/merge.out" 2>&1
+  local rc=$?
+
+  # 3b. The merge criteria are unchanged: the same pass refuses a head whose
+  #     gate is not `success`, and touches nothing on GitHub.
+  printf '[{"number": 45, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"}]' \
+    "$sha_c" >"$dir/red.json"
+  printf '[{"context": "local-ci", "state": "failure", "created_at": "2026-12-04T18:00:00Z"}]' \
+    >"$dir/statuses/$sha_c.json"
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/red.json" FAKE_GH_LOG="$dir/gh-red.log" \
+    FAKE_GH_STATUS_DIR="$dir/statuses" FAKE_GATE_LOG="$dir/gate-red.log" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --merge 45 >"$dir/red.out" 2>&1
+  local rc_red=$?
+  kill "$holder" 2>/dev/null
+  wait "$holder" 2>/dev/null
+
+  [ "$rc" = 0 ] || { bad "$name" "merge exited $rc: $(cat "$dir/merge.out")"; return; }
+  grep -qx "pr merge 44 --squash --delete-branch --match-head-commit $sha_b" "$dir/gh-merge.log" 2>/dev/null \
+    || { bad "$name" "no squash merge of the green head: $(cat "$dir/gh-merge.log" 2>/dev/null)"; return; }
+  grep -q 'merged PR #44' "$dir/merge.out" \
+    || { bad "$name" "merge did not report PR #44: $(cat "$dir/merge.out")"; return; }
+  [ "$rc_red" = 1 ] || { bad "$name" "red merge exited $rc_red: $(cat "$dir/red.out")"; return; }
+  grep -q 'refused PR #45: local-ci is failure' "$dir/red.out" \
+    || { bad "$name" "red head not refused: $(cat "$dir/red.out")"; return; }
+  if [ -f "$dir/gh-red.log" ] && grep -q '^pr merge ' "$dir/gh-red.log"; then
+    bad "$name" "merged a head with a red gate: $(cat "$dir/gh-red.log")"; return
+  fi
+
+  # 4. A pass over four merge-eligible PRs stops after three and prints the
+  #    fourth as deferred.
+  local four="$dir/four.json"
+  {
+    printf '['
+    local n=51 sep=""
+    for sha in "$sha_a" "$sha_b" "$sha_c" "$sha_d"; do
+      printf '%s{"number": %s, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"}' \
+        "$sep" "$n" "$sha"
+      sep=","
+      printf '[{"context": "local-ci", "state": "success", "created_at": "2026-12-04T18:00:00Z"}]' \
+        >"$dir/statuses/$sha.json"
+      n=$((n + 1))
+    done
+    printf ']'
+  } >"$four"
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$four" FAKE_GH_LOG="$dir/gh-four.log" \
+    FAKE_GH_STATUS_DIR="$dir/statuses" FAKE_GATE_LOG="$dir/gate-four.log" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan >"$dir/four.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "four-PR plan exited $rc: $(cat "$dir/four.out")"; return; }
+  local eligible
+  eligible=$(grep -c 'merge-eligible' "$dir/four.out" || true)
+  [ "$eligible" = 3 ] \
+    || { bad "$name" "expected 3 merge-eligible, got $eligible: $(cat "$dir/four.out")"; return; }
+  grep -q 'deferred: PR #54' "$dir/four.out" \
+    || { bad "$name" "fourth PR not deferred: $(cat "$dir/four.out")"; return; }
+  if grep -q '^pr merge ' "$dir/gh-four.log" 2>/dev/null; then
+    bad "$name" "plan merged during the budget pass: $(cat "$dir/gh-four.log")"; return
+  fi
+
+  ok "$name"
+}
+
 # ------------------------------------------------------------------------ run
 
 echo "== lead-sweep acceptance =="
@@ -235,6 +402,7 @@ test_run_mode_runs_prompt_under_lock
 test_lock_released_when_sweep_is_killed
 test_probe_is_read_only
 test_owner_file_records_profile_pid_and_start
+test_prompt_does_not_gate
 
 # A shell-level error (renamed function, typo'd command) usually surfaces on
 # stderr of a run whose assertions still happen to pass. Fail the suite on it.

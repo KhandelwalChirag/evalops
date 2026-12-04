@@ -7,39 +7,73 @@
 # <state>/lead-sweep.lock, and a second invocation exits 0 immediately,
 # printing who holds the lock.
 #
+# The pass is bounded here too (t_73fcf32d): `--plan` reads the `local-ci`
+# status the 10-minute gate sweep posted and names at most BUDGET PRs to
+# review; `--merge` squashes one reviewed head after re-reading that status on
+# the head it is about to merge. Neither mode runs the gate. Gating again from
+# here serialised against the gate cron's lock, so a pass spent its whole
+# budget waiting and was killed before it could report.
+#
 # Usage:
-#   ops/bin/lead-sweep            # take the lock and run the sweep
-#   ops/bin/lead-sweep --probe    # report free / held, never run, never take
-#   ops/bin/lead-sweep --noop     # take the lock, hold it briefly, run nothing
+#   ops/bin/lead-sweep                    # take the lock and run the sweep
+#   ops/bin/lead-sweep --probe            # report free / held, never run, never take
+#   ops/bin/lead-sweep --noop             # take the lock, hold it briefly, run nothing
+#   ops/bin/lead-sweep --plan             # read-only: what this pass would review
+#   ops/bin/lead-sweep --merge <n>        # merge a reviewed head (lock must be held)
+#   ops/bin/lead-sweep --merge <n> --dry-run   # ... print what it would merge
+#   ops/bin/lead-sweep --plan --budget 2       # override the 3-PR pass budget
 #
 # Acceptance tests: ops/bin/test-lead-sweep
 #
 # Knobs (env):
-#   LEAD_SWEEP_STATE          state dir, default
-#                             /c/Users/hkhan/AppData/Local/hermes/cache/benchy-ops
-#   LEAD_SWEEP_PROFILE        profile that runs the sweep (default: lead)
-#   LEAD_SWEEP_PROMPT         prompt file (default: ops/prompts/lead-review.md)
-#   LEAD_SWEEP_HERMES         hermes executable (default: found on PATH)
-#   LEAD_SWEEP_STALE_MINUTES  age at which a lock is abandoned (default: 45)
-#   LEAD_SWEEP_HOLD           seconds --noop holds the lock (default: 2)
+#   LEAD_SWEEP_STATE                  state dir, default
+#                                     /c/Users/hkhan/AppData/Local/hermes/cache/benchy-ops
+#   LEAD_SWEEP_PROFILE                profile that runs the sweep (default: lead)
+#   LEAD_SWEEP_PROMPT                 prompt file (default: ops/prompts/lead-review.md)
+#   LEAD_SWEEP_HERMES                 hermes executable (default: found on PATH)
+#   LEAD_SWEEP_STALE_MINUTES          age at which a lock is abandoned (default: 45)
+#   LEAD_SWEEP_HOLD                   seconds --noop holds the lock (default: 2)
+#   LEAD_SWEEP_BUDGET                 PRs one pass reviews (default: 3)
+#   LEAD_SWEEP_GH                     gh binary (default: gh on PATH)
+#   LEAD_SWEEP_GH_REPO                owner/repo the statuses come from
+#                                     (default: KhandelwalChirag/evalops)
+#   LEAD_SWEEP_PENDING_STALE_MINUTES  a `pending` with no live run behind it is
+#                                     absent after this many minutes (default: 20)
 #
 # Exit codes: 0 when the sweep ran, when the lock was held by someone else
-# (that is a normal no-op, not an error), or when --probe reported state;
-# the sweep's own status when it ran; 2 on usage errors.
+# (that is a normal no-op, not an error), when --probe reported state, or when
+# --plan/--merge did what was asked; 1 when --merge refused a head; 2 on usage
+# errors.
 set -uo pipefail
 
 MODE=run
+MERGE_PR=""
+DRY_RUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --probe) MODE=probe ;;
     --noop)  MODE=noop ;;
     --run)   MODE=run ;;
+    --plan)  MODE=plan ;;
+    --dry-run) DRY_RUN=1 ;;
+    --merge)
+      MODE=merge
+      shift
+      [ $# -gt 0 ] || { echo "lead-sweep: --merge needs a PR number" >&2; exit 2; }
+      MERGE_PR="$1" ;;
+    --budget)
+      shift
+      [ $# -gt 0 ] || { echo "lead-sweep: --budget needs a number" >&2; exit 2; }
+      BUDGET="$1" ;;
     -h|--help)
-      sed -n '3,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      # Every leading comment line up to the first statement: the usage block
+      # above is the help text, so it cannot drift out of a hardcoded range.
+      awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' \
+        "${BASH_SOURCE[0]}"
       exit 0 ;;
     *)
       echo "lead-sweep: unknown argument: $1" >&2
-      echo "usage: lead-sweep [--probe|--noop|--run]" >&2
+      echo "usage: lead-sweep [--probe|--noop|--run|--plan|--merge <n>|--budget <n>]" >&2
       exit 2 ;;
   esac
   shift
@@ -54,6 +88,16 @@ PROFILE="${LEAD_SWEEP_PROFILE:-lead}"
 PROMPT="${LEAD_SWEEP_PROMPT:-$REPO/ops/prompts/lead-review.md}"
 STALE_MIN="${LEAD_SWEEP_STALE_MINUTES:-45}"
 HOLD="${LEAD_SWEEP_HOLD:-2}"
+BUDGET="${BUDGET:-${LEAD_SWEEP_BUDGET:-3}}"
+case "$BUDGET" in
+  ''|*[!0-9]*|0)
+    echo "lead-sweep: --budget must be a positive number, got '$BUDGET'" >&2
+    exit 2 ;;
+esac
+# The PR queue is read from GitHub; REPO above stays the checkout path.
+PR_REPO="${LEAD_SWEEP_GH_REPO:-KhandelwalChirag/evalops}"
+GH_BIN="${LEAD_SWEEP_GH:-gh}"
+PENDING_STALE_MIN="${LEAD_SWEEP_PENDING_STALE_MINUTES:-20}"
 
 ACQUIRED=0
 HB_PID=""
@@ -210,6 +254,176 @@ hermes_bin() {
   return 1
 }
 
+# ------------------------------------------------------------------ the pass
+# The pass never gates (t_73fcf32d). The 10-minute local-ci-sweep cron owns the
+# gate; this only reads the statuses it posts and merges a head that carries
+# one. Running the gate here would serialise against that cron's lock and spend
+# the whole pass waiting for it.
+
+# All `local-ci` statuses on a commit, as JSON (one API call, no jq needed).
+statuses_for() {
+  "$GH_BIN" api "repos/$PR_REPO/commits/$1/statuses?per_page=100" 2>/dev/null
+}
+
+# Newest `local-ci` verdict on a commit, as "<state>\t<age-minutes>".
+# `none` means there is no live gate result: no status at all, or a `pending`
+# older than PENDING_STALE_MIN, which has no run behind it (the gate cron
+# treats it the same way and re-gates, so the pass must not wait on it).
+local_ci_state() {
+  printf '%s' "$1" | python3 -c '
+import sys, json, time
+from datetime import datetime, timezone
+stale = int(sys.argv[1]) * 60
+try:
+    rows = json.load(sys.stdin) or []
+except Exception:
+    rows = []
+def ts(r):
+    try:
+        return datetime.strptime(r["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return 0.0
+rows = [r for r in rows if r.get("context") == "local-ci"]
+if not rows:
+    print("none\t0")
+    raise SystemExit
+r = max(rows, key=ts)
+age = max(0, int((time.time() - ts(r)) // 60))
+state = r.get("state") or "unknown"
+if state == "pending" and age * 60 >= stale:
+    print("none\t%d" % age)
+    raise SystemExit
+print("%s\t%d" % (state, age))
+' "$PENDING_STALE_MIN" 2>/dev/null || printf 'none\t0\n'
+}
+
+# Read-only: what this pass would review, and what waits for the gate.
+run_plan() {
+  local json lines num sha ms lc lc_age reviewed=0 eligible=0 waiting=0 failed=0 deferred=0
+  json=$("$GH_BIN" pr list --state open --limit 20 \
+    --json number,headRefOid,mergeStateStatus,state 2>/dev/null) || {
+    echo "lead-sweep: cannot list open PRs with $GH_BIN" >&2
+    exit 2
+  }
+  lines=$(printf '%s' "$json" | python3 -c '
+import sys, json
+try:
+    rows = json.load(sys.stdin) or []
+except Exception:
+    rows = []
+# mergeStateStatus carries DRAFT/BEHIND/DIRTY/BLOCKED for a head that cannot
+# merge; isDraft is not read separately for that reason.
+for p in rows:
+    print("%s\t%s\t%s" % (p.get("number"), p.get("headRefOid") or "",
+                          p.get("mergeStateStatus") or "UNKNOWN"))
+' 2>/dev/null) || {
+    echo "lead-sweep: cannot parse the open PR list" >&2
+    exit 2
+  }
+
+  while IFS=$'\t' read -r num sha ms; do
+    [ -n "${num:-}" ] || continue
+    read -r lc lc_age <<<"$(local_ci_state "$(statuses_for "$sha")")"
+    case "$lc" in
+      none)
+        # No gate result yet: the cron will gate it. Nothing to do, nothing
+        # to wait for -- waiting here is what killed the pass.
+        printf 'PR #%s %s waiting on the gate: no live local-ci status\n' "$num" "${sha:0:12}"
+        waiting=$((waiting + 1)) ;;
+      pending)
+        printf 'PR #%s %s waiting on the gate: local-ci pending %sm\n' "$num" "${sha:0:12}" "$lc_age"
+        waiting=$((waiting + 1)) ;;
+      success)
+        if [ "$reviewed" -ge "$BUDGET" ]; then
+          printf 'deferred: PR #%s (budget of %s reviewed PRs)\n' "$num" "$BUDGET"
+          deferred=$((deferred + 1))
+          continue
+        fi
+        case "$ms" in
+          BEHIND)
+            printf 'PR #%s %s behind: run gh pr update-branch %s, then wait for the gate\n' \
+              "$num" "${sha:0:12}" "$num"
+            waiting=$((waiting + 1)) ;;
+          DIRTY|BLOCKED|DRAFT)
+            printf 'PR #%s %s %s: not mergeable until it is resolved\n' "$num" "${sha:0:12}" "$ms"
+            failed=$((failed + 1)); reviewed=$((reviewed + 1)) ;;
+          *)
+            printf 'PR #%s %s merge-eligible: local-ci success (review, then ops/bin/lead-sweep --merge %s)\n' \
+              "$num" "${sha:0:12}" "$num"
+            eligible=$((eligible + 1)); reviewed=$((reviewed + 1)) ;;
+        esac ;;
+      *)
+        printf 'PR #%s %s gate %s: see ops/reports/ci/pr-%s-%s.log\n' \
+          "$num" "${sha:0:12}" "$lc" "$num" "${sha:0:12}"
+        failed=$((failed + 1)); reviewed=$((reviewed + 1)) ;;
+    esac
+  done <<<"$lines"
+
+  printf 'pass: waiting=%s failed=%s eligible=%s deferred=%s budget=%s\n' \
+    "$waiting" "$failed" "$eligible" "$deferred" "$BUDGET"
+  exit 0
+}
+
+# Merge one reviewed head. Every criterion POLICY names is re-read here rather
+# than trusted from the plan's earlier output: the exact head SHA gets a fresh
+# status read, and --match-head-commit makes GitHub refuse a head that moved
+# between the read and the merge.
+run_merge() {
+  local n="${1:-}"
+  case "$n" in
+    ''|*[!0-9]*)
+      echo "usage: lead-sweep --merge <pr-number>" >&2
+      exit 2 ;;
+  esac
+  # Single flight: a merge happens only while the sweep lock is held. The
+  # wrapper holds it for the whole agent run, so this is the ordinary path; a
+  # bare invocation would race another sweep's merge on the same head.
+  if [ ! -d "$LOCK" ]; then
+    echo "refused PR #$n: the sweep lock is not held (run ops/bin/lead-sweep)" >&2
+    exit 2
+  fi
+  local meta sha state ms lc lc_age
+  meta=$("$GH_BIN" pr view "$n" \
+    --json number,headRefOid,state,mergeStateStatus 2>/dev/null) || {
+    echo "refused PR #$n: cannot read the PR" >&2
+    exit 2
+  }
+  read -r sha state ms <<<"$(printf '%s' "$meta" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+print("%s\t%s\t%s" % (d.get("headRefOid") or "", d.get("state") or "", d.get("mergeStateStatus") or "UNKNOWN"))
+' 2>/dev/null)"
+  [ -n "${sha:-}" ] || { echo "refused PR #$n: cannot read the head" >&2; exit 2; }
+
+  read -r lc lc_age <<<"$(local_ci_state "$(statuses_for "$sha")")"
+  if [ "$lc" != success ]; then
+    echo "refused PR #$n: local-ci is $lc on ${sha:0:12}, not success"
+    exit 1
+  fi
+  case "$ms" in
+    BEHIND)
+      echo "refused PR #$n: head ${sha:0:12} is BEHIND; run gh pr update-branch $n and let the gate re-run"
+      exit 1 ;;
+    DIRTY|BLOCKED|DRAFT)
+      echo "refused PR #$n: head ${sha:0:12} is $ms"
+      exit 1 ;;
+  esac
+  if [ "$state" != OPEN ]; then
+    echo "refused PR #$n: state is ${state:-unknown}"
+    exit 1
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "would merge PR #$n ${sha:0:12} (local-ci success, squash)"
+    exit 0
+  fi
+  if ! "$GH_BIN" pr merge "$n" --squash --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then
+    echo "refused PR #$n: gh pr merge failed (the head moved, or the branch is protected)" >&2
+    exit 1
+  fi
+  echo "merged PR #$n ${sha:0:12} (local-ci success, squash)"
+  exit 0
+}
+
 case "$MODE" in
   probe)
     # Read-only: a probe never takes the lock and never disturbs a live sweep.
@@ -222,6 +436,12 @@ case "$MODE" in
     fi
     echo "free"
     exit 0
+    ;;
+  plan)
+    run_plan
+    ;;
+  merge)
+    run_merge "$MERGE_PR"
     ;;
   noop)
     if ! acquire; then
