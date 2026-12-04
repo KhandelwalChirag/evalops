@@ -1,6 +1,6 @@
 {
   "task_id": "matrix-aider-greeting",
-  "instruction": "Create a file named greeting.txt containing exactly: hello, benchy\nBENCHY_TASK_ID=write-greeting",
+  "instruction": "Task reference: BENCHY_TASK_ID=write-greeting (harness metadata, do not write it to any file)\nCreate a file named greeting.txt containing exactly: hello, benchy",
   "environment": {
     "base_image": "python:3.11",
     "workdir": "/workspace",
@@ -27,10 +27,10 @@
   },
   "secrets": {
     "verifier_files": {
-      "verify.sh": "if [ ! -f greeting.txt ]; then echo FAIL missing greeting.txt; exit 1; fi\nif [ \"$(cat greeting.txt)\" != \"hello, benchy\" ]; then echo \"FAIL contents: $(cat greeting.txt)\"; exit 1; fi\necho PASS\n"
+      "verify.sh": "# greeting.txt must be exactly 'hello, benchy' (13 bytes), or followed by\n# one trailing newline (14 bytes) because harness file writers add one.\nif [ ! -f greeting.txt ]; then echo FAIL missing greeting.txt; exit 1; fi\nbytes=$(wc -c < greeting.txt | tr -d ' ')\nif [ \"$bytes\" != \"13\" ] && [ \"$bytes\" != \"14\" ]; then echo \"FAIL size: $bytes bytes (expected 13, or 14 with one trailing newline)\"; exit 1; fi\nif [ \"$(cat greeting.txt)\" != \"hello, benchy\" ]; then echo \"FAIL contents: $(cat greeting.txt)\"; exit 1; fi\nif [ \"$bytes\" = \"14\" ]; then last=$(tail -c 1 greeting.txt | od -An -tu1 | tr -dc '0-9'); if [ \"$last\" != \"10\" ]; then echo \"FAIL trailing byte: $last\"; exit 1; fi; fi\necho PASS\n"
     },
     "gold_files": {
-      "greeting.txt": "hello, benchy\n"
+      "greeting.txt": "hello, benchy"
     }
   }
 }

@@ -54,6 +54,30 @@ DEFAULT_TRIAL_TIMEOUT_S = 300
 DEFAULT_MAX_WALL_CLOCK_S = 1800
 
 
+def matrix_suite_version(path: Path = SUITE_PATH) -> str:
+    """Version the matrix registers for its local suite.
+
+    ``register_local_suite`` derives the benchmark-version id from the suite
+    path and this version only, so the version has to move whenever the task
+    bytes move; otherwise a content change rewrites the previous ``bmkv_`` row
+    in place instead of adding a new benchmark version.
+
+    A missing, blank, padded or non-string ``version`` raises instead of
+    falling back to a default: a fallback would resolve to the previous
+    version's ``bmkv_`` row and silently rewrite it with the new task bytes —
+    the exact in-place rewrite that bumping the version exists to prevent.
+    """
+    suite = json.loads(path.read_text(encoding="utf-8"))
+    version = suite.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError(f"suite file has no usable 'version' key: {path}")
+    if version != version.strip():
+        raise ValueError(
+            f"suite version has surrounding whitespace: {version!r} in {path}"
+        )
+    return version
+
+
 @dataclass(frozen=True)
 class Cell:
     """One harness x benchmark x image combination."""
@@ -641,7 +665,7 @@ def run_matrix(
             context.project.project_id,
             SUITE_PATH,
             name="harness-matrix",
-            version="1.0.0",
+            version=matrix_suite_version(),
         )
         task_ids = {task.task_id for task in bmv.tasks}
         for cell in all_cells:
