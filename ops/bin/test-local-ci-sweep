@@ -556,12 +556,14 @@ GITSTUB3
   fresh_case() {  # fresh_case <pr>
     local wt="$S/root/.worktrees/ci-pr-$1"
     rm -rf "$S/lock"; mkdir -p "$wt/ops/bin"; : > "$GH_LOG"; : > "$UV_LOG"
-    # The gate runs ops/bin/test-local-ci-sweep from the PR worktree before
-    # pytest (t_d33e630c). These nested gates are fixtures with an empty
-    # worktree: a passing stand-in keeps the step from recursing into this
-    # suite (or failing on a worktree that has no ops/), so the cases below
-    # still assert the bound/TERM/verdict logic and nothing else.
+    # The gate runs ops/bin/test-local-ci-sweep (t_d33e630c) and
+    # ops/bin/test-lead-sweep (t_59e508a6) from the PR worktree before pytest.
+    # These nested gates are fixtures with an empty worktree: a passing
+    # stand-in for both keeps either step from recursing into this suite (or
+    # failing on a worktree that has no ops/), so the cases below still assert
+    # the bound/TERM/verdict logic and nothing else.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -1436,6 +1438,110 @@ NOTE
     "$(cat "$S/sweep.log" 2>/dev/null)"
 }
 test_merge_requires_a_recorded_review
+
+# ---------------------------------------------------------------------------
+# 24) test_gate_runs_the_sweep_suite
+# ---------------------------------------------------------------------------
+# The gate must RUN the lead-sweep acceptance suite, not merely document it
+# (t_59e508a6). A prompt that drifts back into gating, or a broken
+# lead-sweep --plan/--merge, has to cost the PR its green: before this case the
+# gate never invoked ops/bin/test-lead-sweep, so a red sweep suite still got a
+# green PR. Driven with a suite stub and a gate stub, so no real sweep runs and
+# the nested gate cannot recurse into this file.
+test_gate_runs_the_sweep_suite() {
+  local S="$T/sweepgate"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci" "$ST" "$S/caller-tmp"
+  local GH_LOG="$S/gh.calls" UV_LOG="$S/uv.calls" SWEEP_LOG="$S/sweep.calls"
+
+  cat > "$S/home/.local/bin/gh" <<'GHSWEEP'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHSWEEP
+  # uv stub: setup gates pass and `run pytest` records that the gate got there.
+  cat > "$S/home/.local/bin/uv" <<'UVSWEEP'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest") echo "3 passed in 0.10s"; exit 0 ;;
+  "run python") exit 0 ;;
+esac
+exit 0
+UVSWEEP
+  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  # run_case <pr> <sweep-suite-exit> <sha>
+  run_case() {
+    local pr="$1" suite_rc="$2" sha="$3"
+    local wt="$S/root/.worktrees/ci-pr-$pr"
+    printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+      "$sha" "$pr" > "$S/pr-$pr.json"
+    rm -rf "$S/lock" "$wt"; mkdir -p "$wt/ops/bin"
+    # Stand-in for the lock suite (already covered above) so the nested gate
+    # cannot recurse into this file or spend its ~35 s; the sweep suite is the
+    # step under test here.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
+    # The sweep suite stand-in records the environment the gate gave it and
+    # returns the verdict the case wants.
+    cat > "$wt/ops/bin/test-lead-sweep" <<SWEEPSUITE
+#!/bin/sh
+printf 'state=%s tmpdir=%s\n' "\${LEAD_SWEEP_STATE:-__unset__}" "\$TMPDIR" >> "\$FAKE_SWEEP_LOG"
+exit $suite_rc
+SWEEPSUITE
+    chmod +x "$wt/ops/bin/test-local-ci-sweep" "$wt/ops/bin/test-lead-sweep"
+    : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"
+    HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_SWEEP_LOG="$SWEEP_LOG" \
+      FAKE_PR_JSON="$S/pr-$pr.json" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+      LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+      TMPDIR="$S/caller-tmp" bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
+  }
+
+  local SHA_RED=aaaaaaaa11111111111111111111111111111111
+  local SHA_OK=bbbbbbbb2222222222222222222222222222222222
+
+  echo "  a) acceptance: a RED sweep suite fails the gate at sweepselftest, no pytest"
+  run_case 601 1 "$SHA_RED"; local rc=$?
+  check sweeplselftest-red-exit 1 "$rc"
+  local line; line=$(grep -F "statuses/$SHA_RED" "$GH_LOG" 2>/dev/null | tail -1)
+  check_has sweeplselftest-red-status "state=failure" "$line"
+  check_has sweeplselftest-red-description "local gates failed: sweepselftest" "$line"
+  local LOGF="$S/root/ops/reports/ci/pr-601-${SHA_RED:0:12}.log"
+  check_has sweeplselftest-red-log "=== sweepselftest exit=1 ===" "$(cat "$LOGF" 2>/dev/null)"
+  check sweeplselftest-red-no-pytest 0 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check sweeplselftest-red-lock-released gone "$lk"
+
+  echo "  b) a green sweep suite lets the gate reach pytest and post success"
+  run_case 602 0 "$SHA_OK"; local rc2=$?
+  check sweeplselftest-green-exit 0 "$rc2"
+  check_has sweeplselftest-green-status "state=success" \
+    "$(grep -F "statuses/$SHA_OK" "$GH_LOG" 2>/dev/null | tail -1)"
+  check sweeplselftest-green-ran-suite 1 "$(grep -c . "$SWEEP_LOG" 2>/dev/null)"
+  check sweeplselftest-green-pytest 1 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+  check_has sweeplselftest-green-log "=== sweepselftest exit=0 ===" \
+    "$(cat "$S/root/ops/reports/ci/pr-602-${SHA_OK:0:12}.log" 2>/dev/null)"
+
+  echo "  b2) the suite runs with a private LEAD_SWEEP_STATE and TMPDIR"
+  # The suite must never inherit the caller's TMPDIR or fall back to the real
+  # <state>/lead-sweep.lock a live sweep holds. __unset__ means the gate let
+  # lead-sweep default to /c/Users/hkhan/.../cache/benchy-ops.
+  local s_state s_tmp
+  s_state=$(sed -n 's/^state=//p' "$SWEEP_LOG" 2>/dev/null | head -1)
+  s_tmp=$(sed -n 's/.* tmpdir=//p' "$SWEEP_LOG" 2>/dev/null | head -1)
+  check sweeplselftest-state-private yes \
+    "$([ -n "$s_state" ] && [ "$s_state" != "__unset__" ] && echo yes || echo no)"
+  check sweeplselftest-tmpdir-private yes \
+    "$([ -n "$s_tmp" ] && [ "$s_tmp" != "$S/caller-tmp" ] && echo yes || echo no)"
+}
+
+test_gate_runs_the_sweep_suite
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
