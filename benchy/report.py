@@ -133,6 +133,51 @@ def _security_posture(store: Store, run: Run) -> dict[str, Any]:
     }
 
 
+def _capability_snapshot(store: Store, run: Run) -> dict[str, Any]:
+    """The frozen capability config that governed this run, plus its key.
+
+    ``comparability_key`` binds the sealed run spec, the frozen manifest content
+    hash and the resolved capability config, so two runs with different step
+    limits, timeouts, tool allowlists or temperatures can never be diffed as a
+    capability change.
+
+    A manifest frozen before temperature and the tool allowlist were part of the
+    contract gets an empty key: unknown capability config, never back-filled from
+    today's code defaults, and never re-hashed.
+    """
+    unknown = {
+        "capabilities": {},
+        "capabilities_digest": "",
+        "manifest_content_hash": "",
+        "comparability_key": "",
+    }
+    try:
+        harness = store.get_harness(run.spec.harness_manifest_id)
+    except Exception:  # noqa: BLE001 - a report must render without the manifest row
+        return unknown
+    raw = (harness.manifest or {}).get("capabilities")
+    if not isinstance(raw, dict) or "temperature" not in raw or "tool_allowlist" not in raw:
+        return {**unknown, "manifest_content_hash": harness.content_hash}
+    try:
+        from evalops.contracts.harness import Capabilities
+
+        capabilities = Capabilities.from_dict(raw).to_dict()
+    except Exception:  # noqa: BLE001 - a malformed capability block is unknown
+        return {**unknown, "manifest_content_hash": harness.content_hash}
+    return {
+        "capabilities": capabilities,
+        "capabilities_digest": sha256_json(capabilities),
+        "manifest_content_hash": harness.content_hash,
+        "comparability_key": sha256_json(
+            {
+                "spec_hash": run.spec.spec_hash,
+                "manifest_content_hash": harness.content_hash,
+                "capabilities": capabilities,
+            }
+        ),
+    }
+
+
 def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
     trials = store.list_trials(run.run_id)
     actions = store.list_actions(run.run_id)
@@ -267,6 +312,7 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
     except Exception:
         internal_spend = 0.0
 
+    capability = _capability_snapshot(store, run)
     sealed = {
         "run_id": run.run_id,
         "project_id": run.project_id,
@@ -281,6 +327,11 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         "verification_repeats": run.spec.verification.repeats,
         "runtime": (run.plan.node_requirements.get("runtime") if run.plan else ""),
         "isolated": bool(run.plan.node_requirements.get("isolated")) if run.plan else False,
+        # What the harness was allowed to do, frozen with the measurement.
+        "capabilities": capability["capabilities"],
+        "capabilities_digest": capability["capabilities_digest"],
+        "manifest_content_hash": capability["manifest_content_hash"],
+        "comparability_key": capability["comparability_key"],
     }
     denominator = {
         "attempted": len(trials),
@@ -662,6 +713,17 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         "schema_version": 1,
         "generated_at": now(),
         "run": sealed,
+        # report.json's config block is what a compare tool reads: the same
+        # capability config and key that the sealed run records.
+        "config": {
+            "harness": run.spec.harness_manifest_id,
+            "model": run.spec.arms[0].model.model_id if run.spec.arms else "",
+            "spec_hash": run.spec.spec_hash,
+            "capabilities": capability["capabilities"],
+            "capabilities_digest": capability["capabilities_digest"],
+            "manifest_content_hash": capability["manifest_content_hash"],
+            "comparability_key": capability["comparability_key"],
+        },
         "denominator": denominator,
         "cost": cost_block,
         "cost_dashboard": cost_dashboard,

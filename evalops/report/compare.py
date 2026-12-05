@@ -121,8 +121,19 @@ class RunSide:
     cost_usd: float = 0.0
     unknown_price_calls: int = 0
     price_known: bool = True
+    # The frozen capability config (step limit, timeout, tool allowlist,
+    # temperature) and the key that binds it to the sealed run. Empty on a run
+    # recorded before capability config was frozen.
+    capabilities: dict[str, Any] = field(default_factory=dict)
+    comparability_key: str = ""
     tasks: dict[str, TaskOutcome] = field(default_factory=dict)
     tests: dict[str, TaskTests] = field(default_factory=dict)
+
+
+_UNKNOWN_CAPABILITIES = (
+    "unknown capability config (no comparability_key recorded) — a run from "
+    "before capability config was frozen cannot be compared"
+)
 
 
 @dataclass
@@ -130,9 +141,13 @@ class Comparison:
     a: RunSide
     b: RunSide
     rows: list[TaskOutcome] = field(default_factory=list)
+    comparable: bool = True
+    not_comparable_reason: str = ""
 
     @property
     def paired(self) -> list[TaskOutcome]:
+        if not self.comparable:
+            return []
         return [r for r in self.rows if r.paired]
 
     @property
@@ -141,6 +156,8 @@ class Comparison:
 
     @property
     def wins(self) -> dict[str, int]:
+        if not self.comparable:
+            return {"A": 0, "B": 0, "tie": 0}
         counts = {"A": 0, "B": 0, "tie": 0}
         for row in self.paired:
             counts[row.winner] += 1
@@ -159,8 +176,17 @@ def load_run_side(run_dir: str | Path) -> RunSide:
     if not config:
         config = _config_from_events(directory)
     summary = data.get("summary") or {}
-    results = data.get("results") or []
-    unknown = int(summary.get("unknown_price_calls") or 0)
+    if not isinstance(summary, dict):
+        summary = {}
+    cost = data.get("cost") or {}
+    if not isinstance(cost, dict):
+        cost = {}
+    # An evalops run report carries `results`; a benchy evidence bundle's
+    # report.json carries `trials` (same task/verdict/excluded fields).
+    results = data.get("results") or data.get("trials") or []
+    unknown = int(
+        summary.get("unknown_price_calls") or cost.get("unknown_price_calls") or 0
+    )
     if not unknown:
         # Older bundles predate summary price truth but still carry the
         # per-trial gateway receipt counters.
@@ -170,19 +196,38 @@ def load_run_side(run_dir: str | Path) -> RunSide:
                 unknown += max(0, int(evidence.get("unknown_price_calls") or 0))
             except (TypeError, ValueError):
                 continue
-    price_known = bool(summary.get("price_known", True)) and unknown == 0
+    price_known = (
+        bool(summary.get("price_known", cost.get("price_known", True))) and unknown == 0
+    )
+    capabilities = config.get("capabilities")
     side = RunSide(
         run_id=data.get("run_id") or directory.name,
         harness=config.get("harness", "unknown"),
         model=config.get("model", "unknown"),
         bundle_ok=data.get("bundle_ok"),
-        cost_usd=float(summary.get("cost_usd") or 0.0),
+        cost_usd=float(summary.get("cost_usd") or cost.get("evaluated_usd") or 0.0),
         unknown_price_calls=unknown,
         price_known=price_known,
+        capabilities=dict(capabilities) if isinstance(capabilities, dict) else {},
+        comparability_key=_comparability_key_of(data, config),
     )
-    side.tasks = _task_statuses(data.get("results") or [])
+    side.tasks = _task_statuses(results)
     side.tests = load_test_results(directory)
     return side
+
+
+def _comparability_key_of(data: dict[str, Any], config: dict[str, Any]) -> str:
+    """The recorded key, or "" when the run predates frozen capability config."""
+    sealed = data.get("sealed")
+    candidates = [
+        data.get("comparability_key"),
+        config.get("comparability_key"),
+        sealed.get("comparability_key") if isinstance(sealed, dict) else "",
+    ]
+    for value in candidates:
+        if isinstance(value, str) and value:
+            return value
+    return ""
 
 
 def _config_of(data: dict[str, Any]) -> dict[str, Any]:
@@ -230,6 +275,7 @@ def _task_statuses(results: list[dict[str, Any]]) -> dict[str, TaskOutcome]:
 def compare_runs(a_dir: str | Path, b_dir: str | Path) -> Comparison:
     a = load_run_side(a_dir)
     b = load_run_side(b_dir)
+    comparable, reason = _comparability(a, b)
 
     rows: list[TaskOutcome] = []
     for task_id in sorted(set(a.tasks) | set(b.tasks)):
@@ -244,16 +290,41 @@ def compare_runs(a_dir: str | Path, b_dir: str | Path) -> Comparison:
                 b_reason=right.b_reason if right else "not selected in this run",
             )
         )
-    return Comparison(a=a, b=b, rows=rows)
+    return Comparison(
+        a=a,
+        b=b,
+        rows=rows,
+        comparable=comparable,
+        not_comparable_reason=reason,
+    )
+
+
+def _comparability(a: RunSide, b: RunSide) -> tuple[bool, str]:
+    """Two runs may only be diffed when the same frozen config governed both."""
+    if not a.comparability_key or not b.comparability_key:
+        return False, _UNKNOWN_CAPABILITIES
+    if a.comparability_key == b.comparability_key:
+        return True, ""
+    diff = ", ".join(
+        f"{key}: {a.capabilities.get(key)!r} vs {b.capabilities.get(key)!r}"
+        for key in sorted(set(a.capabilities) | set(b.capabilities))
+        if a.capabilities.get(key) != b.capabilities.get(key)
+    )
+    detail = f" ({diff})" if diff else ""
+    return False, (
+        "different frozen capability config — step limit, timeout, tool allowlist "
+        f"or temperature changed{detail}"
+    )
 
 
 def render_markdown(comparison: Comparison) -> str:
     a, b = comparison.a, comparison.b
     wins = comparison.wins
     paired = comparison.paired
-    lines = [
-        "# Run comparison",
-        "",
+    lines = ["# Run comparison", ""]
+    if not comparison.comparable:
+        lines += [f"**NOT COMPARABLE** — {comparison.not_comparable_reason}", ""]
+    lines += [
         f"- **A** `{a.run_id}` · {a.harness} · {a.model} · bundle "
         f"{'OK' if a.bundle_ok else 'FAILED' if a.bundle_ok is False else 'unknown'} · "
         f"{format_spend(a.cost_usd, a.unknown_price_calls, price_known=a.price_known)}",
@@ -263,8 +334,17 @@ def render_markdown(comparison: Comparison) -> str:
         "",
         "## Summary",
         "",
-        f"paired tasks: **{len(paired)}** — A wins {wins['A']} · B wins {wins['B']} · ties {wins['tie']}",
     ]
+    if comparison.comparable:
+        lines.append(
+            f"paired tasks: **{len(paired)}** — A wins {wins['A']} · "
+            f"B wins {wins['B']} · ties {wins['tie']}"
+        )
+    else:
+        lines.append(
+            "no paired tasks, wins, ties, or deltas are produced across "
+            "incomparable runs"
+        )
     if comparison.unpaired:
         lines.append(f"unpaired (not evidence): {len(comparison.unpaired)} — excluded or not selected")
     if len(paired) <= 1:
@@ -272,7 +352,8 @@ def render_markdown(comparison: Comparison) -> str:
         lines.append("> Paired n ≤ 1: this is a description, not a significance claim.")
     lines += ["", "## Per task", "", "| task | A | B | winner |", "|---|---|---|---|"]
     for row in comparison.rows:
-        lines.append(f"| {row.task_id} | {row.a} | {row.b} | {row.winner} |")
+        winner = row.winner if comparison.comparable else "not comparable"
+        lines.append(f"| {row.task_id} | {row.a} | {row.b} | {winner} |")
 
     unpaired = comparison.unpaired
     if unpaired:
@@ -285,7 +366,7 @@ def render_markdown(comparison: Comparison) -> str:
                 detail.append(f"B {row.b}" + (f": {row.b_reason}" if row.b_reason else ""))
             lines.append(f"- `{row.task_id}` — " + "; ".join(detail))
 
-    detail_rows = _per_test_rows(comparison)
+    detail_rows = _per_test_rows(comparison) if comparison.comparable else []
     if detail_rows:
         lines += [
             "",
@@ -323,6 +404,8 @@ def _per_test_rows(comparison: Comparison) -> list[tuple[str, str, str, str]]:
 def to_dict(comparison: Comparison) -> dict[str, Any]:
     wins = comparison.wins
     return {
+        "comparable": comparison.comparable,
+        "not_comparable_reason": comparison.not_comparable_reason,
         "a": {
             "run_id": comparison.a.run_id,
             "harness": comparison.a.harness,
@@ -331,6 +414,8 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "cost_usd": comparison.a.cost_usd,
             "unknown_price_calls": comparison.a.unknown_price_calls,
             "price_known": comparison.a.price_known,
+            "capabilities": dict(comparison.a.capabilities),
+            "comparability_key": comparison.a.comparability_key,
             "tests": {
                 task_id: {"passed": t.passed, "failed": t.failed, "total": t.total}
                 for task_id, t in comparison.a.tests.items()
@@ -344,6 +429,8 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "cost_usd": comparison.b.cost_usd,
             "unknown_price_calls": comparison.b.unknown_price_calls,
             "price_known": comparison.b.price_known,
+            "capabilities": dict(comparison.b.capabilities),
+            "comparability_key": comparison.b.comparability_key,
             "tests": {
                 task_id: {"passed": t.passed, "failed": t.failed, "total": t.total}
                 for task_id, t in comparison.b.tests.items()
@@ -352,12 +439,15 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
         "paired": len(comparison.paired),
         "wins": wins,
         "tasks": [
-            {"task_id": r.task_id, "a": r.a, "b": r.b, "winner": r.winner,
+            {"task_id": r.task_id, "a": r.a, "b": r.b,
+             "winner": r.winner if comparison.comparable else "not comparable",
              "a_reason": r.a_reason, "b_reason": r.b_reason}
             for r in comparison.rows
         ],
         "per_test": [
             {"test": name, "a": a_status, "b": b_status, "note": note}
-            for name, a_status, b_status, note in _per_test_rows(comparison)
+            for name, a_status, b_status, note in (
+                _per_test_rows(comparison) if comparison.comparable else []
+            )
         ],
     }

@@ -6,9 +6,12 @@ denominator), so a reproduce line without them is not a reproduction recipe.
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from pathlib import Path
 
-from benchy.domain import Arm, ModelEndpoint, ModelInfo, ModelRef, Run, RunSpec
+from benchy.domain import Arm, HarnessRecord, ModelEndpoint, ModelInfo, ModelRef, Run, RunSpec
+from benchy.hashing import sha256_json
 from benchy.report import build_summary, render_markdown, reproduce_command
 from benchy.states import RunStatus
 
@@ -153,3 +156,48 @@ def test_bundle_report_and_reproduce_txt_carry_the_full_invocation(context, run_
     markdown = render_markdown(summary, final)
     assert expected in markdown
     assert reproduce_command(final) == expected
+
+
+def test_report_carries_comparability_key(context, frozen_harness, run_factory):
+    """Every run records the frozen capability config and a key over it.
+
+    Two runs of the same spec are comparable; a run on a different step ceiling
+    is not. The key is what compare.py uses to refuse a scored delta across
+    ceilings.
+    """
+    run = run_factory(tasks=["write-greeting"], start=False)
+    stored = context.store.get_run(run.run_id)
+
+    summary = build_summary(context.store, context.settings, stored)
+    sealed = summary["run"]
+    assert sealed["capabilities"]["max_steps"] == 40
+    assert sealed["capabilities"]["timeout_s"] == 900
+    assert sealed["capabilities"]["temperature"] == 0.0
+    assert sealed["capabilities"]["tool_allowlist"] == []
+    assert sealed["capabilities_digest"]
+    assert sealed["manifest_content_hash"] == frozen_harness.content_hash
+    assert sealed["comparability_key"]
+    # report.json carries the same key where a compare tool reads its config.
+    assert summary["config"]["comparability_key"] == sealed["comparability_key"]
+
+    # Stable for the same sealed spec.
+    again = build_summary(context.store, context.settings, stored)["run"]
+    assert again["comparability_key"] == sealed["comparability_key"]
+
+    # A lower step ceiling is a different frozen manifest, so a different key.
+    tight_manifest = json.loads(json.dumps(frozen_harness.manifest))
+    tight_manifest["capabilities"]["max_steps"] = 12
+    tight = context.store.save_harness(
+        replace(
+            frozen_harness,
+            manifest_id=f"harn_tight_{tight_manifest['capabilities']['max_steps']}",
+            content_hash=sha256_json(tight_manifest),
+            manifest=tight_manifest,
+        )
+    )
+    spec = replace(stored.spec, harness_manifest_id=tight.manifest_id, spec_hash="").seal()
+    tight_summary = build_summary(
+        context.store, context.settings, replace(stored, spec=spec)
+    )
+    assert tight_summary["run"]["capabilities"]["max_steps"] == 12
+    assert tight_summary["run"]["comparability_key"] != sealed["comparability_key"]

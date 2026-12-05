@@ -7,14 +7,29 @@ import json
 from evalops.report.compare import compare_runs, render_markdown, to_dict
 
 
-def write_run(root, run_id, results, *, harness="mini-swe-agent", model="m", bundle_ok=True):
+def write_run(
+    root,
+    run_id,
+    results,
+    *,
+    harness="mini-swe-agent",
+    model="m",
+    bundle_ok=True,
+    comparability_key="k-shared",
+    capabilities=None,
+):
     run = root / run_id
     run.mkdir(parents=True)
     (run / "report.json").write_text(
         json.dumps(
             {
                 "run_id": run_id,
-                "config": {"harness": harness, "model": model},
+                "config": {
+                    "harness": harness,
+                    "model": model,
+                    "comparability_key": comparability_key,
+                    "capabilities": capabilities or {},
+                },
                 "bundle_ok": bundle_ok,
                 "summary": {"cost_usd": 0.0},
                 "results": results,
@@ -199,3 +214,71 @@ def test_unknown_price_falls_back_to_trial_evidence(tmp_path):
     assert comparison.a.unknown_price_calls == 1
     assert comparison.a.price_known is False
     assert "unknown (1 unknown-price call)" in render_markdown(comparison)
+
+
+def test_runs_with_different_capabilities_are_not_comparable(tmp_path):
+    """A 4-step smoke run and a 20-step ladder run are not a scored delta."""
+    a = write_run(
+        tmp_path,
+        "smoke",
+        [result("t1", "PASS")],
+        comparability_key="k-4",
+        capabilities={"max_steps": 4, "timeout_s": 900},
+    )
+    b = write_run(
+        tmp_path,
+        "ladder",
+        [result("t1", "FAIL")],
+        comparability_key="k-20",
+        capabilities={"max_steps": 20, "timeout_s": 900},
+    )
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is False
+    assert "max_steps" in comparison.not_comparable_reason
+    markdown = render_markdown(comparison)
+    assert "**NOT COMPARABLE**" in markdown
+    assert "| t1 | PASS | FAIL | not comparable |" in markdown
+    # No paired/win arithmetic across incomparable runs.
+    assert comparison.paired == []
+    assert comparison.wins == {"A": 0, "B": 0, "tie": 0}
+
+    payload = to_dict(comparison)
+    assert payload["comparable"] is False
+    assert payload["not_comparable_reason"] == comparison.not_comparable_reason
+    assert payload["paired"] == 0
+    assert payload["wins"] == {"A": 0, "B": 0, "tie": 0}
+    assert payload["tasks"][0]["winner"] == "not comparable"
+
+
+def test_run_without_a_capability_key_is_not_comparable(tmp_path):
+    """Legacy runs recorded no capability config; that is unknown, not equal."""
+    a = write_run(tmp_path, "legacy", [result("t1", "PASS")], comparability_key="")
+    b = write_run(tmp_path, "new", [result("t1", "PASS")])
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is False
+    assert "unknown capability config" in comparison.not_comparable_reason
+    assert "**NOT COMPARABLE**" in render_markdown(comparison)
+
+
+def test_same_capability_key_still_pairs_and_scores(tmp_path):
+    """The guard never suppresses a real delta between identical ceilings."""
+    a = write_run(
+        tmp_path, "a", [result("t1", "PASS")],
+        comparability_key="k-same", capabilities={"max_steps": 20},
+    )
+    b = write_run(
+        tmp_path, "b", [result("t1", "FAIL")],
+        comparability_key="k-same", capabilities={"max_steps": 20},
+    )
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is True
+    assert comparison.not_comparable_reason == ""
+    assert comparison.wins == {"A": 1, "B": 0, "tie": 0}
+    assert "**NOT COMPARABLE**" not in render_markdown(comparison)
+    assert to_dict(comparison)["comparable"] is True
