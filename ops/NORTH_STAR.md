@@ -5,7 +5,7 @@ Six numbers decide priority. Nothing else is a reason to start work.
 | Metric | Definition | Baseline 2026-12-02 | Target |
 |---|---|---|---|
 | Verified trial | A trial with a bundle that `benchy verify` accepts | demo only | every scored trial |
-| Real-agent PASS | Scored PASS on a healthy task with a real model | 0 | 6 (2026-12-05) → 10 |
+| Real-agent PASS | Scored PASS on a healthy task with a real model | 0 | 7 (2026-12-05) → 10 |
 | Onboarding success | Unseen repos that reach a frozen manifest without a human fix | unmeasured | >70% |
 | Time to first trial | Repo URL → first completed trial | unmeasured | <15 min |
 | Exclusion integrity | Exclusions with class + reason + evidence | enforced by tests | 100% |
@@ -13,6 +13,13 @@ Six numbers decide priority. Nothing else is a reason to start work.
 
 Secondary: CI green on `master` for 14 consecutive days; cost status known or
 explicitly unknown for 100% of calls; zero silent exclusions.
+
+Real-agent PASS is reported at a documented agent budget. The ladder uses the
+frozen `harn_ladder_mini-swe-agent-2.4.6` profile (mini-swe-agent 2.4.6,
+`max_steps=20`, `timeout_s=900`). Entries measured before 2026-12-05 14:00 used
+the matrix smoke cell (`harn_matrix_mini-swe-agent-no-git`, `max_steps=4`); those
+PASSes stay valid lower bounds, but a FAIL at 4 steps is not a capability
+measurement — mini-swe-agent's own prompt prescribes a six-step workflow.
 
 Update this file when a number is measured. Never estimate a metric and present
 it as measured.
@@ -129,3 +136,40 @@ verify, so the measurement stands; only the per-artifact labels are wrong.
 With this run 6 of the 7 distinct healthy tasks are PASS, and `swe-lite` is 1/2
 (`repair-config` still has no PASS). The `10` target needs `repair-config` plus
 the 3 authored tasks carded in `t_aea34410`.
+
+## Measured 2026-12-05 — repair-config at the ladder budget (PASS 6 → 7)
+
+`run_ac8f715f738b8e0b`: task `repair-config` (swe-lite 1.0.0,
+`bmkv_17cb9480b68a`, verifier mode **patch**), harness
+`harn_ladder_mini-swe-agent-2.4.6` (mini-swe-agent 2.4.6, manifest content hash
+`5b3236b0aec2ae9c8eeba6e32d6899f4866e024436437d86813377f68ec6289e`,
+`max_steps=20`, `timeout_s=900`), model
+`mep_12a5eb9b944e::nvidia/nemotron-3-ultra-550b-a55b` (provider `nvidia-nim`,
+endpoint `https://integrate.api.nvidia.com/v1`, Docker runtime, 1 trial / 1
+attempt / 0 retries), measured on `origin/master` `2b7f5ce`.
+`status=COMPLETED`, `attempted=1 scored=1 passed=1 failed=0 excluded=0 score=1.0`,
+`exclusions=[]`, `silent_exclusions=0`, `verifier_unstable_trials=0`,
+`cost_status=UNKNOWN` (5 unknown-price calls, never rendered as `$0.00`).
+Verifier repeat 1 and repeat 2 both `PASS` (`mode=patch`, identical log hash
+`c26de83abdc9496cd1301470918ec39ecca1cf389ef0ae1c6504da1800d1c431`); gateway
+statuses `[200,200,200,200,200]`. Patch artifact is 170 bytes
+(`sha256 f72e6486…`) and contains `-enabled = false` → `+enabled = true`.
+Bundle digest `399c3bae9be0ecc423a78f19728e0d0e9d49c142afa5a822ba08d58b999a6b11`;
+offline `benchy verify`: `OK`, 10 artifacts checked; `benchy ci`: `ok`.
+
+Why the harness changed: the earlier attempt on this task
+(`run_8696d4f318b7e5fa`) reused the matrix **smoke** cell
+(`harn_matrix_mini-swe-agent-no-git`, `max_steps=4`) and scored `MODEL_FAIL`
+with a 0-byte patch: the agent spent all four steps exploring and hit
+`LimitsExceeded` without editing. mini-swe-agent 2.4.6's own `mini.yaml` prompt
+(verified inside the trial's harness image) prescribes a six-step workflow, so
+a 4-step ceiling is below the prompt's own floor. At `step_limit=20` the same
+model finished this task in five steps (`ls`, `cat`, `sed -i`, `cat`, submit).
+The ladder profile is frozen by
+`python scripts/harness_matrix.py register --home <BENCHY_HOME>`; the smoke
+matrix keeps its cheap 4-step cells. Tasks that already PASSED at the tighter
+budget keep valid PASSes — a PASS at 4 steps is a lower bound, not a defect.
+
+With this run all 7 distinct healthy tasks are PASS. The `10` target still needs
+the 3 authored tasks carded in `t_aea34410`.
+
