@@ -10,7 +10,7 @@ change, and no two cards write the same numbers twice.
 |---|---|---|---|
 | Verified trial | A trial with a bundle that `benchy verify` accepts | demo only (2026-12-02) | every scored trial |
 | Real-agent PASS | Scored PASS on a healthy task with a real model | 7 (handoff: 0 of 7) — 2026-12-05, ledger below | 10 |
-| Zero-touch PASS | PASSes whose bundle came from `benchy handoff evaluate`, not from a hand-written `benchy run start` | 0 of 8 PASS runs (2026-12-05, store: no `run.queued` reason is `handoff evaluate`) | 100% of new PASSes |
+| Zero-touch PASS | PASSes whose bundle came from `benchy handoff evaluate`, not from a hand-written `benchy run start` | 0 of 7 counted real-agent PASSes (2026-12-05; the store's 8th PASS run, `run_007b49a308eef640`, is `fixture-model` and is not counted) | 100% of new PASSes |
 | Onboarding success | Unseen repos that reach a frozen manifest without a human fix | unmeasured | >70% |
 | Time to first trial | Repo URL → first completed trial | unmeasured | <15 min |
 | Exclusion integrity | Exclusions with class + reason + evidence | enforced by tests | 100% |
