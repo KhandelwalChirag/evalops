@@ -5,7 +5,7 @@ Six numbers decide priority. Nothing else is a reason to start work.
 | Metric | Definition | Baseline 2026-12-02 | Target |
 |---|---|---|---|
 | Verified trial | A trial with a bundle that `benchy verify` accepts | demo only | every scored trial |
-| Real-agent PASS | Scored PASS on a healthy task with a real model | 0 | 4 (2026-12-05) → 10 |
+| Real-agent PASS | Scored PASS on a healthy task with a real model | 0 | 5 (2026-12-05) → 10 |
 | Onboarding success | Unseen repos that reach a frozen manifest without a human fix | unmeasured | >70% |
 | Time to first trial | Repo URL → first completed trial | unmeasured | <15 min |
 | Exclusion integrity | Exclusions with class + reason + evidence | enforced by tests | 100% |
@@ -65,3 +65,34 @@ harness-image generator emits a multi-line `RUN` (`dockerfile parse error on
 line 5: unknown instruction: sys.path.insert(0,`). The upstream base64 fix on
 `origin/master` builds cleanly; these three runs were measured on
 `origin/master` (`2b7f5ce`).
+
+## Measured 2026-12-05 — write-greeting (PASS 4 → 5)
+
+`run_20bc7f61b702c5e6`: task `write-greeting` (terminal-bench-lite 2.0.0,
+`bmkv_3043d0c8c483`), harness `mini-swe-agent` 2.4.6
+(`harn_matrix_mini-swe-agent-no-git`), model
+`mep_12a5eb9b944e::nvidia/nemotron-3-ultra-550b-a55b` (provider `nvidia-nim`,
+Docker runtime, 1 trial / 1 attempt / 0 retries), measured on `origin/master`
+`2b7f5ce`. `status=COMPLETED`, `attempted=1 scored=1 passed=1 failed=0 excluded=0
+score=1.0`, `exclusions=[]`, `silent_exclusions=0`. Verifier repeat 1 and repeat 2
+both `PASS` (identical log `sha256`
+`c26de83abdc9496cd1301470918ec39ecca1cf389ef0ae1c6504da1800d1c431`, gateway
+statuses `[200,200,200]`). Bundle digest
+`79bb5f97fcca89cc41a71a9e04c04e2519563516c88cb27f51bd90820050f44e`; offline
+`benchy verify`: `OK`, 10 artifacts checked. The scored artifact is 14 bytes and
+`sha256`-identical to the gold `hello, benchy\n` (`fa2fce95…`), so the PASS does
+not rest on a trailing-newline-tolerant verifier. 3 model calls, 3434 prompt /
+265 completion tokens, `cost_status=UNKNOWN` (never rendered as `$0.00`).
+Guardian raised `UNKNOWN_PRICE` and `LATENCY_DRIFT` (26.0 s trial against an 8 s
+plan estimate); both are warnings and neither excluded the trial.
+
+Bundle labelling caveat (open defect `t_83769f57`): `manifest.json` names this
+run's blobs under other runs' trial ids (`trial_160d13a4c6bb601a`,
+`trial_e160dbec2be6e951`, `trial_5268514a434f8b5a`), while the logged trial is
+`trial_4f369928d98b479e`. The blob hashes still verify, so the measurement stands;
+only the per-artifact labels are wrong.
+
+With this run `terminal-bench-lite` is fully measured (2/2 tasks PASS) and 5 of
+the 7 distinct healthy tasks are PASS. The `10` target needs the two `swe-lite`
+tasks now being measured plus the 3 authored tasks carded in `t_aea34410`.
+
