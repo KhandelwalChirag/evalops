@@ -1,0 +1,15 @@
+{
+  "name": "task-lite",
+  "version": "1.0.0",
+  "description": "Three small artifact tasks that require reading files in the image and deriving an output, not writing a constant.",
+  "requirements": {
+    "cpus": 1,
+    "memory_mb": 512,
+    "network": false
+  },
+  "tasks": [
+    "sum-two-files.json",
+    "count-lines.json",
+    "merge-json-keys.json"
+  ]
+}
