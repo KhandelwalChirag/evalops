@@ -1,0 +1,194 @@
+"""Overlay write authority (E2a).
+
+Contract: ``ops/specs/E2-additive-authority.md`` §1.1-§1.3 — three zones under
+``<probe_root>/overlay``, every refusal carries the frozen machine-readable code,
+and the runtime-derived digest is part of the manifest identity.
+"""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from benchy.hashing import hash_tree
+from benchy.onboarding.agent import (
+    ALLOWED_TOOLS,
+    DENIED_TOOLS,
+    AgentBudgets,
+    AgentSpec,
+    OnboardingAgent,
+    ToolPolicyError,
+)
+from benchy.onboarding.assistant import (
+    AssistantLimits,
+    AssistantRequest,
+    AssistantResponse,
+    SetupAssistant,
+)
+from benchy.onboarding.scanner import propose_manifest, scan, source_dict
+from benchy.states import AgentRunStatus
+
+
+class _Reply(SetupAssistant):
+    kind = "fake"
+
+    def __init__(self, reply):
+        super().__init__(model="fake-model", limits=AssistantLimits())
+        self.reply = reply
+
+    def _invoke(self, request: AssistantRequest):  # pragma: no cover - overridden
+        raise AssertionError("_Reply overrides propose")
+
+    def propose(self, request: AssistantRequest) -> AssistantResponse:
+        payload = self.reply(request) if callable(self.reply) else self.reply
+        return AssistantResponse(
+            status="ok", text=json.dumps(payload, sort_keys=True), parsed=payload,
+            prompt_tokens=1, completion_tokens=1,
+        )
+
+
+def _repo(tmp_path: Path):
+    root = tmp_path / "aider"
+    (root / "aider").mkdir(parents=True)
+    (root / "README.md").write_text("# aider\n\nAI pair programming. Use --yes for headless runs.\n")
+    (root / "pyproject.toml").write_text('[project]\nname = "aider-chat"\nversion = "0.86.2"\n')
+    (root / "aider" / "__init__.py").write_text('__version__ = "0.86.2"\n')
+    inventory = scan(root, repo_url="https://github.com/Aider-AI/aider")
+    source = source_dict(repo_url="https://github.com/Aider-AI/aider", commit="a" * 40, license="Apache-2.0")
+    baseline = propose_manifest(inventory, source)
+    assert baseline["manifest"]["version"] == "0.86.2"
+    return inventory, source, baseline
+
+
+def _agent(inventory, source, reply, probe_root: Path):
+    fake = _Reply(reply)
+    spec = AgentSpec(budgets=AgentBudgets(max_steps=200, max_tool_calls=200))
+    agent = OnboardingAgent(
+        inventory=inventory, source=source, spec=spec, assistant=fake,
+        assistant_info=fake.describe(), probe_root=probe_root,
+    )
+    return agent, probe_root / "overlay"
+
+
+def _state(root: Path) -> str:
+    root = Path(root)
+    return hash_tree(root) if root.exists() else "<missing>"
+
+
+def test_overlay_write_is_confined_and_digest_is_manifest_identity(tmp_path, settings):
+    inventory, source, baseline = _repo(tmp_path)
+    base_image = baseline["manifest"]["metadata"]["probe"]["base_image"]
+    assert "fs.write" in ALLOWED_TOOLS and "fs.write" not in DENIED_TOOLS
+
+    agent, overlay_root = _agent(
+        inventory, source, {"manifest": deepcopy(baseline["manifest"])}, tmp_path / "probe"
+    )
+    assert overlay_root == tmp_path / "probe" / "overlay"
+    overlay_root.mkdir(parents=True, exist_ok=True)
+    (overlay_root / "context").mkdir()
+    (tmp_path / "outside").mkdir()
+    (overlay_root / "context" / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+    before_overlay, before_repo = _state(overlay_root), _state(Path(inventory.root))
+
+    # (i) every refusal carries its §1.2 code and touches neither tree.
+    refusals = [
+        ("../escape.txt", "overlay.absolute", "FROM base\n"),
+        (str(tmp_path / "absolute.txt"), "overlay.absolute", "x"),
+        ("repo/README.md", "overlay.zone", "x"),
+        ("context/../../escape.txt", "overlay.escape", "x"),
+        (".git/config", "overlay.excluded_dir", "x"),
+        ("runtime/.env", "overlay.secret_path", "x"),
+        ("context/blob.bin", "overlay.binary", "a\x00b"),
+        ("context/huge.txt", "overlay.too_large", "x" * (200 * 1024 + 1)),
+        ("context/a/b/c/d.txt", "overlay.too_large", "x"),
+        ("context/link/x.txt", "overlay.symlink", "x"),
+        ("Dockerfile", "overlay.base_image_mismatch", "FROM ubuntu:22.04\nRUN echo hi\n"),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_destination_denied",
+            f"FROM {base_image}\nCOPY context/shim.sh /opt/benchy-harness/shim.sh\n",
+        ),
+    ]
+    for path, code, content in refusals:
+        with pytest.raises(ToolPolicyError) as excinfo:
+            agent.call("fs.write", path=path, content=content)
+        assert getattr(excinfo.value, "code", "") == code, (path, str(excinfo.value))
+    assert _state(overlay_root) == before_overlay
+    assert _state(Path(inventory.root)) == before_repo
+
+    agent.tools.overlay_writes = 24
+    with pytest.raises(ToolPolicyError) as excinfo:
+        agent.call("fs.write", path="context/over-budget.txt", content="x")
+    assert excinfo.value.code == "overlay.budget_exhausted"
+    agent.tools.overlay_writes = 0
+    assert _state(overlay_root) == before_overlay
+
+    # A well-formed overlay is accepted; the probe repo is still untouched.
+    agent.call("fs.write", path="Dockerfile", content=f"FROM {base_image}\nCOPY context/shim.sh /opt/benchy-shim/shim.sh\n")
+    agent.call("fs.write", path="context/shim.sh", content="#!/bin/sh\nexec aider --yes\n")
+    agent.call("fs.write", path="runtime/env.json", content='{"AIDER_HEADLESS": "1"}\n')
+    (overlay_root / "context" / "link").unlink()
+
+    digest = hash_tree(overlay_root)
+    outcome = agent.run()
+    assert outcome.status is AgentRunStatus.SUCCEEDED, outcome.error
+    manifest = outcome.proposal.payload["manifest"]
+    overlay = manifest["metadata"]["overlay"]
+    assert overlay["digest"] == hash_tree(overlay_root) == digest
+    assert overlay["schema_version"] == 1
+    assert overlay["base_image"] == base_image == manifest["metadata"]["probe"]["base_image"]
+    assert overlay["file_count"] == 3
+    assert overlay["bytes"] == sum(p.stat().st_size for p in overlay_root.rglob("*") if p.is_file())
+    assert overlay["rule_ids"] == []
+    assert len(overlay["artifact_sha256"]) == 64
+    assert "overlay" not in manifest  # metadata is the decided home (§1.3)
+    assert _state(Path(inventory.root)) == before_repo
+
+    # §1.1/§1.7: the stored tar re-materialises to the same digest, or is refused.
+    from benchy.artifacts import ArtifactStore
+    from benchy.onboarding.overlay import OverlayIntegrityError, materialise_overlay, store_overlay
+
+    store = ArtifactStore(settings)
+    stored = store_overlay(store, overlay_root)
+    assert stored == overlay["artifact_sha256"] and store.has(stored)
+    restored = materialise_overlay(store, stored, overlay["digest"], tmp_path / "restored")
+    assert hash_tree(restored) == overlay["digest"]
+    with pytest.raises(OverlayIntegrityError):
+        materialise_overlay(store, stored, "f" * 64, tmp_path / "tampered")
+
+    # (ii) the same manifest without an overlay is a different identity.
+    plain_agent, plain_root = _agent(
+        inventory, source, {"manifest": deepcopy(baseline["manifest"])}, tmp_path / "probe-plain"
+    )
+    assert not plain_root.exists()
+    plain_outcome = plain_agent.run()
+    assert plain_outcome.status is AgentRunStatus.SUCCEEDED, plain_outcome.error
+    plain_manifest = plain_outcome.proposal.payload["manifest"]
+    assert "overlay" not in plain_manifest["metadata"]
+    assert plain_manifest["manifest_id"] != manifest["manifest_id"]
+
+    # (iii) an agent-declared digest the runtime cannot reproduce is refused.
+    wrong = deepcopy(baseline["manifest"])
+    wrong["metadata"]["overlay"] = {"schema_version": 1, "digest": "0" * 64}
+    mismatch_agent, mismatch_root = _agent(inventory, source, {"manifest": wrong}, tmp_path / "probe")
+    assert mismatch_root == overlay_root
+    before_mismatch = _state(overlay_root)
+    outcome3 = mismatch_agent.run()
+    assert outcome3.status is AgentRunStatus.BLOCKED
+    assert "overlay.digest_mismatch" in outcome3.error
+    assert _state(overlay_root) == before_mismatch
+
+
+def test_fs_write_is_refused_when_no_overlay_root_is_configured(tmp_path):
+    inventory, source, baseline = _repo(tmp_path)
+    agent, _ = _agent(
+        inventory, source, {"manifest": deepcopy(baseline["manifest"])}, tmp_path / "probe"
+    )
+    agent.spec = replace(agent.spec, overlay_root=None)
+    with pytest.raises(ToolPolicyError) as excinfo:
+        agent.call("fs.write", path="Dockerfile", content="FROM scratch\n")
+    assert excinfo.value.code == "overlay.zone"

@@ -23,7 +23,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
@@ -38,8 +38,17 @@ from benchy.onboarding.assistant import (
     redact_secrets,
     redact_url,
 )
+from benchy.onboarding.overlay import (
+    OverlayPolicyError,
+    overlay_digest,
+    overlay_files,
+    overlay_metadata,
+    resolve_overlay_path,
+    store_overlay,
+    write_overlay_file,
+)
 from benchy.onboarding.rules import benchmark_rules, harness_rules, rules_context
-from benchy.onboarding.scanner import Inventory, propose_manifest
+from benchy.onboarding.scanner import Inventory, probe_base_image, propose_manifest
 from benchy.states import AgentRunStatus
 
 
@@ -48,6 +57,7 @@ ALLOWED_TOOLS = frozenset(
         "fs.list",
         "fs.read",
         "fs.stat",
+        "fs.write",
         "shell.run",
         "git.clone",
         "git.diff",
@@ -59,7 +69,6 @@ ALLOWED_TOOLS = frozenset(
 
 DENIED_TOOLS = frozenset(
     {
-        "fs.write",
         "task.edit",
         "test.edit",
         "verifier.edit",
@@ -204,7 +213,12 @@ _SECRET_VALUE_PATTERNS = (
 
 
 class ToolPolicyError(RuntimeError):
-    pass
+    """A refused tool call. ``code`` is the stable machine-readable reason."""
+
+    def __init__(self, message: str = "", *, code: str = "", path: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.path = path
 
 
 class BudgetExhausted(RuntimeError):
@@ -234,6 +248,8 @@ class AgentSpec:
     network: str = "allowlist"
     repo_write: bool = False
     write_paths: tuple[str, ...] = ("/proposal/**",)
+    # E2a: the only writable tree. None means "no write channel" (§1.2 guard).
+    overlay_root: Optional[Path] = None
     output_schema: str = "HarnessManifestDraft"
     stop_conditions: tuple[str, ...] = (
         "schema_valid",
@@ -262,6 +278,7 @@ class AgentSpec:
                 "secrets": "none",
                 "repo_write": self.repo_write,
                 "write_paths": list(self.write_paths),
+                "overlay_root": str(self.overlay_root) if self.overlay_root else "",
             },
             "output_schema": self.output_schema,
             "stop_conditions": list(self.stop_conditions),
@@ -284,10 +301,21 @@ class AgentOutcome:
 class ProbeTools:
     """Typed tools. The absence of a verb is a security boundary."""
 
-    def __init__(self, root: Path, proposal_dir: Path, *, max_output: int = 20000):
+    def __init__(
+        self,
+        root: Path,
+        proposal_dir: Path,
+        *,
+        max_output: int = 20000,
+        overlay_root: Optional[Path] = None,
+    ):
         self.root = root.resolve()
         self.proposal_dir = proposal_dir.resolve()
         self.max_output = max_output
+        self.overlay_root = Path(overlay_root).resolve() if overlay_root else None
+        self.overlay_base_image = ""
+        self.overlay_writes = 0
+        self.overlay_rule_ids: list[str] = []
 
     def _confine(self, path: str, *, allow_proposal: bool = False) -> Path:
         candidate = (self.root / path.lstrip("/")).resolve()
@@ -295,6 +323,36 @@ class ProbeTools:
         if allowed_root not in candidate.parents and candidate != allowed_root:
             raise ToolPolicyError(f"path escapes the probe root: {path!r}")
         return candidate
+
+    def _confine_overlay(self, path: str) -> Path:
+        """Resolve a write target inside the overlay zones (§1.2), never the repo."""
+        if self.overlay_root is None:
+            raise ToolPolicyError(
+                "fs.write requires a configured overlay root", code="overlay.zone", path=str(path)
+            )
+        try:
+            return resolve_overlay_path(self.overlay_root, path)
+        except OverlayPolicyError as exc:
+            raise ToolPolicyError(str(exc), code=exc.code, path=str(path)) from exc
+
+    def write(self, path: str, content: str, rule_id: str = "") -> dict[str, Any]:
+        """Add one file to the overlay. The probe repo is never writable."""
+        self._confine_overlay(path)
+        assert self.overlay_root is not None
+        try:
+            record = write_overlay_file(
+                self.overlay_root,
+                path,
+                content,
+                base_image=self.overlay_base_image,
+                writes_used=self.overlay_writes,
+            )
+        except OverlayPolicyError as exc:
+            raise ToolPolicyError(str(exc), code=exc.code, path=str(path)) from exc
+        self.overlay_writes += 1
+        if rule_id:
+            self.overlay_rule_ids.append(str(rule_id))
+        return record
 
     def list(self, path: str = ".") -> dict[str, Any]:
         target = self._confine(path)
@@ -428,6 +486,7 @@ class OnboardingAgent:
         assistant_info: Optional[dict[str, Any]] = None,
         probe_root: Optional[Path] = None,
         gate_runner: Optional[Callable[[dict[str, Any]], Any]] = None,
+        artifacts: Any = None,
     ):
         self.inventory = inventory
         self.source = dict(source)
@@ -441,7 +500,21 @@ class OnboardingAgent:
         self.gate_runner = gate_runner
         self.probe_root = Path(probe_root) if probe_root else Path(inventory.root).parent / ".benchy-probe"
         self.probe_root.mkdir(parents=True, exist_ok=True)
-        self.tools = ProbeTools(Path(inventory.root), self.probe_root / "proposal")
+        # §1.1: the overlay root is a sibling of the probe repo, never inside it.
+        overlay_root = (
+            Path(self.spec.overlay_root)
+            if self.spec.overlay_root is not None
+            else self.probe_root / "overlay"
+        ).resolve()
+        assert not overlay_root.is_relative_to(
+            Path(inventory.root).resolve()
+        ), "overlay_root must not live inside the harness clone"
+        self.spec = replace(self.spec, overlay_root=overlay_root)
+        self.artifacts = artifacts
+        self.tools = ProbeTools(
+            Path(inventory.root), self.probe_root / "proposal", overlay_root=overlay_root
+        )
+        self.tools.overlay_base_image = probe_base_image(self.inventory)
         self.assistant_dir = self.probe_root / "assistant"
         self.steps: list[AgentStep] = []
         self._seen: dict[str, int] = {}
@@ -514,6 +587,11 @@ class OnboardingAgent:
             raise ToolPolicyError(f"tool is not in the spec: {tool}")
         if tool not in self.spec.tools or tool not in ALLOWED_TOOLS:
             raise ToolPolicyError(f"tool is not in the spec: {tool}")
+        if tool == "fs.write" and self.spec.overlay_root is None:
+            # Defence in depth (§1.2 layer 1): no overlay root, no write tool.
+            raise ToolPolicyError(
+                "fs.write requires an overlay root", code="overlay.zone", path=str(payload.get("path", ""))
+            )
         if len(self.steps) >= self.spec.budgets.max_steps:
             raise BudgetExhausted("max_steps reached")
         if self._tool_calls >= self.spec.budgets.max_tool_calls:
@@ -533,6 +611,11 @@ class OnboardingAgent:
             "fs.list": lambda: self.tools.list(kwargs.get("path", ".")),
             "fs.read": lambda: self.tools.read(kwargs.get("path", "README.md")),
             "fs.stat": lambda: self.tools.stat(kwargs.get("path", ".")),
+            "fs.write": lambda: self.tools.write(
+                str(kwargs.get("path", "")),
+                kwargs.get("content", ""),
+                str(kwargs.get("rule_id", "") or ""),
+            ),
             "shell.run": lambda: self.tools.shell(kwargs.get("command", ""), int(kwargs.get("timeout", 30))),
             "git.clone": lambda: self.tools.git_clone(kwargs.get("url", ""), kwargs.get("commit", "")),
             "git.diff": lambda: self.tools.git_diff(),
@@ -587,6 +670,8 @@ class OnboardingAgent:
                 except Exception:
                     pass
             baseline = propose_manifest(self.inventory, self.source)
+            probe_metadata = ((baseline.get("manifest") or {}).get("metadata") or {}).get("probe") or {}
+            self.tools.overlay_base_image = str(probe_metadata.get("base_image") or "")
             self._record(
                 "decision",
                 "rules",
@@ -1112,6 +1197,7 @@ class OnboardingAgent:
             "model": getattr(self.assistant, "model", ""),
             "calls": self._assistant_calls,
         }
+        self._bind_overlay(metadata)
         merged["metadata"] = metadata
         if len(canonical_json(metadata)) > 64_000:
             return None, ["metadata is too large"]
@@ -1125,6 +1211,35 @@ class OnboardingAgent:
         except Exception as exc:  # contract errors are actionable repair text
             return None, [str(exc)]
         return canonical.to_dict(), []
+
+    def _bind_overlay(self, metadata: dict[str, Any]) -> None:
+        """Recompute the overlay digest at propose time; never trust a declared one."""
+        root = self.tools.overlay_root
+        files = overlay_files(root) if root is not None else []
+        declared = metadata.get("overlay")
+        supplied = str((declared or {}).get("digest") or "") if isinstance(declared, dict) else ""
+        computed = overlay_digest(root) if files and root is not None else ""
+        if supplied and supplied != computed:
+            raise ToolPolicyError(
+                "overlay.digest_mismatch: the runtime computed "
+                f"{computed or '<no overlay>'}, the proposal declared {supplied}",
+                code="overlay.digest_mismatch",
+            )
+        if not computed:
+            metadata.pop("overlay", None)
+            return
+        assert root is not None
+        probe = metadata.get("probe") if isinstance(metadata.get("probe"), dict) else {}
+        base_image = str((probe or {}).get("base_image") or self.tools.overlay_base_image or "")
+        try:
+            block = overlay_metadata(
+                root, base_image=base_image, rule_ids=self.tools.overlay_rule_ids
+            )
+            if self.artifacts is not None:
+                store_overlay(self.artifacts, root)
+        except OverlayPolicyError as exc:
+            raise ToolPolicyError(str(exc), code=exc.code) from exc
+        metadata["overlay"] = block
 
     def _proposal_outcome(
         self,

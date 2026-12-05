@@ -295,6 +295,7 @@ class OnboardingService:
                 assistant_info=assistant_info,
                 probe_root=probe_root,
                 gate_runner=gate_runner,
+                artifacts=self.artifacts,
             )
             outcome = agent.run()
         finally:
