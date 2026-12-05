@@ -29,12 +29,14 @@ Every repair action is a persisted ``Action`` with reason + audit events.
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from typing import Any, Optional
 
 from benchy.checkpointing import CheckpointManager
 from benchy.context import AppContext
 from benchy.domain import Action, Proposal
-from benchy.errors import Conflict, NotFound, ValidationError
+from benchy.errors import Conflict, HandoffBlocked, NotFound, ValidationError
+from benchy.handoff_verdict import build_handoff_verdict
 from benchy.hashing import now
 from benchy.ids import new_id
 from benchy.states import (
@@ -95,13 +97,7 @@ class HandoffService:
             source_id=source.source_id, benchmark_family=benchmark_family
         )
         if record.status not in {ManifestStatus.GATED, ManifestStatus.FROZEN}:
-            gates = (record.gate_report or {}).get("checks", [])
-            failing = [c for c in gates if c.get("status") != "pass"]
-            status = record.status.value
-            raise Conflict(
-                f"handoff blocked: harness is {status}; "
-                + "; ".join(str(c.get("detail", "")) for c in failing)[:800]
-            )
+            raise self._blocked_verdict(record)
         harness = record
         if harness.status is ManifestStatus.GATED:
             if freeze:
@@ -230,6 +226,19 @@ class HandoffService:
             result["verify"] = "OK" if verification["ok"] else "FAIL"
             result["artifacts_checked"] = int(verification.get("artifacts_checked", 0))
         return result
+
+    def _blocked_verdict(self, record: Any) -> HandoffBlocked:
+        """Persist a structured refusal and return the error that carries it."""
+        verdict = build_handoff_verdict(record=record, at=now())
+        artifact = self.context.artifacts.put_json(
+            verdict.body(), name=f"handoff-verdict-{record.manifest_id}.json"
+        )
+        path = str(self.context.artifacts.blob_path(artifact.sha256))
+        return HandoffBlocked(
+            replace(
+                verdict, artifact={"path": path, "sha256": artifact.sha256}
+            ).to_dict()
+        )
 
     @staticmethod
     def _normalize_arms(arms: Any) -> list[dict[str, Any]]:
