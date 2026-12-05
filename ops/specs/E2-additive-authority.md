@@ -14,7 +14,7 @@ may narrow a decision but never silently widen one.
 
 **Open questions:** none. Every item below is decided. The one item that depends
 on a future measurement — which repos prove the epic — is decided *by rule*
-(§8), so no design session is required when the measurement lands.
+(§6), so no design session is required when the measurement lands.
 
 ---
 
@@ -163,7 +163,7 @@ The overlay digest is recorded in `manifest["metadata"]["overlay"]`
 (`evalops/contracts/harness.py:551-567`), so **the overlay digest changes
 `content_hash` and therefore `manifest_id`**. That is the point: a run with an
 overlay is a different setup identity from the same repo without one, and the
-comparability key (§6) cannot silently mix them.
+comparability key (§4 item 7) cannot silently mix them.
 
 Deliberate exclusion: the repair log, the attempt count, and the rule history are
 **not** in `metadata.overlay`. Two runs that reach the same final overlay by
@@ -389,7 +389,7 @@ Two artifacts, both content-addressed:
 2. `handoff-verdict-<manifest_id>.json` — E1b's verdict, for every non-frozen exit.
 
 Both are persisted through `ArtifactStore` and copied into the run bundle when a
-run follows onboarding (§6), so the trail is offline-verifiable with the same
+run follows onboarding (§4 item 3), so the trail is offline-verifiable with the same
 `verify_bundle` that checks every other artifact.
 
 ---
@@ -440,7 +440,7 @@ The proof is a **rate**, not three anecdotes:
   a recorded overlay, `metadata.overlay.digest`, a
   `harness_tree_before == harness_tree_after` assertion in its bundle, a repair
   log, and `benchy verify: OK`.
-- `N` is the number of repos the selection rule (§8) admits, capped at 3.
+- `N` is the number of repos the selection rule (§6) admits, capped at 3.
   The epic reports `K of N`; it never reports `K of 3` when `N < 3`.
 - A deliberately drifting harness must additionally produce a legitimate scored
   `FAIL`/`ERROR` that the agent does **not** "fix". This is the anti-gaming
@@ -601,7 +601,7 @@ without the change, explicit non-goals, files likely to change, branch from
 | a sub-floor ceiling is reported as a model failure | §2.2 R04/R05 + E1c2's exclusion, regression test |
 | an LLM decides a bucket to get a repo to freeze | §2.1 table lookup; no rule id ⇒ no repair |
 | a repair loop runs forever | §3.1 constants, §3.3 stop point, gate-run count asserted |
-| an overlay run is quietly excluded to protect a rate | §4.4 no overlay-based exclusion |
+| an overlay run is quietly excluded to protect a rate | §4 item 4: no overlay-based exclusion |
 | the tree assertion is written in prose and never computed | §1.4 capture points + `HARNESS_TREE_MUTATED` + bundle fields |
 
 ## 10. Appendix — code map at `06d5440`
