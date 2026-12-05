@@ -5,7 +5,7 @@ Six numbers decide priority. Nothing else is a reason to start work.
 | Metric | Definition | Baseline 2026-12-02 | Target |
 |---|---|---|---|
 | Verified trial | A trial with a bundle that `benchy verify` accepts | demo only | every scored trial |
-| Real-agent PASS | Scored PASS on a healthy task with a real model | 0 | 5 (2026-12-05) → 10 |
+| Real-agent PASS | Scored PASS on a healthy task with a real model | 0 | 6 (2026-12-05) → 10 |
 | Onboarding success | Unseen repos that reach a frozen manifest without a human fix | unmeasured | >70% |
 | Time to first trial | Repo URL → first completed trial | unmeasured | <15 min |
 | Exclusion integrity | Exclusions with class + reason + evidence | enforced by tests | 100% |
@@ -96,3 +96,36 @@ With this run `terminal-bench-lite` is fully measured (2/2 tasks PASS) and 5 of
 the 7 distinct healthy tasks are PASS. The `10` target needs the two `swe-lite`
 tasks now being measured plus the 3 authored tasks carded in `t_aea34410`.
 
+## Measured 2026-12-05 — delete-secret, first patch-mode PASS (PASS 5 → 6)
+
+`run_7c855178b612e97c`: task `delete-secret` (swe-lite 1.0.0,
+`bmkv_17cb9480b68a`, verifier mode **patch**), harness `mini-swe-agent` 2.4.6
+(`harn_matrix_mini-swe-agent-no-git`), model
+`mep_12a5eb9b944e::nvidia/nemotron-3-ultra-550b-a55b` (provider `nvidia-nim`,
+endpoint `https://integrate.api.nvidia.com/v1`, Docker runtime, 1 trial / 1
+attempt / 0 retries), measured on `origin/master` `2b7f5ce`.
+`status=COMPLETED`, `attempted=1 scored=1 passed=1 failed=0 excluded=0 score=1.0`,
+`exclusions=[]`, `silent_exclusions=0`. Verifier repeat 1 and repeat 2 both `PASS`
+(`mode=patch`, `python verify.py` exit 0, identical log hash
+`c26de83abdc9496cd1301470918ec39ecca1cf389ef0ae1c6504da1800d1c431`); gateway
+statuses `[200,200,200,200]`. Bundle digest
+`4ac3aa8a290794b7697e09764550484ca0eb2ae8a0facd9d2a44364b007069e8`; offline
+`benchy verify`: `OK`, 10 artifacts checked.
+
+Patch mode was exercised for real: the agent's `148`-byte diff
+(`sha256 5ac1dadc…`) removes `secret token: hunter2` and keeps `public notes`;
+the verifier applied it to a fresh baseline workspace
+(`git`-enabled derived image `benchy-git-4d48f724288088da`, `exec_user=root`,
+`provides=[git]`, `cache_hit=true`) and gold `verify.py` was written only after
+the diff. 4 model calls, 4881 prompt / 379 completion tokens,
+`cost_status=UNKNOWN` (never rendered as `$0.00`).
+
+Bundle labelling caveat (same open defect as above, `t_83769f57`): this bundle's
+two `verifier/run-1.log` manifest entries are both named
+`trial/trial_e160dbec2be6e951/...` — a trial of `run_21beea385206a3da` — instead
+of this run's `trial_ed69956d4b65ea30` (and `run-2.log` is missing). Blob hashes
+verify, so the measurement stands; only the per-artifact labels are wrong.
+
+With this run 6 of the 7 distinct healthy tasks are PASS, and `swe-lite` is 1/2
+(`repair-config` still has no PASS). The `10` target needs `repair-config` plus
+the 3 authored tasks carded in `t_aea34410`.
