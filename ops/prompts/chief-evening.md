@@ -4,8 +4,8 @@
 2. Read today's `ops/reports/daily/` plan and the board.
 3. Compare plan to reality:
    - merged PRs since 06:00, split into product and ops by changed files
-     (product = `benchy/`, `web/`, `website/`, `scripts/`; ops = only
-     `ops/`, `.github/`, `tests/`, docs);
+     (product = `benchy/`, `evalops/`, `web/`, `website/`, `scripts/`, or tests
+     for that code; ops = only `ops/`, `.github/`, docs, or ops-only tests);
    - cards still running or blocked;
    - PRs open longer than 24h;
    - CI state on `master`.

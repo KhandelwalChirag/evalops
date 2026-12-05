@@ -21,8 +21,10 @@
 7. Write `ops/reports/daily/$(date +%F).md` with sections: Top 3, Shipped, Red,
    Blocked, Queue, Quota. In `Shipped`, report **product PRs and ops PRs
    separately**, with a count for each and the classification rule:
-   - **product** = the diff touches `benchy/`, `web/`, `website/` or `scripts/`;
-   - **ops** = the diff touches only `ops/`, `.github/`, `tests/` or docs.
+   - **product** = the diff touches `benchy/`, `evalops/`, `web/`, `website/`,
+     `scripts/`, or tests for that code;
+   - **ops** = the diff touches only `ops/`, `.github/`, docs, or tests that
+     cover only ops scripts.
 
    Classify from the PR's files, not from its title:
    `gh pr list --state merged --limit 40 --json number,title,files`. State the
