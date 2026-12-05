@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# benchy-service — run and inspect the live benchy API from a stable checkout.
+#
+# The live API must NOT run from the shared human checkout
+# (/mnt/c/Users/hkhan/evalops). That tree is used by every agent, is routinely
+# 100+ commits behind origin/master, and usually carries uncommitted
+# control-plane edits. A server started there executes stale product code: the
+# old harness image builder embedded a multi-line Python launcher in one
+# Dockerfile RUN, so every harness that installs from PyPI failed at image
+# build and the trial was silently excluded as INFRA_ENV (card t_aaf8c3e9).
+#
+# This script owns the supported service location and makes the drift a named
+# warning instead of an exclusion discovered mid-run.
+#
+# Usage: benchy-service {status|start|stop|restart|update|logs} [--dir DIR]
+#
+# Exit codes for `status`: 0 settled, 3 no server, 5 stale checkout or dirty
+# tree, 2 usage error.
+set -uo pipefail
+
+SERVICE_DIR=${BENCHY_SERVICE_DIR:-/home/devstop/benchy-service}
+PORT=${BENCHY_SERVICE_PORT:-8787}
+HOST=${BENCHY_SERVICE_HOST:-127.0.0.1}
+SERVICE_HOME=${BENCHY_SERVICE_HOME:-$HOME/.benchy}
+LOG=${BENCHY_SERVICE_LOG:-$HOME/benchy-service-up.log}
+SHARED_CHECKOUT=${BENCHY_SHARED_CHECKOUT:-/mnt/c/Users/hkhan/evalops}
+# POLICY: one shared venv at the repo root; never move or recreate it.
+PYTHON=${BENCHY_PYTHON:-$SHARED_CHECKOUT/.venv/bin/python}
+
+usage() {
+  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+  exit 2
+}
+
+# Resolve the git dir for a checkout. A linked worktree created by Windows git
+# stores a Windows path in its .git file, which WSL git cannot resolve; translate
+# it. Prints nothing for a normal repository (git -C handles that case).
+git_dir_of() {
+  local dir=$1 gd
+  [ -f "$dir/.git" ] || return 0
+  gd=$(sed -n 's/^gitdir: //p' "$dir/.git")
+  case "$gd" in
+    [A-Za-z]:[\\/]*)
+      gd="/mnt/$(printf '%s' "${gd%%:*}" | tr 'A-Z' 'a-z')/${gd#*:}"
+      gd=${gd//\\//}
+      ;;
+  esac
+  printf '%s' "$gd"
+}
+
+git_in() {
+  local dir=$1 gd
+  shift
+  gd=$(git_dir_of "$dir")
+  if [ -n "$gd" ]; then
+    GIT_DIR=$gd GIT_WORK_TREE=$dir git "$@"
+  else
+    git -C "$dir" "$@"
+  fi
+}
+
+# ls-remote needs `timeout`, which cannot run a shell function, so build the env.
+git_ls_remote_master() {
+  local dir=$1 gd
+  gd=$(git_dir_of "$dir")
+  if [ -n "$gd" ]; then
+    GIT_DIR=$gd GIT_WORK_TREE=$dir timeout 25 git ls-remote origin refs/heads/master 2>/dev/null
+  else
+    timeout 25 git -C "$dir" ls-remote origin refs/heads/master 2>/dev/null
+  fi
+}
+
+is_checkout() { git_in "$1" rev-parse --git-dir >/dev/null 2>&1; }
+
+server_pid() {
+  ss -ltnpH "sport = :$PORT" 2>/dev/null | sed -n 's/.*pid=\([0-9]\{1,\}\).*/\1/p' | head -1
+}
+
+checkout_of_pid() {
+  readlink "/proc/$1/cwd" 2>/dev/null
+}
+
+# shellcheck disable=SC2034  # the facts are globals by design
+git_facts() {
+  local dir=$1
+  HEAD_SHA=$(git_in "$dir" rev-parse HEAD 2>/dev/null)
+  REF_SHA=$(git_in "$dir" rev-parse origin/master 2>/dev/null)
+  if [ -n "$REF_SHA" ] && git_in "$dir" cat-file -e "$REF_SHA^{commit}" 2>/dev/null; then
+    BEHIND=$(git_in "$dir" rev-list --count "$HEAD_SHA..$REF_SHA" 2>/dev/null)
+  else
+    BEHIND="?"
+  fi
+  DIRTY=$(git_in "$dir" status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')
+  REMOTE_SHA=$(git_ls_remote_master "$dir" | cut -f1)
+}
+
+cmd_status() {
+  local dir=$1 target pid cwd
+  echo "service dir : $SERVICE_DIR"
+  target=$dir
+  pid=$(server_pid)
+  if [ -z "$pid" ]; then
+    echo "server      : DOWN (nothing listening on $HOST:$PORT)"
+    if is_checkout "$dir"; then
+      git_facts "$dir"
+      echo "checkout    : $dir HEAD ${HEAD_SHA:0:12}, behind origin/master ${REF_SHA:0:12} by $BEHIND commit(s)"
+    fi
+    echo "verdict     : NOT RUNNING"
+    return 3
+  fi
+  cwd=$(checkout_of_pid "$pid")
+  echo "server      : pid $pid, http://$HOST:$PORT, cwd ${cwd:-unknown}"
+  if [ -z "$cwd" ] || ! is_checkout "$cwd"; then
+    echo "verdict     : UNKNOWN CHECKOUT (cannot read the server cwd / it is not a git repo)"
+    return 5
+  fi
+  # Inspect the server's own checkout unless the caller named another one.
+  [ "$dir" = "$SERVICE_DIR" ] && target=$cwd
+  git_facts "$target"
+  echo "inspected   : $target ($(git_in "$target" rev-parse --abbrev-ref HEAD 2>/dev/null))"
+  echo "server HEAD : ${HEAD_SHA:0:12}"
+  echo "origin/master (local ref) : ${REF_SHA:0:12} (behind: $BEHIND)"
+  echo "origin/master (live)     : ${REMOTE_SHA:0:12}"
+  echo "tracked dirt : $DIRTY file(s)"
+
+  local rc=0
+  if [ "$cwd" != "$SERVICE_DIR" ]; then
+    echo "WARNING: not the service location (server cwd is $cwd, expected $SERVICE_DIR)"
+  fi
+  if [ -n "$REMOTE_SHA" ] && [ "$HEAD_SHA" = "$REMOTE_SHA" ]; then
+    echo "checkout    : SETTLED (server HEAD == origin/master)"
+  else
+    echo "STALE CHECKOUT: the server is executing ${HEAD_SHA:0:12}, not origin/master ${REMOTE_SHA:0:12}; ${BEHIND} commit(s) behind the checkout's own origin/master."
+    echo "               Stale product code can exclude trials as INFRA_ENV (t_aaf8c3e9)."
+    echo "               Fix: benchy-service update && benchy-service restart"
+    rc=5
+  fi
+  if [ "${DIRTY:-0}" != "0" ]; then
+    echo "WARNING: the server checkout has $DIRTY uncommitted tracked file(s); the running code is not any commit."
+    rc=5
+  fi
+  return $rc
+}
+
+wait_health() {
+  local i
+  for i in $(seq 1 60); do
+    if curl -fsS "http://$HOST:$PORT/api/v1/health" >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+cmd_start() {
+  local dir=$1 pid
+  pid=$(server_pid)
+  if [ -n "$pid" ]; then
+    echo "already running: pid $pid on $HOST:$PORT"
+    return 0
+  fi
+  [ -f "$dir/benchy/__init__.py" ] || { echo "not a benchy checkout: $dir" >&2; return 2; }
+  echo "starting benchy from $dir on $HOST:$PORT (home $SERVICE_HOME, log $LOG)"
+  ( cd "$dir" || exit 1
+    if [ -f .env ]; then set -a; . ./.env; set +a; fi
+    nohup "$PYTHON" -m benchy.cli up --home "$SERVICE_HOME" --host "$HOST" --port "$PORT" >>"$LOG" 2>&1 &
+  )
+  if wait_health; then
+    pid=$(server_pid)
+    echo "up: pid ${pid:-?} cwd $dir HEAD $(git_in "$dir" rev-parse --short=12 HEAD)"
+  else
+    echo "FAILED to become healthy in 60s; see $LOG" >&2
+    tail -n 20 "$LOG" >&2
+    return 1
+  fi
+}
+
+cmd_stop() {
+  local pid i
+  pid=$(server_pid)
+  [ -n "$pid" ] || { echo "not running"; return 0; }
+  kill "$pid" 2>/dev/null
+  # `benchy up` drains its worker on SIGTERM (30-45s observed here); wait for the
+  # process itself, not just the socket, then escalate only as a last resort.
+  for i in $(seq 1 300); do
+    kill -0 "$pid" 2>/dev/null || { echo "stopped pid $pid"; return 0; }
+    sleep 0.5
+  done
+  echo "pid $pid still alive after 150s; sending SIGKILL" >&2
+  kill -9 "$pid" 2>/dev/null
+  sleep 1
+  if kill -0 "$pid" 2>/dev/null; then echo "pid $pid survived SIGKILL" >&2; return 1; fi
+  echo "killed pid $pid"
+  return 0
+}
+
+cmd_update() {
+  local dir=$1 old new
+  old=$(git_in "$dir" rev-parse HEAD)
+  if [ -n "$(git_in "$dir" status --porcelain --untracked-files=no)" ]; then
+    echo "refusing: $dir has uncommitted tracked changes; commit or park them first" >&2
+    return 2
+  fi
+  git_in "$dir" fetch --quiet origin || return 1
+  git_in "$dir" merge --ff-only origin/master || return 1
+  new=$(git_in "$dir" rev-parse HEAD)
+  echo "updated ${old:0:12} -> ${new:0:12}"
+}
+
+ACTION=${1:-status}
+[ $# -gt 0 ] && shift
+DIR=$SERVICE_DIR
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) DIR=${2:-}; shift 2 ;;
+    -h|--help) usage ;;
+    *) usage ;;
+  esac
+done
+
+case "$ACTION" in
+  status) cmd_status "$DIR" ;;
+  start) cmd_start "$DIR" ;;
+  stop) cmd_stop ;;
+  restart) cmd_stop; cmd_start "$DIR" ;;
+  update) cmd_update "$DIR" ;;
+  logs) tail -n "${BENCHY_SERVICE_LOG_LINES:-40}" "$LOG" ;;
+  *) usage ;;
+esac
