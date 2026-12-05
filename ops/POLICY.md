@@ -24,6 +24,27 @@ If required checks are unavailable, the card uses a `local-only` contract and
 Never merge with a red, pending, missing, skipped, or neutral required check.
 Never merge a PR that edits its own tests to pass.
 
+## Measurements and the record of record
+
+The board is the working surface; `ops/NORTH_STAR.md` on `master` is what a
+reader of the repo sees. A measurement card is not done until
+`git show origin/master:ops/NORTH_STAR.md` states the same number as its own
+handoff, with that measurement's run id and date next to the number.
+
+- Build the commit in a worktree based on current `origin/master`; never commit a
+  measurement in the shared checkout. That tree carries other agents' uncommitted
+  work and drifts from `origin/master`, so commits made there accumulate
+  unpublished — five measurements sat in it 2026-12-04 → 2026-12-05 while
+  `origin/master` still read `1` (`t_bf58a3a9`).
+- Land it in the same shift and verify by reading the file back from
+  `origin/master`, not from the working tree.
+- A docs/control-plane commit may be pushed straight to `master` when the PR
+  queue is already stale, because every master move re-arms that queue anyway.
+  Such a push bypasses the local `ops/git-hooks/pre-push` guard with
+  `--no-verify`, and the card handoff must say so.
+- A card that finds this drift already present fixes the file and records what it
+  found; it does not re-measure or restate a claim.
+
 ## Single flight
 
 One `lead` review sweep runs at a time, enforced by `ops/bin/lead-sweep`. The
