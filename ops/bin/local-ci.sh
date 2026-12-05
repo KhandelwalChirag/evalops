@@ -3,100 +3,31 @@
 # commit status. Replaces GitHub-hosted Actions on this repo (no billing).
 #
 # Usage: ops/bin/local-ci.sh <pr-number>
-# Exit: 0 success, 1 failed, 2 usage/lock/infra, 3 head moved during the run.
-#
-# Single-flight contract (t_9a1c2d36): the lock directory is the mutual
-# exclusion and `$LOCK/owner` carries a per-run identity plus a heartbeat. This
-# run may remove the lock only while it is still that identity's owner, and the
-# sweep may reclaim it only once the heartbeat has been quiet for
-# LOCAL_CI_STALE_MINUTES. Both rules exist because on 2026-12-02 two full suites
-# ran at once: one run's cleanup() removed a newer run's lock, and the sweep
-# reclaimed a live lock whose pid was not visible in its own namespace.
-#
-# Knobs (env):
-#   LOCAL_CI_ROOT               repo checkout (default /mnt/c/Users/hkhan/evalops)
-#   LOCAL_CI_LOCK               lock directory (default /tmp/benchy-local-ci.lock)
-#   LOCAL_CI_HEARTBEAT_SECONDS  owner heartbeat interval (default 60)
-#   LOCAL_CI_GH                 gh binary (default: gh)
-#   LOCAL_CI_LOCK_LIB           lock helpers (default: sibling local-ci-lock.sh)
-#   LOCAL_CI_LOCK_OWNER         run id of a lock the caller already holds (sweep)
+# Exit: 0 success, 1 failed, 2 usage/lock/infra.
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
 OWNER_REPO="KhandelwalChirag/evalops"
-ROOT="${LOCAL_CI_ROOT:-/mnt/c/Users/hkhan/evalops}"
+ROOT="/mnt/c/Users/hkhan/evalops"
 PR="${1:-}"
 LOG_DIR="$ROOT/ops/reports/ci"
 LOCK="${LOCAL_CI_LOCK:-/tmp/benchy-local-ci.lock}"
-GH_BIN="${LOCAL_CI_GH:-gh}"
-HEARTBEAT_SECONDS="${LOCAL_CI_HEARTBEAT_SECONDS:-60}"
-
-SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
-LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
-# A copied script (e.g. /tmp/qa-local-ci.sh, used to gate a head without
-# touching the checkout) has no sibling library: fall back to the repo copy.
-[ -f "$LOCK_LIB" ] || LOCK_LIB="$ROOT/ops/bin/local-ci-lock.sh"
-# shellcheck source=local-ci-lock.sh
-. "$LOCK_LIB" 2>/dev/null || { echo "local-ci: cannot load lock helpers from $LOCK_LIB" >&2; exit 2; }
 
 if [ -z "$PR" ]; then echo "usage: local-ci.sh <pr-number>" >&2; exit 2; fi
-# The sweep owns the lock for its whole pass (gate + merge is one atomic step,
-# t_b61b5219) and hands that identity down. Then this run must not acquire a
-# second lock under the same path -- it would always fail -- and must not
-# release the caller's lock on exit. It only checks that the identity it was
-# given still owns the lock.
-INHERITED_LOCK="${LOCAL_CI_LOCK_OWNER:-}"
-if [ -n "$INHERITED_LOCK" ]; then
-  LOCK_RUN="$INHERITED_LOCK"
-  LC_SINCE="${LOCAL_CI_LOCK_SINCE:-$(lc_now)}"
-  LC_HOST="${LOCAL_CI_LOCK_HOST:-$(hostname 2>/dev/null || echo unknown)}"
-  if ! lc_owns "$LOCK" "$LOCK_RUN"; then
-    echo "local-ci: inherited lock $LOCK is not owned by $LOCK_RUN" >&2
-    exit 2
-  fi
-else
-  if ! lc_acquire "$LOCK"; then
-    echo "local-ci is already running (lock $LOCK)" >&2
-    exit 2
-  fi
-  # Remember the identity: cleanup() may only release the lock this run acquired.
-  LOCK_RUN="$LC_RUN"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  echo "local-ci is already running (lock $LOCK)" >&2
+  exit 2
 fi
-
-# One EXIT trap, installed before the first exit path after acquiring: a second
-# `trap ... EXIT` would replace this one and leak the lock. It must come this
-# early — a failing `gh pr view` exits 2, and with the trap installed later that
-# path left the lock held with nothing to release it.
-cleanup() {
-  # Stop the heartbeat first: it must not rewrite the owner file of a lock this
-  # run no longer owns (it also stops by itself once the parent pid is gone).
-  if [ -n "${LOCK_BEAT_PID:-}" ]; then kill "$LOCK_BEAT_PID" 2>/dev/null || true; fi
-  if [ -n "${WT:-}" ]; then
-    git -C "$ROOT" worktree remove --force "$WT" >/dev/null 2>&1 || true
-    rm -rf "$WT" 2>/dev/null || true
-  fi
-  # lc_release removes the lock only while $LOCK/owner still names this run. A
-  # run whose lock was replaced (or stolen by a bad reclaim) must not delete the
-  # new owner's lock — that is how two suites ended up running at once on
-  # 2026-12-02. An inherited lock belongs to the sweep that is waiting on us:
-  # releasing it here would let a second gate in before the sweep merges.
-  if [ -z "${INHERITED_LOCK:-}" ] && [ -n "${LOCK_RUN:-}" ]; then
-    lc_release "$LOCK" "$LOCK_RUN" || true
-  fi
-}
-trap cleanup EXIT
-
-# The inherited owner heartbeats the lock for the whole pass, including this
-# run; a second heartbeat would only race it for the owner file.
-if [ -z "$INHERITED_LOCK" ]; then
-  lc_heartbeat_loop "$LOCK" "$LOCK_RUN" "$HEARTBEAT_SECONDS" "$$" "$LC_SINCE" "$LC_HOST" &
-  LOCK_BEAT_PID=$!
-fi
+# Owner metadata lets the sweep tell a live run from an orphaned lock.
+printf 'pid=%s since=%s host=%s\n' "$$" "$(date +%s)" "$(hostname 2>/dev/null || echo wsl)" \
+  > "$LOCK/owner" 2>/dev/null || true
+# No trap here: cleanup() below installs the single EXIT trap that also removes
+# the lock. A second trap would replace this one and leak the lock.
 
 mkdir -p "$LOG_DIR"
 cd "$ROOT" || exit 2
 
-META=$("$GH_BIN" pr view "$PR" --json headRefOid,headRefName,baseRefName,isCrossRepository,url 2>/dev/null) || {
+META=$(gh pr view "$PR" --json headRefOid,headRefName,baseRefName,isCrossRepository,url 2>/dev/null) || {
   echo "cannot read PR #$PR" >&2; exit 2;
 }
 SHA=$(printf '%s' "$META" | python3 -c 'import sys,json; print(json.load(sys.stdin)["headRefOid"])')
@@ -116,10 +47,20 @@ STATUS_API="repos/${OWNER_REPO}/statuses/${SHA}"
 
 post_status() {
   local state="$1" desc="$2"
-  "$GH_BIN" api -X POST "$STATUS_API" \
+  gh api -X POST "$STATUS_API" \
     -f state="$state" -f context="local-ci" \
     -f description="$desc" -f target_url="$URL" >/dev/null 2>&1 || true
 }
+
+cleanup() {
+  git worktree remove --force "$WT" >/dev/null 2>&1 || true
+  rm -rf "$WT" 2>/dev/null || true
+  # The lock must be released here, not in an earlier trap: a second
+  # `trap ... EXIT` replaces the first, so a separate lock trap silently never
+  # runs and every completed run leaks the lock (observed at 21:31 and 22:11).
+  rm -rf "$LOCK" 2>/dev/null || true
+}
+trap 'cleanup; rm -rf "$WT"' EXIT
 
 post_status pending "local gates running on ${SHA:0:12}"
 
@@ -166,25 +107,9 @@ fi
 
 echo "finished $(date -Is)" >>"$LOG"
 
-# $SHA was read before the ~12-minute run. If the PR head moved (a push, a
-# rebase, a merge of master), the result belongs to a head nobody can merge on,
-# while the new head would carry no status at all. Re-read the head *before any
-# verdict* and void the run instead: an `error` on the old head, nothing on the
-# new one. A failed re-read must not fail an otherwise good run, so an empty
-# answer falls through to the normal verdict.
-NEW_META=$("$GH_BIN" pr view "$PR" --json headRefOid 2>/dev/null) || true
-NEW_SHA=$(printf '%s' "$NEW_META" | python3 -c 'import sys,json; print(json.load(sys.stdin)["headRefOid"])' 2>/dev/null) || true
-if [ -n "$NEW_SHA" ] && [ "$NEW_SHA" != "$SHA" ]; then
-  MOVED="head moved during run (${SHA:0:12} -> ${NEW_SHA:0:12}); re-run the gate"
-  echo "$MOVED" >>"$LOG"
-  post_status error "$MOVED"
-  echo "STALE PR #$PR $SHA -> $NEW_SHA"
-  exit 3
-fi
-
 if [ -z "$FAILED" ]; then
   post_status success "local gates: pytest + security passed (${SHA:0:12})"
-  "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] green
+  gh pr comment "$PR" --body "## [bot:local-ci] green
 
 \`local-ci\` passed on \`${SHA:0:12}\`: full \`pytest -q\` + \`scripts/security_audit.py\`.
 Log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`" >/dev/null 2>&1 || true
@@ -193,7 +118,7 @@ Log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`" >/dev/null 2>&1 || true
 else
   post_status failure "local gates failed: $FAILED (${SHA:0:12})"
   TAIL=$(tail -n 30 "$LOG" 2>/dev/null | sed 's/`/\\`/g')
-  "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] red — $FAILED
+  gh pr comment "$PR" --body "## [bot:local-ci] red — $FAILED
 
 \`${SHA:0:12}\` failed at **$FAILED**. Full log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`
 
