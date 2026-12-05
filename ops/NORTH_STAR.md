@@ -1,33 +1,130 @@
 # North star
 
-Six numbers decide priority. Nothing else is a reason to start work.
+Seven numbers decide priority. Nothing else is a reason to start work.
+
+**`origin/master` is the record.** A number that exists only in one checkout is
+not a measurement. `chief` is the single writer of this file, one commit per
+change, and no two cards write the same numbers twice.
 
 | Metric | Definition | Latest measurement (date, evidence) | Target |
 |---|---|---|---|
 | Verified trial | A trial with a bundle that `benchy verify` accepts | demo only (2026-12-02) | every scored trial |
-| Real-agent PASS | Scored PASS on a healthy task with a real model | 7 (2026-12-05, `run_ac8f715f738b8e0b`) | 1, then 10 |
+| Real-agent PASS | Scored PASS on a healthy task with a real model | 7 (handoff: 0 of 7) — 2026-12-05, ledger below | 10 |
+| Zero-touch PASS | PASSes whose bundle came from `benchy handoff evaluate`, not from a hand-written `benchy run start` | 0 of 8 PASS runs (2026-12-05, store: no `run.queued` reason is `handoff evaluate`) | 100% of new PASSes |
 | Onboarding success | Unseen repos that reach a frozen manifest without a human fix | unmeasured | >70% |
 | Time to first trial | Repo URL → first completed trial | unmeasured | <15 min |
 | Exclusion integrity | Exclusions with class + reason + evidence | enforced by tests | 100% |
 | External proof | Public repos onboarded / case studies with bundles | 0 (2026-12-02) | 3 / 1 |
+
+`produced_by: handoff` = verified bundle from `benchy handoff evaluate` with no
+human-authored `benchy run start`; `produced_by: manual` = hand-written
+`benchy run start`. Every counted PASS carries a trailer line
+`produced_by: <handoff|manual> · run_id: run_… · bundle_digest: <64 hex>`, and
+the Real-agent PASS row reads `N (handoff: H of N)` where `H` is the literal
+count of `produced_by: handoff` lines.
 
 The third column used to be frozen at `Baseline 2026-12-02`. It now records the
 latest measurement and the date (and run) it came from, so a measured value
 replaces a stale baseline without being confused with the target. A row that
 still says `unmeasured` has no measurement behind it.
 
+Zero-touch PASS counts provenance, not outcomes. The 7 real-agent PASSes were
+each produced by a hand-written `benchy run start` command against a
+pre-registered harness (the inspected example is `t_557648bf`; no card on the
+board contains a `benchy handoff evaluate` invocation), so the honest initial
+value is 0 of 7. Do not backfill it from the existing PASSes; it moves only when
+a new PASS is produced by `benchy handoff evaluate` and records
+`produced_by: handoff`.
+
 Real-agent PASS is reported at a documented agent budget. The ladder uses the
 frozen `harn_ladder_mini-swe-agent-2.4.6` profile (mini-swe-agent 2.4.6,
 `max_steps=20`, `timeout_s=900`). Entries measured before 2026-12-05 14:00 used
 the matrix smoke cell (`harn_matrix_mini-swe-agent-no-git`, `max_steps=4`); those
 PASSes stay valid lower bounds, but a FAIL at 4 steps is not a capability
-measurement — mini-swe-agent's own prompt prescribes a six-step workflow.
+measurement — mini-swe-agent's own prompt prescribes a six-step workflow. A
+ceiling below the harness's own floor is a **setup defect** (`SETUP_BUDGET`),
+not a `MODEL_FAIL`; reclassifying one is recorded on the card, never as a silent
+change to a number in this file.
 
 Secondary: CI green on `master` for 14 consecutive days; cost status known or
 explicitly unknown for 100% of calls; zero silent exclusions.
 
 Update this file when a number is measured. Never estimate a metric and present
 it as measured.
+
+## Measurement rules (2026-12-05)
+
+1. **No per-trial cards.** A card whose body contains a hand-written
+   `benchy run start --tasks <one task>` command is not a measurement card; it
+   measures the team's ability to write commands. One card runs N (N ≥ 2) tasks
+   or repos through `benchy handoff evaluate` and reports a **rate**
+   (`passes / attempted`, exclusions with class + reason + evidence). The one
+   card allowed to produce a zero-touch number is E1's proof card, `t_908a9274`;
+   its numbers are written here by `t_c6676412`.
+2. **A count is not a rate.** `7` PASSes is a count over a fixed inventory. Any
+   claim about capability or onboarding is `passes / attempts` with the
+   denominator stated.
+3. **Provenance comes from the store, not from prose.** For each counted run,
+   `events.kind='run.queued'` → `data_json.reason` is `handoff evaluate`
+   (zero-touch) or `CLI start` / `harness matrix: …` (manual). The audit command
+   is in the ledger below.
+4. **Manual PASSes stay as lower bounds.** They are relabelled
+   `produced_by: manual`; their numbers are not rewritten and they do not count
+   toward Zero-touch PASS.
+5. **One writer, one commit.** `chief` writes this file; if two cards would
+   write the same numbers, they merge into one commit and the second card closes
+   as the superseding clause.
+
+## Real-agent PASS ledger — the 7 tasks and 8 runs the number counts (verified 2026-12-05 14:15 IST)
+
+Read from the live store (`/home/devstop/.benchy/benchy.db`, `BENCHY_HOME`) and
+each run's `bundle/manifest.json` with `bash ops/bin/north-star-provenance.sh`:
+all eight runs are `status=COMPLETED`, `verdict=PASS`, `excluded=0`,
+`attempts=1`, model `nvidia/nemotron-3-ultra-550b-a55b`, and every
+`run.queued` reason is `CLI start`. The metric counts **distinct tasks**, so
+`matrix-opencode-greeting` contributes one task from its two PASSes
+(`run_a049b1ef3021a426` is the one the earlier sections record;
+`run_2e65e6ea34f449a9` is a later repeat on the same task and harness manifest
+and adds no new task). Six of the eight ran the matrix smoke cell
+(`max_steps=4`, a lower bound on capability); `repair-config` ran the ladder
+profile (`max_steps=20`) and is the first entry at the documented budget.
+
+This ledger is the counted list: the dated sections further down are the
+contemporaneous evidence for these runs (verbatim verifier output, digests,
+caveats), but a PASS counts only if it appears here with a trailer.
+
+- `matrix-opencode-greeting` — produced_by: manual · run_id: run_a049b1ef3021a426 · bundle_digest: 349d5d8fae3187e084054ada6360de604a075f17f704291148e608e5253e1ec2
+- `matrix-opencode-greeting` (repeat, not counted again) — produced_by: manual · run_id: run_2e65e6ea34f449a9 · bundle_digest: 66478ab1519e210029cf65c8ca15a5e07f232d78ada5f98dc267bb9c05eacf1b
+- `matrix-mini-greeting` — produced_by: manual · run_id: run_72513020ba909168 · bundle_digest: 683166147a19e8030891266f4b2308810decce75f1fb97e6dcdd97eee786ed79
+- `matrix-aider-greeting` — produced_by: manual · run_id: run_e8281aab029e0416 · bundle_digest: bdb7b0a6325e8021093c206d0346919a44d7f9c97df506c1812c557e070baa9c
+- `add-two-numbers` — produced_by: manual · run_id: run_81eddbeb267a464f · bundle_digest: 07a585008d2a8ec76ce87fd50c91697548eb1e94559190997b4f8484eec006fd
+- `write-greeting` — produced_by: manual · run_id: run_20bc7f61b702c5e6 · bundle_digest: 79bb5f97fcca89cc41a71a9e04c04e2519563516c88cb27f51bd90820050f44e
+- `delete-secret` — produced_by: manual · run_id: run_7c855178b612e97c · bundle_digest: 4ac3aa8a290794b7697e09764550484ca0eb2ae8a0facd9d2a44364b007069e8
+- `repair-config` — produced_by: manual · run_id: run_ac8f715f738b8e0b · bundle_digest: 399c3bae9be0ecc423a78f19728e0d0e9d49c142afa5a822ba08d58b999a6b11
+
+Health basis: all 7 tasks belong to a suite whose `benchmark_versions.health`
+is `healthy` (`bmkv_85618946037b` harness-matrix 1.0.0, `bmkv_3043d0c8c483`
+terminal-bench-lite 2.0.0, `bmkv_17cb9480b68a` swe-lite 1.0.0). Per-task health
+rows exist for the three matrix tasks only; the other four are covered at suite
+level, not per task — recorded here so the "healthy task" definition is not read
+as stronger than the store proves.
+
+Excluded by definition: 26 fixture-model PASS runs (`fixture-model`,
+`fake://benchy`). They are harness self-tests, not capability measurements, and
+the 2026-12-02 baseline of 0 was correct about them.
+
+**Zero-touch PASS = 0 of 8 PASS runs.** No run in the store was started by
+`benchy handoff evaluate`: the whole board has never invoked that path. Audit
+command:
+
+```bash
+bash ops/bin/north-star-provenance.sh
+```
+
+`unmeasured` does not apply to this row: the zero-touch count is measured, and it
+is zero. It becomes non-zero only when a run whose `run.queued` reason is
+`handoff evaluate` produces a verified bundle.
+
 
 ## Measured 2026-12-04 — first real-agent PASS
 
