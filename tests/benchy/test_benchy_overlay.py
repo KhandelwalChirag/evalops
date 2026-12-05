@@ -100,6 +100,7 @@ def test_overlay_write_is_confined_and_digest_is_manifest_identity(tmp_path, set
         (str(tmp_path / "absolute.txt"), "overlay.absolute", "x"),
         ("repo/README.md", "overlay.zone", "x"),
         ("context/../../escape.txt", "overlay.escape", "x"),
+        ("context/..", "overlay.escape", "x"),
         (".git/config", "overlay.excluded_dir", "x"),
         ("runtime/.env", "overlay.secret_path", "x"),
         ("context/blob.bin", "overlay.binary", "a\x00b"),
@@ -111,6 +112,43 @@ def test_overlay_write_is_confined_and_digest_is_manifest_identity(tmp_path, set
             "Dockerfile",
             "overlay.dockerfile_destination_denied",
             f"FROM {base_image}\nCOPY context/shim.sh /opt/benchy-harness/shim.sh\n",
+        ),
+        # Rule 11 resolves the destination the way the builder does: relative
+        # destinations join WORKDIR (default '/'), then normpath.
+        (
+            "Dockerfile",
+            "overlay.dockerfile_destination_denied",
+            f"FROM {base_image}\nCOPY context/shim.sh opt/benchy-harness/shim.sh\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_destination_denied",
+            f"FROM {base_image}\nCOPY context/shim.sh /opt/tmp/../benchy-harness/shim.sh\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_destination_denied",
+            f"FROM {base_image}\nWORKDIR /opt/benchy-harness\nCOPY context/shim.sh .\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_destination_denied",
+            f"FROM {base_image}\nADD context/shim.sh opt/benchy-harness/shim.sh\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_destination_denied",
+            f'FROM {base_image}\nCOPY ["context/shim.sh", "opt/benchy-harness/shim.sh"]\n',
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_destination_denied",
+            f"FROM {base_image}\nCOPY context/shim.sh /workspace/shim.sh\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_destination_denied",
+            f"FROM {base_image}\nCOPY context/shim.sh /tests/shim.sh\n",
         ),
     ]
     for path, code, content in refusals:

@@ -10,7 +10,9 @@ refusal carries a §1.2 machine-readable code, and the digest is runtime-derived
 from __future__ import annotations
 
 import io
+import json
 import os
+import posixpath
 import re
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -80,8 +82,8 @@ def resolve_overlay_path(root: str | os.PathLike[str], path: str) -> Path:
         if root_path.joinpath(*parts[: index + 1]).is_symlink():
             _refuse("overlay.symlink", "the overlay never follows or writes symlinks", raw)
     candidate = root_path.joinpath(*parts).resolve()
-    if candidate != root_path and not candidate.is_relative_to(root_path):
-        _refuse("overlay.escape", "path resolves outside overlay_root", raw)
+    if candidate == root_path or not candidate.is_relative_to(root_path):
+        _refuse("overlay.escape", "path resolves to overlay_root itself or outside it", raw)
     for part in parts[:-1]:
         if part in EXCLUDED_DIRS:
             _refuse("overlay.excluded_dir", f"'{part}' is excluded from the overlay", raw)
@@ -121,10 +123,74 @@ def _check_tree_budget(root: Path, target: Path, extra_bytes: int, path: str) ->
         _refuse("overlay.too_large", "the overlay tree is limited to 1 MiB", path)
 
 
+def _dockerfile_instructions(text: str) -> list[str]:
+    """Logical instructions: comments dropped, ``\\`` continuations joined."""
+    instructions: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not pending and (not line or line.startswith("#")):
+            continue
+        if line.endswith("\\"):
+            pending += line[:-1].rstrip() + " "
+            continue
+        pending += line
+        instruction = pending.strip()
+        pending = ""
+        if instruction and not instruction.startswith("#"):
+            instructions.append(instruction)
+    if pending.strip():
+        instructions.append(pending.strip())
+    return instructions
+
+
+def _copy_operands(rest: str) -> list[str]:
+    """COPY/ADD operands: leading ``--flag`` tokens stripped, shell and JSON form."""
+    tokens = rest.split()
+    while tokens and tokens[0].startswith("--"):
+        tokens.pop(0)
+    tail = " ".join(tokens).strip()
+    if tail.startswith("["):
+        try:
+            parsed = json.loads(tail)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed]
+        return [item.strip().strip("\"'") for item in tail.strip("[]").split(",") if item.strip()]
+    return tail.split()
+
+
+def _resolve_destination(workdir: str, destination: str) -> str:
+    """Resolve a COPY/ADD destination the way the builder does (§1.2 rule 11)."""
+    destination = destination.strip().strip("\"'")
+    if not destination:
+        return ""
+    if destination.startswith("/"):
+        resolved = posixpath.normpath(destination)
+    else:
+        resolved = posixpath.normpath(posixpath.join(workdir or "/", destination))
+    # POSIX keeps a leading '//' intact; Docker does not give it a meaning.
+    if resolved.startswith("/"):
+        resolved = posixpath.normpath("/" + resolved.lstrip("/") or "/")
+    return resolved
+
+
+def _denied_destination(resolved: str) -> str | None:
+    """The denied root a resolved destination equals, sits under, or would create."""
+    if not resolved.startswith("/"):
+        return None
+    for denied in DENIED_DESTINATIONS:
+        if resolved == denied or resolved.startswith(denied + "/"):
+            return denied
+        # A directory copy into an ancestor would materialise the denied dir too.
+        if denied.startswith(resolved.rstrip("/") + "/"):
+            return denied
+    return None
+
+
 def _check_dockerfile(text: str, base_image: str, path: str) -> None:
-    instructions = [
-        line for line in (raw.strip() for raw in text.splitlines()) if line and not line.startswith("#")
-    ]
+    instructions = _dockerfile_instructions(text)
     match = re.match(
         r"^FROM\s+(\S+)(?:\s+AS\s+\S+)?$", instructions[0] if instructions else "", re.IGNORECASE
     )
@@ -134,19 +200,48 @@ def _check_dockerfile(text: str, base_image: str, path: str) -> None:
             f"the first instruction must be 'FROM {base_image or '<manifest base image>'}'",
             path,
         )
+    # Rule 11 is decided on the destination the *builder* resolves: relative
+    # destinations join the active WORKDIR (default '/'), then normpath.
+    workdir = "/"
     for instruction in instructions:
-        keyword, _, rest = instruction.partition(" ")
-        if keyword.upper() not in {"COPY", "ADD"}:
+        head = instruction.split(None, 1)
+        keyword = head[0].upper()
+        rest = head[1].strip() if len(head) > 1 else ""
+        if keyword == "FROM":
+            workdir = "/"
             continue
-        rest = rest.strip()
-        if rest.startswith("["):
-            tokens = [token.strip().strip('"') for token in rest.strip("[]").split(",")]
-        else:
-            tokens = [token for token in rest.split() if not token.startswith("--")]
-        destination = tokens[-1].strip("\"'") if tokens else ""
-        for denied in DENIED_DESTINATIONS:
-            if destination == denied or destination.startswith(denied + "/"):
-                _refuse("overlay.dockerfile_destination_denied", f"COPY/ADD may not write under {denied}", path)
+        if keyword == "WORKDIR":
+            value = rest.strip().strip("\"'")
+            if not value:
+                continue
+            if "$" in value:
+                _refuse(
+                    "overlay.dockerfile_destination_denied",
+                    "WORKDIR cannot be resolved statically, so COPY destinations cannot be proved safe",
+                    path,
+                )
+            workdir = _resolve_destination(workdir, value)
+            continue
+        if keyword not in {"COPY", "ADD"}:
+            continue
+        operands = _copy_operands(rest)
+        if len(operands) < 2:
+            _refuse("overlay.dockerfile_destination_denied", "COPY/ADD without a destination", path)
+        destination = operands[-1]
+        if "$" in destination:
+            _refuse(
+                "overlay.dockerfile_destination_denied",
+                "a COPY/ADD destination with a build variable cannot be proved safe",
+                path,
+            )
+        resolved = _resolve_destination(workdir, destination)
+        denied = _denied_destination(resolved)
+        if denied is not None:
+            _refuse(
+                "overlay.dockerfile_destination_denied",
+                f"COPY/ADD resolves to {resolved}, which would write under {denied}",
+                path,
+            )
 
 
 def write_overlay_file(
