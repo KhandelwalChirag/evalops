@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Test the watchdog's shared-.venv probe: it must detect a broken .venv and
+# never try to repair it. Runs inside WSL, needs no network and no real venv:
+# every root is a scratch dir under mktemp with a stub bin/python.
+#   cd <repo> && wsl bash ops/bin/test-watchdog-venv
+#
+# The tested script is resolved from this file's own directory, so a worktree
+# run tests the worktree copy. Nothing here references the real
+# /mnt/c/Users/hkhan/evalops/.venv: WATCHDOG_ROOT is always a scratch root.
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+WATCHDOG="$HERE/watchdog.sh"
+[ -f "$WATCHDOG" ] || { echo "FAIL: missing $WATCHDOG"; exit 1; }
+bash -n "$WATCHDOG" || { echo "FAIL: syntax error in $WATCHDOG"; exit 1; }
+
+# The exact line the watchdog must add when the venv is broken (card contract).
+BROKEN='Shared .venv is broken (no working .venv/bin/python); rebuild it only from a dedicated ops task (POLICY §Shared toolchain) — cards must not delete or --clear it.'
+
+# Pre-flight: the cases below drive the probe through `--probe-only`, which
+# exists only once the helper is factored out. Without it the script would
+# start its full run (docker, gh, dispatch), so fail fast and say why.
+grep -q '^venv_probe()' "$WATCHDOG" \
+  || { echo "FAIL: $WATCHDOG has no venv_probe() helper"; exit 1; }
+grep -q 'WATCHDOG_ROOT=' "$WATCHDOG" \
+  || { echo "FAIL: $WATCHDOG has no overridable WATCHDOG_ROOT"; exit 1; }
+grep -q -- '--probe-only' "$WATCHDOG" \
+  || { echo "FAIL: $WATCHDOG has no --probe-only entrypoint"; exit 1; }
+# Same reasoning for the API block: without its entrypoint the script would run
+# its whole body (docker, gh, dispatch) instead of just the health/restart path.
+grep -q -- '--api-only' "$WATCHDOG" \
+  || { echo "FAIL: $WATCHDOG has no --api-only entrypoint"; exit 1; }
+
+pass=0; fail=0
+check() {
+  if [ "$2" = "$3" ]; then echo "  ok   $1 -> [$3]"; pass=$((pass+1));
+  else echo "  FAIL $1 -> expected [$2] got [$3]"; fail=$((fail+1)); fi
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/wd-venv.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+
+# a) pyvenv.cfg present, no bin/python — the 2026-12-02 17:10 shape.
+mkdir -p "$T/a/.venv"
+printf 'home = /nonexistent\n' > "$T/a/.venv/pyvenv.cfg"
+
+# b) an interpreter exists and is executable, but `import benchy` fails.
+mkdir -p "$T/b/.venv/bin"
+printf '#!/bin/sh\nexit 1\n' > "$T/b/.venv/bin/python"
+chmod +x "$T/b/.venv/bin/python"
+
+# c) healthy stub: `-c 'import benchy'` exits 0.
+mkdir -p "$T/c/.venv/bin"
+printf '#!/bin/sh\nexit 0\n' > "$T/c/.venv/bin/python"
+chmod +x "$T/c/.venv/bin/python"
+
+probe() { # $1 = scratch root -> sets RC and OUT
+  OUT=$(WATCHDOG_ROOT="$1" bash "$WATCHDOG" --probe-only 2>&1); RC=$?
+}
+
+probe "$T/a"
+check "a: pyvenv.cfg without bin/python -> broken line, rc!=0" "1|$BROKEN" "$RC|$OUT"
+
+probe "$T/b"
+check "b: interpreter that cannot import benchy -> broken line, rc!=0" "1|$BROKEN" "$RC|$OUT"
+
+probe "$T/c"
+check "c: interpreter that imports benchy -> silent, rc=0" "0|" "$RC|$OUT"
+
+# d/e) Benchy API health/restart block. watchdog.sh calls bare `wsl`, so a stub
+# earlier on PATH is enough: no real Docker, WSL venv, state file or live API is
+# touched. The stub answers `benchy health` from a call counter and records
+# `benchy up` invocations; `sleep` is stubbed so the 4 s settle wait is free.
+BIN="$T/bin"
+mkdir -p "$BIN"
+
+cat > "$BIN/wsl" <<'STUB'
+#!/bin/sh
+# watchdog.sh invokes: wsl bash -lc '<snippet>' -> the snippet is $3.
+case "${3:-}" in
+  *"benchy health"*)
+    n=$(( $(cat "$STUB_STATE/health_calls" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$STUB_STATE/health_calls"
+    [ "$n" -ge "${STUB_HEALTHY_FROM:-1}" ] ;;
+  *"benchy up"*)
+    echo up >> "$STUB_STATE/up_calls" ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$BIN/wsl"
+printf '#!/bin/sh\nexit 0\n' > "$BIN/sleep"
+chmod +x "$BIN/sleep"
+
+run_api() { # $1 = scratch dir, $2 = health call number that first succeeds
+  mkdir -p "$1"
+  STUB_STATE="$1" STUB_HEALTHY_FROM="$2" \
+    PATH="$BIN:$PATH" WATCHDOG_STATE="$1/watchdog.state" \
+    bash "$WATCHDOG" --api-only 2>&1
+}
+
+mkdir -p "$T/d" "$T/e"
+
+OUT=$(run_api "$T/d" 2); RC=$?
+check "d: api-restart -> exactly one 'was down; started it'" \
+  "0|Benchy API was down; started it." "$RC|$OUT"
+check "d: api-restart -> no 'is down' line" "0" "$(grep -c 'Benchy API is down' <<<"$OUT")"
+check "d: api-restart -> 'benchy up' invoked once" "1" \
+  "$(cat "$T/d/up_calls" 2>/dev/null | wc -l | tr -d ' ')"
+
+OUT=$(run_api "$T/e" 999); RC=$?
+check "e: api-dead -> exactly one 'is down and did not start'" \
+  "0|Benchy API is down and did not start (see /tmp/benchy-up.log)." "$RC|$OUT"
+check "e: api-dead -> no 'was down; started it' line" "0" \
+  "$(grep -c 'Benchy API was down' <<<"$OUT")"
+
+echo "== pass=$pass fail=$fail"
+[ "$fail" -eq 0 ]
