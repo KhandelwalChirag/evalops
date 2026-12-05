@@ -91,6 +91,44 @@ def test_secret_scan_rejects_a_configured_secret_in_a_bundle(context, settings, 
     assert any("secret value" in error for error in result.errors)
 
 
+def test_bundle_manifest_names_every_trial_artifact_after_its_own_trial(context, run_factory):
+    # Same task, two trials: the simulated agent writes identical bytes, so the
+    # trials share blob shas under different names. Every name must still belong
+    # to the run that recorded it, or the bundle verifies while citing the wrong
+    # trial (the `artifacts` row keeps only the first name a sha was stored under).
+    run = run_factory(tasks=["write-greeting"], trials_per_task=2)
+    context.worker.drain(timeout_s=60)
+    trials = context.store.list_trials(run.run_id)
+    assert len(trials) == 2
+    rows = context.store.list_artifacts(run.run_id)
+    names = [row["name"] for row in rows]
+    shared = {
+        row["sha256"]
+        for row in rows
+        if len({other["name"] for other in rows if other["sha256"] == row["sha256"]}) > 1
+    }
+    assert shared, "fixture precondition: the two trials share artifact bytes"
+
+    trial_ids = {trial.trial_id for trial in trials}
+    for trial in trials:
+        assert any(name.startswith(f"trial/{trial.trial_id}/") for name in names), (
+            trial.trial_id,
+            names,
+        )
+    for name in names:
+        if name.startswith("trial/"):
+            assert name.split("/")[1] in trial_ids, name
+    assert len(names) == len(set(names)), names
+
+    bundle = Path(context.store.get_run(run.run_id).recovery["bundle"]["path"])
+    result = context.evidence.verify_bundle(bundle)
+    assert result.ok, result.errors  # hashes are fine; the defect is attribution
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    manifest_names = [entry["name"] for entry in manifest["artifacts"]]
+    assert sorted(manifest_names) == sorted(names)
+    assert len(manifest_names) == len(set(manifest_names)), manifest_names
+
+
 def test_unknown_price_never_renders_known_zero(context, run_factory):
     run = run_factory(models=["mystery-model"], tasks=["write-greeting"])
     context.worker.drain(timeout_s=40)

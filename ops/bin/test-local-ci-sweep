@@ -573,7 +573,7 @@ GITSTUB3
   [ -d "$S/lock" ] && lk=present || lk=gone
   check bound-lock-released gone "$lk"
 
-  echo "  b) acceptance: kill -TERM mid-suite releases the lock, resolves pending"
+  echo "  b) acceptance: kill -TERM mid-suite releases the lock and posts error"
   fresh_case 502
   printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/502"}\n' \
     "$SHA_S" > "$S/pr-502.json"
@@ -588,7 +588,10 @@ GITSTUB3
   wait "$gp"; rc=$?
   check term-exit 143 "$rc"
   line=$(status_line "$SHA_S")
-  check_has term-status "state=failure" "$line"
+  # A killed run is not a measurement (AGENTS trust invariant 3): `failure`
+  # here is indistinguishable from a red suite and pins the head forever
+  # (PR #91). The interrupted verdict is `error`.
+  check_has term-status "state=error" "$line"
   check_has term-description "interrupted by signal" "$line"
   check term-last-not-pending 0 "$(printf '%s' "$line" | grep -c 'state=pending' || true)"
   check_has term-log "interrupted by signal" \
@@ -796,6 +799,156 @@ SWEEPSUITE
 }
 
 test_gate_runs_the_sweep_suite
+
+# ---------------------------------------------------------------------------
+# 23) test_interrupted_gate_is_not_terminal
+# ---------------------------------------------------------------------------
+# A signal-killed gate is not a measurement -- the same principle as
+# VERIFIER_UNSTABLE (AGENTS trust invariant 3). Before this case local-ci.sh's
+# TERM trap posted `failure` with "interrupted by signal", which every
+# downstream reader cannot tell from a genuine red suite: local-ci-sweep treats
+# a terminal status as a result, so it never re-gated PR #91's head and the PR
+# was pinned with no gate ever running again. The interrupted verdict is now
+# `error`: the sweep treats it as "not a result" and re-gates on the next pass,
+# bounded so a head that dies every time is not looped forever -- 2 consecutive
+# `error` runs on the same SHA is `gate-error-loop`, left for a human/agent.
+# A red suite stays `failure` and stays terminal: re-running it is the opposite
+# of what the queue needs (PR #46).
+test_interrupted_gate_is_not_terminal() {
+  local S="$T/interrupted"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root/ops/reports/ci"
+
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB5'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "api repos/"*)
+    sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
+    if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
+    printf '[]\n'; exit 0 ;;
+  "pr merge") exit 0 ;;
+  *) exit 1 ;;
+esac
+GHSTUB5
+  cat > "$S/bin/gate" <<'GATESTUB5'
+#!/bin/sh
+printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
+sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "$FAKE_STATE/view.json" 2>/dev/null | head -1 >> "$FAKE_GATE_SHA_LOG"
+exit 0
+GATESTUB5
+  chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
+
+  sweep3() {
+    HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
+      FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" bash "$SWEEP"
+  }
+  reset3() {
+    rm -rf "$ST" "$S/lock" "$S/sweep.log"
+    mkdir -p "$ST"; : > "$S/gh.calls"; : > "$S/gate.calls"; : > "$S/gate.sha"
+  }
+  # one_pr <number> <head>: one actionable, CLEAN, non-draft PR.
+  one_pr() {
+    printf '[{"number":%s,"updatedAt":"2026-12-04T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' \
+      "$1" > "$ST/prs.json"
+    printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$2" > "$ST/view.json"
+  }
+
+  local H_ERR=7777777777777777777777777777777777777777
+  local H_RED=8888888888888888888888888888888888888888
+  local SHA_TERM=9999999999999999999999999999999999999999
+
+  echo "  a) acceptance: an interrupted (error) head is re-gated, not skipped"
+  reset3
+  one_pr 801 "$H_ERR"
+  printf '[{"context":"local-ci","state":"error","description":"local gates interrupted by signal (%s)","created_at":"2026-12-04T01:00:00Z"}]\n' \
+    "${H_ERR:0:12}" > "$ST/statuses.$H_ERR.json"
+  out=$(sweep3); rc=$?
+  check interrupted-regated-exit 0 "$rc"
+  check interrupted-regated-gate 1 "$(grep -c . "$S/gate.calls")"
+  check interrupted-regated-head "$H_ERR" "$(head -1 "$S/gate.sha")"
+  check interrupted-regated-not-skipped 0 "$(printf '%s' "$out" | grep -c 'not gating' || true)"
+
+  echo "  b) acceptance: two consecutive errors -> skipped, logged gate-error-loop"
+  reset3
+  one_pr 802 "$H_ERR"
+  # One interrupted run is pending -> error; the retry is pending -> error again.
+  # `pending` rows are ignored when counting the trailing errors.
+  printf '[{"context":"local-ci","state":"error","description":"local gates interrupted by signal (%s)","created_at":"2026-12-04T01:00:00Z"},{"context":"local-ci","state":"pending","description":"local gates running on %s","created_at":"2026-12-04T01:05:00Z"},{"context":"local-ci","state":"error","description":"local gates interrupted by signal (%s)","created_at":"2026-12-04T01:10:00Z"}]\n' \
+    "${H_ERR:0:12}" "${H_ERR:0:12}" "${H_ERR:0:12}" > "$ST/statuses.$H_ERR.json"
+  out=$(sweep3); rc=$?
+  check interrupted-loop-exit 0 "$rc"
+  check interrupted-loop-no-gate 0 "$(grep -c . "$S/gate.calls")"
+  check_has interrupted-loop-log "gate-error-loop" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  c) acceptance: a finished red suite (failure) is still skipped"
+  reset3
+  one_pr 803 "$H_RED"
+  printf '[{"context":"local-ci","state":"failure","description":"local gates failed: pytest (%s)","created_at":"2026-12-04T01:00:00Z"}]\n' \
+    "${H_RED:0:12}" > "$ST/statuses.$H_RED.json"
+  out=$(sweep3); rc=$?
+  check red-terminal-exit 0 "$rc"
+  check red-terminal-no-gate 0 "$(grep -c . "$S/gate.calls")"
+  check_has red-terminal-log "local-ci is failure" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  d) acceptance: local-ci.sh run under kill -TERM posts error, not failure"
+  local G="$S/term"
+  rm -rf "$G"; mkdir -p "$G/home/.local/bin" "$G/root/ops/reports/ci"
+  cat > "$G/home/.local/bin/gh" <<'GHSTUB6'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHSTUB6
+  cat > "$G/home/.local/bin/uv" <<'UVSTUB6'
+#!/bin/sh
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest") echo $$ > "$FAKE_UV_PID"; sleep 60 ;;
+  *) exit 0 ;;
+esac
+UVSTUB6
+  printf '#!/bin/sh\nexit 0\n' > "$G/home/.local/bin/git"
+  chmod +x "$G/home/.local/bin/gh" "$G/home/.local/bin/uv" "$G/home/.local/bin/git"
+  local pr=804
+  printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+    "$SHA_TERM" "$pr" > "$G/pr.json"
+  local wt="$G/root/.worktrees/ci-pr-$pr"
+  mkdir -p "$wt/ops/bin"
+  # The gate runs both suites from the worktree before pytest; stand-ins keep
+  # this case about the TERM verdict and off the real suites.
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
+  : > "$G/gh.calls"
+  HOME="$G/home" FAKE_GH_LOG="$G/gh.calls" FAKE_PR_JSON="$G/pr.json" \
+    FAKE_UV_PID="$G/uv.pid" \
+    LOCAL_CI_ROOT="$G/root" LOCAL_CI_LOCK="$G/lock" \
+    LOCAL_CI_GH="$G/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+    LOCAL_CI_PYTEST_TIMEOUT=60 bash "$LOCALCI" "$pr" >"$G/out" 2>&1 &
+  local gp=$!
+  # Kill only once the suite is actually running, so the TERM lands mid-run.
+  for _ in $(seq 1 200); do [ -f "$G/uv.pid" ] && break; sleep 0.1; done
+  kill -TERM "$gp" 2>/dev/null
+  wait "$gp"; rc=$?
+  kill -KILL "$(cat "$G/uv.pid" 2>/dev/null)" 2>/dev/null || true
+  check interrupted-term-exit 143 "$rc"
+  local line
+  line=$(grep -F "statuses/$SHA_TERM" "$G/gh.calls" 2>/dev/null | tail -1)
+  check_has interrupted-term-status "state=error" "$line"
+  check_has interrupted-term-description "interrupted by signal" "$line"
+  check interrupted-term-no-failure 0 \
+    "$(grep -F "statuses/$SHA_TERM" "$G/gh.calls" 2>/dev/null | grep -c 'state=failure' || true)"
+  [ -d "$G/lock" ] && lk=present || lk=gone
+  check interrupted-term-lock-released gone "$lk"
+}
+
+test_interrupted_gate_is_not_terminal
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
