@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from benchy.artifacts import ArtifactStore
+from benchy.artifacts import ArtifactStore, trial_artifact_name
 from benchy.domain import Checkpoint
 from benchy.execution.base import build_fsdiff, snapshot_tree
 from benchy.hashing import hash_tree, sha256_json
@@ -116,7 +116,7 @@ class CheckpointManager:
             self.store,
             run_id,
             fsdiff,
-            f"trial/{trial_id}/checkpoint-{attempt}.fsdiff",
+            trial_artifact_name(trial_id, attempt, f"checkpoint-{max(1, int(attempt))}.fsdiff"),
             kind="checkpoint",
         )
         checkpoint = Checkpoint.create(
