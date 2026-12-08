@@ -11,6 +11,7 @@
 #   3. commit in any other checkout                  -> allowed (rc 0)
 #   4. commit from a subdirectory of the shared tree -> blocked (rc 1)
 #   5. /mnt/c spelling of the same Windows path      -> blocked (rc 1)
+#   5b. relative core.hooksPath (what the real checkout uses) -> blocked
 #   6. git merge --no-ff in the shared tree          -> blocked (rc 1), no commit
 #   7. git merge --no-ff in another checkout         -> allowed (rc 0) [control]
 #   8. git rebase in the shared tree                 -> blocked (rc 1), HEAD same
@@ -118,6 +119,27 @@ case "$r1" in
     fi
     ;;
 esac
+
+# --- 5b. relative core.hooksPath, as the real checkout is configured -------
+# git resolves a relative hooksPath against the repository top level, and the
+# shared checkout uses the relative `ops/git-hooks` because an absolute C:/
+# value is invisible to WSL git. Prove a commit from a subdirectory still
+# reaches the hook through that relative path.
+rrel=$(newrepo relhooks) || { echo "FAIL cannot create relhooks repo"; exit 1; }
+mkdir -p "$rrel/ops"
+cp -R "$hooks" "$rrel/ops/git-hooks"
+chmod +x "$rrel/ops/git-hooks/"* 2>/dev/null || true
+git -C "$rrel" config core.hooksPath ops/git-hooks
+mkdir -p "$rrel/sub"
+printf 'r\n' >"$rrel/sub/r"
+git -C "$rrel" add sub/r
+out=$(BENCHY_SHARED_CHECKOUT="$rrel" git -C "$rrel/sub" commit -m relhooks 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'BLOCKED: refusing to commit in the shared checkout'; then
+  ok "relative core.hooksPath blocks a commit from a subdirectory"
+else
+  no "relative core.hooksPath blocks a commit from a subdirectory (rc=$rc): $out"
+fi
 
 # --- 6. git merge --no-ff in the shared tree: blocked ----------------------
 rm_repo=$(newrepo merge) || { echo "FAIL cannot create merge repo"; exit 1; }
