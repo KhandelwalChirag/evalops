@@ -18,6 +18,41 @@ fragments. Docker labels are limited to the `benchy.*` namespace.
 
 ---
 
+## `GET /health` (liveness and build identity)
+
+Unauthenticated and rate-limit exempt. Returns `200` with `status: "ok"` while
+the process is serving; `benchy health` turns that into exit `0`.
+
+`build` names the checkout this process imported. It is derived from
+`benchy.__file__` once at startup — never from the CLI caller's cwd:
+
+```json
+"build": {
+  "commit": "2b7f5cecdfe8a20a62acaa38af37678a78c7036d",
+  "dirty": false,
+  "behind_origin_master": 0,
+  "checkout": "benchy-service",
+  "source": "git"
+}
+```
+
+- `checkout` is the directory *name* only. The endpoint is unauthenticated and
+  rate-limit exempt, so no absolute path (and never a home directory) is
+  exposed. The absolute path of the running service's checkout is printed on
+  the service host by `ops/bin/benchy-service status` (its `server … cwd <dir>`
+  / `inspected   : <dir> …` lines), which reads `/proc/<pid>/cwd` — `/health`
+  never carries it.
+- `source` is `git` or `unknown`. A wheel install, a non-git tree, or a missing
+  `git` binary yields `commit: null` and `source: "unknown"` without failing
+  the response.
+- `behind_origin_master` counts against the **local** `origin/master` ref only;
+  no request path runs `git fetch`. `null` when that ref does not exist.
+- Drift never changes `status`. The watchdog restarts on a non-ok health, so a
+  stale-but-healthy server would be restart-looped; `benchy doctor` reports a
+  non-required `stale checkout` warning instead.
+
+---
+
 ## `GET /system/health`
 
 Returns one structured snapshot with per-check `pass` / `warn` / `fail` and a

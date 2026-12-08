@@ -26,7 +26,7 @@ from benchy.context import AppContext
 from benchy.costing import display_cost, normalize_status
 from benchy.demo import run_demo, wait_for_run
 from benchy.doctor import run_doctor
-from benchy.errors import BenchyError
+from benchy.errors import BenchyError, HandoffBlocked
 from benchy.hashing import canonical_json
 from benchy.launch import dashboard_source, dashboard_url
 from benchy.report import EvidenceService
@@ -37,6 +37,7 @@ EXIT_FAILED_MEASUREMENT = 1
 EXIT_USAGE = 2
 EXIT_INFRA = 3
 EXIT_DEGRADED = 4  # API reachable but not reporting status=ok
+EXIT_BLOCKED = 4  # handoff refused: the printed verdict is BLOCKED/UNSUPPORTED
 
 
 def _print(value: Any, as_json: bool = False) -> None:
@@ -1071,26 +1072,105 @@ def _providers_autoscale_tick(args: argparse.Namespace) -> int:
     return cmd_autoscale_tick(args)
 
 
+def _parse_arm_spec(value: str) -> dict[str, Any]:
+    """Parse ``BMV:model1[,model2,...]`` splitting on the first colon only."""
+    bmv, sep, models = value.partition(":")
+    if not sep or not bmv.strip():
+        raise ValueError(
+            "--arm expects BENCHMARK_VERSION_ID:model[,model...] "
+            f"(split on the first colon): {value!r}"
+        )
+    refs = [ref.strip() for ref in models.split(",") if ref.strip()]
+    if not refs:
+        raise ValueError(
+            f"--arm names no model: {value!r}; expected "
+            "BENCHMARK_VERSION_ID:model[,model...]"
+        )
+    return {"benchmark_version_id": bmv.strip(), "model_ids": refs}
+
+
+def _parse_arm_specs(values: list[str] | None) -> list[dict[str, Any]]:
+    return [_parse_arm_spec(value) for value in (values or [])]
+
+
+def _print_handoff_verdict(verdict: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        _print(verdict, True)
+        return
+    print(f"status     {verdict.get('status')}")
+    print(
+        f"harness    {verdict.get('manifest_id')} "
+        f"{verdict.get('harness_status')}"
+    )
+    for gate in verdict.get("failing_gates") or []:
+        required = "  required" if gate.get("required") else ""
+        print(f"gate       {gate.get('name')}  {gate.get('status')}{required}")
+    print(f"diagnosis  {verdict.get('diagnosis')}")
+    print(f"next       {verdict.get('next_step')}")
+    artifact = verdict.get("artifact") or {}
+    if artifact:
+        print(f"artifact   {artifact.get('path')}  sha256={artifact.get('sha256')}")
+
+
 def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
+    """Evaluate a repo. Exit codes: 0 ok, 1 failed measurement, 2 usage, 4 blocked."""
+
     context = _local_context(args)
     try:
-        handoff = context.handoff()
         models = [m.strip() for m in args.model.split(",") if m.strip()]
-        payload = handoff.evaluate(
-            repo_url=args.repo,
-            commit=args.commit,
-            subdir=args.subdir,
-            benchmark_version_id=args.benchmark,
-            task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
-            model_refs=models,
-            benchmark_family=args.family,
-            freeze=not args.no_freeze,
-            trials_per_task=args.trials,
-            verification_repeats=args.repeats,
-            wait=not args.no_wait,
-            timeout_s=args.timeout,
-        )
+        if args.arm and models:
+            print("error: pass --arm or --model, not both", file=sys.stderr)
+            return EXIT_USAGE
+        if not args.arm and not models:
+            print(
+                "error: a real model ref is required: pass --arm "
+                "BENCHMARK_VERSION_ID:model[,model...] or --model "
+                "model[,model...] (fixture-model is never a default)",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        try:
+            arms = _parse_arm_specs(args.arm)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        handoff = context.handoff()
+        try:
+            payload = handoff.evaluate(
+                repo_url=args.repo,
+                commit=args.commit,
+                subdir=args.subdir,
+                benchmark_version_id=args.benchmark,
+                task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
+                model_refs=models,
+                arms=arms,
+                benchmark_family=args.family,
+                freeze=not args.no_freeze,
+                trials_per_task=args.trials,
+                verification_repeats=args.repeats,
+                wait=not args.no_wait,
+                timeout_s=args.timeout,
+            )
+        except HandoffBlocked as exc:
+            # A refusal is a verdict, not a crash: print it and exit 4.
+            _print_handoff_verdict(exc.verdict, args.json)
+            return EXIT_BLOCKED
         _print(payload, args.json)
+        if "arms" in payload:
+            if not args.json:
+                print(f"harness  {payload['harness']['manifest_id']} {payload['harness']['status']}")
+                print(f"verify   {payload['verify']}  totals={payload['totals']}")
+                for arm in payload["arms"]:
+                    print(
+                        f"arm      {arm['benchmark_version_id']}  {arm['model_ref']}  "
+                        f"run={arm['run_id']}  status={arm['status']}  verify={arm['verify']}"
+                    )
+            completed = all(arm["status"] == "COMPLETED" for arm in payload["arms"])
+            return (
+                EXIT_OK
+                if payload["verify"] in {"OK", "PENDING"} and completed
+                else EXIT_FAILED_MEASUREMENT
+            )
         run = payload["run"]
         if args.json:
             return EXIT_OK
@@ -1100,6 +1180,8 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
         print(f"harness  {payload['harness']['manifest_id']} {payload['harness']['status']}")
         if payload.get("verification"):
             print(f"bundle   ok={payload['verification']['ok']} errors={payload['verification']['errors']}")
+        if payload.get("verify"):
+            print(f"verify   {payload['verify']}  digest={(payload.get('bundle_digest') or '')[:12]}")
         return EXIT_OK if run["status"] == "COMPLETED" else EXIT_FAILED_MEASUREMENT
     finally:
         context.close()
@@ -1490,13 +1572,24 @@ def build_parser() -> argparse.ArgumentParser:
     handoff = sub.add_parser("handoff", help="repository evaluation handoff (repo -> run -> checkpoints -> repair)")
     hf_sub = handoff.add_subparsers(dest="handoff_command")
     p = hf_sub.add_parser("evaluate", help="clone, gate, freeze, plan, run, repair, and verify a repo")
+    p.description = (
+        "Clone, gate, freeze, plan, run, repair, and verify a repo. A repo that "
+        "fails the onboarding gates prints a BLOCKED/UNSUPPORTED verdict (with the "
+        "artifact path and sha256) and exits 4 (EXIT_BLOCKED)."
+    )
     common(p, needs_api=False)
     p.add_argument("--repo", required=True, help="HTTPS repo URL, file path, or fixture://demo-harness")
     p.add_argument("--commit", default="")
     p.add_argument("--subdir", default=".")
     p.add_argument("--benchmark", default="")
     p.add_argument("--tasks", default="")
-    p.add_argument("--model", default="fixture-model")
+    p.add_argument("--model", default="", help="shorthand: one arm of models on --benchmark")
+    p.add_argument(
+        "--arm",
+        action="append",
+        default=[],
+        help="repeatable BMV:model[,model...] arm (split on the first colon)",
+    )
     p.add_argument("--family", default="terminal-bench", help="harness-family hint for the scan")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--repeats", type=int, default=2)

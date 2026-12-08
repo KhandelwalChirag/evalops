@@ -2437,8 +2437,15 @@ class Store:
         return artifact
 
     def list_artifacts(self, run_id: str) -> list[dict[str, Any]]:
+        """Artifacts this run recorded, each under the name *this run* gave it.
+
+        ``artifacts`` is a global content-addressed index: one row per sha256,
+        named after the first run that stored those bytes. The per-run name (and
+        kind) live in ``run_artifacts``, so two runs that store identical bytes
+        under different trial paths each read their own name back.
+        """
         rows = self._all(
-            "SELECT a.sha256,a.name,a.size,a.media_type,a.created_at,r.kind "
+            "SELECT a.sha256,r.name,a.size,a.media_type,a.created_at,r.kind "
             "FROM run_artifacts r JOIN artifacts a ON a.sha256=r.sha256 "
             "WHERE r.run_id=? ORDER BY r.name",
             (run_id,),
@@ -2483,9 +2490,12 @@ class Store:
         return removed
 
     def get_artifact(self, run_id: str, sha256: str) -> dict[str, Any]:
+        # Same attribution rule as list_artifacts: the name a run sees is the one
+        # that run recorded, not the first name the blob was ever stored under.
         row = self._one(
-            "SELECT a.*,r.kind FROM run_artifacts r JOIN artifacts a ON a.sha256=r.sha256 "
-            "WHERE r.run_id=? AND a.sha256=?",
+            "SELECT a.sha256,r.name,a.size,a.media_type,a.created_at,r.kind "
+            "FROM run_artifacts r JOIN artifacts a ON a.sha256=r.sha256 "
+            "WHERE r.run_id=? AND r.sha256=? ORDER BY r.name",
             (run_id, sha256),
         )
         if row is None:
