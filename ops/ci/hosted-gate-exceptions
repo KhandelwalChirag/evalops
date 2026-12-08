@@ -1,0 +1,28 @@
+# Bootstrap exception for POLICY rule 1's hosted gate (t_cb33cb6e).
+#
+# Two reds were visible on master when the hosted gate became real code, and
+# every branch is cut from that master, so a literal both-gates rule blocked
+# every PR -- the same deadlock as 2026-12-02, which is what the local gate was
+# built to break. This file is how the exception is *written down* instead of
+# lived informally: ops/bin/hosted-ci-gate.sh reads it, and a merge is only
+# excused when the head fails a job that master's newest completed run fails
+# too, and a card owns that red.
+#
+# Consequences, all of them the point:
+#   - It can never excuse a failure a PR introduced: master has to be failing
+#     the same job. A head that breaks `docker` on its own is refused.
+#   - It retires itself. When the last listed red is green on master, no listed
+#     job matches anything and this file stops having any effect; deleting the
+#     entry afterwards is tidying, not a gate.
+#   - Every merge it authorises is logged as `hosted exception` in the sweep
+#     log, so the escape route is visible in the audit trail, not invisible.
+#
+# Format: <exact job name>|<card that ends this red>|<why>
+# Nightly-only jobs (provider, agent-eval, harness-matrix) will never need a
+# line here: they skip on PRs by design and a skip there is not a failure.
+#
+# This file must be empty before anyone claims rule 1 is enforced without
+# exception. Do not add a job here to unblock a PR: fix the job, or land the
+# card named in the third column.
+docker|t_619c0ca3|SCHEMA_VERSION is unimportable inside the docker test container (master-level ImportError)
+test (3.13)|t_8fb73117|bundle manifest names one artifact twice after a trial retry (master-level, attempt-count dependent)

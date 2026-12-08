@@ -383,6 +383,25 @@ case "$cmd" in
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
     cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
   "pr merge") exit 0 ;;
+  # The hosted gate (t_cb33cb6e) asks for the `ci` run on the exact head SHA and
+  # its jobs. This case is about BEHIND/stale handling, so an unseeded head gets
+  # a green hosted run by default; the hosted-gate cases have their own stub.
+  "run list")
+    prev=""; f=""; hsha=""
+    for a in "$@"; do
+      case "$prev" in
+        --commit) hsha="$a"; f="runs.$a.json" ;;
+        --branch) f="runs.master.json" ;;
+      esac
+      prev="$a"
+    done
+    if [ -f "$FAKE_STATE/$f" ]; then cat "$FAKE_STATE/$f"
+    elif [ -n "$hsha" ]; then
+      printf '[{"databaseId":900,"status":"completed","conclusion":"success","headSha":"%s","createdAt":"2026-12-08T01:00:00Z"}]\n' "$hsha"
+    else printf '[]\n'; fi ;;
+  "run view")
+    if [ -f "$FAKE_STATE/jobs.$3.json" ]; then cat "$FAKE_STATE/jobs.$3.json"
+    else printf '{"jobs":[{"name":"docker","conclusion":"success"},{"name":"test (3.13)","conclusion":"success"}]}\n'; fi ;;
   "api repos/"*)
     sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
     if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
@@ -575,6 +594,12 @@ GITSTUB3
     # still assert the bound/TERM/verdict logic and nothing else.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
+    # ... and test-hosted-ci-gate, which the gate also runs from the worktree
+    # (POLICY rule 1's hosted half, t_cb33cb6e). A missing stand-in is a 127 at
+    # that step, which turns every case below into "local gates failed".
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
+    # ... and the shared-checkout guard suite, which the gate runs after the
+    # sweep suite (t_55713fc8).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
@@ -781,6 +806,9 @@ UVSWEEP
     # step under test here. The guard suite is stubbed below too: this case is
     # about the sweep step, and test_gate_runs_the_guard_suite covers the guard.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
+    # The hosted-gate suite is not this case's subject either; the gate now runs
+    # it before the sweep suite (t_cb33cb6e), so it gets a passing stand-in too.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
@@ -790,7 +818,7 @@ printf 'state=%s tmpdir=%s\n' "\${LEAD_SWEEP_STATE:-__unset__}" "\$TMPDIR" >> "\
 exit $suite_rc
 SWEEPSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" "$wt/ops/bin/test-lead-sweep" \
-      "$wt/ops/bin/test-shared-checkout-guard"
+      "$wt/ops/bin/test-hosted-ci-gate" "$wt/ops/bin/test-shared-checkout-guard"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_SWEEP_LOG="$SWEEP_LOG" \
       FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -960,10 +988,12 @@ UVSTUB6
     "$SHA_TERM" "$pr" > "$G/pr.json"
   local wt="$G/root/.worktrees/ci-pr-$pr"
   mkdir -p "$wt/ops/bin"
-  # The gate runs all three suite self-tests from the worktree before pytest;
-  # stand-ins keep this case about the TERM verdict and off the real suites.
+  # The gate runs four suite self-tests from the worktree before pytest (lock,
+  # hosted, sweep, guard); stand-ins keep this case about the TERM verdict and
+  # off the real suites.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
   : > "$G/gh.calls"
   HOME="$G/home" FAKE_GH_LOG="$G/gh.calls" FAKE_PR_JSON="$G/pr.json" \
@@ -991,7 +1021,118 @@ UVSTUB6
 test_interrupted_gate_is_not_terminal
 
 # ---------------------------------------------------------------------------
-# 24) test_gate_runs_the_guard_suite
+# 24) test_merge_requires_the_hosted_gate_too
+# ---------------------------------------------------------------------------
+# POLICY rule 1 requires the hosted `ci` workflow green on the exact head SHA in
+# addition to `local-ci`. Until t_cb33cb6e `merge_pr` never asked, so PR #95
+# merged with `docker` red on its head while the policy claimed otherwise. The
+# pass must now merge only on a green hosted run, refuse a red one with a
+# comment that names the failed jobs, wait on a pending one, and -- the
+# bootstrap -- merge on a red that master fails too *when a card owns it*.
+test_merge_requires_the_hosted_gate_too() {
+  local S="$T/hosted24"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root"
+
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB24'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+cmd="${1:-} ${2:-}"
+case "$cmd" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    case "$*" in
+      *"--json comments"*)
+        if [ -f "$FAKE_STATE/comments.json" ]; then cat "$FAKE_STATE/comments.json";
+        else printf '{"comments":[]}\n'; fi ;;
+      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+    esac ;;
+  "pr merge") exit 0 ;;
+  "pr comment")
+    while [ $# -gt 1 ]; do
+      case "$1" in --body-file) cp "$2" "$FAKE_STATE/comment.txt" ;; esac
+      shift
+    done ;;
+  "run list")
+    prev=""; f=""
+    for a in "$@"; do
+      case "$prev" in
+        --commit) f="runs.$a.json" ;;
+        --branch) f="runs.master.json" ;;
+      esac
+      prev="$a"
+    done
+    if [ -f "$FAKE_STATE/$f" ]; then cat "$FAKE_STATE/$f"; else printf '[]\n'; fi ;;
+  "run view") cat "$FAKE_STATE/jobs.$3.json" 2>/dev/null || exit 1 ;;
+  "api repos/"*)
+    sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
+    if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
+    printf '[]\n' ;;
+  *) exit 1 ;;
+esac
+GHSTUB24
+  chmod +x "$S/home/.local/bin/gh"
+  printf '#!/bin/sh\nexit 0\n' > "$S/bin/gate"; chmod +x "$S/bin/gate"
+
+  # One CLEAN head with a `local-ci` success, so the pass goes straight to
+  # merge_pr: each case is about the hosted verdict and nothing else.
+  local H=7777777777777777777777777777777777777777
+  printf '[{"number":301,"updatedAt":"2026-12-08T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H" > "$ST/view.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-08T01:00:00Z"}]\n' > "$ST/statuses.$H.json"
+  run24() {
+    rm -rf "$S/lock"; : > "$S/gh.calls"; : > "$S/sweep.log"
+    rm -f "$ST/comment.txt"
+    HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_HOSTED_EXCEPTIONS="$1" \
+      FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" bash "$SWEEP"
+  }
+  # The hosted run for the head, and its jobs.
+  head_run() { printf '[{"databaseId":900,"status":"%s","conclusion":"%s","headSha":"%s","createdAt":"2026-12-08T01:30:00Z"}]\n' "$1" "$2" "$H" > "$ST/runs.$H.json"; }
+
+  echo "  a) hosted green: merges, and the log names both gates"
+  head_run completed success
+  printf '{"jobs":[{"name":"docker","conclusion":"success"},{"name":"test (3.13)","conclusion":"success"}]}\n' > "$ST/jobs.900.json"
+  run24 "$S/none" >/dev/null; rc=$?
+  check hosted-green-exit 0 "$rc"
+  check_has hosted-green-merge "pr merge 301" "$(cat "$S/gh.calls")"
+  check_has hosted-green-authorised "authorised by local-ci + hosted ci" "$(cat "$S/sweep.log")"
+  check hosted-green-no-comment 0 "$(grep -c 'pr comment' "$S/gh.calls")"
+
+  echo "  b) hosted red (master green): refuses, and comments the job names"
+  head_run completed failure
+  printf '{"jobs":[{"name":"docker","conclusion":"failure"},{"name":"test (3.13)","conclusion":"success"}]}\n' > "$ST/jobs.900.json"
+  printf '[{"databaseId":910,"status":"completed","conclusion":"success"}]\n' > "$ST/runs.master.json"
+  printf '{"jobs":[{"name":"docker","conclusion":"success"}]}\n' > "$ST/jobs.910.json"
+  run24 "$S/none" >/dev/null; rc=$?
+  check hosted-red-exit 0 "$rc"
+  check hosted-red-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has hosted-red-log "hosted ci RED (docker:failure)" "$(cat "$S/sweep.log")"
+  check_has hosted-red-comment "docker:failure" "$(cat "$ST/comment.txt" 2>/dev/null)"
+
+  echo "  c) hosted pending: waits -- no merge, no comment, no second gate"
+  printf '[{"databaseId":903,"status":"in_progress","conclusion":"","headSha":"%s","createdAt":"2026-12-08T01:30:00Z"}]\n' "$H" > "$ST/runs.$H.json"
+  run24 "$S/none" >/dev/null; rc=$?
+  check hosted-pending-exit 0 "$rc"
+  check hosted-pending-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check hosted-pending-no-comment 0 "$(grep -c 'pr comment' "$S/gh.calls")"
+  check_has hosted-pending-log "hosted ci is pending" "$(cat "$S/sweep.log")"
+
+  echo "  d) the bootstrap: a red master fails too, and a card owns it, merges"
+  head_run completed failure
+  printf '# fixture\ndocker|t_619c0ca3|master-level ImportError\n' > "$S/exc"
+  printf '[{"databaseId":911,"status":"completed","conclusion":"failure"}]\n' > "$ST/runs.master.json"
+  printf '{"jobs":[{"name":"docker","conclusion":"failure"}]}\n' > "$ST/jobs.911.json"
+  run24 "$S/exc" >/dev/null; rc=$?
+  check hosted-excuse-exit 0 "$rc"
+  check_has hosted-excuse-merge "pr merge 301" "$(cat "$S/gh.calls")"
+  check_has hosted-excuse-authorised "authorised by local-ci + hosted exception (docker → t_619c0ca3;" "$(cat "$S/sweep.log")"
+}
+
+test_merge_requires_the_hosted_gate_too
+
+# 25) test_gate_runs_the_guard_suite
 # ---------------------------------------------------------------------------
 # The shared-checkout commit guard (ops/git-hooks/pre-commit plus its
 # pre-merge-commit/pre-rebase installs) is the only thing stopping agents from
@@ -1050,6 +1191,11 @@ GITGUARD
     # from recursing into this file and off the live sweep lock.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
+    # ... and the hosted-gate suite, which the gate runs before the sweep suite
+    # (t_cb33cb6e). Without a stand-in it is a 127 at that step, so the gate
+    # would die before reaching guardselftest and this case would assert the
+    # wrong failure (union resolution of #134 over #126).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
     # The guard suite under test is the real one from this worktree.
     cp "$HERE/test-shared-checkout-guard" "$wt/ops/bin/test-shared-checkout-guard"
     if [ "$hookset" = real ]; then

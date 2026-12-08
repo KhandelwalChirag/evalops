@@ -1,0 +1,142 @@
+"""Structured handoff verdicts: ``BLOCKED`` or ``UNSUPPORTED``.
+
+A refused handoff is evidence, not a truncated string. The verdict names the
+failing gates, says what to do next, and is persisted as a content-addressed
+artifact so a caller can re-verify the refusal offline.
+
+Everything here is deterministic code: ``diagnosis`` and ``next_step`` come
+from the harness status and the gate report, never from a model.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from benchy.onboarding.gates import REQUIRED_GATES
+from benchy.states import ManifestStatus
+
+SCHEMA_VERSION = 1
+BLOCKED = "BLOCKED"
+UNSUPPORTED = "UNSUPPORTED"
+DIAGNOSIS_LIMIT = 800
+
+# One next step per required gate (benchy/onboarding/gates.py:REQUIRED_GATES).
+NEXT_STEPS: dict[str, str] = {
+    "clone": "confirm the repo URL/commit is public and reachable",
+    "install": "declare a non-interactive install command",
+    "build_reproducible": (
+        "make the build reproducible from the pinned commit (no network 'latest' fetch)"
+    ),
+    "headless_boot": "declare a headless boot command that runs without a TTY",
+    "one_task": "declare one task the harness can run non-interactively",
+    "gateway_transcript": "point the harness at the gateway and record a transcript",
+    "clean_exit": "make the harness exit 0 when the task finishes",
+    "no_task_mutation": "stop the harness from mutating task files",
+    "resources_declared": "declare the resources the harness needs",
+}
+FALLBACK_NEXT_STEP = "read the gate detail"
+UNSUPPORTED_NEXT_STEP = (
+    "the scanner found no runnable agent entrypoint; this repo is not onboardable "
+    "without an overlay (see epic E2)"
+)
+
+
+def gate_order(name: str) -> int:
+    try:
+        return REQUIRED_GATES.index(name)
+    except ValueError:
+        return len(REQUIRED_GATES)
+
+
+def verdict_status(record: Any) -> str:
+    """UNSUPPORTED iff the scanner said so; otherwise any non-gated state is BLOCKED."""
+    if record.status is ManifestStatus.UNSUPPORTED or str(
+        getattr(record, "unsupported_reason", "") or ""
+    ):
+        return UNSUPPORTED
+    return BLOCKED
+
+
+def failing_gate_entries(record: Any) -> list[dict[str, Any]]:
+    checks = (record.gate_report or {}).get("checks", [])
+    failing = [
+        {
+            "name": str(check.get("id") or ""),
+            "status": str(check.get("status") or ""),
+            "required": bool(check.get("required")),
+            "detail": str(check.get("detail") or ""),
+        }
+        for check in checks
+        if check.get("status") != "pass"
+    ]
+    return sorted(failing, key=lambda gate: gate_order(gate["name"]))
+
+
+def diagnosis_for(status: str, gates: list[dict[str, Any]]) -> str:
+    names = [gate["name"] for gate in gates if gate["required"]]
+    detail = ", ".join(names) if names else "no required gate failures were recorded"
+    return f"harness is {status.lower()}: {detail}"[:DIAGNOSIS_LIMIT]
+
+
+def next_step_for(status: str, gates: list[dict[str, Any]]) -> str:
+    if status == UNSUPPORTED:
+        return UNSUPPORTED_NEXT_STEP
+    for gate in gates:
+        if gate["required"]:
+            return NEXT_STEPS.get(gate["name"], FALLBACK_NEXT_STEP)
+    return FALLBACK_NEXT_STEP
+
+
+@dataclass(frozen=True)
+class HandoffVerdict:
+    status: str
+    manifest_id: str
+    harness_status: str
+    failing_gates: tuple[dict[str, Any], ...]
+    diagnosis: str
+    next_step: str
+    checks: int
+    checks_passed: int
+    at: float
+    artifact: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "status": self.status,
+            "manifest_id": self.manifest_id,
+            "harness_status": self.harness_status,
+            "failing_gates": [dict(gate) for gate in self.failing_gates],
+            "diagnosis": self.diagnosis,
+            "next_step": self.next_step,
+            "checks": self.checks,
+            "checks_passed": self.checks_passed,
+            "at": self.at,
+            "artifact": dict(self.artifact),
+        }
+
+    def body(self) -> dict[str, Any]:
+        """The persisted bytes: ``to_dict()`` minus the artifact self-reference.
+
+        The artifact declares the sha256 of its own bytes, so the block cannot
+        be inside the hashed payload; it is added after persistence.
+        """
+        return {key: value for key, value in self.to_dict().items() if key != "artifact"}
+
+
+def build_handoff_verdict(*, record: Any, at: float) -> HandoffVerdict:
+    status = verdict_status(record)
+    gates = failing_gate_entries(record)
+    checks = list((record.gate_report or {}).get("checks", []))
+    return HandoffVerdict(
+        status=status,
+        manifest_id=str(record.manifest_id),
+        harness_status=str(getattr(record.status, "value", record.status)),
+        failing_gates=tuple(gates),
+        diagnosis=diagnosis_for(status, gates),
+        next_step=next_step_for(status, gates),
+        checks=len(checks),
+        checks_passed=sum(1 for check in checks if check.get("status") == "pass"),
+        at=float(at),
+    )
