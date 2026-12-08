@@ -10,9 +10,14 @@ from __future__ import annotations
 import json
 import time
 
+import pytest
+
 from benchy.checkpointing import CheckpointManager
 from benchy.domain import Action
+from benchy.errors import ValidationError
 from benchy.states import ActionStatus, ActionType, ManifestStatus, RunStatus, TrialState
+
+HEX = set("0123456789abcdef")
 
 
 def test_handoff_evaluate_full_path(context, builtins):
@@ -79,6 +84,7 @@ def test_handoff_checkpoint_inventory_and_restore_preview(context, builtins):
     result = context.handoff().evaluate(
         repo_url="fixture://demo-harness",
         task_ids=list(builtins["terminal_bench"].task_ids[:1]),
+        model_refs=["fixture-model"],
         wait=True,
         timeout_s=120.0,
     )
@@ -114,6 +120,7 @@ def test_handoff_repair_executes_bounded_actions(context, builtins):
     result = context.handoff().evaluate(
         repo_url="fixture://demo-harness",
         task_ids=list(builtins["terminal_bench"].task_ids[:1]),
+        model_refs=["fixture-model"],
         wait=True,
         timeout_s=120.0,
     )
@@ -193,3 +200,90 @@ def test_handoff_api_and_cli_paths(tmp_path, api_client, context, builtins):
     assert checkpoints.json()["run_id"] == run_id
     repair = api_client.post(f"/api/v1/handoff/runs/{run_id}:repair")
     assert repair.status_code == 200, repair.text
+
+
+def test_handoff_five_arm_matrix_produces_five_verified_bundles(context, builtins):
+    tb_bmv = builtins["terminal_bench"].benchmark_version_id
+    swe_bmv = builtins["swe_lite"].benchmark_version_id
+    result = context.handoff().evaluate(
+        repo_url="fixture://demo-harness",
+        arms=[
+            {"benchmark_version_id": tb_bmv,
+             "model_ids": ["fixture-model", "mystery-model", "free-model"]},
+            {"benchmark_version_id": swe_bmv,
+             "model_ids": ["fixture-model", "mystery-model"]},
+        ],
+        freeze=True, wait=True, timeout_s=600.0,
+    )
+    # One measured run per (benchmark, model), in declaration order.
+    assert "run" not in result and "arms" in result
+    arms = result["arms"]
+    assert len(arms) == 5
+    assert [a["benchmark_version_id"] for a in arms] == [tb_bmv] * 3 + [swe_bmv] * 2
+    assert [a["model_ref"] for a in arms] == [
+        "fixture-model", "mystery-model", "free-model", "fixture-model", "mystery-model"]
+    assert result["totals"] == {"arms": 5, "verify_ok": 5, "verify_failed": 0}
+    assert result["verify"] == "OK"
+    # Five distinct runs, each with its own verified bundle.
+    assert len({a["run_id"] for a in arms}) == 5
+    for arm in arms:
+        assert set(arm) >= {
+            "benchmark_version_id", "model_ref", "run_id", "status",
+            "bundle_digest", "verify", "artifacts_checked", "totals",
+        }
+        assert arm["status"] == RunStatus.COMPLETED.value
+        assert arm["verify"] == "OK"
+        digest = arm["bundle_digest"]
+        assert isinstance(digest, str) and len(digest) == 64
+        assert set(digest) <= HEX
+        assert arm["artifacts_checked"] > 0
+        run = context.store.get_run(arm["run_id"])
+        bundle_path = (run.recovery or {})["bundle"]["path"]
+        assert context.evidence.verify_bundle(bundle_path).ok is True
+        # D6: an arm without explicit task ids uses its own benchmark's tasks.
+        bmv = builtins["terminal_bench" if arm["benchmark_version_id"] == tb_bmv else "swe_lite"]
+        task_ids = {t.task_id for t in context.store.list_trials(arm["run_id"])}
+        assert task_ids <= set(bmv.task_ids)
+
+
+def test_handoff_without_model_ref_creates_no_run(context):
+    before = len(context.store.list_runs(limit=1000))
+    with pytest.raises(ValidationError) as exc:
+        context.handoff().evaluate(repo_url="fixture://demo-harness", wait=False)
+    assert "model" in str(exc.value).lower()
+    assert len(context.store.list_runs(limit=1000)) == before
+
+
+def test_handoff_api_rejects_missing_or_ambiguous_models(api_client):
+    base = {"repo_url": "fixture://demo-harness", "wait": False}
+    arm = {"benchmark_version_id": "bmkv_tb_lite_200", "model_ids": ["fixture-model"]}
+    cases = [
+        base,  # no model named anywhere
+        {**base, "model_refs": ["fixture-model"], "arms": [arm]},  # ambiguous
+        {**base, "arms": [{"benchmark_version_id": "bmkv_tb_lite_200"}]},  # arm w/o model
+    ]
+    for payload in cases:
+        response = api_client.post("/api/v1/handoff/evaluate", json=payload)
+        assert response.status_code == 422, (payload, response.status_code, response.text)
+
+
+def test_handoff_single_model_result_shape_unchanged(context, builtins):
+    result = context.handoff().evaluate(
+        repo_url="fixture://demo-harness",
+        task_ids=list(builtins["terminal_bench"].task_ids[:1]),
+        model_refs=["fixture-model"],
+        wait=True,
+        timeout_s=180.0,
+    )
+    # The legacy single-arm shape still carries the original top-level keys.
+    assert result["run"]["status"] == RunStatus.COMPLETED.value
+    assert result["verification"]["ok"] is True
+    assert result["verification"]["errors"] == []
+    assert result["harness"]["status"] == "frozen"
+    assert result["plan"]["trials"] == 1
+    assert "arms" not in result
+    # ... and gains bundle-level verification fields.
+    assert result["verify"] == "OK"
+    assert isinstance(result["bundle_digest"], str) and len(result["bundle_digest"]) == 64
+    assert set(result["bundle_digest"]) <= HEX
+    assert result["artifacts_checked"] == result["verification"]["artifacts_checked"] > 0
