@@ -40,3 +40,9 @@ benchy = ["web/*.html", "web/*.js", "web/*.css", "web/assets/*", "fixtures/demo_
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The project root must be importable by *every* invocation, including the
+# console script (`uv run pytest <file>`), whose sys.path[0] is the venv bin/.
+# pytest's prepend import mode otherwise adds only tests/ — and tests/benchy is
+# an __init__.py-less directory that then shadows the product package as a
+# namespace package (`from benchy import SCHEMA_VERSION` -> unknown location).
+pythonpath = ["."]
