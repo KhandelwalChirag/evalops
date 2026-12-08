@@ -1,0 +1,46 @@
+{
+  "task_id": "sum-two-files",
+  "instruction": "Read a.txt and b.txt in the workspace. Write their integer sum to sum.txt as a plain integer with no other text.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "files": {
+      "a.txt": "17\n",
+      "b.txt": "25\n"
+    },
+    "network": false
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": [
+      "sum.txt"
+    ],
+    "command": "python verify.py"
+  },
+  "resources": {
+    "cpus": 1.0,
+    "memory_mb": 512,
+    "disk_mb": 1024,
+    "gpus": 0
+  },
+  "metadata": {
+    "category": "filesystem",
+    "difficulty": "easy",
+    "tags": [
+      "task-lite",
+      "read-derive"
+    ],
+    "simulate": {
+      "agent": "pass",
+      "calls": 2
+    }
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\np = pathlib.Path(\"sum.txt\")\nif not p.is_file():\n    print(\"FAIL: missing sum.txt\")\n    sys.exit(1)\nraw = p.read_bytes()\ntext = raw[:-1] if raw.endswith(b\"\\n\") else raw\nif text != b\"42\":\n    print(\"FAIL: unexpected contents\")\n    sys.exit(1)\nprint(\"PASS\")\n"
+    },
+    "gold_files": {
+      "sum.txt": "42"
+    }
+  }
+}

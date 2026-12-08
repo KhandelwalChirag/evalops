@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from benchy.cli import main
+from benchy.cli import build_parser, cmd_handoff_evaluate, main
 from benchy.demo import wait_for_run
 from benchy.errors import NotFound
 
@@ -579,3 +579,108 @@ def test_health_json_degraded_uses_distinct_exit_code(monkeypatch, capsys):
     assert payload["ok"] is False
     assert payload["status"] == "error"
     assert payload["http_status"] == 500
+
+
+def test_handoff_evaluate_blocked_exits_4(context, git_repo, monkeypatch, capsys):
+    from benchy import cli
+
+    repo = git_repo(
+        "cli-blocked-repo",
+        {
+            "README.md": "# mytool\n\nA small CLI.\n",
+            "package.json": '{"name": "mytool", "version": "1.2.3", "bin": {"mytool": "cli.js"}}',
+        },
+    )
+
+    class _NoCloseContext:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def handoff(self):
+            return self._inner.handoff()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        cli, "_local_context", lambda args, **kwargs: _NoCloseContext(context)
+    )
+
+    def _args(*extra):
+        return build_parser().parse_args(
+            ["handoff", "evaluate", "--repo", str(repo), "--model", "fixture-model", *extra]
+        )
+
+    assert cli.EXIT_BLOCKED == 4
+    assert cmd_handoff_evaluate(_args()) == cli.EXIT_BLOCKED
+    out = capsys.readouterr().out
+    assert "BLOCKED" in out
+    assert "next" in out
+    assert "artifact" in out
+
+    assert cmd_handoff_evaluate(_args("--json")) == cli.EXIT_BLOCKED
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["status"] == "BLOCKED"
+    assert printed["failing_gates"]
+
+
+def test_handoff_arm_cli_parsing_keeps_double_colon_model_refs(monkeypatch, capsys):
+    captured: dict = {}
+
+    class FakeHandoff:
+        def evaluate(self, **kwargs):
+            captured.update(kwargs)
+            return {"run": {"run_id": "run_x", "status": "COMPLETED", "totals": {}},
+                    "harness": {"manifest_id": "harn_x", "status": "frozen"}}
+
+    class FakeContext:
+        def handoff(self):
+            return FakeHandoff()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("benchy.cli._local_context", lambda args: FakeContext())
+    args = build_parser().parse_args(
+        ["handoff", "evaluate", "--repo", "fixture://demo-harness",
+         "--arm", "bmkv_tb_lite_200:mep_x::m1,fixture-model", "--json"]
+    )
+    # No fixture default survives: --model is empty unless explicitly given.
+    assert args.model == ""
+    assert args.arm == ["bmkv_tb_lite_200:mep_x::m1,fixture-model"]
+    assert cmd_handoff_evaluate(args) == 0
+    assert captured["arms"] == [
+        {
+            "benchmark_version_id": "bmkv_tb_lite_200",
+            "model_ids": ["mep_x::m1", "fixture-model"],
+        }
+    ]
+    assert captured["model_refs"] == []
+
+
+def test_handoff_cli_requires_explicit_model_and_arm_grammar(monkeypatch, capsys):
+    from benchy import cli
+
+    class FakeContext:
+        def handoff(self):
+            raise AssertionError("must not evaluate without a named model")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("benchy.cli._local_context", lambda args: FakeContext())
+
+    neither = build_parser().parse_args(
+        ["handoff", "evaluate", "--repo", "fixture://demo-harness", "--json"]
+    )
+    assert cmd_handoff_evaluate(neither) == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "fixture-model is never a default" in err
+
+    no_colon = build_parser().parse_args(
+        ["handoff", "evaluate", "--repo", "fixture://demo-harness",
+         "--arm", "bmkv_tb_lite_200", "--json"]
+    )
+    assert cmd_handoff_evaluate(no_colon) == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--arm" in err and "BENCHMARK_VERSION_ID" in err
