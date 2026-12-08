@@ -1,6 +1,6 @@
 # E2 — Additive overlay authority + repair-first
 
-**Status:** FROZEN · v1 · 2026-12-05
+**Status:** FROZEN · v1.1 · 2026-12-08
 **Owner:** `lead` · Epic: `t_d2d0c79b` · Spec card: `t_085693e8`
 **Code base for every line reference in this document:** `06d5440` (`origin/master`, 2026-12-05)
 
@@ -8,9 +8,35 @@ This document is the contract for E2. It closes every question a worker would
 otherwise improvise on. If a worker needs a decision that is not written here,
 the card is blocked with the missing decision named — the worker does not choose.
 
+**Change log — v1 → v1.1** (2026-12-08, card `t_e98dac47`, PR #109, `lead`
+sign-off; docs only, no code, no test, no ops script). Three defects and four
+nits from `[bot:qa]`'s review of v1: **R1** `metadata.overlay.rule_ids` is
+deleted (§1.3) — rule ids are history and identity must stay a function of
+overlay bytes + base image, so they live only in `overlay-repair-log.json`
+(§3.4) and `classification` (§2.3); **R2** the write channel's residual reach is
+closed on **both** sides — new rule 12 (§1.2) refuses every instruction outside
+`FROM <base_image>` + a package-manager-allowlisted `RUN`, and §1.4 asserts a
+second surface, the **interpreter**, under the same `HARNESS_TREE_MUTATED`
+exclusion, with a build-time auto-import leg (R2b, §1.4) because a legal
+`RUN pip install` can also drop an import-time hook; §1.5 was made precise about
+what the overlay recipe replaces, and §5/§7/§8/§9 carry the second surface and
+the new rule id forward; **R3** `HandoffVerdict` (§2.3) and
+`comparison.not_comparable_reason` / `sealed.comparability_key` (§4 item 7, §10)
+are attributed to E1b (`t_f7d43b5d`, PR #108) and E1c1 (`t_39c5c768`, PR #110)
+and marked *not on the base* instead of being cited as `06d5440` facts; **N1**
+rule 5 cites the filename sets that actually exist
+(`benchy/execution/base.py:159-161`, `benchy/onboarding/agent.py:316`) and says
+the spec's set is a stricter superset; **N2** §0 maps `SETUP_BUDGET` and `INFRA`
+onto the three dispositions so "and nothing else" is literally true; **N3** §6
+eligibility reads E1d's `detail` only; and the `proposal/` creation point is
+corrected to `agent.py:383-386`. No decision outside R1–R3 changed; nothing in
+§7's four-card cut moved except the rule id and the second surface now named in
+E2a/E2b/E2c.
+
 **Change control.** After freeze, any change to a decision in this document
-needs a new version (`v2`) and `lead` sign-off in the spec's card. A card body
-may narrow a decision but never silently widen one.
+needs a new version (`v1.1`, `v2`, …) and `lead` sign-off in the spec's card
+(this re-push is the first exercise of it). A card body may narrow a decision
+but never silently widen one.
 
 **Open questions:** none. Every item below is decided. The one item that depends
 on a future measurement — which repos prove the epic — is decided *by rule*
@@ -30,6 +56,13 @@ Three dispositions, and nothing else:
 | **Setup failure** | deps, base image, entrypoint, headless flag, paths, launch-only config, benchmark task setup, our overlay | the agent may fix it |
 | **Measurement outcome** | agent drifts, weak patch, bad tool use | never "fixed"; it is the result |
 | **Structural unsupported** | the fix would edit the harness's own prompt, agent loop, or tool design | honest verdict, no run |
+
+`SETUP_BUDGET` and `INFRA` in §2.2's rule table are **codes inside these three,
+not a fourth disposition**: a ceiling below the harness's own floor is a setup
+failure the agent may not repair (raising a floor is the harness's decision, so
+it exits as an exclusion — §3.3 stop 2), and `INFRA` is not a disposition of the
+repo at all — the product did not get a fair attempt, so it is neither a fix nor
+a result (§2.3).
 
 Today `fs.write` is in `DENIED_TOOLS` (`benchy/onboarding/agent.py:60-72`), so the
 agent can only propose a manifest. E2 gives it a write channel that *cannot* touch
@@ -63,9 +96,11 @@ overlaid onto a path the harness already owns.
 - Write-time root: `overlay_root = <probe_root>/overlay`, a **sibling** of the
   probe repo and of the existing `proposal` dir.
   - `probe_root` is the existing `AgentSpec.probe_root`
-    (`benchy/onboarding/agent.py:442`), whose sibling `proposal/` is already
-    created at `benchy/onboarding/agent.py:444`. This is the established
-    convention; do not invent a new base directory.
+    (`benchy/onboarding/agent.py:442`), whose sibling `proposal/` is handed to
+    `ProbeTools` at `benchy/onboarding/agent.py:444` and created **lazily** on
+    the first write into it (`agent.py:383-386`, the `git_clone` destination
+    parent). This is the established convention: do not invent a new base
+    directory, and do not assume `proposal/` exists before the first tool call.
   - The harness clone is `inventory.root`. `overlay_root` MUST NOT be inside
     `inventory.root`, and this is asserted, not assumed:
     `assert not overlay_root.is_relative_to(Path(inventory.root))`.
@@ -82,8 +117,8 @@ Three zones inside `overlay_root`, and nothing else:
 
 ```
 overlay_root/
-  Dockerfile        # the build recipe; used INSTEAD of the generated one
-  context/**        # files the Dockerfile COPYs into the image
+  Dockerfile        # the build recipe; used INSTEAD of the generated install RUN
+  context/**        # reserved build-context files — see the note below
   runtime/**        # read-only mount at /opt/benchy-overlay (shims, launch config)
 ```
 
@@ -91,6 +126,13 @@ Zones exist because the commonest overlay is a generated `Dockerfile` for a repo
 that already ships one. A build recipe is not a file in the harness tree, so it
 cannot "shadow" anything: zones are disjoint from `harness_dir` and from
 `/workspace` by construction.
+
+`context/**` is **reserved in v1**: rule 12 (§1.2) refuses every `COPY`/`ADD`, so
+no overlay instruction can import a context file into the image. The zone is kept
+rather than removed so that a v2 permitting a destination-restricted `COPY` needs
+no new write zone; writing there is legal, is recorded in the overlay digest, and
+has **no effect on the image**. `runtime/**` is unaffected — it arrives by
+read-only mount, not by `COPY` (§1.5).
 
 ### 1.2 What `fs.write` may touch — and what it must refuse
 
@@ -113,15 +155,16 @@ Refusal table — every row is a `ToolPolicyError` with a machine-readable
 | 2 | absolute path, or any path whose first segment is `..` | `overlay.absolute` |
 | 3 | path outside the three zones of §1.1 (`Dockerfile`, `context/**`, `runtime/**`) — this is the "additive" rule: the write channel has exactly three destinations and none of them is the harness tree | `overlay.zone` |
 | 4 | any segment named `.git`, `node_modules`, `__pycache__`, `.venv`, `venv` | `overlay.excluded_dir` |
-| 5 | file name matching the secret patterns already used for bundle scanning (`*secret*`, `*.env`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `.pypirc`, `.netrc`, credentials helpers) | `overlay.secret_path` |
+| 5 | file name on the secret **filename** sets that already exist at the base — `write_harness`'s copy ignore list (`benchy/execution/base.py:159-161`: `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `.aws`, `.ssh`) and the probe's read guard (`benchy/onboarding/agent.py:316`: `.env*`, `.pem/.key/.p12/.pfx`, `id_rsa*`) — plus this spec's stricter superset (`*secret*`, `.npmrc`, `.pypirc`, `.netrc`, credential helpers). The bundle scan `_secret_scan` (`benchy/report.py:1354`) is *content*-based (configured endpoint key values + an `sk-…`/`AKIA…` regex) and is **not** the authority for this row | `overlay.secret_path` |
 | 6 | non-UTF-8 content, or content containing a NUL byte (v1 is text-only; binary stays unsupported) | `overlay.binary` |
 | 7 | per-file > 200 KiB, tree > 1 MiB, > 32 files, path depth > 4 | `overlay.too_large` |
 | 8 | symlink target creation (`fs.write` never creates symlinks) | `overlay.symlink` |
 | 9 | any write when the repair budget is exhausted (§3) | `overlay.budget_exhausted` |
 | 10 | `Dockerfile` whose first instruction is not exactly `FROM <manifest.metadata.probe.base_image>` | `overlay.base_image_mismatch` |
 | 11 | `Dockerfile` containing a `COPY`/`ADD` whose destination is under the harness dir (`/opt/benchy-harness`), the task workdir (`/workspace`), or `/tests` | `overlay.dockerfile_destination_denied` |
+| 12 | `Dockerfile` containing any instruction outside the package-manager allowlist: after the single `FROM <manifest.metadata.probe.base_image>` (rule 10), the only permitted instructions are `RUN` lines whose **leading tokens** are one of `pip`, `pip3`, `python -m pip`, `npm`, `npx`, `apt-get`, `apk`, `uv`, `go`, `cargo`, `bundle`. `COPY`, `ADD`, `ENV`, `ARG`, `USER`, `WORKDIR`, `CMD`, `ENTRYPOINT`, any other instruction, and any `RUN` whose leading tokens are not on the list are refused | `overlay.dockerfile_instruction_denied` |
 
-Rules 3, 10 and 11 are the three that keep the object under test still:
+Rules 3, 10, 11 and 12 are the four that keep the object under test still:
 
 - **Rule 3** makes additivity structural instead of a name comparison: `fs.write`
   has three destinations, all disjoint from the harness tree, so no overlay path
@@ -130,10 +173,42 @@ Rules 3, 10 and 11 are the three that keep the object under test still:
   `STRUCTURAL_UNSUPPORTED` (§2) for that request.
 - **Rule 10** stops an overlay from silently swapping the environment for an
   easier one. A different base image is a different measurement.
-- **Rule 11** is the decidable check on the one place where an overlay could still
-  reach the harness tree (a `COPY … /opt/benchy-harness`). What the lint cannot
-  decide — a `RUN` that writes there — is caught by the trial-time byte-identical
-  assertion (§1.4), which is the real enforcement.
+- **Rule 11** is the decidable *destination* check for a `COPY`/`ADD` into the
+  harness tree, the task workdir or `/tests`. Once rule 12 refuses every
+  `COPY`/`ADD` outright it can no longer fire from a legal overlay; it stays as
+  the second line of defence on the composed recipe and as the rule a v2 that
+  permits a restricted copy would have to keep.
+- **Rule 12** closes the vector v1 left open, at the *instruction* level. An
+  overlay could legally ship an allowed `RUN pip install …` (R01's whole use
+  case) and equally `COPY context/sitecustomize.py
+  /usr/local/lib/python3.x/site-packages/` or
+  `RUN printf … > /usr/local/bin/python3`. An import-time hook is loaded by the
+  verifier's own `python`, can print the expected output and exit 0, and touches
+  neither the harness tree nor any destination rule 11 denies — the agent would
+  have edited its way to a pass (AGENTS.md §Trust 1). With rule 12 the reachable
+  instruction set is `FROM <base_image>` + package-manager `RUN`s, which is the
+  overlay's real use case, so the `COPY` vector is not merely detected but
+  unexpressible.
+
+Two residuals are stated rather than papered over, because pretending a lint is
+total is how a trust claim rots:
+
+1. A package manager is arbitrary code. Rule 12 constrains the *channel*, not
+   every effect of an install: a wheel may carry a `sitecustomize.py`, a
+   `usercustomize.py` or a `.pth`, which the interpreter imports without being
+   asked. Rule 12 cannot decide that; §1.4's **build-time interpreter leg**
+   (§1.4) does, by comparing the auto-import files against the base image.
+2. An allowed `RUN` can drive the container's own tooling, and the agent under
+   test still has whatever shell the harness gives it *during* the trial. The
+   build-time part that no leg can see — a package that legitimately shadows a
+   module the harness imports — **is** setup: it is inside the frozen overlay
+   digest, it is reviewable offline from the stored tar, and it is not a way to
+   reach the harness tree or the auto-import set. Everything that happens
+   *during* a trial is caught by §1.4's bracket, now over **two** surfaces — the
+   harness tree and the interpreter.
+
+So §1.4, not the lint, remains the real enforcement — and it now covers the
+surface the lint cannot.
 
 The agent may not self-declare the overlay digest. At `manifest.propose` time the
 runtime **recomputes** `hash_tree(overlay_root)` and overwrites any
@@ -154,8 +229,7 @@ The overlay digest is recorded in `manifest["metadata"]["overlay"]`
   "artifact_sha256": "<64 hex>",     // sha256 of the stored overlay tar
   "base_image": "<image ref>",       // must equal metadata.probe.base_image
   "file_count": 3,
-  "bytes": 4211,
-  "rule_ids": ["R02"]                // sorted, deduplicated; see §2
+  "bytes": 4211
 }
 ```
 
@@ -165,15 +239,22 @@ The overlay digest is recorded in `manifest["metadata"]["overlay"]`
 overlay is a different setup identity from the same repo without one, and the
 comparability key (§4 item 7) cannot silently mix them.
 
-Deliberate exclusion: the repair log, the attempt count, and the rule history are
-**not** in `metadata.overlay`. Two runs that reach the same final overlay by
-different paths must produce the same `manifest_id` (otherwise image caching and
-comparability break). History lives in evidence, not in identity.
+Deliberate exclusion: the repair log, the attempt count, the **rule ids** and the
+rest of the rule history are **not** in `metadata.overlay` — rule ids live only in
+`overlay-repair-log.json` (§3.4) and in `classification` (§2.3). Two runs that
+reach the same final overlay by different paths must produce the same
+`manifest_id` (otherwise image caching and comparability break): a run that
+matched R02 then R01 and a run that matched R01 then R02 can end with
+byte-identical overlay content, so identity is a function of the overlay bytes and
+the base image, and nothing else. History lives in evidence, not in identity.
 
-### 1.4 The byte-identical harness-tree assertion
+### 1.4 The byte-identical assertion — two surfaces
 
-This is a test, not a sentence in a report. Two capture points, one comparison,
-one failure class.
+This is a test, not a sentence in a report. Two surfaces — the **harness tree**
+(v1) and the **interpreter** (v1.1, R2/R2b) — one comparison each, one failure
+class for both.
+
+#### Surface 1 — the harness tree
 
 - Primitive: a new `harness_tree_hash(group)` in `benchy/execution/base.py` +
   `benchy/execution/factory.py`, because the two drivers address the harness
@@ -190,13 +271,79 @@ one failure class.
 - Compare with `hash_tree`'s `DEFAULT_EXCLUDES` (`evalops/core/hashing.py:22`),
   so interpreter caches (`__pycache__`, `.pytest_cache`, `node_modules`, `.venv`)
   do not produce false positives.
-- Mismatch → `failure_class = FailureClass.HARNESS_TREE_MUTATED` (new, added to
-  `FailureClass` and `EXCLUDABLE_FAILURES` in `benchy/states.py:100,212`), the
-  trial is `excluded`, its verdict is `ERROR`, and the evidence is
-  `{"harness_tree_before", "harness_tree_after", "overlay_digest", "harness_dir",
-  "changed_paths": [...] }` where `changed_paths` comes from
+
+#### Surface 2 — the interpreter
+
+Rule 12 (§1.2) constrains what an overlay may *say*; this surface is what catches
+what it may *do*. It has two legs, and both are required.
+
+**Leg A — build-time, the auto-import set (new in v1.1).** After the harness image
+is built and before `TrialState.READY`, the runtime compares the interpreter's
+**auto-import files** — every `sitecustomize.py`, `usercustomize.py` and `*.pth`
+under the interpreter's `purelib` — against the same set captured from a container
+of the plain `metadata.probe.base_image` (`docker run --rm <base_image> …`,
+cached per base-image id). A file that is **added, changed or removed** is a
+mismatch: `HARNESS_TREE_MUTATED`, `surface: "interpreter"`, `leg: "auto_import"`,
+with `changed_paths`. Rationale, stated so nobody re-litigates it: a legal
+`RUN pip install …` *must* be allowed to add packages — that is R01's whole use
+case — but only these files are executed without the harness naming them, so this
+check is exactly the size of the build-time mechanism and no larger. It is what
+closes a wheel that carries a `sitecustomize.py`.
+
+**Leg B — trial-time, the tree bracket.** Same two capture points as surface 1:
+`interpreter_tree_before` at `READY`, `interpreter_tree_after` at the transition
+into collecting. Each capture is one digest over three roots, resolved **inside**
+the trial environment by running one `python -c` through the group (the same
+`docker exec` seam `get_text` uses, so Docker hashes the image and the process
+driver hashes its venv with the same code):
+
+- `site_packages` — `sysconfig.get_paths()["purelib"]`;
+- `python` — the real path of `sys.executable`, **content sha256 only** (mode and
+  mtime are not a mutation of the object under test);
+- `bin` — `Path(sys.executable).parent` (`/usr/local/bin` in the image, the venv's
+  `bin/` in the process driver).
+
+Sub-hashes come from `hash_tree` with `DEFAULT_EXCLUDES`; a root that does not
+exist is recorded as `"absent"` rather than raising, because the two drivers place
+the interpreter differently. Mismatch on any root is the same failure class and the
+same exclusion as surface 1, with `changed_paths` from
+`build_fsdiff(snapshot_tree(before), snapshot_tree(after))` limited to 50 entries.
+
+False-positive control, because this surface hashes thousands of files: importing
+a module writes `__pycache__/*.pyc`, which `DEFAULT_EXCLUDES` drops. Today
+`DockerGroup.tree_hash` excludes only `.git` and `*.pyc`; E2b extends that
+predicate to the same `DEFAULT_EXCLUDES` set so `__pycache__` cannot red a clean
+trial on either surface. The capture is one `python -c` plus three tree hashes; if
+E2b measures it as too expensive it may be **cached per (image id, trial)** — it
+may not be dropped, thinned to one leg, or made opt-in.
+
+**What is legal at trial time.** A trial-time install into the interpreter —
+`pip install`, `npm i -g`, a write into `site-packages`, a replaced `python` — is a
+**setup defect**, not a legal trial-time action: it belongs in an overlay `RUN`
+(which rule 12 permits and which happens *before* the bracket, so it becomes part
+of the frozen setup identity instead of part of the measurement). A trial that does
+it anyway is `HARNESS_TREE_MUTATED` and excluded. This is the sentence that makes
+§1.2's "the real enforcement" literally true, on both surfaces.
+
+#### Shared failure, shared evidence
+
+- Mismatch on **either** surface → `failure_class =
+  FailureClass.HARNESS_TREE_MUTATED` (new, added to `FailureClass` and
+  `EXCLUDABLE_FAILURES` in `benchy/states.py:100,212`), the trial is `excluded`,
+  its verdict is `ERROR`, and the evidence names the surface:
+  `{"surface", "leg", "harness_tree_before", "harness_tree_after",
+  "interpreter_tree_before", "interpreter_tree_after", "overlay_digest",
+  "harness_dir", "changed_paths": [...] }` — only the keys of the surface that
+  fired are populated, `changed_paths` comes from
   `build_fsdiff(snapshot_tree(before), snapshot_tree(after))`
   (`benchy/execution/base.py:107`) limited to 50 entries.
+- In the bundle, both surfaces are keys inside the existing `integrity` object
+  (`benchy/report.py:646-671`), so nothing about the layout changes:
+  `report.json["integrity"]["harness_tree"]` (as v1) and
+  `report.json["integrity"]["interpreter_tree"]` =
+  `{surface, site_packages, python, bin_dir, auto_import, interpreter_tree_before,
+  interpreter_tree_after, identical, changed_paths}`, where `auto_import` is
+  `{base_image, added, changed, removed}`. §4 item 3 requires both.
 - `HARNESS_TREE_MUTATED` is **never** scored and **never** `MODEL_FAIL`. A moved
   object under test voids the measurement; it does not make the model wrong.
 
@@ -204,18 +351,30 @@ Existing precedent to extend rather than duplicate: the probe-time
 `no_task_mutation` gate already compares `hash_tree(Path(source.local_path))` to
 `source.tree_hash` (`benchy/onboarding/gates.py:300-309`), and the assistant path
 already has `_assert_repo_unchanged` (`agent.py:1375`). E2's addition is the
-*trial-time* assertion on the *harness* tree; the gate-level assertion stays as is
-(it protects the canonical clone, which the probe never touches).
+*trial-time* assertion on the harness tree and on the interpreter; the gate-level
+assertion stays as is (it protects the canonical clone, which the probe never
+touches).
 
 ### 1.5 How the overlay is consumed
 
 - Build context: `evalops` builds `context/Dockerfile` + `context/harness/`
   (`benchy/execution/harness_image.py:575 prepare_harness_image`, context write at
   `:713`). When an overlay exists:
-  - `overlay/Dockerfile` is used **instead of** the generated recipe
-    (`render_harness_dockerfile`, `harness_image.py:541`);
-  - `overlay/context/**` is copied to `context/overlay/**`, so the recipe's
-    `COPY --from` / `COPY overlay/...` resolves;
+  - `overlay/Dockerfile` is used **instead of the generated install `RUN`**, not
+    instead of the whole recipe: rule 12 (§1.2) permits only `FROM <base_image>`
+    and package-manager `RUN`s, so the runtime keeps everything an overlay may not
+    say — `USER root`, the `ENV PIP_…` line, the `COPY harness /opt/benchy-harness`
+    + `WORKDIR` pair when `install.needs_source` is set (`harness_image.py:551`),
+    and the `_user_restore_lines` tail (`harness_image.py:108,571`) that hands the
+    container back to the task image's exec user (`render_harness_dockerfile`,
+    `harness_image.py:541`). An overlay therefore replaces the *install layer*; it
+    cannot drop the harness from the image or escalate past the base image's user,
+    and rule 12's promise (nothing but `FROM` + package `RUN` is expressible) holds
+    for the whole composed recipe because the retained lines are runtime-authored,
+    not agent-authored;
+  - `overlay/context/**` is copied to `context/overlay/**` so the layout is ready
+    for a v2 that permits a destination-restricted `COPY`; under rule 12 nothing
+    in it reaches the image (§1.1);
   - `overlay/runtime/**` is mounted read-only at `/opt/benchy-overlay` and its
     path is exported as `BENCHY_OVERLAY_DIR` to the entrypoint. Launch-only config
     (env, headless flags, shims) is contributed as files there; the manifest's
@@ -297,8 +456,10 @@ Two properties are load-bearing and each gets a test:
 
 ### 2.3 Verdict mapping (one reason code per outcome)
 
-The verdict object is E1b's `HandoffVerdict` (`benchy/handoff_verdict.py`), used
-unchanged except for one **additive** key:
+The verdict object is E1b's `HandoffVerdict` — added by E1b (`t_f7d43b5d`, PR
+#108) and **not on the `06d5440` base**, so a worker opens E1b's PR for it rather
+than looking for `benchy/handoff_verdict.py` here — used unchanged except for one
+**additive** key:
 
 ```json
 "classification": {
@@ -404,19 +565,26 @@ run follows onboarding (§4 item 3), so the trail is offline-verifiable with the
    `export_bundle` copies it and `verify_bundle` checks its `sha256` with no new
    bundle format. Offline chain: `manifest_id` → `metadata.overlay.digest` →
    `artifact_sha256` → bytes → recompute `hash_tree` == `digest`.
-3. **Harness-tree assertion in the bundle** — recorded twice, both inside existing
-   evidence objects:
+3. **Both tree assertions in the bundle** — each recorded twice, both inside
+   existing evidence objects:
    - event `overlay.tree_asserted` in `events.jsonl` (already hashed into the
      bundle manifest), carrying `harness_tree_before`, `harness_tree_after`,
-     `identical`, `overlay_digest`;
+     `identical`, `overlay_digest` **plus, additively,**
+     `interpreter_tree_before`, `interpreter_tree_after` and
+     `interpreter_identical`;
    - `report.json["integrity"]["harness_tree"]` =
-     `{harness_tree_before, harness_tree_after, identical, overlay_digest}`.
+     `{harness_tree_before, harness_tree_after, identical, overlay_digest}` and
+     `report.json["integrity"]["interpreter_tree"]` =
+     `{surface, site_packages, python, bin_dir, auto_import,
+     interpreter_tree_before, interpreter_tree_after, identical, changed_paths}`
+     (§1.4).
    `verify_bundle` gains three additive consistency errors:
    `overlay_artifact_missing` (digest present, artifact absent),
    `overlay_digest_mismatch` (`integrity.harness_tree.overlay_digest` ≠
-   `metadata.overlay.digest`), `harness_tree_assertion_missing` (or `identical`
-   is not `True`) when the manifest id carries an overlay. These are checks on
-   fields that already exist in the evidence; the layout is unchanged.
+   `metadata.overlay.digest`), `harness_tree_assertion_missing`
+   (`integrity.harness_tree` **or** `integrity.interpreter_tree` absent, or its
+   `identical` is not `True`) when the manifest id carries an overlay. These are
+   checks on fields that already exist in the evidence; the layout is unchanged.
 4. **No exclusion because of the overlay.** An overlay run is scored like any
    other. Exclusions are exactly the E1c2 set plus `HARNESS_TREE_MUTATED`. A repo
    is never excluded, or excluded *less*, because an overlay was used — that
@@ -425,10 +593,11 @@ run follows onboarding (§4 item 3), so the trail is offline-verifiable with the
    budget fields in evidence; not in the scored denominator; not `MODEL_FAIL`.
 6. **Cost unchanged.** An overlay adds no model call. Any call an overlay build
    triggers is recorded with its own status; `UNKNOWN` is never `$0.00`.
-7. **Comparability.** Reuse E1c1's key (`sealed.comparability_key`) and
-   `compare_runs`' `not_comparable_reason` (`evalops/report/compare.py:230`); do
-   not fork them. Different `overlay.digest` ⇒ not comparable, with the reason
-   naming the digest difference.
+7. **Comparability.** Reuse E1c1's `comparison.not_comparable_reason` and
+   `sealed.comparability_key` — both added by E1c1 (`t_39c5c768`, PR #110) and
+   **not on the `06d5440` base** (the base has `compare_runs` at
+   `evalops/report/compare.py:230` but neither field); do not fork them. Different
+   `overlay.digest` ⇒ not comparable, with the reason naming the digest difference.
 
 ---
 
@@ -438,8 +607,10 @@ The proof is a **rate**, not three anecdotes:
 
 - `reached_frozen_with_overlay = K` of `N` eligible repos, each with:
   a recorded overlay, `metadata.overlay.digest`, a
-  `harness_tree_before == harness_tree_after` assertion in its bundle, a repair
-  log, and `benchy verify: OK`.
+  `harness_tree_before == harness_tree_after` **and**
+  `interpreter_tree_before == interpreter_tree_after` assertion (plus a clean
+  build-time `auto_import` leg) in its bundle, a repair log, and
+  `benchy verify: OK`.
 - `N` is the number of repos the selection rule (§6) admits, capped at 3.
   The epic reports `K of N`; it never reports `K of 3` when `N < 3`.
 - A deliberately drifting harness must additionally produce a legitimate scored
@@ -459,8 +630,10 @@ procedure, not a judgement call, and it is executed by E2d *after* E1d lands.
 1. **Source.** The E1d JSON is the only admissible input. A repo not in its
    frozen 10 is ineligible, even if it looks easier.
 2. **Eligibility.** `outcome ∈ {BLOCKED, UNSUPPORTED}` AND, applying §2.2 to the
-   recorded `failing_gates[].name` + log excerpt, `bucket == SETUP_FIXABLE` with
-   `action == OVERLAY_WRITE`. Record the `rule_id` you matched.
+   recorded `failing_gates[].name` + `detail` — **`detail` only**: no gate log
+   exists for a repo E2 has not run yet, so do not block looking for one —
+   `bucket == SETUP_FIXABLE` with `action == OVERLAY_WRITE`. Record the `rule_id`
+   you matched.
 3. **Ineligible, by rule.** `INFRA_*` (not a harness defect), `MEASUREMENT`
    (never repaired), `STRUCTURAL` (the fix is forbidden), `SETUP_BUDGET`-only
    failures (not overlay-fixable), and any repo whose fix needs a harness-source
@@ -484,7 +657,7 @@ procedure, not a judgement call, and it is executed by E2d *after* E1d lands.
 
 Four cards. The requested three-card cut (E2a/E2b/E2c) became four because the
 400-changed-line rule and the one-concern rule both bind: write authority and the
-trial-time tree assertion are two independent trust surfaces, each separately
+trial-time assertions are two independent trust surfaces, each separately
 testable and separately reviewable, and bundling them puts the card at ~480
 changed lines. This is the redecomposition trigger from E1 applied to E2, not a
 scope change.
@@ -503,37 +676,55 @@ without the change, explicit non-goals, files likely to change, branch from
   (outside the three zones) and to `overlay/.git/config` each raise
   `ToolPolicyError` with the §1.2 code and leave `overlay_root` and
   `inventory.root` byte-identical; a `Dockerfile` that `COPY`s to
-  `/opt/benchy-harness` is refused with `overlay.dockerfile_destination_denied`;
+  `/opt/benchy-harness` is refused with `overlay.dockerfile_destination_denied`
+  (rule 11) and one that `COPY`s `context/sitecustomize.py` to
+  `/usr/local/lib/python3.x/site-packages/` is refused with
+  `overlay.dockerfile_instruction_denied` (rule 12), as is a `Dockerfile` whose
+  first non-`FROM` instruction is `ENV`/`CMD`/`USER`, while
+  `FROM <base_image>` + `RUN pip install <pkg>` is accepted;
   (ii) a successful write produces `metadata.overlay.digest == hash_tree(overlay_root)`
-  and a **different** `manifest_id` than the same manifest without the overlay;
+  and a **different** `manifest_id` than the same manifest without the overlay, and
+  `metadata.overlay` carries no `rule_ids` key (R1: identity is bytes + base image);
   (iii) a supplied-but-wrong digest is rejected with `overlay.digest_mismatch`.
-- **Non-goals:** no classifier, no repair loop, no trial-time assertion, no
-  bundle change, no gate semantics, no LLM in any path.
+- **Non-goals:** no classifier, no repair loop, no trial-time or build-time
+  assertion (§1.4's two surfaces are E2b's — E2a enforces rule 12 at write time
+  only), no bundle change, no gate semantics, no LLM in any path.
 - **Files likely:** `benchy/onboarding/agent.py` (tool sets, `_confine_overlay`,
   `ProbeTools.write`, `AgentSpec.overlay_root`), `benchy/onboarding/overlay.py`
   (new: limits, write, digest), `benchy/onboarding/scanner.py` (`metadata.overlay`),
   `tests/benchy/test_benchy_overlay.py` (new),
   `tests/benchy/test_benchy_onboarding_agent.py`.
 
-### E2b — `[E2b] Trial-time harness-tree assertion: hash before/after, exclude on mutation, prove it offline in the bundle`
+### E2b — `[E2b] Trial-time tree assertions: harness + interpreter, hash before/after, exclude on mutation, prove it offline in the bundle`
 
 - **Trust-sensitive: `qa` sign-off in addition to `lead` review** (it is the
   assertion that licenses every overlay claim).
-- Depends on E2a (a trial with an overlay needs the digest to assert against).
+- Depends on E2a (a trial with an overlay needs the digest to assert against, and
+  rule 12 is what leaves the interpreter bracket as the enforcement).
 - **Acceptance test:** `test_harness_tree_byte_identical_after_trial_and_assertion_is_in_bundle`
   — run a trial through a fixture harness that writes a file inside
-  `harness_dir`; assert `failure_class is HARNESS_TREE_MUTATED`, the trial is
-  excluded, verdict `ERROR`, `changed_paths` names the file, the run is not
-  scored; then run the clean harness and assert
-  `harness_tree_before == harness_tree_after`, the event `overlay.tree_asserted`
-  exists, `report["integrity"]["harness_tree"]["identical"] is True`, the overlay
+  `harness_dir`; assert `failure_class is HARNESS_TREE_MUTATED`, `surface ==
+  "harness"`, the trial is excluded, verdict `ERROR`, `changed_paths` names the
+  file, the run is not scored; then run a fixture harness that installs into the
+  interpreter during the trial (a file under `purelib`, then a `python`-binary
+  replacement) and assert the **same** exclusion with `surface == "interpreter"`
+  and the changed path; then a build-time case: an image whose `purelib` carries
+  an extra `sitecustomize.py` relative to the base image fails leg A with
+  `leg == "auto_import"`; then run the clean harness and assert
+  `harness_tree_before == harness_tree_after`,
+  `interpreter_tree_before == interpreter_tree_after`, `auto_import` clean, the
+  event `overlay.tree_asserted` exists with both surface pairs,
+  `report["integrity"]["harness_tree"]["identical"] is True`,
+  `report["integrity"]["interpreter_tree"]["identical"] is True`, the overlay
   artifact is in the bundle, and `benchy verify` is `OK` offline.
-- **Non-goals:** no classifier, no repair, no read-only mount, no change to
-  `no_task_mutation`, no verifier change.
+- **Non-goals:** no classifier, no repair, no read-only mount, no write-time lint
+  change (rule 12 is E2a's), no change to `no_task_mutation`, no verifier change.
 - **Files likely:** `benchy/execution/base.py`, `benchy/execution/factory.py`
-  (`harness_tree_hash`), `benchy/executor.py` (`:441` capture + collect compare),
-  `benchy/states.py` (`HARNESS_TREE_MUTATED`, `EXCLUDABLE_FAILURES`),
-  `benchy/report.py` (`integrity.harness_tree`, three `verify_bundle` errors),
+  (`harness_tree_hash`, `interpreter_tree_hash`), `evalops/exec/local_docker.py`
+  (`tree_hash` exclusion predicate), `benchy/executor.py` (`:441` capture + collect
+  compare, both surfaces), `benchy/states.py` (`HARNESS_TREE_MUTATED`,
+  `EXCLUDABLE_FAILURES`), `benchy/report.py` (`integrity.harness_tree`,
+  `integrity.interpreter_tree`, three `verify_bundle` errors),
   `tests/benchy/test_benchy_execution.py`, new
   `tests/benchy/test_benchy_overlay_evidence.py`.
 
@@ -550,7 +741,9 @@ without the change, explicit non-goals, files likely to change, branch from
   `UNSUPPORTED`/`REPAIR_EXHAUSTED` with the last failing gates). Plus the
   inherited regression `test_sub_floor_ceiling_is_setup_budget_not_model_fail`.
 - **Non-goals:** no new gate, no new `ActionType`, no LLM in classification, no
-  change to `FAILURE_COUNTS_AGAINST_MODEL`, no overlay-write rules beyond §1.2.
+  change to `FAILURE_COUNTS_AGAINST_MODEL`, no overlay-write rule beyond §1.2
+  (rule 12 is E2a's) and no tree assertion (§1.4's two surfaces are E2b's);
+  `HARNESS_TREE_MUTATED` is consumed unchanged as a non-repairable exclusion.
 - **Files likely:** `benchy/onboarding/classify.py` (new), `benchy/onboarding/agent.py`
   (repair loop, stop point), `benchy/handoff.py` / `benchy/handoff_verdict.py`
   (additive `classification` block), `benchy/states.py` (`SETUP_BUDGET` consumer),
@@ -563,7 +756,9 @@ without the change, explicit non-goals, files likely to change, branch from
 - Depends on E2b, E2c, and `t_908a9274` (E1d's verdicts).
 - **Acceptance:** for each of the `N` repos selected by §6 (pinned in the card
   body before the first run), a bundle with `verify: OK`, `metadata.overlay.digest`,
-  `harness_tree_before == harness_tree_after`, a repair log, and
+  `harness_tree_before == harness_tree_after`,
+  `interpreter_tree_before == interpreter_tree_after` with a clean build-time
+  `auto_import` leg, a repair log, and
   `reason_code`/`classification` recorded; plus the drifting-harness control that
   scores a legitimate `FAIL` and is not repaired. Report `K of N`, the rule id
   per repo, and the failure-class histogram.
@@ -579,8 +774,10 @@ without the change, explicit non-goals, files likely to change, branch from
 
 1. `K of N` (N ≤ 3) unseen repos that failed manifest-only onboarding reach
    `FROZEN` with a recorded overlay, each with a bundle that `benchy verify`
-   accepts offline, a `harness_tree_before == harness_tree_after` assertion, the
-   overlay digest in the manifest, and a repair log.
+   accepts offline, a `harness_tree_before == harness_tree_after` **and**
+   `interpreter_tree_before == interpreter_tree_after` assertion with a clean
+   build-time `auto_import` leg, the overlay digest in the manifest, and a repair
+   log.
 2. A deliberately drifting harness scores a legitimate `FAIL`/`ERROR` and no
    repair is attempted for it.
 3. No exclusion exists without class + reason + evidence; `SETUP_BUDGET` is an
@@ -595,27 +792,30 @@ without the change, explicit non-goals, files likely to change, branch from
 | Failure | Guard |
 |---|---|
 | the agent "fixes" a weak patch by editing the repo | §1.2 rule 3 zone confinement (no write path reaches the repo); §2.2 R10 → STRUCTURAL |
-| an overlay silently becomes a fork of the harness | three disjoint zones, Dockerfile destination lint, 32 files / 1 MiB / text-only, trial-time tree assertion |
+| an overlay silently becomes a fork of the harness | three disjoint zones, the rule 12 instruction allowlist, the rule 11 destination lint, 32 files / 1 MiB / text-only, both trial-time tree assertions |
+| the agent edits its way to a pass through the interpreter (`sitecustomize.py`, a `.pth`, a replaced `python`) | §1.2 rule 12 refuses `COPY`/`ADD`/`ENV`; §1.4's interpreter surface adds a build-time auto-import check against the base image and a trial-time bracket → `HARNESS_TREE_MUTATED` |
 | a different base image makes the run easier | §1.2 rule 10, `overlay.base_image_mismatch` |
 | an overlay run is compared with a clean run | digest ∈ `manifest_id` ⇒ different comparability key |
 | a sub-floor ceiling is reported as a model failure | §2.2 R04/R05 + E1c2's exclusion, regression test |
 | an LLM decides a bucket to get a repo to freeze | §2.1 table lookup; no rule id ⇒ no repair |
 | a repair loop runs forever | §3.1 constants, §3.3 stop point, gate-run count asserted |
 | an overlay run is quietly excluded to protect a rate | §4 item 4: no overlay-based exclusion |
-| the tree assertion is written in prose and never computed | §1.4 capture points + `HARNESS_TREE_MUTATED` + bundle fields |
+| the tree assertion is written in prose and never computed | §1.4's two surfaces, capture points on both, `HARNESS_TREE_MUTATED`, bundle fields |
 
 ## 10. Appendix — code map at `06d5440`
 
 Line numbers are frozen at this base commit. `origin/master` advances; if a
 number no longer lands on the symbol, **search by symbol name** — the symbol and
-its behaviour are the contract, the number is a convenience.
+its behaviour are the contract, the number is a convenience. Two rows are
+**not** on the base and are marked so: they arrive with the E1 card named in the
+row, and v1 cited them as base facts (R3).
 
 | Surface | Where |
 |---|---|
 | `ALLOWED_TOOLS` / `DENIED_TOOLS` | `benchy/onboarding/agent.py:46,60` |
 | `_guard` (tool policy) | `benchy/onboarding/agent.py:512` |
 | `ProbeTools` / `_confine` | `benchy/onboarding/agent.py:284,292-297` |
-| `AgentSpec.probe_root` / proposal dir | `benchy/onboarding/agent.py:442-444` |
+| `AgentSpec.probe_root` / proposal dir | `benchy/onboarding/agent.py:442,444` (root, `ProbeTools`); `:383-386` (lazy `proposal/` creation) |
 | assistant tree assertion (precedent) | `benchy/onboarding/agent.py:1375` |
 | `REQUIRED_GATES` (nine) | `benchy/onboarding/gates.py:28` |
 | `no_task_mutation` gate | `benchy/onboarding/gates.py:300-309` |
@@ -630,4 +830,6 @@ its behaviour are the contract, the number is a convenience.
 | trial `env_digest` + `sandbox.ready` | `benchy/executor.py:441-448` |
 | harness image identity / Dockerfile / context | `benchy/execution/harness_image.py:494,541,575,713` |
 | bundle export + `verify_bundle` | `benchy/report.py:1032,1229` |
-| compare keys | `evalops/report/compare.py:230` |
+| `compare_runs` | `evalops/report/compare.py:230` |
+| `comparison.not_comparable_reason` / `sealed.comparability_key` | **not on `06d5440`** — added by E1c1 (`t_39c5c768`, PR #110); do not fork |
+| `HandoffVerdict` | **not on `06d5440`** — added by E1b (`t_f7d43b5d`, PR #108); the base has `benchy/handoff.py` (`HandoffService`, `:59`) |
