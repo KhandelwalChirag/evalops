@@ -17,26 +17,27 @@ def write_run(
     bundle_ok=True,
     comparability_key="k-shared",
     capabilities=None,
+    cost=None,
 ):
     run = root / run_id
     run.mkdir(parents=True)
-    (run / "report.json").write_text(
-        json.dumps(
-            {
-                "run_id": run_id,
-                "config": {
-                    "harness": harness,
-                    "model": model,
-                    "comparability_key": comparability_key,
-                    "capabilities": capabilities or {},
-                },
-                "bundle_ok": bundle_ok,
-                "summary": {"cost_usd": 0.0},
-                "results": results,
-            }
-        ),
-        encoding="utf-8",
-    )
+    report = {
+        "run_id": run_id,
+        "config": {
+            "harness": harness,
+            "model": model,
+            "comparability_key": comparability_key,
+            "capabilities": capabilities or {},
+        },
+        "bundle_ok": bundle_ok,
+        "summary": {"cost_usd": 0.0},
+        "results": results,
+    }
+    if cost is not None:
+        # A benchy evidence bundle carries the run's cost truth in `cost`, not
+        # in an evalops `summary`.
+        report["cost"] = cost
+    (run / "report.json").write_text(json.dumps(report), encoding="utf-8")
     return run
 
 
@@ -282,3 +283,104 @@ def test_same_capability_key_still_pairs_and_scores(tmp_path):
     assert comparison.wins == {"A": 1, "B": 0, "tie": 0}
     assert "**NOT COMPARABLE**" not in render_markdown(comparison)
     assert to_dict(comparison)["comparable"] is True
+
+
+def test_unmeasured_usage_is_a_lower_bound_never_an_exact_spend(tmp_path):
+    """A known price with unmeasured token usage is a floor, not an exact $.
+
+    benchy's own report marks such a run ``cost_status=UNKNOWN`` with
+    ``usd_is_lower_bound=true``; the comparison must not out-claim it.
+    """
+    cost = {
+        "evaluated_usd": 1.5,
+        "price_known": True,
+        "unknown_price_calls": 0,
+        "unknown_usage_calls": 3,
+        "usage_known": False,
+        "cost_status": "UNKNOWN",
+        "usd_is_lower_bound": True,
+    }
+    a = write_run(tmp_path, "a", [result("t1", "PASS")], cost=cost)
+    b = write_run(tmp_path, "b", [result("t1", "PASS")])
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.a.usd_is_lower_bound is True
+    assert comparison.a.usage_known is False
+    assert comparison.a.unknown_usage_calls == 3
+
+    a_line = next(
+        line for line in render_markdown(comparison).splitlines() if line.startswith("- **A**")
+    )
+    assert a_line.endswith("$1.5000 (lower bound: 3 unknown-usage calls)")
+    assert not a_line.endswith("· $1.5000")  # never a bare exact figure
+
+    payload = to_dict(comparison)
+    assert payload["a"]["usd_is_lower_bound"] is True
+    assert payload["a"]["usage_known"] is False
+    assert payload["a"]["unknown_usage_calls"] == 3
+    # The side that measured its usage is untouched.
+    assert payload["b"]["usd_is_lower_bound"] is False
+
+
+def test_lower_bound_without_a_usage_count_still_avoids_an_exact_figure(tmp_path):
+    """`usage_known=false` alone is enough; the count need not be recorded."""
+    cost = {
+        "evaluated_usd": 0.25,
+        "price_known": True,
+        "unknown_price_calls": 0,
+        "usage_known": False,
+        "cost_status": "UNKNOWN",
+        "usd_is_lower_bound": True,
+    }
+    a = write_run(tmp_path, "a", [result("t1", "PASS")], cost=cost)
+
+    a_line = next(
+        line
+        for line in render_markdown(compare_runs(a, a)).splitlines()
+        if line.startswith("- **A**")
+    )
+    assert a_line.endswith("$0.2500 (lower bound: usage unmeasured)")
+
+
+def test_known_usage_still_renders_the_exact_figure(tmp_path):
+    """No over-correction: fully measured spend is still an exact number."""
+    cost = {
+        "evaluated_usd": 1.5,
+        "price_known": True,
+        "unknown_price_calls": 0,
+        "unknown_usage_calls": 0,
+        "usage_known": True,
+        "cost_status": "KNOWN",
+        "usd_is_lower_bound": False,
+    }
+    a = write_run(tmp_path, "a", [result("t1", "PASS")], cost=cost)
+
+    a_line = next(
+        line
+        for line in render_markdown(compare_runs(a, a)).splitlines()
+        if line.startswith("- **A**")
+    )
+    assert a_line.endswith("· $1.5000")
+    assert "lower bound" not in a_line
+
+
+def test_unknown_price_still_wins_over_unmeasured_usage(tmp_path):
+    """Both arms unknown: the price wording stays, and keeps its call count."""
+    cost = {
+        "evaluated_usd": 0.0,
+        "price_known": False,
+        "unknown_price_calls": 27,
+        "unknown_usage_calls": 4,
+        "usage_known": False,
+        "cost_status": "UNKNOWN",
+        "usd_is_lower_bound": True,
+    }
+    a = write_run(tmp_path, "a", [result("t1", "PASS")], cost=cost)
+
+    a_line = next(
+        line
+        for line in render_markdown(compare_runs(a, a)).splitlines()
+        if line.startswith("- **A**")
+    )
+    assert a_line.endswith("unknown (27 unknown-price calls)")

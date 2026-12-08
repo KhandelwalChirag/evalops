@@ -121,6 +121,12 @@ class RunSide:
     cost_usd: float = 0.0
     unknown_price_calls: int = 0
     price_known: bool = True
+    # The other half of a benchy cost block: calls whose token usage the
+    # upstream never reported make the observed dollars a *lower bound* even
+    # when every price is known.
+    unknown_usage_calls: int = 0
+    usage_known: bool = True
+    usd_is_lower_bound: bool = False
     # The frozen capability config (step limit, timeout, tool allowlist,
     # temperature) and the key that binds it to the sealed run. Empty on a run
     # recorded before capability config was frozen.
@@ -199,6 +205,14 @@ def load_run_side(run_dir: str | Path) -> RunSide:
     price_known = (
         bool(summary.get("price_known", cost.get("price_known", True))) and unknown == 0
     )
+    # Usage truth lives only in a benchy cost block; an evalops run records no
+    # usage counter, so its absence means "not recorded here", not "unmeasured".
+    try:
+        unknown_usage = max(0, int(cost.get("unknown_usage_calls") or 0))
+    except (TypeError, ValueError):
+        unknown_usage = 0
+    usage_known = bool(cost.get("usage_known", unknown_usage == 0)) and unknown_usage == 0
+    usd_is_lower_bound = bool(cost.get("usd_is_lower_bound")) or not usage_known
     capabilities = config.get("capabilities")
     side = RunSide(
         run_id=data.get("run_id") or directory.name,
@@ -208,6 +222,9 @@ def load_run_side(run_dir: str | Path) -> RunSide:
         cost_usd=float(summary.get("cost_usd") or cost.get("evaluated_usd") or 0.0),
         unknown_price_calls=unknown,
         price_known=price_known,
+        unknown_usage_calls=unknown_usage,
+        usage_known=usage_known,
+        usd_is_lower_bound=usd_is_lower_bound,
         capabilities=dict(capabilities) if isinstance(capabilities, dict) else {},
         comparability_key=_comparability_key_of(data, config),
     )
@@ -317,6 +334,17 @@ def _comparability(a: RunSide, b: RunSide) -> tuple[bool, str]:
     )
 
 
+def _spend_text(side: RunSide) -> str:
+    """This run's spend, with both halves of cost truth (price *and* usage)."""
+    return format_spend(
+        side.cost_usd,
+        side.unknown_price_calls,
+        price_known=side.price_known,
+        unknown_usage_calls=side.unknown_usage_calls,
+        usd_is_lower_bound=side.usd_is_lower_bound,
+    )
+
+
 def render_markdown(comparison: Comparison) -> str:
     a, b = comparison.a, comparison.b
     wins = comparison.wins
@@ -327,10 +355,10 @@ def render_markdown(comparison: Comparison) -> str:
     lines += [
         f"- **A** `{a.run_id}` · {a.harness} · {a.model} · bundle "
         f"{'OK' if a.bundle_ok else 'FAILED' if a.bundle_ok is False else 'unknown'} · "
-        f"{format_spend(a.cost_usd, a.unknown_price_calls, price_known=a.price_known)}",
+        + _spend_text(a),
         f"- **B** `{b.run_id}` · {b.harness} · {b.model} · bundle "
         f"{'OK' if b.bundle_ok else 'FAILED' if b.bundle_ok is False else 'unknown'} · "
-        f"{format_spend(b.cost_usd, b.unknown_price_calls, price_known=b.price_known)}",
+        + _spend_text(b),
         "",
         "## Summary",
         "",
@@ -413,6 +441,9 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "bundle_ok": comparison.a.bundle_ok,
             "cost_usd": comparison.a.cost_usd,
             "unknown_price_calls": comparison.a.unknown_price_calls,
+            "unknown_usage_calls": comparison.a.unknown_usage_calls,
+            "usage_known": comparison.a.usage_known,
+            "usd_is_lower_bound": comparison.a.usd_is_lower_bound,
             "price_known": comparison.a.price_known,
             "capabilities": dict(comparison.a.capabilities),
             "comparability_key": comparison.a.comparability_key,
@@ -428,6 +459,9 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "bundle_ok": comparison.b.bundle_ok,
             "cost_usd": comparison.b.cost_usd,
             "unknown_price_calls": comparison.b.unknown_price_calls,
+            "unknown_usage_calls": comparison.b.unknown_usage_calls,
+            "usage_known": comparison.b.usage_known,
+            "usd_is_lower_bound": comparison.b.usd_is_lower_bound,
             "price_known": comparison.b.price_known,
             "capabilities": dict(comparison.b.capabilities),
             "comparability_key": comparison.b.comparability_key,
