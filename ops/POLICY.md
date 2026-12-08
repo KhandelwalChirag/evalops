@@ -17,16 +17,30 @@ A PR may merge only when all of the following are true:
    which the host cannot. (The repo went public on 2026-12-08, and standard
    GitHub-hosted runners are free for public repos, so the 2026-12-02 billing
    block is over — see `ops/BUDGET.md`.)
-   - Check the hosted run by SHA, not by the latest run on the branch:
-     `gh run list --workflow ci --commit <sha> --json status,conclusion,jobs`.
-     A queued or in-progress run means **wait**. A red, cancelled or neutral run
-     blocks the merge exactly as a red `local-ci` does, and so does an expected
-     job that was skipped — `provider`, `agent-eval` and `harness-matrix` are
-     nightly-only and skip on PRs by design, so a skip anywhere else is a bug. A
-     run that never arrives on the head SHA is a missing check, not a pass.
-   - Branch protection enforces `local-ci` only, so confirming the hosted run is
-     `lead`'s check to make before merging; nothing green about `local-ci` stands
-     in for it.
+   - Check the hosted run by SHA, not by the latest run on the branch. Both
+     merge paths do this in code — `ops/bin/hosted-ci-gate.sh`, read by
+     `local-ci-sweep.sh`'s `merge_pr` and by `lead-sweep --merge`, so the rule
+     cannot drift back into prose (t_cb33cb6e: PR #95 merged with `docker` red
+     on its head while this rule already said otherwise):
+
+         gh run list --workflow ci --commit <sha> --json status,conclusion,databaseId
+         gh run view <run-id> --json jobs      # job names and verdicts come from here
+
+     `run list` has no `jobs` field; a command that asks for one fails with
+     "Unknown JSON field" and that failure reads as a broken check, not as a
+     gate. A queued or in-progress run means **wait**. A red, cancelled or
+     timed-out run blocks the merge exactly as a red `local-ci` does, and so
+     does a required job that was skipped — `provider`, `agent-eval` and
+     `harness-matrix` are nightly-only and skip on PRs by design, so a skip
+     anywhere else is a bug. A run that never arrives on the head SHA is a
+     missing check, not a pass.
+   - Every merge records **which gate authorised it**: `authorised by local-ci +
+     hosted ci` for the ordinary path, or `... + hosted exception ...` while a
+     named bootstrap entry below is live. A merge whose log cannot say that did
+     not satisfy this rule.
+   - Branch protection enforces `local-ci` only, so the hosted gate is the
+     merge path's job, not GitHub's; nothing green about `local-ci` stands in
+     for it.
 2. `lead` reviewed the diff against the card's acceptance criteria.
 3. For trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox),
    `qa` also reviewed and a test proves the invariant.
@@ -41,6 +55,26 @@ decides — the hosted gate is never merged around.
 
 Never merge with a red, pending, missing, skipped, or neutral required check.
 Never merge a PR that edits its own tests to pass.
+
+### The bootstrap exception, written down
+
+The hosted gate became code on 2026-12-08 while `master` was red on two jobs and
+every branch is cut from that master, so a literal both-gates rule could merge
+nothing — the 2026-12-02 deadlock the local gate exists to break. That exception
+is a file, not a habit: `ops/ci/hosted-gate-exceptions` names each live red, the
+exact job name and the card that ends it (`docker` → `t_619c0ca3`, `test (3.13)`
+→ `t_8fb73117`), and `hosted-ci-gate.sh` reads it.
+
+- It excuses **only** a job that `master`'s newest completed `ci` run fails too.
+  A red the head itself introduced is refused whatever the file says, so the
+  file cannot slip a real break past the gate.
+- It retires itself: once master's newest completed run is green for a listed
+  job, nothing matches and the file has no effect. Deleting the stale lines is
+  then tidying, not a gate change.
+- Every merge it authorises logs `hosted exception` and names the jobs, so an
+  escape is visible in the audit trail instead of invisible.
+- An entry is never added to unblock one PR, and this file must be **empty**
+  before anyone describes rule 1 as being enforced without exception.
 
 ## Measurements and the record of record
 
