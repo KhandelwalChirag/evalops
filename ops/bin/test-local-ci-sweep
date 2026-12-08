@@ -687,10 +687,12 @@ SLOWGATE
   local t0 t1 elapsed_ms rc505
   t0=$(now_ms)
   # `timeout 45` is this test's own safety kill. The fixed script ends itself at
-  # the 2 s bound plus the 30 s SIGKILL backstop; on this host (GNU coreutils
-  # 8.32) that lands at ~29.3 s, measured -- not the 32 s an earlier comment
-  # assumed. A pre-fix script hangs, so the wrapper turns that RED into a
-  # recorded failure instead of a hanging suite.
+  # the 2 s bound plus the 30 s SIGKILL backstop -- ~32.0 s, measured on the
+  # monotonic clock this case times with (32.18-32.26 s on consecutive runs).
+  # The ~29.3 s an earlier comment quoted was the `date` (wall-clock) reading of
+  # that same wait, short because the host steps CLOCK_REALTIME mid-wait; it is
+  # an artifact of the clock, not the bound. A pre-fix script hangs, so the
+  # wrapper turns that RED into a recorded failure instead of a hanging suite.
   timeout 45 env HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
     FAKE_PR_JSON="$S/pr-505.json" FAKE_UV_MODE=ignore-term \
     FAKE_UV_PID_FILE="$S/uv505.pid" \
