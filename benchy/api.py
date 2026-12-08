@@ -623,6 +623,9 @@ def create_app(
             "code": exc.code,
             "fields": exc.fields,
         }
+        verdict = getattr(exc, "verdict", None)
+        if verdict:
+            payload["verdict"] = verdict
         return JSONResponse(
             status_code=exc.status,
             media_type="application/problem+json",
@@ -689,18 +692,22 @@ def create_app(
 
     @app.exception_handler(BenchyError)
     async def benchy_error(request: Request, exc: BenchyError):
+        payload = {
+            "type": f"https://benchy.dev/errors/{exc.code.lower()}",
+            "title": exc.title,
+            "status": exc.status,
+            "detail": exc.detail,
+            "instance": request.url.path,
+            "code": exc.code,
+            "fields": exc.fields,
+        }
+        verdict = getattr(exc, "verdict", None)
+        if verdict:
+            payload["verdict"] = verdict
         return JSONResponse(
             status_code=exc.status,
             media_type="application/problem+json",
-            content={
-                "type": f"https://benchy.dev/errors/{exc.code.lower()}",
-                "title": exc.title,
-                "status": exc.status,
-                "detail": exc.detail,
-                "instance": request.url.path,
-                "code": exc.code,
-                "fields": exc.fields,
-            },
+            content=payload,
         )
 
     @app.exception_handler(ValueError)
