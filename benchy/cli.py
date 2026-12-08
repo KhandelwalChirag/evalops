@@ -1246,7 +1246,10 @@ def cmd_suites_show(args: argparse.Namespace) -> int:
     )
     print(payload["description"])
     for task_id in payload["task_ids"]:
-        status = str((payload["health"].get(task_id) or {}).get("status") or "unmeasured")
+        entry = payload["health"].get(task_id)
+        status = (
+            str(entry.get("status") or "unmeasured") if isinstance(entry, dict) else "unmeasured"
+        )
         print(f"  {task_id:<22} {status}")
     return EXIT_OK
 

@@ -355,8 +355,3 @@ def validate_manifest_file(manifest_path: str | Path) -> list[str]:
                 f"{where}: task file {task_file.name!r} is neither counted nor covered by an exclusion record"
             )
     return errors
-
-
-def validate_suite(name: str, root: str | Path | None = None) -> list[str]:
-    """Validate the named suite; raises :class:`SuiteNotFound` when unreadable."""
-    return validate_manifest_file(load_suite(name, root).manifest_path)
