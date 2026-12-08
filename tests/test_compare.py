@@ -282,3 +282,88 @@ def test_same_capability_key_still_pairs_and_scores(tmp_path):
     assert comparison.wins == {"A": 1, "B": 0, "tie": 0}
     assert "**NOT COMPARABLE**" not in render_markdown(comparison)
     assert to_dict(comparison)["comparable"] is True
+
+
+FROZEN_CAPABILITIES = {
+    "resume": "none",
+    "network": True,
+    "max_steps": 40,
+    "timeout_s": 900,
+    "multi_container": False,
+    "gpu": False,
+    "temperature": 0.0,
+    "tool_allowlist": [],
+}
+
+
+def test_not_comparable_reason_names_only_the_capability_that_changed(tmp_path):
+    """A refusal may never accuse a ceiling that is identical on both sides."""
+    a = write_run(
+        tmp_path, "a", [result("t1", "PASS")],
+        comparability_key="k-40", capabilities=dict(FROZEN_CAPABILITIES),
+    )
+    b = write_run(
+        tmp_path, "b", [result("t1", "FAIL")],
+        comparability_key="k-12",
+        capabilities={**FROZEN_CAPABILITIES, "max_steps": 12},
+    )
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is False
+    assert "max_steps" in comparison.not_comparable_reason
+    for unchanged in ("timeout", "tool allowlist", "temperature"):
+        assert unchanged not in comparison.not_comparable_reason
+
+
+def test_matching_capabilities_compare_even_when_the_recorded_keys_differ(tmp_path):
+    """The gate is the capability config, not the byte string of a past key scheme.
+
+    A key that also binds the model arm (spec_hash) or the manifest content
+    refuses exactly the comparison this tool exists for: two models under the
+    same ceilings. Two runs that record the same capability config are
+    comparable whatever key their writer stamped on them.
+    """
+    a = write_run(
+        tmp_path, "model-a", [result("t1", "PASS")],
+        model="model-a",
+        comparability_key="k-over-spec-hash-a",
+        capabilities=dict(FROZEN_CAPABILITIES),
+    )
+    b = write_run(
+        tmp_path, "model-b", [result("t1", "FAIL")],
+        model="model-b",
+        comparability_key="k-over-spec-hash-b",
+        capabilities=dict(FROZEN_CAPABILITIES),
+    )
+    # The old keys differed only because the arms differed.
+    assert json.loads((a / "report.json").read_text())["config"]["comparability_key"] != (
+        json.loads((b / "report.json").read_text())["config"]["comparability_key"]
+    )
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is True
+    assert comparison.not_comparable_reason == ""
+    assert comparison.wins == {"A": 1, "B": 0, "tie": 0}
+    assert "**NOT COMPARABLE**" not in render_markdown(comparison)
+
+
+def test_two_legacy_runs_compare_with_a_stated_assumption(tmp_path):
+    """Pre-freeze runs recorded no ceilings at all: pair them, but say so.
+
+    Refusing every legacy bundle made `evalops compare` useless for the runs
+    already in the repo. Unknown-on-both-sides is symmetric, so the comparison
+    is allowed with an explicit caveat instead of a silent assumption.
+    """
+    a = write_run(tmp_path, "old-a", [result("t1", "PASS")], comparability_key="", capabilities={})
+    b = write_run(tmp_path, "old-b", [result("t1", "FAIL")], comparability_key="", capabilities={})
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is True
+    assert comparison.wins == {"A": 1, "B": 0, "tie": 0}
+    markdown = render_markdown(comparison)
+    assert "not recorded" in markdown
+    assert "assumes" in markdown
+    assert to_dict(comparison)["warning"] == comparison.warning

@@ -136,10 +136,13 @@ def _security_posture(store: Store, run: Run) -> dict[str, Any]:
 def _capability_snapshot(store: Store, run: Run) -> dict[str, Any]:
     """The frozen capability config that governed this run, plus its key.
 
-    ``comparability_key`` binds the sealed run spec, the frozen manifest content
-    hash and the resolved capability config, so two runs with different step
-    limits, timeouts, tool allowlists or temperatures can never be diffed as a
-    capability change.
+    ``comparability_key`` binds the resolved capability config and nothing
+    else, so two runs with different step limits, timeouts, tool allowlists or
+    temperatures can never be diffed as a capability change — while two runs
+    under the same ceilings stay comparable whatever model arm they ran. The
+    sealed spec hash is *measurement identity*, not capability: it covers the
+    arms (model id, endpoint id, price), so binding it here refused exactly the
+    cross-model comparison this project exists to make.
 
     A manifest frozen before temperature and the tool allowlist were part of the
     contract gets an empty key: unknown capability config, never back-filled from
@@ -168,13 +171,9 @@ def _capability_snapshot(store: Store, run: Run) -> dict[str, Any]:
         "capabilities": capabilities,
         "capabilities_digest": sha256_json(capabilities),
         "manifest_content_hash": harness.content_hash,
-        "comparability_key": sha256_json(
-            {
-                "spec_hash": run.spec.spec_hash,
-                "manifest_content_hash": harness.content_hash,
-                "capabilities": capabilities,
-            }
-        ),
+        # Capability config only: see the docstring. The manifest content hash
+        # stays reported next to it, so a reader can still see a harness change.
+        "comparability_key": sha256_json({"capabilities": capabilities}),
     }
 
 

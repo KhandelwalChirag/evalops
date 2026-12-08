@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from evalops.core.hashing import hash_json
 from evalops.report.audit import format_spend
 
 PASS = "PASS"
@@ -30,6 +31,41 @@ EXCLUDED = "EXCLUDED"
 MISSING = "MISSING"
 
 _UNPAIRED = {EXCLUDED, MISSING}
+
+# The capability fields the frozen contract can carry. A run records only the
+# ones its writer knew: evalops' own `harness_config` holds a subset, a benchy
+# manifest holds all of them. Missing means "not recorded", never "default".
+CAPABILITY_FIELDS = (
+    "resume",
+    "network",
+    "max_steps",
+    "timeout_s",
+    "multi_container",
+    "gpu",
+    "temperature",
+    "tool_allowlist",
+)
+
+
+def recorded_capabilities(source: dict[str, Any]) -> dict[str, Any]:
+    """The capability fields a run actually recorded; no default is invented.
+
+    ``harness_config`` records the agent's own bounds with harness-specific
+    names, so its timeout alias is folded onto the contract's ``timeout_s``.
+    Anything absent stays absent: two runs that never recorded temperature must
+    not silently hash as "temperature 0.0".
+    """
+    if not isinstance(source, dict):
+        return {}
+    recorded = {field: source[field] for field in CAPABILITY_FIELDS if field in source}
+    if "timeout_s" not in recorded and "agent_timeout_s" in source:
+        recorded["timeout_s"] = source["agent_timeout_s"]
+    return recorded
+
+
+def capability_key(capabilities: dict[str, Any]) -> str:
+    """The comparability key over a recorded capability config."""
+    return hash_json({"capabilities": capabilities}) if capabilities else ""
 
 
 @dataclass
@@ -131,8 +167,15 @@ class RunSide:
 
 
 _UNKNOWN_CAPABILITIES = (
-    "unknown capability config (no comparability_key recorded) — a run from "
-    "before capability config was frozen cannot be compared"
+    "unknown capability config (no comparability_key or capability fields "
+    "recorded) — a run from before capability config was frozen cannot be "
+    "compared with a run that records one"
+)
+
+_LEGACY_ASSUMPTION = (
+    "capability config is not recorded on either side (both runs predate the "
+    "freeze); this comparison assumes they ran under the same step limit, "
+    "timeout, tool allowlist and temperature"
 )
 
 
@@ -143,6 +186,9 @@ class Comparison:
     rows: list[TaskOutcome] = field(default_factory=list)
     comparable: bool = True
     not_comparable_reason: str = ""
+    # Set when the comparison is allowed on an assumption rather than on two
+    # recorded capability configs; rendered next to the result, never dropped.
+    warning: str = ""
 
     @property
     def paired(self) -> list[TaskOutcome]:
@@ -199,7 +245,7 @@ def load_run_side(run_dir: str | Path) -> RunSide:
     price_known = (
         bool(summary.get("price_known", cost.get("price_known", True))) and unknown == 0
     )
-    capabilities = config.get("capabilities")
+    capabilities = _recorded_capabilities_of(data, config)
     side = RunSide(
         run_id=data.get("run_id") or directory.name,
         harness=config.get("harness", "unknown"),
@@ -208,12 +254,35 @@ def load_run_side(run_dir: str | Path) -> RunSide:
         cost_usd=float(summary.get("cost_usd") or cost.get("evaluated_usd") or 0.0),
         unknown_price_calls=unknown,
         price_known=price_known,
-        capabilities=dict(capabilities) if isinstance(capabilities, dict) else {},
+        capabilities=capabilities,
         comparability_key=_comparability_key_of(data, config),
     )
     side.tasks = _task_statuses(results)
     side.tests = load_test_results(directory)
     return side
+
+
+def _recorded_capabilities_of(data: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """The capability config this run recorded, from wherever its writer put it.
+
+    A benchy bundle records the resolved contract under ``config``/``run``; an
+    evalops report records only the bounds it knew in ``config.harness_config``.
+    The first source that yields anything wins, and the projection never fills a
+    field the run did not record.
+    """
+    sealed = data.get("sealed")
+    candidates: list[Any] = [
+        data.get("capabilities"),
+        config.get("capabilities"),
+        sealed.get("capabilities") if isinstance(sealed, dict) else None,
+        config.get("harness_config"),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            recorded = recorded_capabilities(candidate)
+            if recorded:
+                return recorded
+    return {}
 
 
 def _comparability_key_of(data: dict[str, Any], config: dict[str, Any]) -> str:
@@ -275,7 +344,7 @@ def _task_statuses(results: list[dict[str, Any]]) -> dict[str, TaskOutcome]:
 def compare_runs(a_dir: str | Path, b_dir: str | Path) -> Comparison:
     a = load_run_side(a_dir)
     b = load_run_side(b_dir)
-    comparable, reason = _comparability(a, b)
+    comparable, reason, warning = _comparability(a, b)
 
     rows: list[TaskOutcome] = []
     for task_id in sorted(set(a.tasks) | set(b.tasks)):
@@ -296,25 +365,54 @@ def compare_runs(a_dir: str | Path, b_dir: str | Path) -> Comparison:
         rows=rows,
         comparable=comparable,
         not_comparable_reason=reason,
+        warning=warning,
     )
 
 
-def _comparability(a: RunSide, b: RunSide) -> tuple[bool, str]:
-    """Two runs may only be diffed when the same frozen config governed both."""
-    if not a.comparability_key or not b.comparability_key:
-        return False, _UNKNOWN_CAPABILITIES
-    if a.comparability_key == b.comparability_key:
-        return True, ""
-    diff = ", ".join(
-        f"{key}: {a.capabilities.get(key)!r} vs {b.capabilities.get(key)!r}"
-        for key in sorted(set(a.capabilities) | set(b.capabilities))
-        if a.capabilities.get(key) != b.capabilities.get(key)
-    )
-    detail = f" ({diff})" if diff else ""
+def _capability_token(side: RunSide) -> str:
+    """What this run says about its ceilings: its config, else its recorded key.
+
+    The config is recomputed here rather than trusted from a stored key, so a
+    past key scheme (one that also bound the measurement identity) cannot refuse
+    two runs that record the same capability config.
+    """
+    return capability_key(side.capabilities) or side.comparability_key
+
+
+def _comparability(a: RunSide, b: RunSide) -> tuple[bool, str, str]:
+    """Two runs may only be diffed when the same frozen config governed both.
+
+    Returns ``(comparable, refusal_reason, warning)``. The gate is the capability
+    config itself, never the model arm or the sealed spec hash; a refusal names
+    only the fields that actually differ.
+    """
+    a_token = _capability_token(a)
+    b_token = _capability_token(b)
+    if not a_token and not b_token:
+        # Symmetric and unprovable: both predate the freeze. Refusing made every
+        # bundle already in the repo uncompariable, so pair them with a caveat.
+        return True, "", _LEGACY_ASSUMPTION
+    if not a_token or not b_token:
+        recorded = "B" if a_token else "A"
+        return False, f"{_UNKNOWN_CAPABILITIES} (recorded on {recorded} only)", ""
+    if a_token == b_token:
+        return True, "", ""
+    if a.capabilities and b.capabilities:
+        diff = ", ".join(
+            f"{key}: {a.capabilities.get(key)!r} vs {b.capabilities.get(key)!r}"
+            for key in sorted(set(a.capabilities) | set(b.capabilities))
+            if a.capabilities.get(key) != b.capabilities.get(key)
+        )
+        if diff:
+            return False, f"different frozen capability config ({diff})", ""
+        return False, (
+            "different frozen capability config — the recorded capability configs "
+            "disagree, but on no field either run spells out"
+        ), ""
     return False, (
-        "different frozen capability config — step limit, timeout, tool allowlist "
-        f"or temperature changed{detail}"
-    )
+        "different recorded comparability key — the two runs disagree on the "
+        "capability config, but neither records which field differs"
+    ), ""
 
 
 def render_markdown(comparison: Comparison) -> str:
@@ -324,6 +422,8 @@ def render_markdown(comparison: Comparison) -> str:
     lines = ["# Run comparison", ""]
     if not comparison.comparable:
         lines += [f"**NOT COMPARABLE** — {comparison.not_comparable_reason}", ""]
+    elif comparison.warning:
+        lines += [f"> {comparison.warning}", ""]
     lines += [
         f"- **A** `{a.run_id}` · {a.harness} · {a.model} · bundle "
         f"{'OK' if a.bundle_ok else 'FAILED' if a.bundle_ok is False else 'unknown'} · "
@@ -406,6 +506,7 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
     return {
         "comparable": comparison.comparable,
         "not_comparable_reason": comparison.not_comparable_reason,
+        "warning": comparison.warning,
         "a": {
             "run_id": comparison.a.run_id,
             "harness": comparison.a.harness,

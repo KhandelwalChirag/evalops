@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from evalops.core.models import FailureClass, RunConfig, TrialResult, TrialState, Verdict
-from evalops.report.report import build_summary, render_report_html, render_report_markdown
+from evalops.report.report import (
+    build_summary,
+    render_report_html,
+    render_report_markdown,
+    write_report,
+)
 
 
 def _result(task_id, *, verdict=None, excluded=False, fclass=FailureClass.NONE, cost=0.0, evidence=None):
@@ -106,3 +114,68 @@ def test_html_is_self_contained_and_escapes_input():
     assert "Integrity signals" in html
     assert "Automation audit" in html
     assert "Reproducibility" in html
+
+
+def _write_capability_run(root: Path, run_id: str, *, max_steps: int) -> Path:
+    """A real evalops run report, written by the same writer every run uses."""
+    config = RunConfig(
+        run_id=run_id,
+        tasks=["good"],
+        harness="mini-swe-agent",
+        model="some-model",
+        harness_config={"max_steps": max_steps},
+    )
+    results = [_result("good", verdict=Verdict.PASS)]
+    root.mkdir(parents=True, exist_ok=True)
+    report_md, report_json, _ = write_report(
+        root,
+        run_id=run_id,
+        config=config,
+        summary=build_summary(results),
+        results=results,
+        audit={
+            "trials": 1, "infra_retry_attempts": 0, "trials_with_retries": 0,
+            "trials_retried_then_completed": 0, "resumed_trials": 0,
+            "quarantined_tasks": [], "escalations": 0, "budget_kills": 0,
+            "tamper_events": 0, "tamper_paths": [], "semantic_mutations": 0,
+            "excluded_trials": 0, "excluded_by_class": {},
+            "agent_spend_usd": 0.0, "human_interventions": 0,
+        },
+        manifest_digest="0" * 64,
+        env_hashes=[],
+        bundle_ok=True,
+        bundle_errors=[],
+    )
+    return Path(report_json).parent
+
+
+def test_written_report_records_the_capability_config_and_key(tmp_path):
+    """An evalops run must be comparable with the next one it produces.
+
+    The only writer of `comparability_key` was benchy's, so every run this CLI
+    wrote compared as "unknown capability config" against everything.
+    """
+    run = _write_capability_run(tmp_path / "r1", "r1", max_steps=20)
+
+    payload = json.loads((run / "report.json").read_text(encoding="utf-8"))
+
+    assert payload["config"]["capabilities"] == {"max_steps": 20}
+    assert payload["config"]["comparability_key"]
+    # No default is invented for a ceiling the run never recorded.
+    assert "timeout_s" not in payload["config"]["capabilities"]
+    assert "tool_allowlist" not in payload["config"]["capabilities"]
+
+
+def test_two_evalops_runs_compare_by_their_recorded_capabilities(tmp_path):
+    """Same config pairs; a different step ceiling still refuses the delta."""
+    from evalops.report.compare import compare_runs
+
+    a = _write_capability_run(tmp_path / "a", "a", max_steps=20)
+    b = _write_capability_run(tmp_path / "b", "b", max_steps=20)
+    tight = _write_capability_run(tmp_path / "tight", "tight", max_steps=4)
+
+    assert compare_runs(a, b).comparable is True
+
+    refusal = compare_runs(a, tight)
+    assert refusal.comparable is False
+    assert "max_steps" in refusal.not_comparable_reason
