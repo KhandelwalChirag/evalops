@@ -495,25 +495,27 @@ def _opaque_key_reason(a: RunSide, b: RunSide) -> str:
 
 
 def _partial_recording_warning(a: RunSide, b: RunSide) -> str:
-    """Name the contract fields the comparison has to assume are identical.
+    """Name the fields the comparison has to assume are identical.
 
     A writer that records only some of the contract (evalops' ``harness_config``)
-    makes the same assumption as a legacy run; it must be just as visible. When
-    every field is recorded the assumption is not being made and the warning is
-    empty.
+    makes the same assumption as a legacy run; it must be just as visible. The
+    coverage is measured on the union of recorded keys, not just the contract's
+    names, so a capability the contract does not name yet is named too when one
+    side records it and the other does not.
     """
-    a_missing = [field for field in CAPABILITY_FIELDS if field not in a.capabilities]
-    b_missing = [field for field in CAPABILITY_FIELDS if field not in b.capabilities]
+    a_keys, b_keys = set(a.capabilities), set(b.capabilities)
     notes: list[str] = []
-    shared = [field for field in a_missing if field in b_missing]
-    only_a = [field for field in a_missing if field not in b_missing]
-    only_b = [field for field in b_missing if field not in a_missing]
-    if shared:
-        notes.append("neither run records " + ", ".join(shared))
-    if only_a:
-        notes.append("A does not record " + ", ".join(only_a))
-    if only_b:
-        notes.append("B does not record " + ", ".join(only_b))
+    shared_missing = [
+        field for field in CAPABILITY_FIELDS if field not in a_keys and field not in b_keys
+    ]
+    missing_on_a = sorted(b_keys - a_keys)
+    missing_on_b = sorted(a_keys - b_keys)
+    if shared_missing:
+        notes.append("neither run records " + ", ".join(shared_missing))
+    if missing_on_a:
+        notes.append("A does not record " + ", ".join(missing_on_a))
+    if missing_on_b:
+        notes.append("B does not record " + ", ".join(missing_on_b))
     if not a.manifest_content_hash or not b.manifest_content_hash:
         sides = [
             side

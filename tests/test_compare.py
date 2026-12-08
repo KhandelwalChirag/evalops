@@ -400,6 +400,31 @@ def test_a_capability_the_contract_does_not_name_yet_still_splits_the_gate(tmp_p
     assert comparison.wins == {"A": 0, "B": 0, "tie": 0}
 
 
+def test_a_capability_recorded_only_on_one_side_is_named_in_the_warning(tmp_path):
+    """Coverage is measured on every recorded key, not just the contract's names.
+
+    A pre-E1c2 run records no `budget`; pairing it with an E1c2 run under the
+    same eight older ceilings is allowed, but the missing `budget` must be named
+    rather than silently assumed equal.
+    """
+    a = write_run(
+        tmp_path, "with-budget", [result("t1", "PASS")],
+        capabilities={**FROZEN_CAPABILITIES, "budget": {"applied_steps": 12}},
+        manifest_content_hash="a" * 64,
+    )
+    b = write_run(
+        tmp_path, "without-budget", [result("t1", "FAIL")],
+        capabilities=dict(FROZEN_CAPABILITIES),
+        manifest_content_hash="a" * 64,
+    )
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is True
+    assert "B does not record budget" in comparison.warning
+    assert "A does not record" not in comparison.warning
+
+
 def test_different_harness_content_is_refused_and_named(tmp_path):
     """Same ceilings over a different frozen harness build is not one config."""
     a = write_run(
