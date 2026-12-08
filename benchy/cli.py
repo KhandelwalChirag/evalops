@@ -1284,7 +1284,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     run_parser = sub.add_parser("run", help="run lifecycle")
-    run_sub = run_parser.add_subparsers(dest="run_command")
+    run_sub = run_parser.add_subparsers(dest="run_command", required=True)
     p = run_sub.add_parser("start", help="create, plan, and start a run")
     common(p)
     p.add_argument("--harness", required=True)
@@ -1375,7 +1375,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # harness
     harness = sub.add_parser("harness", help="harness onboarding")
-    h_sub = harness.add_subparsers(dest="harness_command")
+    h_sub = harness.add_subparsers(dest="harness_command", required=True)
     p = h_sub.add_parser("scan", help="clone, scan, propose, and gate a repo")
     common(p, needs_api=False)
     p.add_argument("--repo", required=True, help="HTTPS repo URL or fixture://demo-harness")
@@ -1427,7 +1427,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # benchmarks
     benchmarks = sub.add_parser("benchmarks", help="benchmark catalog")
-    b_sub = benchmarks.add_subparsers(dest="benchmarks_command")
+    b_sub = benchmarks.add_subparsers(dest="benchmarks_command", required=True)
     p = b_sub.add_parser("list", help="list benchmark versions")
     common(p)
     p.set_defaults(func=cmd_benchmarks_list)
@@ -1461,7 +1461,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # models
     models = sub.add_parser("models", help="model catalog and endpoints")
-    m_sub = models.add_subparsers(dest="models_command")
+    m_sub = models.add_subparsers(dest="models_command", required=True)
     p = m_sub.add_parser("list", help="list models")
     common(p)
     p.add_argument("--provider", default="")
@@ -1533,7 +1533,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # agents / settings
     agents = sub.add_parser("agents", help="onboarding agent traces")
-    a_sub = agents.add_subparsers(dest="agents_command")
+    a_sub = agents.add_subparsers(dest="agents_command", required=True)
     p = a_sub.add_parser("list", help="list agent runs")
     common(p)
     p.set_defaults(func=cmd_agents_list)
@@ -1543,7 +1543,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_settings)
 
     handoff = sub.add_parser("handoff", help="repository evaluation handoff (repo -> run -> checkpoints -> repair)")
-    hf_sub = handoff.add_subparsers(dest="handoff_command")
+    hf_sub = handoff.add_subparsers(dest="handoff_command", required=True)
     p = hf_sub.add_parser("evaluate", help="clone, gate, freeze, plan, run, repair, and verify a repo")
     common(p, needs_api=False)
     p.add_argument("--repo", required=True, help="HTTPS repo URL, file path, or fixture://demo-harness")
@@ -1582,11 +1582,11 @@ def build_parser() -> argparse.ArgumentParser:
     from benchy.providers_cli import register_providers_subcommands
 
     providers = sub.add_parser("providers", help="execution providers and conformance")
-    pr_sub = providers.add_subparsers(dest="providers_command")
+    pr_sub = providers.add_subparsers(dest="providers_command", required=True)
     register_providers_subcommands(pr_sub)
 
     nodes = sub.add_parser("nodes", help="execution nodes (drain/preempt)")
-    nd_sub = nodes.add_subparsers(dest="nodes_command")
+    nd_sub = nodes.add_subparsers(dest="nodes_command", required=True)
     nd_sub._register_providers = None  # placeholder for symmetry
     # Reuse Track-V handlers under the nodes namespace.
     p = nd_sub.add_parser("list", help="list registered nodes")
@@ -1609,7 +1609,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=lambda args: _providers_nodes_preempt(args))
 
     autoscale = sub.add_parser("autoscale", help="autoscaling status and policy")
-    as_sub = autoscale.add_subparsers(dest="autoscale_command")
+    as_sub = autoscale.add_subparsers(dest="autoscale_command", required=True)
 
     p = as_sub.add_parser("status", help="show autoscaling state")
     p.add_argument("--json", action="store_true")
@@ -1633,8 +1633,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not getattr(args, "command", None):
         parser.print_help()
         return EXIT_OK
+    func = getattr(args, "func", None)
+    if func is None:
+        # A parent command with no runnable action must not crash on args.func.
+        parser.print_help(sys.stderr)
+        return EXIT_USAGE
     try:
-        return int(args.func(args))
+        return int(func(args))
     except ApiError as exc:
         print(f"API error ({exc.status}): {exc.payload.get('detail', exc.payload)}", file=sys.stderr)
         return EXIT_INFRA if exc.status == 0 else EXIT_USAGE
