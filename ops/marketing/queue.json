@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-08T07:25:00Z",
+  "updated_at": "2026-12-08T13:40:00Z",
   "posts": [
     {
       "id": "mkt-2026-12-04-01",
@@ -155,6 +155,54 @@
         "reexec_quote": "Re-executing 1,929 selected agent-version/task evaluations from the Darwin Gödel Machine's archive preserved best-agent selection and system-variant ranking",
         "result": "1,929, 23 and 7 all verbatim in the abstract; 7/23 = 30% supports 'a third' in why_it_travels",
         "caveat": "the 1,929 are selected evaluations, not an exhaustive rerun; the host, image and grader comparisons are labelled exploratory, and the paper says its conclusions concern accepted patches and fixed-history decisions — the draft claims only that verdicts moved with the host, not that the models' failures were wrong"
+      }
+    },
+    {
+      "id": "mkt-2026-12-09-01",
+      "status": "for_human",
+      "drafted_for": "2026-12-09",
+      "created_at": "2026-12-08T13:40:00+05:30",
+      "pillar": "proof",
+      "hook": "Most eval reports give you one number.",
+      "text": "Most eval reports give you one number.\n\nA number you can defend answers five questions: how many tasks ran, how many scored, what was excluded and why, what was retried, and can you verify the bundle offline.\n\nOurs prints all five:\nhttps://github.com/KhandelwalChirag/evalops",
+      "chars": 275,
+      "why_it_travels": "It is the product thesis in five checkable items. Anyone who has had a pass rate challenged in a review recognises the list, and the repo link lets them check it instead of taking our word.",
+      "visual": "none",
+      "best_time": "09:30",
+      "proof": "https://github.com/KhandelwalChirag/evalops",
+      "brand_self_check": "no banned words; no invented metric; no model-quality claim; every claim is a property of the report format, verifiable in the public repo; repo is public and MIT (verified via GitHub API)",
+      "asset": null,
+      "asset_note": "no visual: the claim is about what a report contains, and a screenshot of a fixture bundle would imply model results we do not have at n>1",
+      "proof_checked": {
+        "checked_at": "2026-12-08T13:40:00+05:30",
+        "where": "github.com/KhandelwalChirag/evalops (public, MIT) + runs/demo/bundle/manifest.json in the repo",
+        "quote": "manifest summary: attempted 4, scored 4, excluded 0, errored 0, passed 3, failed 1; audit: trials_with_retries 1, tamper_events 1; bundle digest present",
+        "result": "the bundle does carry denominator, exclusions, retry counts, tamper events and a digest; the post lists the fields, it does not quote fixture scores as model results",
+        "caveat": "the demo bundle is a fake harness (harness: fake, model: fake-model); real runs in runs/ are n=1 per task, so no post may quote a pass rate yet"
+      }
+    },
+    {
+      "id": "mkt-2026-12-09-02",
+      "status": "for_human",
+      "drafted_for": "2026-12-09",
+      "created_at": "2026-12-08T13:40:00+05:30",
+      "pillar": "product thesis",
+      "hook": "Public leaderboards rank models. They cannot tell you if your change broke your agent.",
+      "text": "Public leaderboards rank models. They cannot tell you if your last change broke your agent.\n\nThat number lives on your repo, your tasks, your harness, with the failures still listed.\n\nPrivate regression infrastructure:\nhttps://github.com/KhandelwalChirag/evalops",
+      "chars": 262,
+      "why_it_travels": "It reframes the product as a regression tool rather than another leaderboard, which is the distinction a team lead makes when choosing between 'what model is best' and 'did my refactor regress'. No competitor is named.",
+      "visual": "none",
+      "best_time": "13:00",
+      "proof": "https://github.com/KhandelwalChirag/evalops",
+      "brand_self_check": "no banned words; no competitor named or attacked; claim is about category distinction, not about competitor behaviour; repo link present",
+      "asset": null,
+      "asset_note": "no visual by design; a leaderboard screenshot would drag the post back into the comparison framing it argues against",
+      "proof_checked": {
+        "checked_at": "2026-12-08T13:40:00+05:30",
+        "where": "BRAND.md positioning + README.md (public repo)",
+        "quote": "README: 'Hands-off benchmarking and evaluation for coding agents - reproducible results with offline-verifiable evidence.' LAUNCH-POST.md: 'It is not a leaderboard and not a hosted service.'",
+        "result": "the post restates the brand positioning and the launch post's own line; nothing new is claimed",
+        "caveat": "no product metric is quoted, so no bundle link is required by the claim rules"
       }
     }
   ]
