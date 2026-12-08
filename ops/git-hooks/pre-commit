@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Guard: refuse commits made in the shared human/agent checkout.
+#
+# The shared tree (C:/Users/hkhan/evalops, /mnt/c/Users/hkhan/evalops) is an
+# everyone's working directory: several agents edit it at once and it drifts
+# from origin/master. Commits made there accumulate unpublished and collide
+# with other agents (ops/POLICY.md, "Measurements and the record of record").
+#
+# Commit in your own worktree instead, or land the change as a PR:
+#   git worktree add ../<name> -b <branch> origin/master && cd ../<name>
+#
+# Enable in a clone:  git config core.hooksPath ops/git-hooks
+# Deliberate override: BENCHY_ALLOW_SHARED_COMMIT=1 git commit ...
+set -u
+
+shared=${BENCHY_SHARED_CHECKOUT:-c:/users/hkhan/evalops}
+
+norm() {
+  printf '%s' "$1" | tr '\\' '/' | tr '[:upper:]' '[:lower:]' \
+    | sed -e 's#^/mnt/\([a-z]\)/#\1:/#' -e 's#/*$##'
+}
+
+top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+
+if [ "$(norm "$top")" = "$(norm "$shared")" ]; then
+  if [ "${BENCHY_ALLOW_SHARED_COMMIT:-0}" = "1" ]; then
+    exit 0
+  fi
+  {
+    echo "BLOCKED: refusing to commit in the shared checkout: $top"
+    echo "  That tree is shared by every agent; commits made here drift from origin/master"
+    echo "  and collide with other agents' work. Use your own worktree:"
+    echo "    git worktree add ../<name> -b <branch> origin/master && cd ../<name>"
+    echo "  or land the change as a PR."
+    echo "  Deliberate override: BENCHY_ALLOW_SHARED_COMMIT=1 git commit ..."
+  } >&2
+  exit 1
+fi
+
+exit 0

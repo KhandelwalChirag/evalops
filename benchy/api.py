@@ -213,7 +213,8 @@ class HandoffIn(Strict):
     subdir: str = "."
     benchmark_version_id: str = ""
     task_ids: list[str] = Field(default_factory=list)
-    model_refs: list[str] = Field(default_factory=lambda: ["fixture-model"])
+    model_refs: list[str] = Field(default_factory=list)
+    arms: list[ArmIn] = Field(default_factory=list)
     benchmark_family: str = "terminal-bench"
     freeze: bool = True
     trials_per_task: int = 1
@@ -2172,6 +2173,7 @@ def create_app(
                 benchmark_version_id=body.benchmark_version_id,
                 task_ids=body.task_ids,
                 model_refs=body.model_refs,
+                arms=body.arms,
                 benchmark_family=body.benchmark_family,
                 freeze=body.freeze,
                 trials_per_task=body.trials_per_task,

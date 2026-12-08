@@ -1071,11 +1071,48 @@ def _providers_autoscale_tick(args: argparse.Namespace) -> int:
     return cmd_autoscale_tick(args)
 
 
+def _parse_arm_spec(value: str) -> dict[str, Any]:
+    """Parse ``BMV:model1[,model2,...]`` splitting on the first colon only."""
+    bmv, sep, models = value.partition(":")
+    if not sep or not bmv.strip():
+        raise ValueError(
+            "--arm expects BENCHMARK_VERSION_ID:model[,model...] "
+            f"(split on the first colon): {value!r}"
+        )
+    refs = [ref.strip() for ref in models.split(",") if ref.strip()]
+    if not refs:
+        raise ValueError(
+            f"--arm names no model: {value!r}; expected "
+            "BENCHMARK_VERSION_ID:model[,model...]"
+        )
+    return {"benchmark_version_id": bmv.strip(), "model_ids": refs}
+
+
+def _parse_arm_specs(values: list[str] | None) -> list[dict[str, Any]]:
+    return [_parse_arm_spec(value) for value in (values or [])]
+
+
 def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
     context = _local_context(args)
     try:
-        handoff = context.handoff()
         models = [m.strip() for m in args.model.split(",") if m.strip()]
+        if args.arm and models:
+            print("error: pass --arm or --model, not both", file=sys.stderr)
+            return EXIT_USAGE
+        if not args.arm and not models:
+            print(
+                "error: a real model ref is required: pass --arm "
+                "BENCHMARK_VERSION_ID:model[,model...] or --model "
+                "model[,model...] (fixture-model is never a default)",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        try:
+            arms = _parse_arm_specs(args.arm)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        handoff = context.handoff()
         payload = handoff.evaluate(
             repo_url=args.repo,
             commit=args.commit,
@@ -1083,6 +1120,7 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
             benchmark_version_id=args.benchmark,
             task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
             model_refs=models,
+            arms=arms,
             benchmark_family=args.family,
             freeze=not args.no_freeze,
             trials_per_task=args.trials,
@@ -1091,6 +1129,21 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
             timeout_s=args.timeout,
         )
         _print(payload, args.json)
+        if "arms" in payload:
+            if not args.json:
+                print(f"harness  {payload['harness']['manifest_id']} {payload['harness']['status']}")
+                print(f"verify   {payload['verify']}  totals={payload['totals']}")
+                for arm in payload["arms"]:
+                    print(
+                        f"arm      {arm['benchmark_version_id']}  {arm['model_ref']}  "
+                        f"run={arm['run_id']}  status={arm['status']}  verify={arm['verify']}"
+                    )
+            completed = all(arm["status"] == "COMPLETED" for arm in payload["arms"])
+            return (
+                EXIT_OK
+                if payload["verify"] in {"OK", "PENDING"} and completed
+                else EXIT_FAILED_MEASUREMENT
+            )
         run = payload["run"]
         if args.json:
             return EXIT_OK
@@ -1100,6 +1153,8 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
         print(f"harness  {payload['harness']['manifest_id']} {payload['harness']['status']}")
         if payload.get("verification"):
             print(f"bundle   ok={payload['verification']['ok']} errors={payload['verification']['errors']}")
+        if payload.get("verify"):
+            print(f"verify   {payload['verify']}  digest={(payload.get('bundle_digest') or '')[:12]}")
         return EXIT_OK if run["status"] == "COMPLETED" else EXIT_FAILED_MEASUREMENT
     finally:
         context.close()
@@ -1496,7 +1551,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--subdir", default=".")
     p.add_argument("--benchmark", default="")
     p.add_argument("--tasks", default="")
-    p.add_argument("--model", default="fixture-model")
+    p.add_argument("--model", default="", help="shorthand: one arm of models on --benchmark")
+    p.add_argument(
+        "--arm",
+        action="append",
+        default=[],
+        help="repeatable BMV:model[,model...] arm (split on the first colon)",
+    )
     p.add_argument("--family", default="terminal-bench", help="harness-family hint for the scan")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--repeats", type=int, default=2)
