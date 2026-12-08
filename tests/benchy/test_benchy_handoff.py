@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import pytest
 
 from benchy.checkpointing import CheckpointManager
 from benchy.domain import Action
-from benchy.errors import ValidationError
+from benchy.errors import Conflict, HandoffBlocked, ValidationError
+from benchy.hashing import sha256_file
 from benchy.states import ActionStatus, ActionType, ManifestStatus, RunStatus, TrialState
 
 HEX = set("0123456789abcdef")
@@ -228,6 +230,69 @@ def test_handoff_rejects_ungated_repo(context, tmp_path):
         assert "harness" in str(exc).lower() or "headless" in str(exc).lower()
     else:
         raise AssertionError("expected handoff to reject an ungated repo")
+
+
+BLOCKED_REPO_FILES = {
+    "README.md": "# mytool\n\nA small CLI.\n",
+    "package.json": '{"name": "mytool", "version": "1.2.3", "bin": {"mytool": "cli.js"}}',
+}
+
+
+def test_blocked_handoff_returns_verdict_artifact(context, git_repo):
+    repo = git_repo("generic-cli", BLOCKED_REPO_FILES)
+    with pytest.raises(Conflict) as excinfo:
+        context.handoff().evaluate(repo_url=str(repo), wait=False)
+    error = excinfo.value
+    assert isinstance(error, HandoffBlocked)
+    assert error.status == 409
+    assert error.code == "HANDOFF_BLOCKED"
+    verdict = error.verdict
+    assert verdict["status"] == "BLOCKED"
+    assert verdict["harness_status"] == ManifestStatus.REJECTED.value
+    assert verdict["failing_gates"], verdict
+    for gate in verdict["failing_gates"]:
+        assert set(gate) == {"name", "status", "required", "detail"}
+        assert gate["status"] != "pass"
+    assert verdict["diagnosis"]
+    assert verdict["next_step"]
+    assert verdict["checks"] >= len(verdict["failing_gates"]) > 0
+    artifact = verdict["artifact"]
+    assert sha256_file(artifact["path"]) == artifact["sha256"]
+
+
+def test_unsupported_handoff_verdict_status_is_unsupported(context, git_repo):
+    repo = git_repo(
+        "gui-extension", {"README.md": "# cline\n\nA VS Code extension. No headless CLI.\n"}
+    )
+    with pytest.raises(Conflict) as excinfo:
+        context.handoff().evaluate(repo_url=str(repo), wait=False)
+    error = excinfo.value
+    assert isinstance(error, HandoffBlocked)
+    assert error.status == 409
+    assert error.code == "HANDOFF_UNSUPPORTED"
+    verdict = error.verdict
+    assert verdict["status"] == "UNSUPPORTED"
+    assert verdict["status"] != "BLOCKED"
+    assert verdict["harness_status"] == ManifestStatus.UNSUPPORTED.value
+    assert verdict["failing_gates"] == []
+    assert verdict["next_step"] == (
+        "the scanner found no runnable agent entrypoint; this repo is not onboardable "
+        "without an overlay (see epic E2)"
+    )
+    assert sha256_file(verdict["artifact"]["path"]) == verdict["artifact"]["sha256"]
+
+
+def test_verdict_artifact_is_offline_recomputable(context, git_repo):
+    repo = git_repo("generic-cli-offline", BLOCKED_REPO_FILES)
+    with pytest.raises(Conflict) as excinfo:
+        context.handoff().evaluate(repo_url=str(repo), wait=False)
+    verdict = excinfo.value.verdict
+    artifact = verdict["artifact"]
+    # The artifact is content-addressed: its declared sha256 is the file's.
+    assert sha256_file(artifact["path"]) == artifact["sha256"]
+    # And the bytes on disk are the verdict itself (minus the self-reference).
+    body = json.loads(Path(artifact["path"]).read_text())
+    assert body == {key: value for key, value in verdict.items() if key != "artifact"}
 
 
 def test_handoff_api_and_cli_paths(tmp_path, api_client, context, builtins):
