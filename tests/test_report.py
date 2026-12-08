@@ -179,3 +179,27 @@ def test_two_evalops_runs_compare_by_their_recorded_capabilities(tmp_path):
     refusal = compare_runs(a, tight)
     assert refusal.comparable is False
     assert "max_steps" in refusal.not_comparable_reason
+
+
+def test_partially_recorded_runs_pair_but_name_the_fields_they_assume(tmp_path):
+    """`harness_config` records 2 of the contract's 8 fields; say so.
+
+    Pairing on a partial recording makes the same assumption as pairing two
+    legacy runs. The unrecorded fields are named in the warning rather than
+    silently treated as equal.
+    """
+    from evalops.report.compare import compare_runs, render_markdown, to_dict
+
+    a = _write_capability_run(tmp_path / "a", "a", max_steps=20)
+    b = _write_capability_run(tmp_path / "b", "b", max_steps=20)
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is True
+    assert comparison.not_comparable_reason == ""
+    assert comparison.warning
+    for unrecorded in ("temperature", "tool_allowlist", "gpu", "resume"):
+        assert unrecorded in comparison.warning
+    assert "max_steps" not in comparison.warning
+    assert "partly recorded" in render_markdown(comparison)
+    assert to_dict(comparison)["warning"] == comparison.warning

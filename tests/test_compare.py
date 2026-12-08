@@ -17,19 +17,23 @@ def write_run(
     bundle_ok=True,
     comparability_key="k-shared",
     capabilities=None,
+    manifest_content_hash="",
 ):
     run = root / run_id
     run.mkdir(parents=True)
+    config = {
+        "harness": harness,
+        "model": model,
+        "comparability_key": comparability_key,
+        "capabilities": capabilities or {},
+    }
+    if manifest_content_hash:
+        config["manifest_content_hash"] = manifest_content_hash
     (run / "report.json").write_text(
         json.dumps(
             {
                 "run_id": run_id,
-                "config": {
-                    "harness": harness,
-                    "model": model,
-                    "comparability_key": comparability_key,
-                    "capabilities": capabilities or {},
-                },
+                "config": config,
                 "bundle_ok": bundle_ok,
                 "summary": {"cost_usd": 0.0},
                 "results": results,
@@ -367,3 +371,52 @@ def test_two_legacy_runs_compare_with_a_stated_assumption(tmp_path):
     assert "not recorded" in markdown
     assert "assumes" in markdown
     assert to_dict(comparison)["warning"] == comparison.warning
+
+
+def test_a_capability_the_contract_does_not_name_yet_still_splits_the_gate(tmp_path):
+    """The gate hashes the recorded block whole, never a field whitelist.
+
+    E1c2 adds `capabilities.budget`. A whitelist of the eight older names drops
+    it and pairs two runs at 6 and 12 applied steps — the exact defect this gate
+    exists to prevent. Both runs here even carry the same stored key, so only the
+    recorded block itself can decide.
+    """
+    six = {**FROZEN_CAPABILITIES, "budget": {"applied_steps": 6, "floor_steps": 6}}
+    twelve = {**FROZEN_CAPABILITIES, "budget": {"applied_steps": 12, "floor_steps": 6}}
+    a = write_run(
+        tmp_path, "six", [result("t1", "PASS")],
+        comparability_key="k-shared", capabilities=six,
+    )
+    b = write_run(
+        tmp_path, "twelve", [result("t1", "FAIL")],
+        comparability_key="k-shared", capabilities=twelve,
+    )
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is False
+    assert "budget.applied_steps: 6 vs 12" in comparison.not_comparable_reason
+    assert "neither records" not in comparison.not_comparable_reason
+    assert comparison.wins == {"A": 0, "B": 0, "tie": 0}
+
+
+def test_different_harness_content_is_refused_and_named(tmp_path):
+    """Same ceilings over a different frozen harness build is not one config."""
+    a = write_run(
+        tmp_path, "build-a", [result("t1", "PASS")],
+        comparability_key="k-a", capabilities=dict(FROZEN_CAPABILITIES),
+        manifest_content_hash="a" * 64,
+    )
+    b = write_run(
+        tmp_path, "build-b", [result("t1", "FAIL")],
+        comparability_key="k-b", capabilities=dict(FROZEN_CAPABILITIES),
+        manifest_content_hash="b" * 64,
+    )
+
+    comparison = compare_runs(a, b)
+
+    assert comparison.comparable is False
+    assert "harness content" in comparison.not_comparable_reason
+    assert "aaaaaaaaaaaa" in comparison.not_comparable_reason
+    for unchanged in ("max_steps", "timeout", "temperature", "tool_allowlist"):
+        assert unchanged not in comparison.not_comparable_reason

@@ -32,9 +32,12 @@ MISSING = "MISSING"
 
 _UNPAIRED = {EXCLUDED, MISSING}
 
-# The capability fields the frozen contract can carry. A run records only the
-# ones its writer knew: evalops' own `harness_config` holds a subset, a benchy
-# manifest holds all of them. Missing means "not recorded", never "default".
+# The capability fields the frozen contract names today. They are used for two
+# narrow things only: reading a harness's own `harness_config` keys, and telling
+# the reader which contract fields a partial recording leaves out. A recorded
+# capability block is never projected onto this tuple (see
+# `recorded_capabilities`), so a capability the contract does not name yet is
+# still gated.
 CAPABILITY_FIELDS = (
     "resume",
     "network",
@@ -48,12 +51,26 @@ CAPABILITY_FIELDS = (
 
 
 def recorded_capabilities(source: dict[str, Any]) -> dict[str, Any]:
-    """The capability fields a run actually recorded; no default is invented.
+    """A recorded capability block, taken as-is and never projected.
 
-    ``harness_config`` records the agent's own bounds with harness-specific
-    names, so its timeout alias is folded onto the contract's ``timeout_s``.
-    Anything absent stays absent: two runs that never recorded temperature must
-    not silently hash as "temperature 0.0".
+    A benchy manifest, its sealed run block, or an evalops ``config.capabilities``
+    block *is* the capability contract. Hashing it whole means a field added
+    after this module was written (E1c2's ``budget.applied_steps``) still splits
+    the key. Projecting through ``CAPABILITY_FIELDS`` silently dropped such a
+    field and paired two runs at different ceilings — the exact defect this gate
+    exists to prevent.
+    """
+    if not isinstance(source, dict):
+        return {}
+    return json.loads(json.dumps(source))
+
+
+def harness_capabilities(source: dict[str, Any]) -> dict[str, Any]:
+    """Project a harness's own config onto the contract's capability fields.
+
+    Only legitimate for ``config.harness_config``, which carries harness-specific
+    keys (``suite``, ``agent_timeout_s``) beside the contract's names. No field
+    the harness did not record is filled in: absent stays absent, never a default.
     """
     if not isinstance(source, dict):
         return {}
@@ -63,9 +80,20 @@ def recorded_capabilities(source: dict[str, Any]) -> dict[str, Any]:
     return recorded
 
 
-def capability_key(capabilities: dict[str, Any]) -> str:
-    """The comparability key over a recorded capability config."""
-    return hash_json({"capabilities": capabilities}) if capabilities else ""
+def capability_key(capabilities: dict[str, Any], manifest_content_hash: str = "") -> str:
+    """The comparability key over a recorded capability config.
+
+    The manifest content hash joins the key whenever the writer knows it: two
+    runs under the same ceilings but a different harness build are not the same
+    frozen config either. It is never invented — an evalops run records only the
+    bounds it actually had.
+    """
+    if not capabilities:
+        return ""
+    payload: dict[str, Any] = {"capabilities": capabilities}
+    if manifest_content_hash:
+        payload["manifest_content_hash"] = manifest_content_hash
+    return hash_json(payload)
 
 
 @dataclass
@@ -162,6 +190,9 @@ class RunSide:
     # recorded before capability config was frozen.
     capabilities: dict[str, Any] = field(default_factory=dict)
     comparability_key: str = ""
+    # The frozen harness content hash, when the writer recorded one. Part of the
+    # key: the same ceilings over a different harness build is not one config.
+    manifest_content_hash: str = ""
     tasks: dict[str, TaskOutcome] = field(default_factory=dict)
     tests: dict[str, TaskTests] = field(default_factory=dict)
 
@@ -256,6 +287,7 @@ def load_run_side(run_dir: str | Path) -> RunSide:
         price_known=price_known,
         capabilities=capabilities,
         comparability_key=_comparability_key_of(data, config),
+        manifest_content_hash=_manifest_content_hash_of(data, config),
     )
     side.tasks = _task_statuses(results)
     side.tests = load_test_results(directory)
@@ -265,24 +297,50 @@ def load_run_side(run_dir: str | Path) -> RunSide:
 def _recorded_capabilities_of(data: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     """The capability config this run recorded, from wherever its writer put it.
 
-    A benchy bundle records the resolved contract under ``config``/``run``; an
-    evalops report records only the bounds it knew in ``config.harness_config``.
-    The first source that yields anything wins, and the projection never fills a
-    field the run did not record.
+    A benchy bundle records the resolved contract under ``config``/``sealed``; an
+    evalops report records ``config.capabilities`` (already projected when it was
+    written) and only the bounds it knew in ``config.harness_config``. A contract
+    block is taken whole — never projected — so a capability this module predates
+    still splits the gate. Only ``harness_config``, which carries harness-specific
+    keys, is projected onto the contract's names.
     """
     sealed = data.get("sealed")
-    candidates: list[Any] = [
-        data.get("capabilities"),
-        config.get("capabilities"),
-        sealed.get("capabilities") if isinstance(sealed, dict) else None,
-        config.get("harness_config"),
+    candidates: list[tuple[Any, bool]] = [
+        (data.get("capabilities"), False),
+        (config.get("capabilities"), False),
+        (sealed.get("capabilities") if isinstance(sealed, dict) else None, False),
+        (config.get("harness_config"), True),
     ]
-    for candidate in candidates:
-        if isinstance(candidate, dict):
-            recorded = recorded_capabilities(candidate)
-            if recorded:
-                return recorded
+    for candidate, from_harness_config in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        recorded = (
+            harness_capabilities(candidate)
+            if from_harness_config
+            else recorded_capabilities(candidate)
+        )
+        if recorded:
+            return recorded
     return {}
+
+
+def _manifest_content_hash_of(data: dict[str, Any], config: dict[str, Any]) -> str:
+    """The frozen harness content hash, or "" when the run recorded none.
+
+    Only a harness-content digest counts. A report's top-level ``manifest_digest``
+    is the *evidence bundle* digest (it covers the results artifact), so two runs
+    of the same harness would never share it; binding it would re-brick compare.
+    """
+    sealed = data.get("sealed")
+    candidates = [
+        config.get("manifest_content_hash"),
+        data.get("manifest_content_hash"),
+        sealed.get("manifest_content_hash") if isinstance(sealed, dict) else "",
+    ]
+    for value in candidates:
+        if isinstance(value, str) and value:
+            return value
+    return ""
 
 
 def _comparability_key_of(data: dict[str, Any], config: dict[str, Any]) -> str:
@@ -369,50 +427,146 @@ def compare_runs(a_dir: str | Path, b_dir: str | Path) -> Comparison:
     )
 
 
-def _capability_token(side: RunSide) -> str:
-    """What this run says about its ceilings: its config, else its recorded key.
+def _capability_differences(
+    a: dict[str, Any], b: dict[str, Any], prefix: str = ""
+) -> list[str]:
+    """Where two recorded capability blocks disagree, named as fields.
 
-    The config is recomputed here rather than trusted from a stored key, so a
-    past key scheme (one that also bound the measurement identity) cannot refuse
-    two runs that record the same capability config.
+    Only fields *both* sides recorded can be accused: a field one side never
+    recorded is missing data, not a proven difference. Nested blocks (E1c2's
+    ``budget``) are named by path, so the reason says ``budget.applied_steps``.
     """
-    return capability_key(side.capabilities) or side.comparability_key
+    diffs: list[str] = []
+    for key in sorted(set(a) & set(b)):
+        left, right = a[key], b[key]
+        if left == right:
+            continue
+        label = f"{prefix}{key}"
+        if isinstance(left, dict) and isinstance(right, dict):
+            nested = _capability_differences(left, right, f"{label}.")
+            diffs.extend(nested or [f"{label}: {left!r} vs {right!r}"])
+        else:
+            diffs.append(f"{label}: {left!r} vs {right!r}")
+    return diffs
+
+
+def _harness_content_reason(a: RunSide, b: RunSide) -> str:
+    return (
+        "different harness content (manifest "
+        f"{a.manifest_content_hash[:12]} vs {b.manifest_content_hash[:12]}) — "
+        "the same ceilings over a different frozen harness build is not one "
+        "measurement config"
+    )
+
+
+def _difference_reason(a: RunSide, b: RunSide) -> str:
+    """Build the refusal from the data, never from a generic sentence.
+
+    Capability fields that differ are named as fields; a manifest-content
+    difference is named as harness content. Nothing that is identical on both
+    sides is ever mentioned.
+    """
+    parts: list[str] = []
+    cap_diffs = _capability_differences(a.capabilities, b.capabilities)
+    if cap_diffs:
+        parts.append(
+            "different frozen capability config (" + ", ".join(cap_diffs) + ")"
+        )
+    if (
+        a.manifest_content_hash
+        and b.manifest_content_hash
+        and a.manifest_content_hash != b.manifest_content_hash
+    ):
+        parts.append(_harness_content_reason(a, b))
+    return " — ".join(parts)
+
+
+def _opaque_key_reason(a: RunSide, b: RunSide) -> str:
+    """A key disagrees but at least one side recorded no fields to name."""
+    absent = [
+        side for side, run in (("A", a), ("B", b)) if not run.capabilities
+    ]
+    return (
+        "different recorded comparability key — "
+        + " and ".join(absent)
+        + " record no capability fields, only a key, so the differing capability "
+        "cannot be named; re-run it to record the capability config"
+    )
+
+
+def _partial_recording_warning(a: RunSide, b: RunSide) -> str:
+    """Name the contract fields the comparison has to assume are identical.
+
+    A writer that records only some of the contract (evalops' ``harness_config``)
+    makes the same assumption as a legacy run; it must be just as visible. When
+    every field is recorded the assumption is not being made and the warning is
+    empty.
+    """
+    a_missing = [field for field in CAPABILITY_FIELDS if field not in a.capabilities]
+    b_missing = [field for field in CAPABILITY_FIELDS if field not in b.capabilities]
+    notes: list[str] = []
+    shared = [field for field in a_missing if field in b_missing]
+    only_a = [field for field in a_missing if field not in b_missing]
+    only_b = [field for field in b_missing if field not in a_missing]
+    if shared:
+        notes.append("neither run records " + ", ".join(shared))
+    if only_a:
+        notes.append("A does not record " + ", ".join(only_a))
+    if only_b:
+        notes.append("B does not record " + ", ".join(only_b))
+    if not a.manifest_content_hash or not b.manifest_content_hash:
+        sides = [
+            side
+            for side, run in (("A", a), ("B", b))
+            if not run.manifest_content_hash
+        ]
+        notes.append("the harness content hash is not recorded on " + " or ".join(sides))
+    if not notes:
+        return ""
+    return (
+        "capability config is only partly recorded (" + "; ".join(notes) + "); "
+        "this comparison assumes those capabilities were identical"
+    )
 
 
 def _comparability(a: RunSide, b: RunSide) -> tuple[bool, str, str]:
     """Two runs may only be diffed when the same frozen config governed both.
 
-    Returns ``(comparable, refusal_reason, warning)``. The gate is the capability
-    config itself, never the model arm or the sealed spec hash; a refusal names
-    only the fields that actually differ.
+    Returns ``(comparable, refusal_reason, warning)``. The gate is the recorded
+    capability config and the harness content hash, never the model arm or the
+    sealed spec hash. A refusal names only the fields that actually differ; a
+    comparison allowed on partial data says which fields it is assuming.
     """
-    a_token = _capability_token(a)
-    b_token = _capability_token(b)
-    if not a_token and not b_token:
+    a_records = bool(a.capabilities or a.comparability_key)
+    b_records = bool(b.capabilities or b.comparability_key)
+    if not a_records and not b_records:
         # Symmetric and unprovable: both predate the freeze. Refusing made every
-        # bundle already in the repo uncompariable, so pair them with a caveat.
+        # bundle already in the repo uncompariable, so pair them with a caveat —
+        # unless the harness content itself is known and differs.
+        if (
+            a.manifest_content_hash
+            and b.manifest_content_hash
+            and a.manifest_content_hash != b.manifest_content_hash
+        ):
+            return False, _harness_content_reason(a, b), ""
         return True, "", _LEGACY_ASSUMPTION
-    if not a_token or not b_token:
-        recorded = "B" if a_token else "A"
+    if not a_records or not b_records:
+        recorded = "B" if a_records else "A"
         return False, f"{_UNKNOWN_CAPABILITIES} (recorded on {recorded} only)", ""
-    if a_token == b_token:
-        return True, "", ""
-    if a.capabilities and b.capabilities:
-        diff = ", ".join(
-            f"{key}: {a.capabilities.get(key)!r} vs {b.capabilities.get(key)!r}"
-            for key in sorted(set(a.capabilities) | set(b.capabilities))
-            if a.capabilities.get(key) != b.capabilities.get(key)
-        )
-        if diff:
-            return False, f"different frozen capability config ({diff})", ""
-        return False, (
-            "different frozen capability config — the recorded capability configs "
-            "disagree, but on no field either run spells out"
-        ), ""
-    return False, (
-        "different recorded comparability key — the two runs disagree on the "
-        "capability config, but neither records which field differs"
-    ), ""
+    reason = _difference_reason(a, b)
+    if reason:
+        return False, reason, ""
+    # No field both sides spell out disagrees, and the harness content (where
+    # both recorded it) agrees. An opaque key can still disagree when one side
+    # records no fields at all: refuse rather than assume what it cannot see.
+    if (
+        (not a.capabilities or not b.capabilities)
+        and a.comparability_key
+        and b.comparability_key
+        and a.comparability_key != b.comparability_key
+    ):
+        return False, _opaque_key_reason(a, b), ""
+    return True, "", _partial_recording_warning(a, b)
 
 
 def render_markdown(comparison: Comparison) -> str:
@@ -517,6 +671,7 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "price_known": comparison.a.price_known,
             "capabilities": dict(comparison.a.capabilities),
             "comparability_key": comparison.a.comparability_key,
+            "manifest_content_hash": comparison.a.manifest_content_hash,
             "tests": {
                 task_id: {"passed": t.passed, "failed": t.failed, "total": t.total}
                 for task_id, t in comparison.a.tests.items()
@@ -532,6 +687,7 @@ def to_dict(comparison: Comparison) -> dict[str, Any]:
             "price_known": comparison.b.price_known,
             "capabilities": dict(comparison.b.capabilities),
             "comparability_key": comparison.b.comparability_key,
+            "manifest_content_hash": comparison.b.manifest_content_hash,
             "tests": {
                 task_id: {"passed": t.passed, "failed": t.failed, "total": t.total}
                 for task_id, t in comparison.b.tests.items()

@@ -242,6 +242,8 @@ def test_cross_model_runs_with_identical_capabilities_are_comparable(context, ru
     assert comparison.a.capabilities == comparison.b.capabilities
     assert comparison.comparable is True, comparison.not_comparable_reason
     assert comparison.not_comparable_reason == ""
+    # A complete recording makes no assumption, so it carries no caveat.
+    assert comparison.warning == ""
     assert [row.task_id for row in comparison.paired]
 
 

@@ -20,7 +20,7 @@ from evalops.report.audit import (
     trial_price_known,
     trial_unknown_price_calls,
 )
-from evalops.report.compare import capability_key, recorded_capabilities
+from evalops.report.compare import capability_key, harness_capabilities
 
 
 def build_summary(
@@ -434,8 +434,10 @@ def write_report(
     html_path = run_path / "report.html"
     # The same capability config and key a benchy bundle records, so
     # `evalops compare` can pair two runs this CLI wrote: without it every run
-    # read as "unknown capability config" and no delta was ever produced.
-    capabilities = recorded_capabilities(dict(config.harness_config or {}))
+    # read as "unknown capability config" and no delta was ever produced. Only
+    # the bounds `harness_config` actually carried are recorded — no default is
+    # invented, and compare.py says which fields are missing.
+    capabilities = harness_capabilities(dict(config.harness_config or {}))
     config_dict = config.to_dict()
     config_dict["capabilities"] = capabilities
     config_dict["comparability_key"] = capability_key(capabilities)
