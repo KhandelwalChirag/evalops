@@ -425,6 +425,32 @@ def test_a_capability_recorded_only_on_one_side_is_named_in_the_warning(tmp_path
     assert "A does not record" not in comparison.warning
 
 
+def test_unknown_versus_known_names_the_side_that_records_it(tmp_path):
+    """The refusal must name the side that records the config, in both orders.
+
+    The label is what a reader uses to decide which run to re-run, so naming the
+    legacy side as the recording one sends them to the wrong run twice over.
+    """
+    legacy = write_run(tmp_path, "legacy", [result("t1", "PASS")], comparability_key="")
+    known = write_run(
+        tmp_path, "known", [result("t1", "PASS")],
+        capabilities=dict(FROZEN_CAPABILITIES), manifest_content_hash="a" * 64,
+    )
+
+    forward = compare_runs(legacy, known)  # A legacy, B records
+    assert forward.comparable is False
+    assert "unknown capability config" in forward.not_comparable_reason
+    assert forward.not_comparable_reason.endswith("(recorded on B only)")
+    assert "(recorded on A only)" not in forward.not_comparable_reason
+    assert "(recorded on B only)" in render_markdown(forward)
+
+    backward = compare_runs(known, legacy)  # A records, B legacy
+    assert backward.comparable is False
+    assert backward.not_comparable_reason.endswith("(recorded on A only)")
+    assert "(recorded on B only)" not in backward.not_comparable_reason
+    assert "(recorded on A only)" in render_markdown(backward)
+
+
 def test_different_harness_content_is_refused_and_named(tmp_path):
     """Same ceilings over a different frozen harness build is not one config."""
     a = write_run(

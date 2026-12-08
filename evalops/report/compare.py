@@ -556,7 +556,7 @@ def _comparability(a: RunSide, b: RunSide) -> tuple[bool, str, str]:
             return False, _harness_content_reason(a, b), ""
         return True, "", _LEGACY_ASSUMPTION
     if not a_records or not b_records:
-        recorded = "B" if a_records else "A"
+        recorded = "A" if a_records else "B"
         return False, f"{_UNKNOWN_CAPABILITIES} (recorded on {recorded} only)", ""
     reason = _difference_reason(a, b)
     if reason:
