@@ -12,9 +12,10 @@
      the merge gate) and the hosted **`ci`** workflow (independent second
      opinion, and the only one that covers macOS).
    - `gh run list --workflow ci --commit <sha>` says where the hosted run
-     stands: queued or in progress means wait; red, cancelled, neutral, a
-     skipped job or no run at all means blocked. Branch protection enforces
-     `local-ci` only, so this check is yours to make.
+     stands: queued or in progress means wait; red, cancelled, neutral, a skip
+     outside the nightly-only cells (`provider`, `agent-eval`, `harness-matrix`),
+     or no run at all means blocked. Branch protection enforces `local-ci` only,
+     so this check is yours to make.
    - if the head SHA has no `local-ci` status, run
      `wsl bash /mnt/c/Users/hkhan/evalops/ops/bin/local-ci.sh <n>`; it takes
      about 12 minutes and posts the status.
