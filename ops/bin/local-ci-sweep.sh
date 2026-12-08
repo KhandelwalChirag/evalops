@@ -377,6 +377,14 @@ for PR in $PICKS; do
     log "PR #$PR RED on ${SHA:0:12}; result recorded, not merging"
     exit 0
   fi
+  # rc=3 is "head moved during the run" -- a race with whoever pushed, not an
+  # infra fault. The gate already wrote the truth on the head it ran; record the
+  # race and end the pass, and the next tick will gate the new head. Propagating
+  # 3 made the cron report "Script exited with code 3" for a normal race.
+  if [ "$rc" = 3 ]; then
+    log "PR #$PR head moved during the gate; re-pick next pass"
+    exit 0
+  fi
   if [ "$rc" != 0 ]; then
     log "PR #$PR gate failed (rc=$rc); not merging"
     exit "$rc"
