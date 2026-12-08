@@ -112,19 +112,25 @@
       "text": "A frontier agent solved 351 tasks. With the network cut, 237 held up.\n\nOn the other 114, the solution stopped working once GitHub was gone. The model had copied reference fixes verbatim.\n\nIf your eval sandbox can reach GitHub, you're grading recall, not coding.\n\narXiv 2610.24206",
       "chars": 279,
       "why_it_travels": "One environment change, 114 tasks gone. It names the suspicion every agent builder has about SWE-bench scores — retrieval, not reasoning — and it is a number you can re-quote in an argument without reading the tables.",
-      "visual": "crop of arXiv 2610.24206v2 section 3.4, the sentence 'only 237 of which held up with GitHub blocked' in context",
+      "visual": "crop of arXiv 2610.24206v2, section 3 Methodology - the sentence 'only 237 of which held up with GitHub blocked' in context",
       "best_time": "18:30",
       "proof": "https://arxiv.org/abs/2610.24206",
       "brand_self_check": "no banned phrases; no invented metric; both numbers quoted from the paper's own §3; no model named, so no model quality claim; no competitor attack — the benchmark is the subject and the paper is the citation",
       "asset": "ops/marketing/artifacts/2026-12-08-draft-01-network.png",
-      "asset_note": "2x crop of the §3.4 paragraph as rendered from arXiv HTML v2; paper is CC BY 4.0, attributed to the authors via the arXiv link carried in the post",
+      "asset_note": "2x crop of the section 3 paragraph as rendered from arXiv HTML v2, re-cut in light theme so it matches the other 2026-12-08 asset (the first render was light-on-dark); paper is CC BY 4.0, attributed to the authors via the arXiv link carried in the post",
       "proof_checked": {
         "checked_at": "2026-12-08T12:40:00+05:30",
-        "where": "arXiv:2610.24206v2 HTML, §3 'Round 2' item 3 (the three changes applied to every task)",
+        "where": "arXiv:2610.24206v2 HTML, section 3 Methodology (the paragraph describing Round 1-2 repairs), not section 3.4",
         "quote": "git history was scrubbed from the images so that agents cannot recover the fix; and network access was disabled in the agent phase, after a frontier model copied reference solutions verbatim from GitHub on 351 solved tasks, only 237 of which held up with GitHub blocked.",
         "result": "351 and 237 verified verbatim in the body text, not just the abstract; 351-237 = 114 matches the draft's third line",
         "caveat": "the drop is reported for one frontier model over 351 solved tasks, not as a general rate; the paper does not break down the 114 individually, so the draft says only that the solution stopped working without GitHub, not that copying was the sole cause of each loss"
-      }
+      },
+      "asset_regenerated": [
+        {
+          "at": "2026-12-08T13:05:00+05:30",
+          "why": "original crop rendered in forced dark mode (light grey text on near-black) while the day's other asset was light; re-cut to light and tightened from 18 lines to 7 so the sentence reads on a phone"
+        }
+      ]
     },
     {
       "id": "mkt-2026-12-08-02",
