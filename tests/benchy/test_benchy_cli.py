@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from benchy.cli import build_parser, cmd_handoff_evaluate, main
+from benchy.cli import EXIT_USAGE, build_parser, cmd_handoff_evaluate, main
 from benchy.demo import wait_for_run
 from benchy.errors import NotFound
 
@@ -684,3 +684,43 @@ def test_handoff_cli_requires_explicit_model_and_arm_grammar(monkeypatch, capsys
     assert cmd_handoff_evaluate(no_colon) == cli.EXIT_USAGE
     err = capsys.readouterr().err
     assert "--arm" in err and "BENCHMARK_VERSION_ID" in err
+
+
+NESTED_COMMANDS = [
+    "run",
+    "harness",
+    "benchmarks",
+    "models",
+    "handoff",
+    "providers",
+    "nodes",
+    "autoscale",
+    "agents",
+]
+
+
+@pytest.mark.parametrize("command", NESTED_COMMANDS)
+def test_cli_nested_command_alone_shows_its_own_usage(command, capsys):
+    """`benchy run` with no action must not reach an AttributeError traceback.
+
+    A stranger's second command is a parent command with no subcommand; argparse
+    must refuse it with that command's own usage and a usage exit code.
+    """
+    with pytest.raises(SystemExit) as exc:
+        main([command])
+    assert exc.value.code == EXIT_USAGE
+    captured = capsys.readouterr()
+    assert "AttributeError" not in captured.err
+    assert "_command" not in captured.err  # no internal dest names in user-facing output
+    usage_lines = [line for line in captured.err.splitlines() if line.startswith("usage:")]
+    assert usage_lines, captured.err
+    assert usage_lines[0].startswith(f"usage: benchy {command} "), usage_lines[0]
+
+
+def test_cli_nested_help_prints_that_subcommand(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["run", "--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].startswith("usage: benchy run ")
+    assert "start" in out
