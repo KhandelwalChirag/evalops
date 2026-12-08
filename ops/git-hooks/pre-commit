@@ -7,8 +7,11 @@
 # with other agents (ops/POLICY.md, "Measurements and the record of record").
 #
 # INSTALLED AS THREE BYTE-IDENTICAL COPIES:
-#   pre-commit        git commit, git commit -a/--amend, and a merge commit
-#                     (git merge / git pull; pre-merge-commit is also run)
+#   pre-commit        git commit, git commit -a/--amend
+#                     (git never runs pre-commit for a merge commit: with
+#                     pre-merge-commit installed it is skipped, and without it
+#                     a merge commit gets no pre-* hook at all -- measured on
+#                     git 2.34.1 and 2.56.1)
 #   pre-merge-commit  git merge when it creates a commit (e.g. --no-ff);
 #                     fast-forward merges create no commit and never fire
 #   pre-rebase        git rebase, before HEAD is rewritten

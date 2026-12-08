@@ -13,6 +13,8 @@
 #   5. /mnt/c spelling of the same Windows path      -> blocked (rc 1)
 #   5b. relative core.hooksPath (what the real checkout uses) -> blocked
 #   6. git merge --no-ff in the shared tree          -> blocked (rc 1), no commit
+#   6b. pre-commit alone (no pre-merge-commit) does NOT block a merge commit
+#   6c. a merge commit runs pre-merge-commit, not pre-commit
 #   7. git merge --no-ff in another checkout         -> allowed (rc 0) [control]
 #   8. git rebase in the shared tree                 -> blocked (rc 1), HEAD same
 #   9. BENCHY_ALLOW_SHARED_COMMIT=1 allows merge/rebase
@@ -161,6 +163,73 @@ if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'BLOCKED: refusing to commit 
   ok "git merge --no-ff in the shared tree is blocked and creates no commit"
 else
   no "git merge --no-ff in the shared tree is blocked (rc=$rc, head $before -> $after): $out"
+fi
+
+# --- 6b. pre-commit alone does NOT cover a merge commit --------------------
+# Pins the hook header: git skips pre-commit for a merge commit. With only
+# pre-commit installed (i.e. master's hook set before this change) a merge
+# commits freely -- that is the gap this branch closes with pre-merge-commit.
+only=$(mktemp -d "$tmp/guard-onlypre-XXXXXX") || { echo "FAIL cannot create only-pre dir"; exit 1; }
+cp "$hooks/pre-commit" "$only/pre-commit"
+chmod +x "$only/pre-commit" 2>/dev/null || true
+rp=$(mktemp -d "$tmp/guard-prealone-XXXXXX") || { echo "FAIL cannot create prealone repo"; exit 1; }
+init_repo "$rp" "$only" || { echo "FAIL cannot init prealone repo"; exit 1; }
+rp_base=$(git -C "$rp" symbolic-ref --short HEAD)
+fixture_commit "$rp" base
+git -C "$rp" checkout -q -b side
+printf 's\n' >"$rp/s"
+git -C "$rp" add s
+fixture_commit "$rp" side
+git -C "$rp" checkout -q "$rp_base"
+before=$(git -C "$rp" rev-parse HEAD)
+out=$(BENCHY_SHARED_CHECKOUT="$rp" git -C "$rp" merge --no-ff side -m merge 2>&1)
+rc=$?
+after=$(git -C "$rp" rev-parse HEAD)
+if [ "$rc" -eq 0 ] && [ "$before" != "$after" ] \
+   && ! printf '%s' "$out" | grep -q 'BLOCKED: refusing to commit in the shared checkout'; then
+  ok "pre-commit alone does not block a merge commit (header claim holds)"
+else
+  no "pre-commit alone now blocks/fails a merge (rc=$rc, head $before -> $after); update the hook header: $out"
+fi
+
+# --- 6c. a merge commit runs pre-merge-commit, not pre-commit --------------
+# Instrumented hook set: each hook logs its own name and allows the commit. If
+# git ever starts running pre-commit for merges, the log names it and this case
+# reds -- the header's "pre-commit is skipped" sentence cannot silently drift.
+hl=$(mktemp -d "$tmp/guard-hooklog-XXXXXX") || { echo "FAIL cannot create hooklog dir"; exit 1; }
+hd=$(mktemp -d "$tmp/guard-hookset-XXXXXX") || { echo "FAIL cannot create hookset dir"; exit 1; }
+hooklog="$hl/hooks.log"
+: >"$hooklog"
+# Export for the fixture commits too, so the generated hooks never append to an
+# empty path; truncate the log again before the merge so only the merge counts.
+export HOOKLOG="$hooklog"
+for h in pre-commit pre-merge-commit pre-rebase; do
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'printf "%%s\\n" %s >> "$HOOKLOG"\n' "$h"
+    printf 'exit 0\n'
+  } >"$hd/$h"
+  chmod +x "$hd/$h" 2>/dev/null || true
+done
+rmh=$(mktemp -d "$tmp/guard-mergewhich-XXXXXX") || { echo "FAIL cannot create mergewhich repo"; exit 1; }
+init_repo "$rmh" "$hd" || { echo "FAIL cannot init mergewhich repo"; exit 1; }
+rmh_base=$(git -C "$rmh" symbolic-ref --short HEAD)
+fixture_commit "$rmh" base
+git -C "$rmh" checkout -q -b side
+printf 's\n' >"$rmh/s"
+git -C "$rmh" add s
+fixture_commit "$rmh" side
+git -C "$rmh" checkout -q "$rmh_base"
+: >"$hooklog"
+out=$(BENCHY_SHARED_CHECKOUT="$rmh" git -C "$rmh" merge --no-ff side -m merge 2>&1)
+rc=$?
+unset HOOKLOG
+ran=$(cat "$hooklog" 2>/dev/null)
+if [ "$rc" -eq 0 ] && printf '%s\n' "$ran" | grep -qx 'pre-merge-commit' \
+   && ! printf '%s\n' "$ran" | grep -qx 'pre-commit'; then
+  ok "a merge commit runs pre-merge-commit only (ran: $(printf '%s' "$ran" | tr '\n' ' '))"
+else
+  no "merge hook order changed (rc=$rc, ran: $(printf '%s' "${ran:-nothing}" | tr '\n' ' ')); update the hook header: $out"
 fi
 
 # --- 7. git merge --no-ff in another checkout: allowed (control) -----------
