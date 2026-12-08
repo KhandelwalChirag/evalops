@@ -9,6 +9,25 @@ fixture model through the per-trial gateway. That keeps the matrix offline from
 provider credentials while exercising the real install, real headless harness,
 real artifact collection, real verifier, and real bundle.
 
+## Ladder profiles
+
+These cells are integration smoke, not capability measurements. Their
+`max_steps=4` is below mini-swe-agent 2.4.6's own six-step prompt workflow, so a
+model that follows the instructions cannot finish. Real-model north-star ladder
+trials therefore use a separate frozen profile, `ladder_cells()`, with the same
+pin, entrypoint and image assertions and a budget the prompt can finish inside
+(`harn_ladder_mini-swe-agent-2.4.6`, `max_steps=20`, `timeout_s=900`). Register
+it into a state directory before a ladder run:
+
+```bash
+python scripts/harness_matrix.py register --home ~/.benchy --json
+```
+
+`register` writes the manifest exactly as declared and is idempotent. It refuses
+to replace a frozen record whose content hash differs, because a silent rewrite
+would re-label every earlier measurement made with it. The smoke cells keep
+their cheap budget; nothing here runs at matrix time.
+
 ## Reproduce
 
 ```bash
