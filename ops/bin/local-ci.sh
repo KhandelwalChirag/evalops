@@ -244,6 +244,17 @@ elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
   # scrub keeps a caller's LEAD_SWEEP_* out of the suite, and the private
   # TMPDIR/state keep it off the real <state>/lead-sweep.lock a live sweep holds.
   FAILED="sweepselftest"
+elif ! run_gate "guardselftest" env -u BENCHY_SHARED_CHECKOUT -u BENCHY_ALLOW_SHARED_COMMIT \
+    bash ops/bin/test-shared-checkout-guard; then
+  # ops/bin/test-shared-checkout-guard is the acceptance suite for the
+  # shared-checkout commit guard (ops/git-hooks/pre-commit plus its
+  # pre-merge-commit/pre-rebase installs). Nothing invoked it, so a hook edit
+  # could regress silently and agents would start committing into
+  # C:/Users/hkhan/evalops again (t_55713fc8). It throws away its own repos,
+  # takes seconds and needs no network. The env scrub matters: the suite must
+  # measure the real block, not an inherited BENCHY_ALLOW_SHARED_COMMIT=1 that
+  # would turn its "blocked" cases red for the wrong reason.
+  FAILED="guardselftest"
 else
   # The gate host must be able to build the harness image, so a missing Docker
   # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
@@ -311,10 +322,10 @@ $TAIL
   echo "TIMEOUT PR #$PR $SHA after ${TIMED_OUT}s in $FAILED"
   exit 1
 elif [ -z "$FAILED" ]; then
-  post_status success "local gates: pytest + security passed (${SHA:0:12})"
+  post_status success "local gates: suites + pytest + security passed (${SHA:0:12})"
   "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] green
 
-\`local-ci\` passed on \`${SHA:0:12}\`: full \`pytest -q\` + \`scripts/security_audit.py\`.
+\`local-ci\` passed on \`${SHA:0:12}\`: suite self-tests (lock, sweep, guard) + full \`pytest -q\` + \`scripts/security_audit.py\`.
 Log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`" >/dev/null 2>&1 || true
   echo "GREEN PR #$PR $SHA"
   exit 0
