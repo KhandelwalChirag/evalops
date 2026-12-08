@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from benchy.artifacts import ArtifactStore
+from benchy.artifacts import ArtifactStore, trial_artifact_name
 from benchy.domain import Checkpoint
 from benchy.execution.base import build_fsdiff, snapshot_tree
 from benchy.hashing import hash_tree, sha256_json
@@ -116,7 +116,7 @@ class CheckpointManager:
             self.store,
             run_id,
             fsdiff,
-            f"trial/{trial_id}/checkpoint-{attempt}.fsdiff",
+            trial_artifact_name(trial_id, attempt, f"checkpoint-{max(1, int(attempt))}.fsdiff"),
             kind="checkpoint",
         )
         checkpoint = Checkpoint.create(
@@ -240,9 +240,26 @@ class CheckpointManager:
         return restored
 
     def inventory(self, run_id: str) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for checkpoint in self.store.list_checkpoints(run_id):
-            out.append(
+        """One restorable checkpoint per trial: the trial's latest capture.
+
+        A trial can execute more than once inside one run — a retryable infra
+        failure restarts it, a lost lease or a preemption requeues it — and each
+        attempt captures its own checkpoint row (attempt 1 keeps a MID_TRIAL
+        capture of the failed workspace, attempt 2 the TRIAL_BOUNDARY capture
+        that actually completed). So it reports one entry per trial: that
+        trial's latest capture, rows ordered by `seq`. That is the row
+        `store.latest_checkpoint`, `validate_run_checkpoints` and
+        `restore_preview` already resolve as the restorable state. The entry's
+        `kind` is that capture's kind — it may be `MID_TRIAL` when the newest
+        capture is a preemption capture, not only `TRIAL_BOUNDARY`.
+
+        Superseded captures are not deleted: `store.list_checkpoints(run_id)`
+        still returns every row, so attempt-1 evidence stays verifiable.
+        """
+        latest: dict[str, tuple[int, dict[str, Any]]] = {}
+        for index, checkpoint in enumerate(self.store.list_checkpoints(run_id)):
+            latest[checkpoint.trial_id] = (
+                index,
                 {
                     "checkpoint_id": checkpoint.checkpoint_id,
                     "trial_id": checkpoint.trial_id,
@@ -254,9 +271,11 @@ class CheckpointManager:
                     "workspace": dict(checkpoint.workspace or {}),
                     "state": dict(checkpoint.state or {}),
                     "created_at": checkpoint.created_at,
-                }
+                },
             )
-        return out
+        # Rows arrive in capture order (seq); order by the retained row's seq so
+        # a retried trial does not drift ahead of a trial captured before it.
+        return [entry for _, entry in sorted(latest.values(), key=lambda pair: pair[0])]
 
     def validate_run_checkpoints(self, run_id: str) -> list[ValidationResult]:
         """Validate each trial's latest checkpoint against its trial digests.

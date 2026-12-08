@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -96,6 +97,30 @@ def run_factory(context: AppContext, frozen_harness: HarnessRecord, builtins):
         if start:
             context.runs.start(run.run_id)
         return run
+
+    return make
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path):
+    """Factory: a real (throwaway) git repo the handoff scanner can clone."""
+
+    def make(name: str, files: dict[str, str]) -> Path:
+        repo = tmp_path / name
+        repo.mkdir()
+        for filename, content in files.items():
+            (repo / filename).write_text(content)
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True, env=env)
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True, env=env)
+        return repo
 
     return make
 
