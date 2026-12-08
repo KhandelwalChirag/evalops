@@ -35,6 +35,28 @@ pytestmark = pytest.mark.skipif(not docker_available(), reason="docker daemon no
 
 WORKDIR = "/workspace"
 
+GIT_BASE_IMAGE = "python:3.12-slim"
+
+
+def ensure_local_image(tag: str) -> None:
+    """Fetch ``tag`` unless it is already local.
+
+    ``prepare_git_image`` derives from a *local* image: it needs the image id for
+    the content-addressed tag and fails closed otherwise ("build/pull the task
+    image before running a patch-mode trial"). A cold runner has no
+    ``python:3.12-slim``, so the precondition is explicit here instead of being
+    satisfied by whatever another test happened to pull.
+    """
+    present = subprocess.run(
+        ["docker", "image", "inspect", tag], capture_output=True, timeout=60
+    )
+    if present.returncode == 0:
+        return
+    pulled = subprocess.run(
+        ["docker", "pull", "-q", tag], capture_output=True, text=True, timeout=900
+    )
+    assert pulled.returncode == 0, (pulled.stdout + pulled.stderr)[-2000:]
+
 
 def basic_recipe(**overrides) -> Recipe:
     defaults = dict(
@@ -142,8 +164,9 @@ def test_patch_mode_derived_git_image_collects_and_reapplies_the_patch():
         prepare_git_image,
     )
 
+    ensure_local_image(GIT_BASE_IMAGE)
     prepared = prepare_git_image(
-        base_image="python:3.12-slim",
+        base_image=GIT_BASE_IMAGE,
         image_id=docker_image_id,
         image_user=docker_image_user,
         image_exists=docker_image_exists,
@@ -153,7 +176,7 @@ def test_patch_mode_derived_git_image_collects_and_reapplies_the_patch():
     )
     assert prepared.tag.startswith("benchy-git-")
     assert prepare_git_image(
-        base_image="python:3.12-slim",
+        base_image=GIT_BASE_IMAGE,
         image_id=docker_image_id,
         image_user=docker_image_user,
         image_exists=docker_image_exists,
@@ -203,9 +226,10 @@ def test_derived_git_image_preserves_a_non_root_task_user(tmp_path):
     )
 
     base_tag = "benchy-test-nonroot-base:latest"
+    ensure_local_image(GIT_BASE_IMAGE)
     (tmp_path / "Dockerfile").write_text(
         # A realistic non-root task image: the declared user owns its workdir.
-        "FROM python:3.12-slim\n"
+        f"FROM {GIT_BASE_IMAGE}\n"
         "RUN mkdir -p /workspace && chown nobody:nogroup /workspace\n"
         "USER nobody\n",
         encoding="utf-8",
