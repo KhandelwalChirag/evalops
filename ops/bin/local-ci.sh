@@ -220,6 +220,15 @@ elif ! run_gate "lockselftest" env -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
   # Its cases use mktemp with a private LOCAL_CI_LOCK/LOCAL_CI_ROOT, so the
   # real lock and sweep.log stay untouched.
   FAILED="lockselftest"
+elif ! run_gate "hostedselftest" env -u HCG_GH -u HCG_REPO -u HCG_EXCEPTIONS \
+    -u HCG_NIGHTLY bash ops/bin/test-hosted-ci-gate; then
+  # ops/bin/test-hosted-ci-gate is the acceptance suite for POLICY rule 1's
+  # hosted half (t_cb33cb6e). merge_pr used to gate on `local-ci` alone while
+  # the policy required the hosted `ci` workflow too, and nothing tested that
+  # the two agreed: a PR could delete the hosted check and still go green. It
+  # stubs `gh`, never touches the network, and runs in ~1 s, so it comes right
+  # after the lock suite and before the 12-minute one.
+  FAILED="hostedselftest"
 elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
     -u LEAD_SWEEP_REPO -u LEAD_SWEEP_PROFILE -u LEAD_SWEEP_PROMPT \
     -u LEAD_SWEEP_HERMES -u LEAD_SWEEP_STALE_MINUTES \
