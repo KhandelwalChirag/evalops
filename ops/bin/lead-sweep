@@ -34,6 +34,10 @@
 #   LEAD_SWEEP_STALE_MINUTES          age at which a lock is abandoned (default: 45)
 #   LEAD_SWEEP_HOLD                   seconds --noop holds the lock (default: 2)
 #   LEAD_SWEEP_BUDGET                 PRs one pass reviews (default: 3)
+#   LEAD_SWEEP_PR_LIMIT               open PRs fetched for one pass (default: 200).
+#                                     Hitting it prints a loud truncation warning:
+#                                     a silent short page hides older heads from
+#                                     every pass (t_0b51b6fb).
 #   LEAD_SWEEP_GH                     gh binary (default: gh on PATH)
 #   LEAD_SWEEP_GH_REPO                owner/repo the statuses come from
 #                                     (default: KhandelwalChirag/evalops)
@@ -98,6 +102,16 @@ esac
 PR_REPO="${LEAD_SWEEP_GH_REPO:-KhandelwalChirag/evalops}"
 GH_BIN="${LEAD_SWEEP_GH:-gh}"
 PENDING_STALE_MIN="${LEAD_SWEEP_PENDING_STALE_MINUTES:-20}"
+# `gh pr list` returns newest first, so every row past the limit is invisible to
+# the whole pass. Keep the page far above any realistic queue and warn loudly
+# when it is hit (t_0b51b6fb: --limit 20 hid PR #120 and eight more heads while
+# `deferred=0` implied the pass had considered them).
+PR_LIMIT="${LEAD_SWEEP_PR_LIMIT:-200}"
+case "$PR_LIMIT" in
+  ''|*[!0-9]*|0)
+    echo "lead-sweep: LEAD_SWEEP_PR_LIMIT must be a positive number, got '$PR_LIMIT'" >&2
+    exit 2 ;;
+esac
 
 ACQUIRED=0
 HB_PID=""
@@ -362,8 +376,8 @@ draft_line() {
 
 # Read-only: what this pass would review, and what waits for the gate.
 run_plan() {
-  local json lines num sha ms is_draft lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0 drafts=0
-  json=$("$GH_BIN" pr list --state open --limit 20 \
+  local json lines num sha ms is_draft lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0 drafts=0 listed=0
+  json=$("$GH_BIN" pr list --state open --limit "$PR_LIMIT" \
     --json number,headRefOid,mergeStateStatus,isDraft,state 2>/dev/null) || {
     echo "lead-sweep: cannot list open PRs with $GH_BIN" >&2
     exit 2
@@ -384,6 +398,16 @@ for p in rows:
     echo "lead-sweep: cannot parse the open PR list" >&2
     exit 2
   }
+
+  # A short page is the one failure the pass cannot see for itself: gh returns
+  # newest first, so `--limit 20` dropped the 21st head and older with no line,
+  # no counter, nothing (t_0b51b6fb). A bigger constant alone only moves the
+  # silent cut-off, so a list that reaches the limit says so and names it.
+  listed=$(printf '%s\n' "$lines" | awk 'NF {n++} END {print n + 0}')
+  if [ "$listed" -ge "$PR_LIMIT" ]; then
+    printf 'WARNING: open-PR list hit the limit (%s); older heads are invisible (raise LEAD_SWEEP_PR_LIMIT)\n' "$listed"
+    log "warning: open-PR list hit the limit ($listed); older heads invisible"
+  fi
 
   while IFS=$'\t' read -r num sha ms is_draft; do
     [ -n "${num:-}" ] || continue
