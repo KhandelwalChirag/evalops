@@ -79,17 +79,23 @@ pid_alive() {
   local pid="${1:-}"
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   [ "$pid" -gt 0 ] || return 1
+  # `</dev/null` on the external probes is not cosmetic: this function is called
+  # from a loop over board rows, and on git-bash `wsl.exe` reads and drains the
+  # loop's stdin, which silently swallowed every remaining row (t_6cd6a4eb,
+  # found in review). The caller also snapshots its rows first; both guards stay,
+  # because either one alone would let a future caller reintroduce the drain.
   kill -0 "$pid" 2>/dev/null && return 0
-  ps -W 2>/dev/null | awk -v p="$pid" 'NR > 1 && $4 == p { found = 1 } END { exit !found }' && return 0
-  command -v wsl >/dev/null 2>&1 && wsl bash -c "kill -0 $pid" >/dev/null 2>&1 && return 0
+  ps -W 2>/dev/null </dev/null | awk -v p="$pid" 'NR > 1 && $4 == p { found = 1 } END { exit !found }' && return 0
+  command -v wsl >/dev/null 2>&1 && wsl bash -c "kill -0 $pid" </dev/null >/dev/null 2>&1 && return 0
   return 1
 }
 
-# Resolve a worktree directory to the card that owns it, straight from the
-# board: "id|status|worker_pid|claim_lock|claim_expires", or empty when the DB is
-# unreadable or has no row for this directory. Reading the DB directly beats
-# asking `hermes kanban`, which would put a Python start-up inside a cron job
-# whose contract is to stay cheap and silent.
+# Read worktree ownership straight from the board: kanban_query runs one SQL
+# statement; task_row maps a directory to "id|status|worker_pid|claim_lock|claim_expires",
+# one line per row that names it, or empty when the DB is unreadable or has no
+# row for this directory. Reading the DB directly beats asking `hermes kanban`,
+# which would put a Python start-up inside a cron job whose contract is to stay
+# cheap and silent.
 #
 # Two backends because the two hosts differ: git-bash (where cron runs this
 # script) ships sqlite3, WSL does not but has python3. `tr -d '\r'` is not
@@ -127,18 +133,30 @@ task_row() {
   # matched as c:/x, /mnt/c/x and /c/x.
   alt1="/mnt/${key:0:1}${key:2}"
   alt2="/${key:0:1}${key:2}"
+  # EVERY matching row, not one (t_6cd6a4eb). `workspace_path` carries no unique
+  # index and kanban_create takes an explicit path, so one directory can be named
+  # by several rows: a retry, or a hand-inserted duplicate. With a bare `limit 1`
+  # the answer was whatever rowid order gave back, so a dead row stored first
+  # moved a live card's worktree out from under it. Liveness (pid, claim expiry)
+  # can only be judged in the shell, so the winner cannot be picked in SQL: the
+  # caller judges every row. The order below only makes the FIRST line the one
+  # worth naming when nothing is live.
   kanban_query "select id||'|'||status||'|'||ifnull(worker_pid,'')||'|'||ifnull(claim_lock,'')||'|'||ifnull(claim_expires,'')
                    from tasks
                   where lower(rtrim(replace(workspace_path,'\\','/'),'/'))
                         in ('${key//\'/''}','$alt1','$alt2')
-                  limit 1;" | head -1
+                  order by case status when 'running' then 0
+                                      when 'review'  then 1
+                                      else 2 end,
+                           id;"
 }
 
 # Move the worktrees in <root>/.worktrees whose git admin dir is gone, skipping
 # any whose card is still live, and report what happened in one line.
 worktree_sweep() {
-  local root="${1:-$PWD}" d base rows id status pid lock exp now skip
-  local moved=0 listed="" skipped=""
+  local root="${1:-$PWD}" d base rows line id now skip
+  local rid rstatus rpid rlock rexp moved=0 listed="" skipped=""
+  local -a rowlines
   now=$(date +%s)
   [ -d "$root/.worktrees" ] || return 0
   for d in "$root"/.worktrees/*/; do
@@ -147,18 +165,35 @@ worktree_sweep() {
     # Healthy worktree: git resolves its admin dir, so there is nothing to do.
     git -C "$d" rev-parse --git-dir >/dev/null 2>&1 && continue
     base=$(basename "$d")
-    id="" status="" pid="" lock="" exp=""
+    id="" skip=""
     rows=$(task_row "$d")
-    [ -n "$rows" ] && IFS='|' read -r id status pid lock exp <<<"$rows"
-    skip=""
-    if [ -n "$id" ]; then
-      case "$status" in
-        running|review)
-          if { [ -n "$pid" ] && pid_alive "$pid"; } ||
-             { [ -n "$lock" ] && { [ "${exp:-0}" -gt "$now" ] 2>/dev/null; }; }; then
-            skip="$status"
-          fi ;;
-      esac
+    if [ -n "$rows" ]; then
+      # Every row that names this directory gets a vote, and ONE live row is
+      # enough to keep it: a stale duplicate of the path must never move the
+      # directory out from under the card that is still using it (t_6cd6a4eb).
+      #
+      # Snapshot the rows into an array BEFORE judging any of them. A loop that
+      # reads the rows from its own stdin (`while … done <<<"$rows"`) loses every
+      # remaining row the moment a probe consumes stdin: on git-bash `wsl.exe`
+      # drains it, so a dead row processed first hid the live row and the live
+      # card's worktree was still moved. pid_alive also closes its probes' stdin;
+      # both guards stay because either alone breaks if the other changes.
+      rowlines=()
+      while IFS= read -r line; do
+        [ -n "$line" ] && rowlines+=("$line")
+      done <<<"$rows"
+      for line in "${rowlines[@]}"; do
+        IFS='|' read -r rid rstatus rpid rlock rexp <<<"$line"
+        [ -n "$id" ] || id="$rid"
+        case "$rstatus" in
+          running|review)
+            if { [ -n "$rpid" ] && pid_alive "$rpid"; } ||
+               { [ -n "$rlock" ] && { [ "${rexp:-0}" -gt "$now" ] 2>/dev/null; }; }; then
+              id="$rid" skip="$rstatus"
+              break
+            fi ;;
+        esac
+      done
     else
       # No row names this directory. Absence of a card is not evidence that the
       # directory is unused: keep it while anything under it was touched inside
