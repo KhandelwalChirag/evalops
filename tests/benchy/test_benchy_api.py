@@ -10,6 +10,14 @@ def test_health_and_catalog(api_client):
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
     assert health.json()["product"] == "benchy"
+    # Build identity is additive: /health names the code this process imported.
+    assert set(health.json()["build"]) == {
+        "commit",
+        "dirty",
+        "behind_origin_master",
+        "checkout",
+        "source",
+    }
     models = api_client.get("/api/v1/models").json()["items"]
     assert any(m["model_id"] == "fixture-model" and m["price_known"] for m in models)
     assert any(m["model_id"] == "mystery-model" and not m["price_known"] for m in models)
