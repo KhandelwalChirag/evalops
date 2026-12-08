@@ -343,6 +343,33 @@ def test_lower_bound_without_a_usage_count_still_avoids_an_exact_figure(tmp_path
     assert a_line.endswith("$0.2500 (lower bound: usage unmeasured)")
 
 
+def test_zero_floor_lower_bound_prints_no_dollar_figure(tmp_path):
+    """A lower bound whose own floor is zero is unmeasured, not a $0 spend.
+
+    Every streamed call reported no token usage, so ``evaluated_usd`` is 0.0
+    with nothing priced *from this run*; benchy's own ``cost.display`` for that
+    bundle is ``UNKNOWN``, and compare must not print a dollar zero.
+    """
+    cost = {
+        "evaluated_usd": 0.0,
+        "price_known": True,
+        "unknown_price_calls": 0,
+        "unknown_usage_calls": 2,
+        "usage_known": False,
+        "cost_status": "UNKNOWN",
+        "usd_is_lower_bound": True,
+    }
+    a = write_run(tmp_path, "d", [result("t1", "PASS")], cost=cost)
+
+    a_line = next(
+        line
+        for line in render_markdown(compare_runs(a, a)).splitlines()
+        if line.startswith("- **A**")
+    )
+    assert "$" not in a_line
+    assert a_line.endswith("unknown (usage unmeasured: 2 unknown-usage calls)")
+
+
 def test_known_usage_still_renders_the_exact_figure(tmp_path):
     """No over-correction: fully measured spend is still an exact number."""
     cost = {
