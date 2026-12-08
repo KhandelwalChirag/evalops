@@ -688,18 +688,19 @@ SLOWGATE
   # the backstop is needed the kill also ends `timeout`. The gate must read
   # that as the same bound (see the log line the case asserts above).
   check_has kill-log-sigkilled "=== pytest exit=137 ===" "$(cat "$LOG505" 2>/dev/null)"
-  # This is a band, not a stopwatch. The design stop is bound (2s) + backstop
-  # (30s) = 32s, measured with a whole-second clock either side of the run, so
-  # a loaded host legitimately finishes early: on PR #125 (gate 7c9b0f67,
-  # 2026-12-08 15:40) the run ended at 29s with every substantive assertion
-  # above green, and this hard-coded [30,40] window reded the whole suite on it
-  # (also PR #109, three attempts). The floor still proves the run outlived the
-  # 2s bound by a margin only the backstop can explain; the ceiling stays at
-  # the wrapper's own `timeout 45`, so this window never accepts a run that had
-  # to be killed from outside. A hang is not detected here anyway: it is
-  # `kill-exit` (the wrapper ends a hanging gate with 124, never the 1 a
-  # self-terminating gate reports) plus `kill-log-sigkilled` (the 137 that only
-  # the backstop produces), so widening this band costs no hang-detection power.
+  # This is a band, not a stopwatch. The design bound is the 2s pytest timeout
+  # plus a 30s SIGKILL backstop, and on this host the run lands at 29-30s
+  # (measured: 29, 29, 30, 30, 30) -- the pair of whole-second `date +%s` reads
+  # around it cannot resolve that. On PR #125 (gate 7c9b0f67, 2026-12-08 15:40)
+  # the run ended at 29s with every substantive assertion above green, and the
+  # hard-coded [30,40] window reded the whole suite on it (also PR #109, three
+  # attempts). The floor still proves the run outlived the 2s bound by a margin
+  # only the backstop can explain; the ceiling stays at the wrapper's own
+  # `timeout 45`, so this window never accepts a run that had to be killed from
+  # outside. A hang is not detected here anyway: it is `kill-exit` (the wrapper
+  # ends a hanging gate with 124, never the 1 a self-terminating gate reports)
+  # plus `kill-log-sigkilled` (the 137 that only the backstop produces), so
+  # widening this band costs no hang-detection power.
   [ "$elapsed" -ge 20 ] && [ "$elapsed" -le 45 ] && inb=1 || inb=0
   check kill-bounded "1" "$inb"
   [ -d "$S/lock" ] && lk=present || lk=gone
