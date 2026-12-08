@@ -1,0 +1,46 @@
+{
+  "task_id": "merge-json-keys",
+  "instruction": "Write merged.json in the workspace: one JSON object containing exactly the keys from left.json and right.json.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "files": {
+      "left.json": "{\"a\": 1}\n",
+      "right.json": "{\"b\": 2}\n"
+    },
+    "network": false
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": [
+      "merged.json"
+    ],
+    "command": "python verify.py"
+  },
+  "resources": {
+    "cpus": 1.0,
+    "memory_mb": 512,
+    "disk_mb": 1024,
+    "gpus": 0
+  },
+  "metadata": {
+    "category": "filesystem",
+    "difficulty": "easy",
+    "tags": [
+      "task-lite",
+      "read-derive"
+    ],
+    "simulate": {
+      "agent": "pass",
+      "calls": 2
+    }
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import json\nimport pathlib\nimport sys\n\np = pathlib.Path(\"merged.json\")\nif not p.is_file():\n    print(\"FAIL: missing merged.json\")\n    sys.exit(1)\ntry:\n    merged = json.loads(p.read_text(encoding=\"utf-8\"))\nexcept ValueError:\n    print(\"FAIL: invalid JSON\")\n    sys.exit(1)\nif merged != {\"a\": 1, \"b\": 2}:\n    print(\"FAIL: unexpected contents\")\n    sys.exit(1)\nprint(\"PASS\")\n"
+    },
+    "gold_files": {
+      "merged.json": "{\"a\": 1, \"b\": 2}"
+    }
+  }
+}
