@@ -20,7 +20,7 @@ below have since landed. The rest are open, and the first one is the whole point
 - `origin/master` and the local record agree on the north-star number.
   **Agreed** since `0c87074`: both records read Real-agent PASS 7.
 - A gate that runs on `master`; good enough, not perfect. Hosted Actions is
-  `disabled_manually`, so the local gate (`ops/bin/local-ci`) is the one that
+  `disabled_manually`, so the local gate (`ops/bin/local-ci.sh`) is the one that
   actually gates — recorded in `ops/reports/daily/2026-12-08.md`.
 
 ## Next — additive authority and the bench
