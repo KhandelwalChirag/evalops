@@ -486,11 +486,12 @@ def _opaque_key_reason(a: RunSide, b: RunSide) -> str:
     absent = [
         side for side, run in (("A", a), ("B", b)) if not run.capabilities
     ]
+    who = " and ".join(absent)
+    verb = "records" if len(absent) == 1 else "record"
     return (
-        "different recorded comparability key — "
-        + " and ".join(absent)
-        + " record no capability fields, only a key, so the differing capability "
-        "cannot be named; re-run it to record the capability config"
+        f"different recorded comparability key — {who} {verb} no capability "
+        "fields, only a key, so the differing capability cannot be named; "
+        "re-run it to record the capability config"
     )
 
 
@@ -522,7 +523,9 @@ def _partial_recording_warning(a: RunSide, b: RunSide) -> str:
             for side, run in (("A", a), ("B", b))
             if not run.manifest_content_hash
         ]
-        notes.append("the harness content hash is not recorded on " + " or ".join(sides))
+        notes.append(
+            "the harness content hash is not recorded on " + " or ".join(sides)
+        )
     if not notes:
         return ""
     return (
