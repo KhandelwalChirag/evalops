@@ -28,6 +28,18 @@ check_has() {
   if printf '%s' "$3" | grep -qF -- "$2"; then echo "  ok   $1 contains [$2]"; pass=$((pass+1));
   else echo "  FAIL $1 -> [$3] does not contain [$2]"; fail=$((fail+1)); fi
 }
+# Milliseconds, so a duration bound is not truncated by the second-granularity
+# pair of `date +%s` reads that made kill-bounded fail about half the time
+# (t_68ec95e3). GNU date prints nanoseconds for %N; a BSD `date` returns a
+# literal "N", so that case falls back to whole seconds and scales them ×1000
+# to milliseconds (n is in the same unit as GNU's %N, so the /1e6 below is one
+# conversion for both arms).
+now_ms() {
+  local n
+  n=$(date +%s%N)
+  case "$n" in *[!0-9]*) n=$(($(date +%s) * 1000000000)) ;; esac
+  echo $((n / 1000000))
+}
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/lc-test.XXXXXX")
 mkdir -p "$T/bin" "$T/home/.local/bin" "$T/root" "$T/log"
@@ -660,11 +672,13 @@ SLOWGATE
   local SHA_IGN=eeeeeeeeffff0000111122223333444455556666
   printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/505"}\n' \
     "$SHA_IGN" > "$S/pr-505.json"
-  local t0 t1 elapsed rc505
-  t0=$(date +%s)
+  local t0 t1 elapsed_ms rc505
+  t0=$(now_ms)
   # `timeout 45` is this test's own safety kill. The fixed script ends itself at
-  # bound + backstop (2 + 30 = 32 s); a pre-fix script hangs, so the wrapper
-  # turns that RED into a recorded failure instead of a hanging suite.
+  # the 2 s bound plus the 30 s SIGKILL backstop; on this host (GNU coreutils
+  # 8.32) that lands at ~29.3 s, measured -- not the 32 s an earlier comment
+  # assumed. A pre-fix script hangs, so the wrapper turns that RED into a
+  # recorded failure instead of a hanging suite.
   timeout 45 env HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
     FAKE_PR_JSON="$S/pr-505.json" FAKE_UV_MODE=ignore-term \
     FAKE_UV_PID_FILE="$S/uv505.pid" \
@@ -672,11 +686,11 @@ SLOWGATE
     LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
     LOCAL_CI_PYTEST_TIMEOUT=2 bash "$LOCALCI" 505 >"$S/t505.out" 2>&1
   rc505=$?
-  t1=$(date +%s); elapsed=$((t1 - t0))
+  t1=$(now_ms); elapsed_ms=$((t1 - t0))
   # Reap the TERM-proof stub a pre-fix script leaves behind (the safety kill
   # sends TERM, which it ignores, and only `timeout`'s own bound waits on it).
   [ -f "$S/uv505.pid" ] && kill -KILL "$(cat "$S/uv505.pid" 2>/dev/null)" 2>/dev/null
-  echo "     (elapsed ${elapsed}s, exit $rc505)"
+  echo "     (elapsed ${elapsed_ms}ms, exit $rc505)"
   check kill-exit 1 "$rc505"
   local line505
   line505=$(status_line "$SHA_IGN")
@@ -688,20 +702,25 @@ SLOWGATE
   # the backstop is needed the kill also ends `timeout`. The gate must read
   # that as the same bound (see the log line the case asserts above).
   check_has kill-log-sigkilled "=== pytest exit=137 ===" "$(cat "$LOG505" 2>/dev/null)"
-  # This is a band, not a stopwatch. The design bound is the 2s pytest timeout
-  # plus a 30s SIGKILL backstop, and on this host the run lands at 29-30s
-  # (measured: 29, 29, 30, 30, 30) -- the pair of whole-second `date +%s` reads
-  # around it cannot resolve that. On PR #125 (gate 7c9b0f67, 2026-12-08 15:40)
-  # the run ended at 29s with every substantive assertion above green, and the
-  # hard-coded [30,40] window reded the whole suite on it (also PR #109, three
-  # attempts). The floor still proves the run outlived the 2s bound by a margin
-  # only the backstop can explain; the ceiling stays at the wrapper's own
-  # `timeout 45`, so this window never accepts a run that had to be killed from
-  # outside. A hang is not detected here anyway: it is `kill-exit` (the wrapper
-  # ends a hanging gate with 124, never the 1 a self-terminating gate reports)
-  # plus `kill-log-sigkilled` (the 137 that only the backstop produces), so
-  # widening this band costs no hang-detection power.
-  [ "$elapsed" -ge 20 ] && [ "$elapsed" -le 45 ] && inb=1 || inb=0
+  # Milliseconds, and a wide band. The floor is what proves the ~30 s backstop
+  # actually elapsed: a broken backstop ends this case at ~2 s, and a pre-fix
+  # gate is cut at the wrapper's 45 s. The ceiling is just under that wrapper,
+  # so a run which had to be killed from outside is never accepted here.
+  #
+  # Both edges leave seconds of slack on purpose. This host's clock steps:
+  # measured here, `timeout 3 sleep 10` reported rc 124 after 3 s, 3 s and then
+  # 1 s, and a `timeout 45` deadline expired (rc 124) while this case measured
+  # the interval as 42 s -- up to 3 s lost mid-run, and `now_ms` fixes truncation
+  # but not a step. The tight [28,40] band left ~1.3 s of slack on a ~29.3 s run
+  # (t_68ec95e3) and would still red on a step. A self-terminating run measures
+  # 29-30 s here (29, 29, 30, 30, 30): PR #125's gate 7c9b0f67 reded the whole
+  # suite on a 29 s finish with every substantive assertion above green, and
+  # PR #109 lost three attempts the same way.
+  #
+  # Hang detection does not live in this band: `kill-exit` (a hanging gate ends
+  # 124, never the 1 a self-terminating gate reports) and `kill-log-sigkilled`
+  # (the 137 only the backstop produces) are what fail for a gate that hangs.
+  [ "$elapsed_ms" -ge 20000 ] && [ "$elapsed_ms" -le 44000 ] && inb=1 || inb=0
   check kill-bounded "1" "$inb"
   [ -d "$S/lock" ] && lk=present || lk=gone
   check kill-lock-released gone "$lk"
