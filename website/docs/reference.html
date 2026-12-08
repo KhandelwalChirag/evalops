@@ -213,7 +213,7 @@ benchy up --host 0.0.0.0 --port 8787</code></pre>
             </table>
           </div>
           <h3>Exit codes</h3>
-          <p><code>0</code> success · <code>1</code> failed measurement or verification · <code>2</code> usage/API error · <code>3</code> infrastructure error · <code>4</code> reachable but not <code>status: "ok"</code> (<code>benchy health</code>).</p>
+          <p><code>0</code> success · <code>1</code> failed measurement or verification · <code>2</code> usage/API error · <code>3</code> infrastructure error · <code>4</code> reachable but not <code>status: "ok"</code> (<code>benchy health</code>), or a refused handoff (<code>benchy handoff evaluate</code> printed a <code>BLOCKED</code>/<code>UNSUPPORTED</code> verdict).</p>
 
           <h2 id="api">API</h2>
           <p>
