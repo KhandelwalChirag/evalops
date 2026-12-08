@@ -1,9 +1,17 @@
 # Marketing playbook
 
+## CURRENT MODE — draft-only (2026-12-03)
+
+The human publishes. The marketeer produces **exactly two drafts a day** and
+never logs in to X. Every publishing, warm-up, or scheduling instruction below
+is historical context, not a task. The 09:00 job writes the two drafts to
+`queue.json` with status `for_human` and returns them in copy-paste form.
+
 ## Operating facts
 
-- Publishing is browser-only through the dedicated X profile. No paid API.
-- The account is new. Volume before trust gets it limited. Warm up first.
+- Publishing is the human's job. The bot has no X session and must not create
+  one.
+- The account is under a temporary X login limit; do not retry it.
 - Times are IST. The audience is global; the strongest windows are
   09:00–11:00 (Europe/India) and 18:30–22:30 (US morning).
 
