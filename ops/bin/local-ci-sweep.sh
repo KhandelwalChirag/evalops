@@ -39,6 +39,8 @@
 #   LOCAL_CI_SWEEP_LOG               skip/merge/stale log (default <root>/ops/reports/ci/sweep.log)
 #   LOCAL_CI_GATE                    gate to run (default <root>/ops/bin/local-ci.sh)
 #   LOCAL_CI_LOCK_LIB                lock helpers (default: sibling local-ci-lock.sh)
+#   LOCAL_CI_HOSTED_EXCEPTIONS       bootstrap exception file for the hosted gate
+#                                    (default: sibling ../ci/hosted-gate-exceptions)
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 ROOT="${LOCAL_CI_ROOT:-/mnt/c/Users/hkhan/evalops}"
@@ -59,6 +61,18 @@ LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
 [ -f "$LOCK_LIB" ] || LOCK_LIB="$ROOT/ops/bin/local-ci-lock.sh"
 # shellcheck source=local-ci-lock.sh
 . "$LOCK_LIB" 2>/dev/null || { echo "local-ci-sweep: cannot load $LOCK_LIB" >&2; exit 2; }
+
+# POLICY rule 1's hosted half (t_cb33cb6e). The rule lived in prose only:
+# `merge_pr` gated on the `local-ci` commit status and never asked the hosted
+# `ci` workflow, so PR #95 merged with `docker` red on its head. Both merge
+# paths source this file, so the rule and the tool cannot drift apart again.
+# A missing library is an infra error, not a reason to merge on one gate.
+HOSTED_LIB="$SELF_DIR/hosted-ci-gate.sh"
+[ -f "$HOSTED_LIB" ] || HOSTED_LIB="$ROOT/ops/bin/hosted-ci-gate.sh"
+# shellcheck source=hosted-ci-gate.sh
+. "$HOSTED_LIB" 2>/dev/null || { echo "local-ci-sweep: cannot load $HOSTED_LIB" >&2; exit 2; }
+HCG_REPO="$REPO"
+HCG_EXCEPTIONS="${LOCAL_CI_HOSTED_EXCEPTIONS:-$(cd "$(dirname "$HOSTED_LIB")/.." && pwd)/ci/hosted-gate-exceptions}"
 
 # free | held | stale. Staleness is aged from the owner's heartbeat, not from
 # `kill -0`: a run started in another pid namespace is alive there but invisible
@@ -131,10 +145,20 @@ d = json.load(sys.stdin)
 print(d["headRefOid"], d.get("mergeStateStatus") or "UNKNOWN")' 2>/dev/null
 }
 
-# status_of <sha>: newest `local-ci` state on that commit, or "none". A
-# `pending` older than PENDING_STALE_MIN is an abandoned run (killed cron,
-# timeout) and counts as none -- treating it as "already checked" would skip
-# that PR forever. "?" means the read failed, which is not the same as none.
+# status_of <sha>: the `local-ci` verdict on that commit, or "none" when the
+# head is re-gateable. A `pending` older than PENDING_STALE_MIN is an abandoned
+# run (killed cron, timeout) and counts as none -- treating it as "already
+# checked" would skip that PR forever. "?" means the read failed, which is not
+# the same as none.
+#
+# `error` is NOT a result (t_33fbea74). It is what a killed/bounded run posts
+# ("interrupted by signal", "cannot create worktree", "head moved"), and a
+# crash is not a measurement -- the same principle as VERIFIER_UNSTABLE (AGENTS
+# trust invariant 3). The head stays re-gateable, but bounded: 2 consecutive
+# `error` runs on one SHA is a loop, reported as `gate-error-loop` and left for
+# a human/agent instead of being retried forever. `failure` remains terminal: a
+# red suite is a result and re-running it is the opposite of what the queue
+# needs (PR #46).
 status_of() {
   local rows rc
   rows=$(gh api "repos/$REPO/commits/$1/statuses?per_page=100" 2>/dev/null); rc=$?
@@ -147,23 +171,47 @@ try:
     rows = json.load(sys.stdin) or []
 except Exception:
     rows = []
+def age(r):
+    try:
+        ts = datetime.strptime(r["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        return time.time() - ts
+    except Exception:
+        return 0.0
+def order(r):
+    try:
+        return datetime.strptime(r["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return 0.0
 rows = [r for r in rows if (r.get("context") or "") == "local-ci"]
 if not rows:
     print("none"); raise SystemExit
-rows.sort(key=lambda r: r.get("created_at") or "")
-r = rows[-1]
-state = r.get("state") or "none"
-try:
-    ts = datetime.strptime(r["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
-    if state == "pending" and time.time() - ts >= stale:
-        state = "none"
-except Exception:
-    pass
-print(state)' "$PENDING_STALE_MIN" 2>/dev/null
+rows.sort(key=order)
+newest = rows[-1]
+if (newest.get("state") or "") == "pending":
+    # A fresh pending is a run happening now; an abandoned one is re-gateable.
+    print("pending" if age(newest) < stale else "none")
+    raise SystemExit
+term = [r for r in rows if (r.get("state") or "") != "pending"]
+if not term:
+    print("none"); raise SystemExit
+state = term[-1].get("state") or "none"
+if state == "error":
+    errors = 0
+    for r in reversed(term):
+        if (r.get("state") or "") == "error":
+            errors += 1
+        else:
+            break
+    print("gate-error-loop" if errors >= 2 else "none")
+else:
+    print(state)' "$PENDING_STALE_MIN" 2>/dev/null
 }
 
-# merge_pr <pr> <gated-sha>: merge only a green that is still the head and not
-# BEHIND. --match-head-commit closes the last microsecond of that race.
+# merge_pr <pr> <gated-sha>: merge only a green that is still the head, not
+# BEHIND, and green on **both** gates. --match-head-commit closes the last
+# microsecond of the head race; hosted_authorises closes the one that mattered
+# (t_cb33cb6e: PR #95 merged on `local-ci` alone while its hosted `docker` job
+# was red, which ops/POLICY.md rule 1 has forbidden since t_6764707c).
 merge_pr() {
   local pr="$1" sha="$2" view got gstate
   view=$(view_pr "$pr"); got=${view%% *}; gstate=${view#* }
@@ -171,11 +219,68 @@ merge_pr() {
     log "stale-green discarded $sha"
     return 0
   fi
+  if ! hosted_authorises "$pr" "$sha"; then return 0; fi
   if gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then
-    log "merged PR #$pr at ${sha:0:12}"
+    log "merged PR #$pr at ${sha:0:12} -- authorised by $HOSTED_WHY"
   else
     log "merge failed for PR #$pr at ${sha:0:12}; re-pick next pass"
   fi
+}
+
+# hosted_authorises <pr> <sha>: POLICY rule 1's hosted half. 0 authorises the
+# merge and sets HOSTED_WHY to the gate that did it (the merge log must say
+# which one, so a merge on the bootstrap exception is never indistinguishable
+# from a clean both-gates merge). A red that master fails too, and that a card
+# owns, is the only exception; everything else -- red, pending, absent,
+# unreadable -- is a refusal.
+hosted_authorises() {
+  local pr="$1" sha="$2" verdict jobs excused unexcused
+  HOSTED_WHY=""
+  verdict=$(hosted_verdict "$sha")
+  case "$verdict" in
+    green)
+      HOSTED_WHY="local-ci + hosted ci (both green on the head SHA)"
+      return 0 ;;
+    pending|absent|'?')
+      log "PR #$pr ${sha:0:12}: hosted ci is $verdict; not merging (missing is not a pass)"
+      return 1 ;;
+    red:*)
+      jobs=${verdict#red:}
+      excused=$(hcg_excused "$jobs")
+      unexcused=$(hcg_unexcused "$jobs" "$excused")
+      if [ -n "$unexcused" ]; then
+        log "PR #$pr ${sha:0:12}: hosted ci RED ($(printf '%s' "$unexcused" | paste -sd ',' -)); not merging"
+        hcg_comment_refusal "$pr" "$sha" "$unexcused"
+        return 1
+      fi
+      HOSTED_WHY="local-ci + hosted exception ($excused listed in ops/ci/hosted-gate-exceptions, red on master too)"
+      log "PR #$pr ${sha:0:12}: hosted ci RED but excused -- $excused"
+      return 0 ;;
+    *)
+      log "PR #$pr ${sha:0:12}: hosted ci verdict '$verdict' is unusable; not merging"
+      return 1 ;;
+  esac
+}
+
+# hosted_red_refusal <pr> <sha>: 0 only for a red the exception does not cover.
+# Step 3 is ~15 minutes of host time, and a head the hosted gate will refuse is
+# not worth a suite; the merge itself still re-decides on the head it merges.
+# A pending run is deliberately not a refusal here: the gate and the hosted run
+# should overlap, or every merge would wait for one and then the other.
+hosted_red_refusal() {
+  local pr="$1" sha="$2" verdict jobs excused unexcused
+  verdict=$(hosted_verdict "$sha")
+  case "$verdict" in
+    red:*) ;;
+    *) return 1 ;;
+  esac
+  jobs=${verdict#red:}
+  excused=$(hcg_excused "$jobs")
+  unexcused=$(hcg_unexcused "$jobs" "$excused")
+  [ -n "$unexcused" ] || return 1
+  log "PR #$pr head ${sha:0:12}: hosted ci RED ($(printf '%s' "$unexcused" | paste -sd ',' -)); not gating"
+  hcg_comment_refusal "$pr" "$sha" "$unexcused"
+  return 0
 }
 
 CANDIDATES=$(gh pr list --state open --limit 100 \
@@ -225,10 +330,17 @@ for PR in $PICKS; do
   STATE=$(status_of "$SHA")
   case "$STATE" in
     # A red head is waiting on its author and a live pending is already being
-    # gated, so neither is ours to act on now. Skipping them (rather than ending
-    # the pass) keeps the queue draining behind them.
-    pending|failure|error|'?')
+    # gated, so neither is ours to act on now. A read failure is not a result
+    # either. Skipping them (rather than ending the pass) keeps the queue
+    # draining behind them. `error` is deliberately absent: a killed/crashed
+    # run is not a measurement, so that head falls through and is re-gated.
+    pending|failure|'?')
       log "PR #$PR head ${SHA:0:12}: local-ci is $STATE; not gating"
+      continue ;;
+    # Two `error` runs on one SHA means re-gating loops: stop retrying and
+    # leave the head for a human/agent (t_33fbea74).
+    gate-error-loop)
+      log "PR #$PR head ${SHA:0:12} gate-error-loop: 2 consecutive errors; not gating"
       continue ;;
   esac
 
@@ -237,6 +349,11 @@ for PR in $PICKS; do
     merge_pr "$PR" "$SHA"
     exit 0
   fi
+
+  # A head whose hosted run is red in a way the exception does not cover cannot
+  # merge even if this gate goes green, so refuse it before spending ~15 minutes
+  # of host time (t_cb33cb6e). The merge itself re-decides on the head it merges.
+  if hosted_red_refusal "$PR" "$SHA"; then continue; fi
 
   # Step 3+4: gate under this pass's lock, then merge in the same pass.
   log "PR #$PR head ${SHA:0:12} has no usable local-ci status; gating"

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Benchy watchdog: silent when healthy, prints only state changes.
+# Acceptance tests: ops/bin/test-watchdog-venv (venv + API probes) and
+# ops/bin/test-watchdog-worktrees (the orphan sweep) — both drive this file
+# through their own --*-only entrypoint and touch no live state.
 set -uo pipefail
 
 # The shared toolchain lives at the repo root; WATCHDOG_ROOT is overridable so
@@ -24,6 +27,9 @@ venv_probe() {
   venv_sh "test -x '$py' && '$py' -c 'import benchy'" >/dev/null 2>&1
 }
 
+msg=""
+add() { msg="${msg}$1"$'\n'; }
+
 # `--probe-only` runs just the venv check and reports it; ops/bin/test-watchdog-venv
 # drives this so no docker/gh/dispatch side effect fires during the test.
 if [ "${1:-}" = "--probe-only" ]; then
@@ -32,11 +38,317 @@ if [ "${1:-}" = "--probe-only" ]; then
   exit 1
 fi
 
+# ---- Orphaned task worktree sweep -------------------------------------------
+# `git worktree add <dir>` refuses when <dir> already exists, the worker retries,
+# and after two failures the card auto-blocks (t_3eec7ff3 and t_d7eba5a1 both
+# died this way on 2026-12-04). A dir whose .git file does not resolve cannot be
+# a live worktree -- git itself refuses to operate on it -- so move it aside
+# rather than delete it, and let the next dispatch recreate it.
+#
+# "Admin dir is gone" is NOT "the card is dead": on 2026-12-04 a WSL-side
+# `git worktree prune` deleted .git/worktrees/t_3eec7ff3 while qa's run 187 was
+# still executing inside that directory (open cwd, uncommitted probe files).
+# Moving it would have destroyed that work, so every candidate is resolved to its
+# card first and only evidence-backed "nobody is here" may be moved.
+WORKTREE_STALE_MIN="${WATCHDOG_WORKTREE_STALE_MIN:-60}"
+KANBAN_DB="${WATCHDOG_KANBAN_DB:-${HERMES_KANBAN_DB:-C:/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/kanban.db}}"
+
+# Compare worktree paths by shape, not spelling: the board stores C:\Users\...,
+# git-bash walks /c/Users/... and WSL /mnt/c/Users/..., and any of them may
+# arrive with a trailing slash or in a different case (Windows paths are
+# case-insensitive).
+path_key() {
+  local p="$1"
+  p="${p//\\//}"
+  case "$p" in
+    /mnt/[A-Za-z]/*) p="${p#/mnt/}"; p="${p:0:1}:/${p:2}" ;;
+    /[A-Za-z]/*)     p="${p:1}";     p="${p:0:1}:/${p:2}" ;;
+  esac
+  while [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  printf '%s' "$p" | tr '[:upper:]' '[:lower:]'
+}
+
+# A recorded worker_pid lives in whichever pid namespace spawned it, and the
+# watchdog does not necessarily share it: git-bash's `kill` cannot even see a
+# native Windows pid (verified 2026-12-04: `kill -0 <explorer.exe winpid>`
+# answers "No such process"), while a WSL worker is invisible from Windows. All
+# three probes are tried, and the bias is deliberate: a false "alive" only costs
+# a skipped sweep (the next pass retries), while a false "dead" moves a running
+# worker's directory out from under it.
+pid_alive() {
+  local pid="${1:-}"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" -gt 0 ] || return 1
+  # `</dev/null` on the external probes is not cosmetic: this function is called
+  # from a loop over board rows, and on git-bash `wsl.exe` reads and drains the
+  # loop's stdin, which silently swallowed every remaining row (t_6cd6a4eb,
+  # found in review). The caller also snapshots its rows first; both guards stay,
+  # because either one alone would let a future caller reintroduce the drain.
+  kill -0 "$pid" 2>/dev/null && return 0
+  ps -W 2>/dev/null </dev/null | awk -v p="$pid" 'NR > 1 && $4 == p { found = 1 } END { exit !found }' && return 0
+  command -v wsl >/dev/null 2>&1 && wsl bash -c "kill -0 $pid" </dev/null >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# Read worktree ownership straight from the board: kanban_query runs one SQL
+# statement; task_row maps a directory to "id|status|worker_pid|claim_lock|claim_expires",
+# one line per row that names it, or empty when the DB is unreadable or has no
+# row for this directory. Reading the DB directly beats asking `hermes kanban`,
+# which would put a Python start-up inside a cron job whose contract is to stay
+# cheap and silent.
+#
+# Two backends because the two hosts differ: git-bash (where cron runs this
+# script) ships sqlite3, WSL does not but has python3. `tr -d '\r'` is not
+# cosmetic -- the Windows sqlite3 CLI ends its rows with CRLF, and a trailing CR
+# on claim_expires makes the integer compare silently false, which is exactly
+# the "card looks dead" bug this sweep exists to avoid.
+kanban_query() {
+  local bin c
+  bin=$(command -v sqlite3 2>/dev/null)
+  if [ -z "${bin:-}" ]; then
+    for c in /c/msys64/mingw64/bin/sqlite3 /mingw64/bin/sqlite3 /usr/bin/sqlite3; do
+      [ -x "$c" ] && { bin="$c"; break; }
+    done
+  fi
+  if [ -n "${bin:-}" ]; then
+    "$bin" -readonly -noheader "$KANBAN_DB" "$1" 2>/dev/null | tr -d '\r'
+  elif command -v python3 >/dev/null 2>&1; then
+    KB="$KANBAN_DB" Q="$1" python3 -c '
+import os, sqlite3, sys
+db = os.environ["KB"].replace("?", "%3f")
+con = sqlite3.connect("file:" + db + "?mode=ro", uri=True)
+for row in con.execute(os.environ["Q"]):
+    print("|".join("" if v is None else str(v) for v in row))
+' 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+task_row() {
+  local key alt1 alt2
+  [ -f "$KANBAN_DB" ] || return 0
+  key=$(path_key "$1")
+  # The board stores whichever spelling its host used, so the same directory is
+  # matched as c:/x, /mnt/c/x and /c/x.
+  alt1="/mnt/${key:0:1}${key:2}"
+  alt2="/${key:0:1}${key:2}"
+  # EVERY matching row, not one (t_6cd6a4eb). `workspace_path` carries no unique
+  # index and kanban_create takes an explicit path, so one directory can be named
+  # by several rows: a retry, or a hand-inserted duplicate. With a bare `limit 1`
+  # the answer was whatever rowid order gave back, so a dead row stored first
+  # moved a live card's worktree out from under it. Liveness (pid, claim expiry)
+  # can only be judged in the shell, so the winner cannot be picked in SQL: the
+  # caller judges every row. The order below only makes the FIRST line the one
+  # worth naming when nothing is live.
+  kanban_query "select id||'|'||status||'|'||ifnull(worker_pid,'')||'|'||ifnull(claim_lock,'')||'|'||ifnull(claim_expires,'')
+                   from tasks
+                  where lower(rtrim(replace(workspace_path,'\\','/'),'/'))
+                        in ('${key//\'/''}','$alt1','$alt2')
+                  order by case status when 'running' then 0
+                                      when 'review'  then 1
+                                      else 2 end,
+                           id;"
+}
+
+# Native spelling for a path handed to git.exe: under git-bash `/c/...` is an MSYS
+# mount that native git cannot chdir to when path translation is off, while WSL
+# has no cygpath and needs the POSIX spelling unchanged.
+native_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
+
+# ---- Cross-OS prune guard ---------------------------------------------------
+# A registration records its worktree's path in the spelling of whichever binary
+# created it: Windows git writes `gitdir: C:/...`, WSL git writes
+# `gitdir: /mnt/c/...`, and neither binary can resolve the other's spelling.
+# `git worktree prune` then reads a LIVE registration as "gitdir file points to
+# non-existent location" and deletes it on the spot -- the expiry grace does not
+# apply to a broken gitfile (reproduced 2026-12-08 on git 2.56.1 and 2.34.1;
+# `worktree add`, `gc`, `status`, `fetch` and `worktree remove` do NOT prune, so
+# only an explicit `prune` can do this).
+#
+# That is what took seven live card worktrees on 2026-12-08: one WSL-side prune
+# removed every Windows-created admin dir in a single pass (a `--dry-run` from
+# WSL still lists all eleven of them), and a Windows-side prune removes the
+# WSL-created `ci-pr-*` registrations the other way around. `git worktree lock`
+# is the one git-native defence: prune skips a locked registration whatever
+# spelling it carries. Locking costs a live card nothing -- git operates
+# normally inside a locked worktree, and it is the sweep below that moves a tree
+# aside, not git -- so reclaim is unaffected.
+GUARD_REASON="${WATCHDOG_GUARD_REASON:-benchy: cross-OS prune guard (ops/bin/watchdog.sh owns this lock)}"
+
+# Is the card that owns this directory still being worked? Keyed on the
+# directory's own name, never on workspace_path: a card can carry a scratch
+# workspace while its `.worktrees/<id>` tree is the one a worker is editing, and
+# t_163b10a5, t_1f72cba7 and t_bbf205de were all in exactly that shape when
+# they were pruned.
+task_live_by_id() {
+  local id="${1//\'/''}" status
+  status=$(kanban_query "select status from tasks where id='$id' limit 1;")
+  case "$status" in running|review) return 0 ;; *) return 1 ;; esac
+}
+
+# Lock every worktree that could still lose work, and unlock the ones that
+# provably cannot: a registration nobody protects is one prune away from
+# stranding the card, while a lock nobody releases keeps a dead tree's admin
+# entry forever. "Could lose work" = the card is running/review, the tree holds
+# changes that exist nowhere else, or its HEAD carries commits origin/master
+# does not. A finished, clean, fully merged tree is unlockable: prune drops only
+# the registration, and the branch itself lives in the main repo.
+worktree_lock_guard() {
+  local root dirty live merged locked=0 unlocked=0 d id adm
+  root=$(native_path "${1:-$PWD}")
+  [ -d "$root/.worktrees" ] || return 0
+  for d in "$root"/.worktrees/t_*/; do
+    d="${d%/}"
+    id=$(basename "$d")
+    [ -e "$d/.git" ] || continue
+    adm=$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null) || continue
+    live=0; task_live_by_id "$id" && live=1
+    dirty=0
+    [ -n "$(git -C "$d" status --porcelain 2>/dev/null | head -1)" ] && dirty=1
+    # Commits the shared history does not have yet are work to preserve too, even
+    # when the tree itself is clean (t_163b10a5's tree was clean and its branch
+    # unmerged when it was pruned).
+    merged=0
+    git -C "$d" merge-base --is-ancestor HEAD origin/master >/dev/null 2>&1 && merged=1
+    if [ "$live" = 1 ] || [ "$dirty" = 1 ] || [ "$merged" = 0 ]; then
+      [ -f "$adm/locked" ] && continue
+      git -C "$root" worktree lock --reason "$GUARD_REASON" "$d" >/dev/null 2>&1 \
+        && locked=$((locked + 1))
+    else
+      [ -f "$adm/locked" ] || continue
+      git -C "$root" worktree unlock "$d" >/dev/null 2>&1 \
+        && unlocked=$((unlocked + 1))
+    fi
+  done
+  if [ "$locked" -gt 0 ]; then
+    add "Locked ${locked} worktree(s) against a cross-OS 'git worktree prune'."
+  fi
+  if [ "$unlocked" -gt 0 ]; then
+    add "Unlocked ${unlocked} finished, clean worktree(s) so they can be reclaimed."
+  fi
+}
+
+# The registration a worktree directory claims (`gitdir:` line of its .git file),
+# or nothing when the file is absent/unreadable. Used only to drop a registration
+# whose tree the sweep is moving aside.
+admin_of() {
+  local d="$1" gid
+  gid=$(sed -n 's/^gitdir:[[:space:]]*//p' "$d/.git" 2>/dev/null | head -1 | tr -d '\r')
+  [ -n "$gid" ] || return 1
+  gid="${gid%/.git}"
+  case "$gid" in */worktrees/*) printf '%s' "$gid" ;; *) return 1 ;; esac
+}
+
+# Move the worktrees in <root>/.worktrees whose git admin dir is gone, skipping
+# any whose card is still live, and report what happened in one line.
+worktree_sweep() {
+  local root d base rows line id now skip
+  local rid rstatus rpid rlock rexp moved=0 listed="" skipped="" adm
+  local -a rowlines
+  root=$(native_path "${1:-$PWD}")
+  now=$(date +%s)
+  [ -d "$root/.worktrees" ] || return 0
+  for d in "$root"/.worktrees/*/; do
+    d="${d%/}"
+    [ -e "$d/.git" ] || continue
+    # Healthy worktree: git resolves its admin dir, so there is nothing to do.
+    git -C "$d" rev-parse --git-dir >/dev/null 2>&1 && continue
+    base=$(basename "$d")
+    id="" skip=""
+    rows=$(task_row "$d")
+    if [ -n "$rows" ]; then
+      # Every row that names this directory gets a vote, and ONE live row is
+      # enough to keep it: a stale duplicate of the path must never move the
+      # directory out from under the card that is still using it (t_6cd6a4eb).
+      #
+      # Snapshot the rows into an array BEFORE judging any of them. A loop that
+      # reads the rows from its own stdin (`while … done <<<"$rows"`) loses every
+      # remaining row the moment a probe consumes stdin: on git-bash `wsl.exe`
+      # drains it, so a dead row processed first hid the live row and the live
+      # card's worktree was still moved. pid_alive also closes its probes' stdin;
+      # both guards stay because either alone breaks if the other changes.
+      rowlines=()
+      while IFS= read -r line; do
+        [ -n "$line" ] && rowlines+=("$line")
+      done <<<"$rows"
+      for line in "${rowlines[@]}"; do
+        IFS='|' read -r rid rstatus rpid rlock rexp <<<"$line"
+        [ -n "$id" ] || id="$rid"
+        case "$rstatus" in
+          running|review)
+            if { [ -n "$rpid" ] && pid_alive "$rpid"; } ||
+               { [ -n "$rlock" ] && { [ "${rexp:-0}" -gt "$now" ] 2>/dev/null; }; }; then
+              id="$rid" skip="$rstatus"
+              break
+            fi ;;
+        esac
+      done
+    else
+      # No row names this directory. Absence of a card is not evidence that the
+      # directory is unused: keep it while anything under it was touched inside
+      # the stale window, so the "nobody is here" claim rests on a census.
+      id="$base"
+      if [ -n "$(find "$d" -mmin -"$WORKTREE_STALE_MIN" -print -quit 2>/dev/null)" ]; then
+        skip="recent activity"
+      fi
+    fi
+    if [ -n "$skip" ]; then
+      skipped="${skipped:+$skipped, }$id ($skip, skipped)"
+      continue
+    fi
+    # The destination MUST stay dot-prefixed: the loop above globs
+    # `.worktrees/*/`, which never matches a leading dot, so a moved directory
+    # cannot be seen -- and moved again -- by a later pass. Renaming `.stale-*`
+    # to a plain name would start exactly that cascade.
+    # A registration still pointing at the directory we are about to move would
+    # make the next dispatch's `git worktree add` fail with "already registered
+    # worktree" -- the t_3eec7ff3 auto-block. Drop it together with the move, and
+    # release the prune guard first so the tree is reclaimable at all.
+    adm=$(admin_of "$d" || true)
+    [ -n "$adm" ] && [ -f "$adm/locked" ] && \
+      git -C "$root" worktree unlock "$d" >/dev/null 2>&1
+    if mv "$d" "$root/.worktrees/.stale-${base}-$(date +%Y%m%d-%H%M%S)" 2>/dev/null; then
+      moved=$((moved + 1))
+      listed="${listed:+$listed, }$id"
+      if [ -n "$adm" ] && [ -d "$adm" ] && [ "$(basename "$adm")" = "$base" ]; then
+        rm -rf "$adm"
+      fi
+    fi
+  done
+  [ "$moved" -gt 0 ] || return 0
+  add "Moved ${moved} orphaned task worktree(s) aside (.git does not resolve): ${listed}${skipped:+, }${skipped}"
+}
+
+# `--worktrees-only` runs just the orphan sweep and prints the message it would
+# add; ops/bin/test-watchdog-worktrees drives it against a scratch root and a
+# fake board DB, so the suite never reads the live board or touches the real
+# .worktrees/.
+if [ "${1:-}" = "--worktrees-only" ]; then
+  # WATCHDOG_ROOT is the repo root under WSL; under git-bash /mnt/c does not
+  # exist, so fall back to the cwd when it is the checked-out repo.
+  sweep_root="$WATCHDOG_ROOT"
+  [ -d "$sweep_root/.worktrees" ] || sweep_root="$PWD"
+  worktree_sweep "$sweep_root"
+  printf '%s' "$msg"
+  exit 0
+fi
+
+# `--lock-only` runs just the cross-OS prune guard. ops/bin/test-watchdog-worktrees
+# drives it against a scratch repo and a fake board, so the suite neither locks
+# the real .worktrees/ nor reads the live board.
+if [ "${1:-}" = "--lock-only" ]; then
+  guard_root="$WATCHDOG_ROOT"
+  [ -d "$guard_root/.worktrees" ] || guard_root="$PWD"
+  worktree_lock_guard "$guard_root"
+  printf '%s' "$msg"
+  exit 0
+fi
+
 # Sourced by a test: expose the helpers above and run no checks.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
-
-msg=""
-add() { msg="${msg}$1"$'\n'; }
 
 # Benchy API/worker: start it after a reboot or crash. Health is cheap; the
 # nohup/setsid child must outlive this WSL invocation.
@@ -116,23 +428,13 @@ elif [ -n "${ci:-}" ]; then
   fi
 fi
 
-# Orphaned task worktrees block the dispatcher. `git worktree add <dir>` refuses
-# when <dir> already exists, the worker retries, and after two failures the card
-# auto-blocks (t_3eec7ff3 and t_d7eba5a1 both died this way on 2026-12-04). A dir
-# whose .git file does not resolve cannot be a live worktree -- git itself refuses
-# to operate on it -- so move it aside rather than delete it, and let the next
-# dispatch recreate it.
-if [ -d .worktrees ]; then
-  moved=0
-  for d in .worktrees/*/; do
-    [ -e "$d/.git" ] || continue
-    if ! git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
-      dest=".worktrees/.stale-$(basename "$d")-$(date +%Y%m%d-%H%M%S)"
-      mv "$d" "$dest" 2>/dev/null && moved=$((moved + 1))
-    fi
-  done
-  [ "$moved" -gt 0 ] && add "Moved ${moved} orphaned task worktree(s) aside (.git does not resolve)"
-fi
+# Orphaned task worktrees block the dispatcher (see worktree_sweep above for the
+# full history): move aside the ones whose git admin dir is gone, never one whose
+# card still has a live worker or an unexpired claim. Lock the live ones first:
+# a registration that a cross-OS `git worktree prune` can delete is the very way
+# a worktree becomes an orphan while its worker is still running (2026-12-08).
+worktree_lock_guard "$PWD"
+worktree_sweep "$PWD"
 
 # Queue pump — respect the running cap from ops/BUDGET.md (5 running cards).
 # --max passes the remaining headroom: without it a single pass spawns every
