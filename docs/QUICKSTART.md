@@ -255,8 +255,9 @@ benchy ci <run_id>
 The full command surface, with every flag, is in [`CLI.md`](CLI.md). Every data
 command supports `--json`;
 exit codes are stable (`0` success, `1` failed measurement/verification, `2`
-usage/API error, `3` infrastructure error, `4` reachable but not healthy — `benchy
-health` got an answer that was not `status: "ok"`).
+usage/API error, `3` infrastructure error, `4` reachable but not healthy —
+`benchy health` got an answer that was not `status: "ok"` — or a refused handoff,
+where `benchy handoff evaluate` printed a `BLOCKED`/`UNSUPPORTED` verdict).
 
 ## 8. Housekeeping
 

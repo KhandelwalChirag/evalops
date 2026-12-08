@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from benchy.artifacts import ArtifactStore
+from benchy.artifacts import ArtifactStore, trial_artifact_name
 from benchy.hashing import now
 from benchy.states import FailureClass, TrialState
 from benchy.store import Store
@@ -65,7 +65,7 @@ def record_exclusion(
         store,
         run,
         payload,
-        f"trial/{trial.trial_id}/exclusion.json",
+        trial_artifact_name(trial.trial_id, trial.attempts or 1, "exclusion.json"),
         kind="exclusion",
     )
     evidence["exclusion"] = artifact.sha256

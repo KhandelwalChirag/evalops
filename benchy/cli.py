@@ -26,7 +26,7 @@ from benchy.context import AppContext
 from benchy.costing import display_cost, normalize_status
 from benchy.demo import run_demo, wait_for_run
 from benchy.doctor import run_doctor
-from benchy.errors import BenchyError
+from benchy.errors import BenchyError, HandoffBlocked
 from benchy.hashing import canonical_json
 from benchy.launch import dashboard_source, dashboard_url
 from benchy.report import EvidenceService
@@ -37,6 +37,7 @@ EXIT_FAILED_MEASUREMENT = 1
 EXIT_USAGE = 2
 EXIT_INFRA = 3
 EXIT_DEGRADED = 4  # API reachable but not reporting status=ok
+EXIT_BLOCKED = 4  # handoff refused: the printed verdict is BLOCKED/UNSUPPORTED
 
 
 def _print(value: Any, as_json: bool = False) -> None:
@@ -1092,7 +1093,28 @@ def _parse_arm_specs(values: list[str] | None) -> list[dict[str, Any]]:
     return [_parse_arm_spec(value) for value in (values or [])]
 
 
+def _print_handoff_verdict(verdict: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        _print(verdict, True)
+        return
+    print(f"status     {verdict.get('status')}")
+    print(
+        f"harness    {verdict.get('manifest_id')} "
+        f"{verdict.get('harness_status')}"
+    )
+    for gate in verdict.get("failing_gates") or []:
+        required = "  required" if gate.get("required") else ""
+        print(f"gate       {gate.get('name')}  {gate.get('status')}{required}")
+    print(f"diagnosis  {verdict.get('diagnosis')}")
+    print(f"next       {verdict.get('next_step')}")
+    artifact = verdict.get("artifact") or {}
+    if artifact:
+        print(f"artifact   {artifact.get('path')}  sha256={artifact.get('sha256')}")
+
+
 def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
+    """Evaluate a repo. Exit codes: 0 ok, 1 failed measurement, 2 usage, 4 blocked."""
+
     context = _local_context(args)
     try:
         models = [m.strip() for m in args.model.split(",") if m.strip()]
@@ -1113,21 +1135,26 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return EXIT_USAGE
         handoff = context.handoff()
-        payload = handoff.evaluate(
-            repo_url=args.repo,
-            commit=args.commit,
-            subdir=args.subdir,
-            benchmark_version_id=args.benchmark,
-            task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
-            model_refs=models,
-            arms=arms,
-            benchmark_family=args.family,
-            freeze=not args.no_freeze,
-            trials_per_task=args.trials,
-            verification_repeats=args.repeats,
-            wait=not args.no_wait,
-            timeout_s=args.timeout,
-        )
+        try:
+            payload = handoff.evaluate(
+                repo_url=args.repo,
+                commit=args.commit,
+                subdir=args.subdir,
+                benchmark_version_id=args.benchmark,
+                task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
+                model_refs=models,
+                arms=arms,
+                benchmark_family=args.family,
+                freeze=not args.no_freeze,
+                trials_per_task=args.trials,
+                verification_repeats=args.repeats,
+                wait=not args.no_wait,
+                timeout_s=args.timeout,
+            )
+        except HandoffBlocked as exc:
+            # A refusal is a verdict, not a crash: print it and exit 4.
+            _print_handoff_verdict(exc.verdict, args.json)
+            return EXIT_BLOCKED
         _print(payload, args.json)
         if "arms" in payload:
             if not args.json:
@@ -1545,6 +1572,11 @@ def build_parser() -> argparse.ArgumentParser:
     handoff = sub.add_parser("handoff", help="repository evaluation handoff (repo -> run -> checkpoints -> repair)")
     hf_sub = handoff.add_subparsers(required=True)
     p = hf_sub.add_parser("evaluate", help="clone, gate, freeze, plan, run, repair, and verify a repo")
+    p.description = (
+        "Clone, gate, freeze, plan, run, repair, and verify a repo. A repo that "
+        "fails the onboarding gates prints a BLOCKED/UNSUPPORTED verdict (with the "
+        "artifact path and sha256) and exits 4 (EXIT_BLOCKED)."
+    )
     common(p, needs_api=False)
     p.add_argument("--repo", required=True, help="HTTPS repo URL, file path, or fixture://demo-harness")
     p.add_argument("--commit", default="")
