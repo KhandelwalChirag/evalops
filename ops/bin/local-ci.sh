@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Local CI gate: run the required checks on a PR head and post a `local-ci`
-# commit status. Replaces GitHub-hosted Actions on this repo (no billing).
+# commit status. The fast, offline merge gate; the hosted `ci` workflow is the
+# independent second opinion (see ops/POLICY.md rule 1).
 #
 # Usage: ops/bin/local-ci.sh <pr-number>
 # Exit: 0 success, 1 failed, 2 usage/lock/infra, 3 head moved during the run.

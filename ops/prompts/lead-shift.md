@@ -8,8 +8,14 @@
    - split anything over ~400 changed lines;
    - assign `dev1` or `dev2`.
 4. Review open PRs:
-   - the required gate is **`local-ci`**, not GitHub Actions. Actions is
-     disabled because of account billing; its red runs are noise.
+   - two required gates on the exact head SHA: **`local-ci`** (fast, offline,
+     the merge gate) and the hosted **`ci`** workflow (independent second
+     opinion, and the only one that covers macOS).
+   - `gh run list --workflow ci --commit <sha>` says where the hosted run
+     stands: queued or in progress means wait; red, cancelled, neutral, a skip
+     outside the nightly-only cells (`provider`, `agent-eval`, `harness-matrix`),
+     or no run at all means blocked. Branch protection enforces `local-ci` only,
+     so this check is yours to make.
    - if the head SHA has no `local-ci` status, run
      `wsl bash /mnt/c/Users/hkhan/evalops/ops/bin/local-ci.sh <n>`; it takes
      about 12 minutes and posts the status.
@@ -18,8 +24,8 @@
      A `pending` older than ~20 minutes has no live run behind it: treat it as
      absent and run the gate again.
    - `gh pr diff <n>`; review against the card;
-   - merge only when `local-ci` is success on the exact head SHA and the
-     review checklist in your SOUL passes;
+   - merge only when `local-ci` **and** the hosted `ci` run are both success on
+     the exact head SHA and the review checklist in your SOUL passes;
    - otherwise comment a specific change list and leave it open.
 5. Run `hermes kanban dispatch` to start ready cards.
 6. Reply with: assigned, merged, blocked, and what you need from `chief` or
