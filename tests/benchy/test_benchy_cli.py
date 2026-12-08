@@ -668,6 +668,7 @@ def test_cli_nested_command_alone_shows_its_own_usage(command, capsys):
     assert exc.value.code == EXIT_USAGE
     captured = capsys.readouterr()
     assert "AttributeError" not in captured.err
+    assert "_command" not in captured.err  # no internal dest names in user-facing output
     usage_lines = [line for line in captured.err.splitlines() if line.startswith("usage:")]
     assert usage_lines, captured.err
     assert usage_lines[0].startswith(f"usage: benchy {command} "), usage_lines[0]
