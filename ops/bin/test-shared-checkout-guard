@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Acceptance test for ops/git-hooks/pre-commit (shared-checkout commit guard).
+#
+# Exercises the hook in throwaway repos so a failing guard is caught before it
+# is relied on. Cases:
+#   1. commit in the configured shared checkout      -> blocked (rc 1)
+#   2. same, with BENCHY_ALLOW_SHARED_COMMIT=1       -> allowed (rc 0)
+#   3. commit in any other checkout                  -> allowed (rc 0)
+#   4. commit from a subdirectory of the shared tree -> blocked (rc 1)
+#
+# Usage: bash ops/bin/test-shared-checkout-guard
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+hooks=$(cd "$here/../git-hooks" && (pwd -W 2>/dev/null || pwd))
+# `pwd -W` yields a native C:/ path under git-bash; native git cannot read
+# MSYS paths like /tmp. On Linux `pwd -W` fails and the plain path is correct.
+tmp=$(cd "${TMPDIR:-/tmp}" && pwd -W 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")
+pass=0
+fail=0
+
+ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+no() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
+
+newrepo() { # $1 = slug; echoes the repo path
+  local d
+  d=$(mktemp -d "$tmp/guard-$1-XXXXXX") || return 1
+  git -C "$d" init -q || return 1
+  git -C "$d" config user.email guard@example.invalid
+  git -C "$d" config user.name guard-test
+  git -C "$d" config commit.gpgsign false
+  git -C "$d" config core.hooksPath "$hooks"
+  printf 'x\n' >"$d/f"
+  git -C "$d" add f
+  printf '%s' "$d"
+}
+
+# --- 1. shared root: blocked ------------------------------------------------
+r1=$(newrepo shared) || { echo "FAIL cannot create test repo"; exit 1; }
+out=$(BENCHY_SHARED_CHECKOUT="$r1" git -C "$r1" commit -m blocked 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'BLOCKED: refusing to commit in the shared checkout'; then
+  ok "shared checkout commit is blocked"
+else
+  no "shared checkout commit is blocked (rc=$rc): $out"
+fi
+
+# --- 2. deliberate override: allowed ---------------------------------------
+out=$(BENCHY_SHARED_CHECKOUT="$r1" BENCHY_ALLOW_SHARED_COMMIT=1 git -C "$r1" commit -m override 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ]; then
+  ok "BENCHY_ALLOW_SHARED_COMMIT=1 allows the commit"
+else
+  no "BENCHY_ALLOW_SHARED_COMMIT=1 allows the commit (rc=$rc): $out"
+fi
+
+# --- 3. another checkout: allowed ------------------------------------------
+r2=$(newrepo other) || { echo "FAIL cannot create second test repo"; exit 1; }
+out=$(BENCHY_SHARED_CHECKOUT="$r1" git -C "$r2" commit -m other 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ]; then
+  ok "commit in another checkout is allowed"
+else
+  no "commit in another checkout is allowed (rc=$rc): $out"
+fi
+
+# --- 4. subdirectory of the shared tree: blocked ---------------------------
+mkdir -p "$r1/sub"
+printf 'y\n' >"$r1/sub/g"
+git -C "$r1" add sub/g
+out=$(BENCHY_SHARED_CHECKOUT="$r1" git -C "$r1/sub" commit -m subdir 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'BLOCKED: refusing to commit in the shared checkout'; then
+  ok "commit from a subdirectory of the shared tree is blocked"
+else
+  no "commit from a subdirectory of the shared tree is blocked (rc=$rc): $out"
+fi
+
+# --- 5. /mnt/c spelling of the same Windows path still blocks --------------
+case "$r1" in
+  [A-Za-z]:/*)
+    drive=$(printf '%s' "${r1:0:1}" | tr 'A-Z' 'a-z')
+    alt="/mnt/$drive/${r1#?:/}"
+    printf 'z\n' >"$r1/g2"
+    git -C "$r1" add g2
+    out=$(BENCHY_SHARED_CHECKOUT="$alt" git -C "$r1" commit -m altspell 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'BLOCKED: refusing to commit in the shared checkout'; then
+      ok "/mnt/c spelling of the shared path is blocked (alt=$alt)"
+    else
+      no "/mnt/c spelling of the shared path is blocked (rc=$rc): $out"
+    fi
+    ;;
+esac
+
+printf '\npass=%d fail=%d\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]
+
