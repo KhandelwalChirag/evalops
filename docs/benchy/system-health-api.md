@@ -36,9 +36,12 @@ the process is serving; `benchy health` turns that into exit `0`.
 }
 ```
 
-- `checkout` is the directory *name* only. The endpoint is untrusted, so no
-  absolute path (and never a home directory) is exposed; `benchy doctor`
-  prints the full path on the local CLI.
+- `checkout` is the directory *name* only. The endpoint is unauthenticated and
+  rate-limit exempt, so no absolute path (and never a home directory) is
+  exposed. The absolute path of the running service's checkout is printed on
+  the service host by `ops/bin/benchy-service status` (its `server … cwd <dir>`
+  / `inspected   : <dir> …` lines), which reads `/proc/<pid>/cwd` — `/health`
+  never carries it.
 - `source` is `git` or `unknown`. A wheel install, a non-git tree, or a missing
   `git` binary yields `commit: null` and `source: "unknown"` without failing
   the response.
