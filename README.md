@@ -106,6 +106,23 @@ failure taxonomy, and evidence hashes. The product adds onboarding, planning, a
 durable queue, Guardian recovery, the API and web console, reports, and portable
 bundles. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) shows the split.
 
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `benchy/` | The product: API, durable queue, planner, Guardian, verifier, gateway, CLI, and the web console. |
+| `evalops/` | The measurement kernel: tasks, recipes, trials, verifier isolation, and evidence hashes. |
+| `docs/` | Product and operator documentation — the table above is the map; [`docs/QUICKSTART.md`](docs/QUICKSTART.md) is the walkthrough. |
+| `examples/` | Example benchmark suites and task fixtures for `benchy run` and the suite loaders. |
+| `scripts/` | Developer, launch, and release utilities, including the offline security audit. |
+| `tests/` | The `benchy` acceptance suite and the release-gate tests. |
+| `website/` | The static marketing site, including a committed real run bundle at `website/demo/bundle` that `benchy verify` checks offline. Not part of the installed package. |
+| `ops/` | Maintainers' agent control plane: team roles, policy, budget, the north star, dated reports, and the scripts that run local CI and the merge gate. Not part of the installed package or the runtime. |
+
+`install.sh`, `pyproject.toml`, `uv.lock`, and the `Makefile` are the install and
+build entry points; `.github/` holds the CI workflow, and `AGENTS.md` holds the
+operating rules for AI coding agents working in this repository.
+
 ## Known boundaries
 
 Short version: not a hosted SaaS, not a mid-trial resume system, not
