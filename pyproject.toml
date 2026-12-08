@@ -40,3 +40,10 @@ benchy = ["web/*.html", "web/*.js", "web/*.css", "web/assets/*", "fixtures/demo_
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Import the checkout under test, never whatever happens to be installed, and
+# keep the tests tree from shadowing the product packages. Under prepend import
+# mode pytest puts `tests/` on sys.path ahead of the distribution, so
+# `tests/benchy/` (a plain directory, no __init__.py) resolved `import benchy`
+# to an empty namespace package — the docker job in CI died with
+# "cannot import name 'SCHEMA_VERSION' from 'benchy' (unknown location)".
+pythonpath = ["."]

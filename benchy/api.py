@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
-from benchy import __version__
+from benchy import __version__, build_info
 from benchy.assistant_ops import incident_trace_view
 from benchy.benchmarks import register_local_suite, register_terminal_bench
 from benchy.config import Settings
@@ -570,6 +570,7 @@ def create_app(
     context: Optional[AppContext] = None,
     start_worker: Optional[bool] = None,
     system_health_service: Optional[SystemHealthService] = None,
+    build_identity: Optional[dict[str, Any]] = None,
 ) -> FastAPI:
     settings = settings or Settings.load()
     ctx = context or AppContext.create(settings, start_worker=False)
@@ -582,6 +583,9 @@ def create_app(
         groups=ctx.groups,
         project_id=ctx.project.project_id,
     )
+    # Pinned once when the app is built: /health must never shell out per
+    # request, and a stale checkout is a fact about this process, not the caller.
+    build = build_identity if build_identity is not None else build_info.build_identity()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -601,6 +605,7 @@ def create_app(
     )
     app.state.context = ctx
     app.state.system_health = system
+    app.state.build_identity = build
     http_security = HttpSecurityConfig.from_settings(settings)
     rate_limiter = RequestRateLimiter(
         http_security.rate_limit_per_min, http_security.rate_limit_burst
@@ -783,6 +788,10 @@ def create_app(
                 "executed": ctx.worker.executed,
             },
             "project_id": ctx.project.project_id,
+            # Identity of the code this process imported. Drift is reported as
+            # fields only: status stays "ok" because the watchdog restarts on a
+            # non-ok health, which would loop a stale-but-healthy server.
+            "build": dict(build),
             "time": time.time(),
         }
 

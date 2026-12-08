@@ -11,6 +11,8 @@ the budget, not dollars.
 - Max 1 full Docker suite per 6 hours; prefer targeted tests.
 - Marketing: max 4 posts and 12 replies per day.
 - No paid X API requests. No paid cloud compute without a human decision.
+- Public repo: standard GitHub-hosted runners are free; do not assume this for
+  private forks or larger runners.
 
 ## Quota rules
 
