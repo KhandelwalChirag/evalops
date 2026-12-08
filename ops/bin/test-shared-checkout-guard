@@ -1,12 +1,26 @@
 #!/usr/bin/env bash
-# Acceptance test for ops/git-hooks/pre-commit (shared-checkout commit guard).
+# Acceptance test for the shared-checkout commit guard.
 #
-# Exercises the hook in throwaway repos so a failing guard is caught before it
-# is relied on. Cases:
+# The guard is ops/git-hooks/pre-commit plus its byte-identical installs
+# ops/git-hooks/pre-merge-commit and ops/git-hooks/pre-rebase. Everything runs
+# in throwaway repos; the real checkout is never touched.
+#
+# Cases:
 #   1. commit in the configured shared checkout      -> blocked (rc 1)
 #   2. same, with BENCHY_ALLOW_SHARED_COMMIT=1       -> allowed (rc 0)
 #   3. commit in any other checkout                  -> allowed (rc 0)
 #   4. commit from a subdirectory of the shared tree -> blocked (rc 1)
+#   5. /mnt/c spelling of the same Windows path      -> blocked (rc 1)
+#   6. git merge --no-ff in the shared tree          -> blocked (rc 1), no commit
+#   7. git merge --no-ff in another checkout         -> allowed (rc 0) [control]
+#   8. git rebase in the shared tree                 -> blocked (rc 1), HEAD same
+#   9. BENCHY_ALLOW_SHARED_COMMIT=1 allows merge/rebase
+#  10. residual (documented): cherry-pick/revert are NOT blocked
+#  11. pre-commit, pre-merge-commit, pre-rebase are identical; the header says
+#      what is covered and what is residual
+#  12. cross-spelling: toplevel spelled /mnt/c..., shared path spelled C:/...
+#      (the direction WSL git produces in the real shared checkout). WSL git
+#      2.34.1 has no `git hook run`, so this drives a real commit.
 #
 # Usage: bash ops/bin/test-shared-checkout-guard
 set -uo pipefail
@@ -21,18 +35,30 @@ fail=0
 
 ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 no() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
+note() { printf 'note %s\n' "$1"; }
+
+init_repo() { # $1 = repo dir, $2 = hooks path
+  git -C "$1" init -q || return 1
+  git -C "$1" config user.email guard@example.invalid
+  git -C "$1" config user.name guard-test
+  git -C "$1" config commit.gpgsign false
+  git -C "$1" config core.hooksPath "$2"
+  printf 'x\n' >"$1/f"
+  git -C "$1" add f
+}
 
 newrepo() { # $1 = slug; echoes the repo path
   local d
   d=$(mktemp -d "$tmp/guard-$1-XXXXXX") || return 1
-  git -C "$d" init -q || return 1
-  git -C "$d" config user.email guard@example.invalid
-  git -C "$d" config user.name guard-test
-  git -C "$d" config commit.gpgsign false
-  git -C "$d" config core.hooksPath "$hooks"
-  printf 'x\n' >"$d/f"
-  git -C "$d" add f
+  init_repo "$d" "$hooks" || return 1
   printf '%s' "$d"
+}
+
+# Fixture commits inside a repo that IS the configured shared tree: allowed only
+# because the test sets the deliberate override. Used to build history for the
+# merge/rebase cases without bypassing the guard under test.
+fixture_commit() { # $1 = repo, $2 = message
+  BENCHY_ALLOW_SHARED_COMMIT=1 git -C "$1" commit -q -m "$2"
 }
 
 # --- 1. shared root: blocked ------------------------------------------------
@@ -93,6 +119,234 @@ case "$r1" in
     ;;
 esac
 
+# --- 6. git merge --no-ff in the shared tree: blocked ----------------------
+rm_repo=$(newrepo merge) || { echo "FAIL cannot create merge repo"; exit 1; }
+merge_base=$(git -C "$rm_repo" symbolic-ref --short HEAD)
+printf 'a\n' >"$rm_repo/a"
+git -C "$rm_repo" add a
+fixture_commit "$rm_repo" base
+git -C "$rm_repo" checkout -q -b side
+printf 'b\n' >"$rm_repo/b"
+git -C "$rm_repo" add b
+fixture_commit "$rm_repo" side
+git -C "$rm_repo" checkout -q "$merge_base"
+before=$(git -C "$rm_repo" rev-parse HEAD)
+out=$(BENCHY_SHARED_CHECKOUT="$rm_repo" git -C "$rm_repo" merge --no-ff side -m merge 2>&1)
+rc=$?
+after=$(git -C "$rm_repo" rev-parse HEAD)
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'BLOCKED: refusing to commit in the shared checkout' \
+   && [ "$before" = "$after" ]; then
+  ok "git merge --no-ff in the shared tree is blocked and creates no commit"
+else
+  no "git merge --no-ff in the shared tree is blocked (rc=$rc, head $before -> $after): $out"
+fi
+
+# --- 7. git merge --no-ff in another checkout: allowed (control) -----------
+merge_base=$(git -C "$r2" symbolic-ref --short HEAD)
+git -C "$r2" checkout -q -b side
+printf 'b\n' >"$r2/b"
+git -C "$r2" add b
+git -C "$r2" commit -q -m side
+git -C "$r2" checkout -q "$merge_base"
+before=$(git -C "$r2" rev-parse HEAD)
+out=$(BENCHY_SHARED_CHECKOUT="$r1" git -C "$r2" merge --no-ff side -m merge 2>&1)
+rc=$?
+after=$(git -C "$r2" rev-parse HEAD)
+if [ "$rc" -eq 0 ] && [ "$before" != "$after" ]; then
+  ok "git merge --no-ff in another checkout is allowed (control)"
+else
+  no "git merge --no-ff in another checkout is allowed (rc=$rc): $out"
+fi
+
+# --- 8. git rebase in the shared tree: blocked, HEAD unchanged -------------
+rr=$(newrepo rebase) || { echo "FAIL cannot create rebase repo"; exit 1; }
+rebase_base=$(git -C "$rr" symbolic-ref --short HEAD)
+printf 'a\n' >"$rr/a"
+git -C "$rr" add a
+fixture_commit "$rr" base
+git -C "$rr" checkout -q -b topic
+printf 't\n' >"$rr/t"
+git -C "$rr" add t
+fixture_commit "$rr" topic
+git -C "$rr" checkout -q "$rebase_base"
+printf 'b\n' >"$rr/b"
+git -C "$rr" add b
+fixture_commit "$rr" base-2
+git -C "$rr" checkout -q topic
+before=$(git -C "$rr" rev-parse HEAD)
+out=$(BENCHY_SHARED_CHECKOUT="$rr" git -C "$rr" rebase "$rebase_base" 2>&1)
+rc=$?
+after=$(git -C "$rr" rev-parse HEAD)
+in_progress=no
+for d in rebase-merge rebase-apply; do
+  [ -e "$(git -C "$rr" rev-parse --git-path "$d")" ] && in_progress=yes
+done
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'BLOCKED: refusing to commit in the shared checkout' \
+   && [ "$before" = "$after" ] && [ "$in_progress" = no ]; then
+  ok "git rebase in the shared tree is blocked, HEAD unchanged, nothing in progress"
+else
+  no "git rebase in the shared tree is blocked (rc=$rc, head $before -> $after, in-progress=$in_progress): $out"
+fi
+
+# --- 9. the override also allows merge and rebase --------------------------
+ro=$(newrepo override) || { echo "FAIL cannot create override repo"; exit 1; }
+ov_base=$(git -C "$ro" symbolic-ref --short HEAD)
+fixture_commit "$ro" base
+git -C "$ro" checkout -q -b side
+printf 's\n' >"$ro/s"
+git -C "$ro" add s
+fixture_commit "$ro" side
+git -C "$ro" checkout -q "$ov_base"
+out=$(BENCHY_SHARED_CHECKOUT="$ro" BENCHY_ALLOW_SHARED_COMMIT=1 git -C "$ro" merge --no-ff side -m m 2>&1)
+rc=$?
+merge_ok=$([ "$rc" -eq 0 ] && echo yes || echo no)
+git -C "$ro" checkout -q -b topic
+printf 't\n' >"$ro/t"
+git -C "$ro" add t
+fixture_commit "$ro" topic
+git -C "$ro" checkout -q "$ov_base"
+printf 'u\n' >"$ro/u"
+git -C "$ro" add u
+fixture_commit "$ro" base-2
+git -C "$ro" checkout -q topic
+out2=$(BENCHY_SHARED_CHECKOUT="$ro" BENCHY_ALLOW_SHARED_COMMIT=1 git -C "$ro" rebase "$ov_base" 2>&1)
+rc2=$?
+if [ "$merge_ok" = yes ] && [ "$rc2" -eq 0 ]; then
+  ok "BENCHY_ALLOW_SHARED_COMMIT=1 allows merge and rebase"
+else
+  no "BENCHY_ALLOW_SHARED_COMMIT=1 allows merge and rebase (merge rc=$rc: $out; rebase rc=$rc2: $out2)"
+fi
+
+# --- 10. residual (documented): cherry-pick / revert are not blocked -------
+# git runs no pre-* hook for the sequencer, so the guard cannot see these. The
+# hook header documents that. If a future git starts running pre-commit here
+# (or a reference-transaction guard is added), this case fails loudly and the
+# header must be updated with it.
+rcp=$(newrepo residual) || { echo "FAIL cannot create residual repo"; exit 1; }
+res_base=$(git -C "$rcp" symbolic-ref --short HEAD)
+fixture_commit "$rcp" base
+git -C "$rcp" checkout -q -b picked
+printf 'p\n' >"$rcp/p"
+git -C "$rcp" add p
+fixture_commit "$rcp" picked
+pick_sha=$(git -C "$rcp" rev-parse HEAD)
+git -C "$rcp" checkout -q "$res_base"
+before=$(git -C "$rcp" rev-parse HEAD)
+out=$(BENCHY_SHARED_CHECKOUT="$rcp" git -C "$rcp" cherry-pick "$pick_sha" 2>&1)
+rc=$?
+after=$(git -C "$rcp" rev-parse HEAD)
+if [ "$rc" -eq 0 ] && [ "$before" != "$after" ]; then
+  ok "residual: git cherry-pick is NOT blocked (documented in the hook header)"
+else
+  no "residual: git cherry-pick now behaves differently (rc=$rc); update the hook header and flip this case: $out"
+fi
+out=$(BENCHY_SHARED_CHECKOUT="$rcp" git -C "$rcp" revert --no-edit HEAD 2>&1)
+rc=$?
+before=$after
+after=$(git -C "$rcp" rev-parse HEAD)
+if [ "$rc" -eq 0 ] && [ "$before" != "$after" ]; then
+  ok "residual: git revert is NOT blocked (documented in the hook header)"
+else
+  no "residual: git revert now behaves differently (rc=$rc); update the hook header and flip this case: $out"
+fi
+
+# --- 11. the three hook installs are identical, and the header is honest ---
+missing=""
+for h in pre-commit pre-merge-commit pre-rebase; do
+  [ -f "$hooks/$h" ] || missing="$missing $h"
+done
+if [ -z "$missing" ]; then
+  ok "pre-commit, pre-merge-commit and pre-rebase are installed"
+else
+  no "missing hook files:$missing"
+fi
+if [ -f "$hooks/pre-commit" ] && cmp -s "$hooks/pre-commit" "$hooks/pre-merge-commit" \
+   && cmp -s "$hooks/pre-commit" "$hooks/pre-rebase"; then
+  ok "the three hook installs are byte-identical (no drift)"
+else
+  no "the three hook installs differ; copy pre-commit over pre-merge-commit/pre-rebase"
+fi
+headtext=$(head -n 60 "$hooks/pre-commit" 2>/dev/null)
+for token in 'pre-merge-commit' 'pre-rebase' 'cherry-pick' 'revert'; do
+  if printf '%s' "$headtext" | grep -qi -- "$token"; then
+    ok "hook header documents '$token'"
+  else
+    no "hook header does not mention '$token'"
+  fi
+done
+
+# --- 12. cross-spelling: /mnt/c toplevel, C:/ shared path ------------------
+# The real failure mode under WSL git: toplevel resolves to /mnt/c/... while
+# BENCHY_SHARED_CHECKOUT (and the hook's default) is the C:/ spelling. The hook
+# normalizes both, but only a real commit proves it. WSL git 2.34.1 has no
+# `git hook run`, so a real `git commit` is the only valid probe.
+cross_mode=""
+rw=""
+wsl_repo=""
+win_path=""
+if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+  # Already running under Linux git. Put the throwaway repo on the Windows
+  # filesystem so the toplevel is /mnt/c/... and spell the shared path C:\...
+  if [ -d /mnt/c ] && command -v cmd.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
+    wt=$(cmd.exe /c echo %TEMP% 2>/dev/null | tr -d '\r')
+    if [ -n "${wt:-}" ]; then
+      wsl_win_tmp=$(wslpath -u "$wt" 2>/dev/null | tr -d '\r')
+    fi
+    if [ -n "${wsl_win_tmp:-}" ] && [ -d "$wsl_win_tmp" ]; then
+      rw=$(mktemp -d "$wsl_win_tmp/guard-wsl-XXXXXX" 2>/dev/null)
+      if [ -n "${rw:-}" ] && init_repo "$rw" "$hooks"; then
+        win_path=$(wslpath -w "$rw" 2>/dev/null | tr -d '\r')
+        wsl_repo=$rw
+        cross_mode=local
+      fi
+    fi
+  fi
+else
+  if command -v wsl.exe >/dev/null 2>&1; then
+    # git-bash: create a Windows repo, then let WSL git drive the commit. Its
+    # toplevel is /mnt/c/..., the shared path stays the native C:/ spelling.
+    rw=$(newrepo wsl) || rw=""
+    if [ -n "$rw" ]; then
+      drive=$(printf '%s' "${rw:0:1}" | tr 'A-Z' 'a-z')
+      wsl_repo="/mnt/$drive/${rw#?:/}"
+      win_path=$rw
+      # WSL git cannot read a C:/ core.hooksPath; point it at the same dir via
+      # the /mnt spelling (the real checkout uses the relative ops/git-hooks).
+      git -C "$rw" config core.hooksPath \
+        "/mnt/$(printf '%s' "${hooks:0:1}" | tr 'A-Z' 'a-z')/${hooks#?:/}"
+      cross_mode=wsl
+    fi
+  fi
+fi
+
+cross_git() { # cross_git <shared-value> <message>
+  if [ "$cross_mode" = wsl ]; then
+    timeout 120 wsl.exe bash -lc "cd '$wsl_repo' && BENCHY_SHARED_CHECKOUT='$1' git commit -m '$2'"
+  else
+    ( cd "$rw" && BENCHY_SHARED_CHECKOUT="$1" git commit -m "$2" )
+  fi 2>&1
+}
+
+if [ "$cross_mode" = wsl ] || [ "$cross_mode" = local ]; then
+  out=$(cross_git "$win_path" wslguard)
+  rc=$?
+  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'BLOCKED: refusing to commit in the shared checkout'; then
+    ok "cross-spelling: /mnt/c toplevel with a C:/ shared path is blocked (mode=$cross_mode)"
+  else
+    no "cross-spelling: /mnt/c toplevel with a C:/ shared path is blocked (rc=$rc): $out"
+  fi
+  # Negative control: the same WSL git with an unrelated shared path must
+  # commit. Without this, a broken WSL invocation would look like a pass.
+  out=$(cross_git "C:/__not_the_shared_checkout__" wslok)
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    ok "cross-spelling: the same repo commits when the shared path does not match (control)"
+  else
+    no "cross-spelling negative control failed (rc=$rc): $out"
+  fi
+else
+  note "skip cross-spelling case: no WSL git available from this shell"
+fi
+
 printf '\npass=%d fail=%d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
-

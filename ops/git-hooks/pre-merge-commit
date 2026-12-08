@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Guard: refuse commit-creating commands in the shared human/agent checkout.
+#
+# The shared tree (C:/Users/hkhan/evalops, /mnt/c/Users/hkhan/evalops) is
+# everyone's working directory: several agents edit it at once and it drifts
+# from origin/master. Commits made there accumulate unpublished and collide
+# with other agents (ops/POLICY.md, "Measurements and the record of record").
+#
+# INSTALLED AS THREE BYTE-IDENTICAL COPIES:
+#   pre-commit        git commit, git commit -a/--amend, and a merge commit
+#                     (git merge / git pull; pre-merge-commit is also run)
+#   pre-merge-commit  git merge when it creates a commit (e.g. --no-ff);
+#                     fast-forward merges create no commit and never fire
+#   pre-rebase        git rebase, before HEAD is rewritten
+#
+# COVERED (enforced here, asserted by ops/bin/test-shared-checkout-guard):
+#   git commit [-a|--amend], git merge --no-ff, git pull when it creates a
+#   merge commit, git rebase.
+#
+# RESIDUAL -- NOT COVERED, because git runs no pre-* hook for them:
+#   git cherry-pick, git revert   the sequencer writes commits directly
+#   git am                        runs pre-applypatch, never pre-commit
+#   git stash                     creates stash commits on refs/stash
+#   plumbing (git commit-tree, git fast-import, ...)
+#   Those are deliberate acts: do not run them in the shared tree. The residual
+#   behaviour is asserted in the acceptance suite so this header cannot drift
+#   from reality unannounced.
+#
+# Commit in your own worktree instead, or land the change as a PR:
+#   git worktree add ../<name> -b <branch> origin/master && cd ../<name>
+#
+# Enable in a clone:  git config core.hooksPath ops/git-hooks
+#   Keep that path RELATIVE: an absolute C:/ value is invisible to WSL git,
+#   which is how the old pre-push guard silently never fired under WSL.
+# Deliberate override: BENCHY_ALLOW_SHARED_COMMIT=1 git commit ...
+set -u
+
+shared=${BENCHY_SHARED_CHECKOUT:-c:/users/hkhan/evalops}
+
+norm() {
+  printf '%s' "$1" | tr '\\' '/' | tr '[:upper:]' '[:lower:]' \
+    | sed -e 's#^/mnt/\([a-z]\)/#\1:/#' -e 's#/*$##'
+}
+
+top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+
+if [ "$(norm "$top")" = "$(norm "$shared")" ]; then
+  if [ "${BENCHY_ALLOW_SHARED_COMMIT:-0}" = "1" ]; then
+    exit 0
+  fi
+  {
+    echo "BLOCKED: refusing to commit in the shared checkout: $top"
+    echo "  That tree is shared by every agent; commits made here drift from origin/master"
+    echo "  and collide with other agents' work. Use your own worktree:"
+    echo "    git worktree add ../<name> -b <branch> origin/master && cd ../<name>"
+    echo "  or land the change as a PR."
+    echo "  Deliberate override: BENCHY_ALLOW_SHARED_COMMIT=1 git commit ..."
+  } >&2
+  exit 1
+fi
+
+exit 0
