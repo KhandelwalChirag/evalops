@@ -54,8 +54,10 @@ benchy demo
 
 A fixture repository goes through onboarding gates, two tasks with two verifier
 repeats each, a planted OOM that Guardian recovers, a report, and a portable
-evidence bundle; the command exits `0` only if the bundle verifies. No key, no
-network, and no Docker are required for this fixture run.
+evidence bundle; the command exits `0` only if the bundle verifies. No key and no
+network are needed. Docker is used when it is reachable; onboarding gates fail
+closed without it, so on a Docker-less machine set `BENCHY_RUNTIME=process`
+explicitly to run the fixture on the host.
 
 Then prove the same bundle offline, without the API or its database:
 
