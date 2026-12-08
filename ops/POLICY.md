@@ -10,7 +10,8 @@ reviewer on the critical path.
 
 A PR may merge only when all of the following are true:
 
-1. Every required CI check is green on the exact head SHA.
+1. `local-ci` is **success** on the exact head SHA. GitHub Actions is disabled
+   on this repo (account billing); its red runs are not a gate.
 2. `lead` reviewed the diff against the card's acceptance criteria.
 3. For trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox),
    `qa` also reviewed and a test proves the invariant.
