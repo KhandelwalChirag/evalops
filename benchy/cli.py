@@ -31,6 +31,7 @@ from benchy.hashing import canonical_json
 from benchy.launch import dashboard_source, dashboard_url
 from benchy.report import EvidenceService
 from benchy.states import RunStatus
+from benchy.suites import SuiteNotFound, list_suites, load_suite, validate_manifest_file
 
 EXIT_OK = 0
 EXIT_FAILED_MEASUREMENT = 1
@@ -1218,6 +1219,63 @@ def cmd_handoff_repair(args: argparse.Namespace) -> int:
         context.close()
 
 
+def cmd_suites_list(args: argparse.Namespace) -> int:
+    rows = list_suites()
+    if args.json:
+        _print(rows, True)
+        return EXIT_OK
+    for row in rows:
+        state = "valid" if row["valid"] else f"INVALID ({len(row['errors'])} violation(s))"
+        print(f"{row['name']}  {row['version']}  {row['counted']} counted  {state}")
+    return EXIT_OK
+
+
+def cmd_suites_show(args: argparse.Namespace) -> int:
+    try:
+        suite = load_suite(args.name)
+    except SuiteNotFound as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    payload = suite.summary()
+    if args.json:
+        _print(payload, True)
+        return EXIT_OK
+    print(
+        f"{payload['name']} {payload['version']} "
+        f"({payload['counted']} counted, {len(payload['excluded'])} excluded)"
+    )
+    print(payload["description"])
+    for task_id in payload["task_ids"]:
+        status = str((payload["health"].get(task_id) or {}).get("status") or "unmeasured")
+        print(f"  {task_id:<22} {status}")
+    return EXIT_OK
+
+
+def cmd_suites_validate(args: argparse.Namespace) -> int:
+    try:
+        suite = load_suite(args.name)
+    except SuiteNotFound as exc:
+        if args.json:
+            _print({"suite": args.name, "path": "", "ok": False, "errors": [str(exc)]}, True)
+        else:
+            print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    errors = validate_manifest_file(suite.manifest_path)
+    ok = not errors
+    if args.json:
+        _print(
+            {"suite": suite.name, "path": str(suite.manifest_path), "ok": ok, "errors": errors},
+            True,
+        )
+    elif ok:
+        print(f"OK {suite.name}: {suite.counted} counted task(s), {len(suite.excluded)} excluded")
+    else:
+        print(f"INVALID {suite.name}: {len(errors)} violation(s)")
+        for error in errors:
+            print(f"  {error}")
+    return EXIT_OK if ok else EXIT_FAILED_MEASUREMENT
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="benchy", description=__doc__)
     parser.add_argument("--version", action="version", version=f"benchy {__version__}")
@@ -1485,6 +1543,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", required=True)
     p.add_argument("--repeats", type=int, default=3)
     p.set_defaults(func=cmd_benchmarks_health)
+
+    # suites (repository manifests: read-only, local context, no API)
+    suites = sub.add_parser("suites", help="repository suite manifests")
+    s_sub = suites.add_subparsers(required=True)
+    p = s_sub.add_parser("list", help="list repository suites")
+    common(p, needs_api=False)
+    p.set_defaults(func=cmd_suites_list)
+    p = s_sub.add_parser("show", help="show one suite manifest")
+    common(p, needs_api=False)
+    p.add_argument("name")
+    p.set_defaults(func=cmd_suites_show)
+    p = s_sub.add_parser("validate", help="validate one suite manifest (exit 1 on any violation)")
+    common(p, needs_api=False)
+    p.add_argument("name")
+    p.set_defaults(func=cmd_suites_validate)
 
     # models
     models = sub.add_parser("models", help="model catalog and endpoints")
