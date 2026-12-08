@@ -31,11 +31,13 @@ check_has() {
 # Milliseconds, so a duration bound is not truncated by the second-granularity
 # pair of `date +%s` reads that made kill-bounded fail about half the time
 # (t_68ec95e3). GNU date prints nanoseconds for %N; a BSD `date` returns a
-# literal "N", so that case falls back to whole seconds scaled to ms.
+# literal "N", so that case falls back to whole seconds and scales them ×1000
+# to milliseconds (n is in the same unit as GNU's %N, so the /1e6 below is one
+# conversion for both arms).
 now_ms() {
   local n
   n=$(date +%s%N)
-  case "$n" in *[!0-9]*) n=$(($(date +%s) * 1000000)) ;; esac
+  case "$n" in *[!0-9]*) n=$(($(date +%s) * 1000000000)) ;; esac
   echo $((n / 1000000))
 }
 
