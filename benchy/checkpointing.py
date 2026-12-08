@@ -246,10 +246,12 @@ class CheckpointManager:
         failure restarts it, a lost lease or a preemption requeues it — and each
         attempt captures its own checkpoint row (attempt 1 keeps a MID_TRIAL
         capture of the failed workspace, attempt 2 the TRIAL_BOUNDARY capture
-        that actually completed). The run's inventory is the set of *trial
-        boundaries*, not of captures, so it reports one entry per trial. That is
-        the row `store.latest_checkpoint`, `validate_run_checkpoints` and
-        `restore_preview` already resolve as the restorable state.
+        that actually completed). So it reports one entry per trial: that
+        trial's latest capture, rows ordered by `seq`. That is the row
+        `store.latest_checkpoint`, `validate_run_checkpoints` and
+        `restore_preview` already resolve as the restorable state. The entry's
+        `kind` is that capture's kind — it may be `MID_TRIAL` when the newest
+        capture is a preemption capture, not only `TRIAL_BOUNDARY`.
 
         Superseded captures are not deleted: `store.list_checkpoints(run_id)`
         still returns every row, so attempt-1 evidence stays verifiable.
