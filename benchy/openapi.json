@@ -239,6 +239,13 @@
       "HandoffIn": {
         "additionalProperties": false,
         "properties": {
+          "arms": {
+            "items": {
+              "$ref": "#/components/schemas/ArmIn"
+            },
+            "title": "Arms",
+            "type": "array"
+          },
           "benchmark_family": {
             "default": "terminal-bench",
             "title": "Benchmark Family",
