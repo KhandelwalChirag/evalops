@@ -10,16 +10,32 @@ reviewer on the critical path.
 
 A PR may merge only when all of the following are true:
 
-1. `local-ci` is **success** on the exact head SHA. GitHub Actions is disabled
-   on this repo (account billing); its red runs are not a gate.
+1. `local-ci` is **success** on the exact head SHA, **and** the hosted `ci`
+   workflow is **success** on that same SHA. `local-ci` stays the merge gate: it
+   is fast, deterministic and runnable offline. The hosted run is the independent
+   second opinion and the only one that covers macOS and the install matrix,
+   which the host cannot. (The repo went public on 2026-12-08, and standard
+   GitHub-hosted runners are free for public repos, so the 2026-12-02 billing
+   block is over — see `ops/BUDGET.md`.)
+   - Check the hosted run by SHA, not by the latest run on the branch:
+     `gh run list --workflow ci --commit <sha> --json status,conclusion,jobs`.
+     A queued or in-progress run means **wait**. A red, cancelled or neutral run,
+     a skipped job, or no run at all blocks the merge exactly as a red `local-ci`
+     does.
+   - Branch protection enforces `local-ci` only, so confirming the hosted run is
+     `lead`'s check to make before merging; nothing green about `local-ci` stands
+     in for it.
 2. `lead` reviewed the diff against the card's acceptance criteria.
 3. For trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox),
    `qa` also reviewed and a test proves the invariant.
 4. No `needs-human` label and no open blocking comment.
 5. The PR is small enough to review: under ~400 changed lines, one concern.
 
-If required checks are unavailable, the card uses a `local-only` contract and
-`lead` must run the equivalent gates locally and record the commands in the PR.
+If `local-ci` cannot run because the host is unavailable, the card uses a
+`local-only` contract and `lead` must run the equivalent gates locally and
+record the commands in the PR. That contract covers the host, not the hosted
+run: if Actions itself cannot run, the card records the blocker and `chief`
+decides — the hosted gate is never merged around.
 
 Never merge with a red, pending, missing, skipped, or neutral required check.
 Never merge a PR that edits its own tests to pass.
