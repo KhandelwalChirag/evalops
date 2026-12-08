@@ -1,12 +1,27 @@
 # Vision
 
-**Status:** baseline 2026-12-02. `vision` updates this weekly; humans hold veto.
+**Status:** updated 2026-12-08. `vision` updates this weekly; humans hold veto.
 
 ## One-liner
 
-Benchy is hands-off benchmarking and evaluation for coding agents: connect a
-repository, pick benchmarks and models, and get a reproducible, defensible
-result with evidence you can verify offline.
+Benchy is a **complete hands-off benchmarking suite** for coding agents: point it
+at a repository, pick benchmarks and models, and get verified evidence you can
+check offline — with no human step in between.
+
+## One product, two parts
+
+Do not confuse these, in docs or in marketing:
+
+- **Benchy is the suite** — the thing a user runs. Onboarding, planning, a durable
+  queue, the live console, reports, portable bundles, and the control plane a user
+  connects their own installation to.
+- **evalops is the measurement kernel inside it** — task/recipe/trial, verifier
+  isolation, gateway, taxonomy, content-addressed evidence. It is a component of
+  the suite, never a separate product and never the headline of an announcement.
+
+A launch, a post, or a README sentence that leads with "evalops" is wrong even
+when the repository is named that.
+
 
 ## Who it is for
 
