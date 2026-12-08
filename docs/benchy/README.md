@@ -51,6 +51,10 @@ Operator and launch docs live alongside this corpus:
 | Document | Answers |
 |---|---|
 | [`QUICKSTART.md`](../QUICKSTART.md) | How does a newcomer go from install to a verified bundle? |
+| [`CLI.md`](../CLI.md) | What does every command and flag do? |
+| [`RUNTIME.md`](../RUNTIME.md) | How does it run, isolate, store, and sign? |
+| [`CONSOLE.md`](../CONSOLE.md) | What does the web console look like, screen by screen? |
+| [`TRUST.md`](../TRUST.md) | What is guaranteed, and which test enforces it? |
 | [`LIMITATIONS.md`](../LIMITATIONS.md) | What is this not, and which live gaps remain? |
 | [`EXAMPLE-REPORT.md`](../EXAMPLE-REPORT.md) | What does a real report look like, and how is it verified? |
 | [`DOCS-VERIFICATION.md`](../DOCS-VERIFICATION.md) | Which documented commands were actually run, with what result? |
