@@ -25,7 +25,8 @@ bash -n "$WATCHDOG" || { echo "FAIL: syntax error in $WATCHDOG"; exit 1; }
 # Pre-flight: without these the sweep has no testable entrypoint and the suite
 # would silently assert nothing (or, worse, start the whole watchdog body).
 for pat in '^worktree_sweep()' '^task_row()' '^path_key()' '^pid_alive()' \
-           '--worktrees-only' 'WATCHDOG_KANBAN_DB'; do
+           '^worktree_lock_guard()' '^task_live_by_id()' '^native_path()' \
+           '--worktrees-only' '--lock-only' 'WATCHDOG_KANBAN_DB'; do
   grep -q -- "$pat" "$WATCHDOG" || { echo "FAIL: $WATCHDOG has no $pat"; exit 1; }
 done
 
@@ -361,6 +362,119 @@ check "k: absent pid reads as dead" "dead" \
   "$(pid_alive 999999 && echo alive || echo dead)"
 check "k: junk pid reads as dead" "dead" \
   "$(pid_alive 'not-a-pid' && echo alive || echo dead)"
+
+# ---------------------------------------------------------------------------
+# l) The pruning path itself. A registration whose `gitdir` file names a path
+#    THIS git cannot resolve is deleted by an explicit `git worktree prune`,
+#    immediately -- which is exactly how seven live card worktrees lost their
+#    admin dirs on 2026-12-08: Windows git records `gitdir: C:/...`, WSL git
+#    cannot resolve that path, and one WSL-side prune took every registration in
+#    one pass. The mechanism is asserted rather than assumed, and the companion
+#    assertions pin the commands that do NOT prune (`add`, `status`, `gc`,
+#    `remove`), so a future "it must have been gc" theory can be checked here.
+#    Reproduced on Windows git 2.56.1 and WSL git 2.34.1 on 2026-12-08.
+# ---------------------------------------------------------------------------
+G="$T/gitcase/repo"
+mkdir -p "$G"
+( cd "$G" && git init -q . \
+    && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m c1 \
+    && git worktree add -q ../l1 -b l1 ) || { echo "  FAIL l: cannot build the scratch repo"; fail=$((fail+1)); }
+FOREIGN='C:/no-such-host/evalops/.worktrees/l1/.git'
+printf '%s\n' "$FOREIGN" > "$G/.git/worktrees/l1/gitdir"
+( cd "$G" && git worktree add -q ../l2 -b l2 && git status >/dev/null && git gc --quiet ) 2>/dev/null
+check "l: add/status/gc on a foreign gitdir change nothing" "yes" \
+  "$([ -d "$G/.git/worktrees/l1" ] && echo yes || echo no)"
+check "l: a dry run names the foreign registration" "yes" \
+  "$(cd "$G" && git worktree prune --dry-run -v 2>&1 | grep -q 'l1' && echo yes || echo no)"
+( cd "$G" && git worktree prune )
+check "l: 'worktree prune' deletes it (the incident's mechanism)" "no" \
+  "$([ -d "$G/.git/worktrees/l1" ] && echo yes || echo no)"
+
+# ---------------------------------------------------------------------------
+# m) The guard that makes the incident impossible: a live card's worktree is
+#    locked, so the same prune cannot touch it. Also the three decisions the
+#    guard has to get right -- lock dirty, keep finished+merged reclaimable, and
+#    never lock a `ci-pr-*` tree (local-ci removes its own with `worktree
+#    remove --force`, which a lock would block).
+# ---------------------------------------------------------------------------
+newrepo() { # $1 = root name -> a REAL repo at $ROOT, one commit, origin/master set
+  newroot "$1"
+  printf 'seed\n' > "$ROOT/f"
+  ( cd "$ROOT" && git init -q . \
+      && git -c user.email=t@t -c user.name=t add f \
+      && git -c user.email=t@t -c user.name=t commit -q -m c1 \
+      && git update-ref refs/remotes/origin/master HEAD ) >/dev/null 2>&1
+}
+realwt() { ( cd "$ROOT" && git worktree add -q ".worktrees/$1" -b "b$1" ) >/dev/null 2>&1; }
+run_lock() { # [$1 = board DB instead of the fake board] -> OUT, RC
+  OUT=$(env -u HERMES_KANBAN_DB -u WATCHDOG_ROOT \
+    WATCHDOG_ROOT="$ROOT" WATCHDOG_KANBAN_DB="${1:-$DB}" \
+    bash "$WATCHDOG" --lock-only 2>&1)
+  RC=$?
+}
+locked() { [ -f "$ROOT/.git/worktrees/$1/locked" ] && echo yes || echo no; }
+
+newrepo m
+realwt t_m1          # live card, clean, not merged yet
+realwt t_m2          # finished card, clean, merged
+realwt t_m3          # no board row, uncommitted change
+realwt ci-pr-9       # local-ci's own tree: deliberately out of scope
+printf 'edit\n' >> "$ROOT/.worktrees/t_m3/f"
+board <<EOF
+t_m1|running|$(win_path "$ROOT/.worktrees/t_m1")|||
+t_m2|done|$(win_path "$ROOT/.worktrees/t_m2")|||
+EOF
+run_lock
+check "m: live and dirty trees locked, in one line" \
+  "Locked 2 worktree(s) against a cross-OS 'git worktree prune'." "$OUT"
+check "m: live card worktree is locked" "yes" "$(locked t_m1)"
+check "m: finished+merged worktree stays reclaimable" "no" "$(locked t_m2)"
+check "m: uncommitted work in an unowned tree is locked" "yes" "$(locked t_m3)"
+check "m: ci-pr-* trees are out of scope" "no" "$(locked ci-pr-9)"
+
+# The guard's whole point: the prune that deleted t_163b10a5 cannot delete this.
+printf '%s\n' 'C:/no-such-host/evalops/.worktrees/t_m1/.git' > "$ROOT/.git/worktrees/t_m1/gitdir"
+( cd "$ROOT" && git worktree prune )
+check "m: locked registration survives the foreign-path prune" "yes" \
+  "$([ -d "$ROOT/.git/worktrees/t_m1" ] && echo yes || echo no)"
+printf '%s\n' "$ROOT/.worktrees/t_m1/.git" > "$ROOT/.git/worktrees/t_m1/gitdir"
+
+# A finished card whose work is merged loses the lock, so reclaim is not blocked.
+( cd "$ROOT/.worktrees/t_m1" && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m done ) >/dev/null 2>&1
+M1_SHA=$(git -C "$ROOT/.worktrees/t_m1" rev-parse HEAD 2>/dev/null)
+( cd "$ROOT" && git update-ref refs/remotes/origin/master "$M1_SHA" ) >/dev/null 2>&1
+board <<EOF
+t_m1|done|$(win_path "$ROOT/.worktrees/t_m1")|||
+t_m2|done|$(win_path "$ROOT/.worktrees/t_m2")|||
+EOF
+run_lock
+check "m: finished, clean, merged tree is unlocked" "no" "$(locked t_m1)"
+check_has "m: the unlock is reported" "Unlocked 1 finished, clean worktree(s)" "$OUT"
+
+# ---------------------------------------------------------------------------
+# n) A dangling directory whose stale registration still exists. Moving the
+#    directory without dropping the registration is what makes the NEXT dispatch
+#    fail with "already registered worktree" (t_3eec7ff3 on 2026-12-04): git
+#    refuses to add a tree at a path it still has on file. The sweep must drop
+#    both, and only the registration that names this directory.
+# ---------------------------------------------------------------------------
+newroot n
+mkdir -p "$ROOT/.worktrees/t_leftover" "$ROOT/.git/worktrees/t_leftover" \
+         "$ROOT/.git/worktrees/t_someone_else"
+printf 'gitdir: %s\n' "$ROOT/.git/worktrees/t_leftover" > "$ROOT/.worktrees/t_leftover/.git"
+printf '%s\n' "$T/elsewhere/.git" > "$ROOT/.git/worktrees/t_leftover/gitdir"
+printf '%s\n' "$T/elsewhere/.git" > "$ROOT/.git/worktrees/t_someone_else/gitdir"
+age "$ROOT/.worktrees/t_leftover"
+board <<EOF
+t_leftover|done|$(win_path "$ROOT/.worktrees/t_leftover")|||
+EOF
+run
+check "n: dangling dir with a stale registration is moved" "no" \
+  "$([ -d "$ROOT/.worktrees/t_leftover" ] && echo yes || echo no)"
+check "n: its stale registration is dropped with it" "no" \
+  "$([ -d "$ROOT/.git/worktrees/t_leftover" ] && echo yes || echo no)"
+check "n: another card's registration is left alone" "yes" \
+  "$([ -d "$ROOT/.git/worktrees/t_someone_else" ] && echo yes || echo no)"
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
