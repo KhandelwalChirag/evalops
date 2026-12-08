@@ -22,6 +22,14 @@
 #      A staled green is never reported as "waiting on CI" -- that is what hid
 #      the deadlock.
 #
+# POLICY rule 1 requires BOTH gates on the exact head: `local-ci` success and
+# the hosted `ci` workflow success. Branch protection enforces only `local-ci`,
+# so every merge is also conditional on the hosted run (see `hosted_ci`). A
+# queued/in_progress hosted run defers the green to the next pass; a red,
+# cancelled, neutral or absent one blocks the head exactly as a red local-ci
+# does. Merging on the local gate alone is the failure this guard prevents
+# (t_bbf205de).
+#
 # The suite takes ~15 min, longer than this 10-min cron, so an overlapping tick
 # is normal and must be a silent no-op: the cron wrapper reports any non-zero
 # exit as a failed job. (2026-12-02 21:40: a healthy run on PR #40 made the next
@@ -193,6 +201,74 @@ else:
     print(state)' "$PENDING_STALE_MIN" 2>/dev/null
 }
 
+# hosted_ci <sha>: the verdict of the hosted `ci` workflow on that exact
+# commit. Read by SHA, not by branch: `--commit` alone answered `[]` for a SHA
+# whose run GitHub had created seconds earlier, so the rows are filtered on
+# headSha and a row for another commit is not this head's result.
+# Prints one of:
+#   success        completed / success
+#   wait:<status>  queued, in_progress, requested, pending -- come back later
+#   <conclusion>   completed but failure, cancelled, neutral, skipped, ...
+#   missing        no run on this SHA (a missing check is not a pass)
+#   ?              the read itself failed (not a result)
+hosted_ci() {
+  local rows rc out
+  rows=$(gh run list --workflow ci --commit "$1" --json headSha,status,conclusion 2>/dev/null); rc=$?
+  [ "$rc" = 0 ] || { echo "?"; return 0; }
+  out=$(printf '%s' "$rows" | python3 -c '
+import json, sys
+sha = sys.argv[1]
+try:
+    rows = json.load(sys.stdin)
+except Exception:
+    print("?"); raise SystemExit
+rows = [r for r in (rows or []) if isinstance(r, dict)]
+mine = [r for r in rows if (r.get("headSha") or "") == sha]
+if not mine:
+    print("missing"); raise SystemExit
+def st(r):
+    return (r.get("status") or "").strip().lower()
+def con(r):
+    return (r.get("conclusion") or "").strip().lower()
+# A re-run can leave several rows on one SHA: any completed green is the green
+# for the head; a still-running re-run is a wait; else the newest conclusion.
+if any(st(r) == "completed" and con(r) == "success" for r in mine):
+    print("success"); raise SystemExit
+running = [r for r in mine if st(r) != "completed"]
+if running:
+    print("wait:" + (st(running[0]) or "unknown")); raise SystemExit
+print(con(mine[0]) or "unknown")' "$1" 2>/dev/null)
+  printf '%s' "${out:-?}"
+}
+
+# require_hosted_green <pr> <sha>: POLICY rule 1's second bell. THE hosted `ci`
+# workflow must be success on this exact SHA before anything merges; branch
+# protection enforces `local-ci` only, so nothing else stands in for it.
+# Returns 0 = may merge; 1 = blocked head (skip, keep draining the queue);
+# 2 = the hosted run is still queued/in_progress: leave the head unmerged and
+# END the pass (the local green stays good; spending the pass on a second gate
+# would burn 14 minutes on a head whose second gate is not finished yet).
+# A missing run is a missing check, not a pass (POLICY rule 1).
+require_hosted_green() {
+  local pr="$1" sha="$2" hstate
+  hstate=$(hosted_ci "$sha")
+  case "$hstate" in
+    success) return 0 ;;
+    wait:*)
+      log "PR #$pr head ${sha:0:12}: hosted ci is ${hstate#wait:} on $sha; local green deferred, not merging"
+      return 2 ;;
+    missing)
+      log "PR #$pr head ${sha:0:12}: hosted ci is missing on $sha; a missing check is not a pass"
+      return 1 ;;
+    '?')
+      log "PR #$pr head ${sha:0:12}: hosted ci could not be read; not merging"
+      return 1 ;;
+    *)
+      log "PR #$pr head ${sha:0:12}: hosted ci is $hstate on $sha; not merging"
+      return 1 ;;
+  esac
+}
+
 # merge_pr <pr> <gated-sha>: merge only a green that is still the head and not
 # BEHIND. --match-head-commit closes the last microsecond of that race.
 merge_pr() {
@@ -271,7 +347,9 @@ for PR in $PICKS; do
   esac
 
   if [ "$STATE" = success ]; then
-    log "PR #$PR head ${SHA:0:12} already green; merging"
+    log "PR #$PR head ${SHA:0:12} local-ci is green; checking hosted ci"
+    require_hosted_green "$PR" "$SHA"; hrc=$?
+    [ "$hrc" = 0 ] || { [ "$hrc" = 2 ] && exit 0; continue; }
     merge_pr "$PR" "$SHA"
     exit 0
   fi
@@ -307,6 +385,13 @@ for PR in $PICKS; do
   VIEW=$(view_pr "$PR"); GOT=${VIEW%% *}; GSTATE=${VIEW#* }
   if [ "$GOT" != "$SHA" ] || [ "$GSTATE" = BEHIND ]; then
     log "stale-green discarded $SHA"
+    exit 0
+  fi
+  # POLICY rule 1: the local gate is only half the merge. This pass just spent
+  # ~14 minutes on it, so a hosted run that is still going ends the pass here
+  # (the local green is durable); a red/missing one blocks the head.
+  require_hosted_green "$PR" "$SHA"; hrc=$?
+  if [ "$hrc" != 0 ]; then
     exit 0
   fi
   merge_pr "$PR" "$SHA"

@@ -361,6 +361,13 @@ case "$cmd" in
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
     cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
   "pr merge") exit 0 ;;
+  # POLICY rule 1's hosted gate: these cases are about the local behaviour, so
+  # the hosted `ci` run for the gated SHA is answered green. The hosted gate
+  # itself has its own cases (test_hosted_ci_is_required_before_merge).
+  "run list")
+    prev=""; sha=""
+    for a in "$@"; do [ "$prev" = "--commit" ] && sha="$a"; prev="$a"; done
+    printf '[{"headSha":"%s","status":"completed","conclusion":"success"}]\n' "$sha" ;;
   "api repos/"*)
     sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
     if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
@@ -949,6 +956,167 @@ UVSTUB6
 }
 
 test_interrupted_gate_is_not_terminal
+
+# ---------------------------------------------------------------------------
+# 24) test_hosted_ci_is_required_before_merge
+# ---------------------------------------------------------------------------
+# POLICY rule 1 requires BOTH gates on the exact head: `local-ci` success AND
+# the hosted `ci` workflow success on that same SHA. Branch protection enforces
+# only `local-ci`, so before this case a pass merged on a green local-ci and
+# never read the hosted run -- a red, pending or absent hosted suite merged
+# around the rule (t_bbf205de). The hosted verdict is read by SHA, not by
+# branch: the `--commit` filter alone answered [] for a SHA whose run existed
+# seconds earlier, so a row whose headSha is not the gated SHA is not a result.
+test_hosted_ci_is_required_before_merge() {
+  local S="$T/hosted"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/root" "$S/bin"
+
+  # `run list` answers per commit SHA from $FAKE_STATE/runs.<sha>.json; no file
+  # means "no run for that SHA" (an empty list, not a read failure). `pr view`
+  # answers per PR number so a case can hold two actionable PRs.
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB7'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view") cat "$FAKE_STATE/view.$3.json" 2>/dev/null || exit 1 ;;
+  "pr merge") exit 0 ;;
+  "run list")
+    sha=""
+    prev=""
+    for a in "$@"; do [ "$prev" = "--commit" ] && sha="$a"; prev="$a"; done
+    f="$FAKE_STATE/runs.$sha.json"
+    if [ -f "$f" ]; then cat "$f"; else printf '[]\n'; fi
+    exit 0 ;;
+  "api repos/"*)
+    sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
+    if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
+    printf '[]\n'; exit 0 ;;
+  *) exit 1 ;;
+esac
+GHSTUB7
+  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  # Gate stub: always green, records the PR it was asked to gate.
+  cat > "$S/bin/gate" <<'GATE7'
+#!/bin/sh
+printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
+exit 0
+GATE7
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/git" "$S/bin/gate"
+
+  sweep7() {
+    HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
+      FAKE_GATE_LOG="$S/gate.calls" bash "$SWEEP"
+  }
+  reset7() {
+    rm -rf "$ST" "$S/lock" "$S/sweep.log"
+    mkdir -p "$ST"; : > "$S/gh.calls"; : > "$S/gate.calls"
+  }
+  # A green local-ci head as #900 (gated oldest) plus #901, which has no
+  # local-ci status and would cost the pass a gate if the pass walked on.
+  green_pr() {
+    printf '[{"number":901,"updatedAt":"2026-12-05T02:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":900,"updatedAt":"2026-12-05T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+    printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$1" > "$ST/view.900.json"
+    printf '{"headRefOid":"9999999999999999999999999999999999999999","mergeStateStatus":"CLEAN"}\n' > "$ST/view.901.json"
+    printf '[{"context":"local-ci","state":"success","created_at":"2026-12-05T01:00:00Z"}]\n' > "$ST/statuses.$1.json"
+  }
+  run_answer() {  # run_answer <gated-sha> <rows-json>
+    printf '%s\n' "$2" > "$ST/runs.$1.json"
+  }
+
+  local H_OK=1212121212121212121212121212121212121212
+  local H_RUN=2323232323232323232323232323232323232323
+  local H_QUEUED=5656565656565656565656565656565656565656
+  local H_FAIL=3434343434343434343434343434343434343434
+  local H_NONE=4545454545454545454545454545454545454545
+  local H_NEUTRAL=6767676767676767676767676767676767676767
+
+  echo "  a) acceptance: hosted ci completed/success -> the pass merges"
+  reset7
+  green_pr "$H_OK"
+  run_answer "$H_OK" "[{\"headSha\":\"$H_OK\",\"status\":\"completed\",\"conclusion\":\"success\"}]"
+  out=$(sweep7); rc=$?
+  check hosted-ok-exit 0 "$rc"
+  check_has hosted-ok-read-by-sha "run list --workflow ci --commit $H_OK" "$(cat "$S/gh.calls")"
+  check_has hosted-ok-merge "pr merge 900" "$(cat "$S/gh.calls")"
+  check_has hosted-ok-match-head "--match-head-commit $H_OK" "$(cat "$S/gh.calls")"
+
+  echo "  b) acceptance: hosted ci in_progress -> no merge, pass ends, no second gate"
+  reset7
+  green_pr "$H_RUN"
+  run_answer "$H_RUN" "[{\"headSha\":\"$H_RUN\",\"status\":\"in_progress\",\"conclusion\":null}]"
+  out=$(sweep7); rc=$?
+  check hosted-run-exit 0 "$rc"
+  check hosted-run-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check hosted-run-no-second-gate 0 "$(grep -c . "$S/gate.calls" || true)"
+  check_has hosted-run-log "hosted ci is in_progress on $H_RUN" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has hosted-run-not-merged-log "not merging" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  b2) acceptance: hosted ci queued is also a wait, never a merge"
+  reset7
+  green_pr "$H_QUEUED"
+  run_answer "$H_QUEUED" "[{\"headSha\":\"$H_QUEUED\",\"status\":\"queued\",\"conclusion\":null}]"
+  out=$(sweep7); rc=$?
+  check hosted-queued-exit 0 "$rc"
+  check hosted-queued-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check_has hosted-queued-log "hosted ci is queued on $H_QUEUED" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  c) acceptance: hosted ci completed/failure -> no merge, the log names the state"
+  reset7
+  green_pr "$H_FAIL"
+  run_answer "$H_FAIL" "[{\"headSha\":\"$H_FAIL\",\"status\":\"completed\",\"conclusion\":\"failure\"}]"
+  out=$(sweep7); rc=$?
+  check hosted-fail-exit 0 "$rc"
+  check hosted-fail-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check_has hosted-fail-log "hosted ci is failure on $H_FAIL" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  c2) a neutral conclusion blocks exactly like a failure"
+  reset7
+  green_pr "$H_NEUTRAL"
+  run_answer "$H_NEUTRAL" "[{\"headSha\":\"$H_NEUTRAL\",\"status\":\"completed\",\"conclusion\":\"neutral\"}]"
+  out=$(sweep7); rc=$?
+  check hosted-neutral-exit 0 "$rc"
+  check hosted-neutral-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check_has hosted-neutral-log "hosted ci is neutral on $H_NEUTRAL" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  d) acceptance: no hosted run on the head -> no merge, the log says the check is missing"
+  reset7
+  green_pr "$H_NONE"
+  out=$(sweep7); rc=$?
+  check hosted-none-exit 0 "$rc"
+  check hosted-none-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check_has hosted-none-log "hosted ci is missing on $H_NONE" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has hosted-none-not-a-pass "not a pass" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  e) a run whose headSha is a different commit is not the head's run"
+  # The `--commit` filter has returned a row for the branch rather than the
+  # SHA; taking it as the head's verdict would merge on someone else's green.
+  reset7
+  green_pr "$H_OK"
+  run_answer "$H_OK" "[{\"headSha\":\"9999999999999999999999999999999999999999\",\"status\":\"completed\",\"conclusion\":\"success\"}]"
+  out=$(sweep7); rc=$?
+  check hosted-wrong-sha-exit 0 "$rc"
+  check hosted-wrong-sha-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check_has hosted-wrong-sha-log "hosted ci is missing on $H_OK" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  f) a green that arrives only after the local gate is still required"
+  # The pass gates 900 (no local-ci status) and the gate goes green; the hosted
+  # run for that same head must still be checked before the merge.
+  reset7
+  printf '[{"number":900,"updatedAt":"2026-12-05T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_OK" > "$ST/view.900.json"
+  run_answer "$H_OK" "[{\"headSha\":\"$H_OK\",\"status\":\"in_progress\",\"conclusion\":null}]"
+  out=$(sweep7); rc=$?
+  check hosted-post-gate-exit 0 "$rc"
+  check hosted-post-gate-gated 1 "$(grep -c . "$S/gate.calls" || true)"
+  check hosted-post-gate-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check_has hosted-post-gate-log "hosted ci is in_progress on $H_OK" "$(cat "$S/sweep.log" 2>/dev/null)"
+}
+
+test_hosted_ci_is_required_before_merge
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
