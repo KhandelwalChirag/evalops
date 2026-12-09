@@ -577,8 +577,9 @@ GITSTUB3
     rm -rf "$S/lock"; mkdir -p "$wt/ops/bin"; : > "$GH_LOG"; : > "$UV_LOG"
     # The gate runs ops/bin/test-local-ci-sweep (t_d33e630c),
     # ops/bin/test-lead-sweep (t_59e508a6),
-    # ops/bin/test-watchdog-worktrees (t_14614c93) and
-    # ops/bin/test-shared-checkout-guard (t_55713fc8) from the PR worktree
+    # ops/bin/test-watchdog-worktrees (t_14614c93),
+    # ops/bin/test-shared-checkout-guard (t_55713fc8) and
+    # ops/bin/test-cron-fire-guard (t_7fa29503) from the PR worktree
     # before pytest. These nested gates are fixtures with an empty worktree: a
     # passing stand-in for each keeps any step from recursing into this
     # suite (or failing on a worktree that has no ops/), so the cases below
@@ -595,6 +596,12 @@ GITSTUB3
     # ... and the shared-checkout guard suite, which the gate runs after the
     # sweep suite (t_55713fc8).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
+    # ... and the cron-fire guard suite, which the gate runs LAST before pytest
+    # (t_7fa29503). A missing stand-in is a 127 at that step, which turns every
+    # case that reaches a verdict into "local gates failed: fireselftest" --
+    # exactly the master-wide red that made `fireselftest` look like a timeout
+    # misclassification (t_3e220b56).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -803,6 +810,10 @@ UVSWEEP
     # it before the sweep suite (t_cb33cb6e), so it gets a passing stand-in too.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
+    # ... and the cron-fire guard suite the gate runs after the guard suite
+    # (t_7fa29503); without its stand-in the gate reds at fireselftest after
+    # this case's subject has already gone green.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
     cat > "$wt/ops/bin/test-lead-sweep" <<SWEEPSUITE
@@ -811,7 +822,8 @@ printf 'state=%s tmpdir=%s\n' "\${LEAD_SWEEP_STATE:-__unset__}" "\$TMPDIR" >> "\
 exit $suite_rc
 SWEEPSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" "$wt/ops/bin/test-lead-sweep" \
-      "$wt/ops/bin/test-hosted-ci-gate" "$wt/ops/bin/test-shared-checkout-guard"
+      "$wt/ops/bin/test-hosted-ci-gate" "$wt/ops/bin/test-shared-checkout-guard" \
+      "$wt/ops/bin/test-cron-fire-guard"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_SWEEP_LOG="$SWEEP_LOG" \
       FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -981,14 +993,17 @@ UVSTUB6
     "$SHA_TERM" "$pr" > "$G/pr.json"
   local wt="$G/root/.worktrees/ci-pr-$pr"
   mkdir -p "$wt/ops/bin"
-  # The gate runs five suite self-tests from the worktree before pytest (lock,
-  # hosted, sweep, watchdog, guard); stand-ins keep this case about the TERM
-  # verdict and off the real suites.
+  # The gate runs six suite self-tests from the worktree before pytest (lock,
+  # hosted, sweep, watchdog, guard, cron-fire); stand-ins keep this case about
+  # the TERM verdict and off the real suites.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
+  # ... and the cron-fire guard suite (t_7fa29503), or the gate dies at
+  # fireselftest 127 before the pytest stub below can write its pid file.
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
   : > "$G/gh.calls"
   HOME="$G/home" FAKE_GH_LOG="$G/gh.calls" FAKE_PR_JSON="$G/pr.json" \
     FAKE_UV_PID="$G/uv.pid" \
@@ -1195,6 +1210,9 @@ GITGUARD
     # would die before reaching guardselftest and this case would assert the
     # wrong failure (union resolution of #134 over #126).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
+    # ... and the cron-fire guard suite, which the gate runs after the guard
+    # suite (t_7fa29503). Its 127 is what makes the green arm below exit 1.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
     # The guard suite under test is the real one from this worktree.
     cp "$HERE/test-shared-checkout-guard" "$wt/ops/bin/test-shared-checkout-guard"
     if [ "$hookset" = real ]; then
@@ -1293,6 +1311,9 @@ UVWD
     # step, so the gate would die for the wrong reason.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
+    # ... and the cron-fire guard suite (t_7fa29503), which the gate runs after
+    # the worktree-sweep step under test; a missing stand-in reds the green arm.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
     # The worktree-sweep suite stand-in records that it ran and returns the
     # verdict the case wants.
     cat > "$wt/ops/bin/test-watchdog-worktrees" <<WDSUITE
@@ -1303,6 +1324,7 @@ WDSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" \
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
+      "$wt/ops/bin/test-cron-fire-guard" \
       "$wt/ops/bin/test-watchdog-worktrees"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$WD_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
@@ -1363,6 +1385,30 @@ else
   WS_ORDER=no
 fi
 check gate-watchdogselftest-between-sweep-and-pytest yes "$WS_ORDER"
+
+# ---------------------------------------------------------------------------
+# 28) test_gate_wires_the_cron_fire_suite_before_pytest
+# ---------------------------------------------------------------------------
+# Same cheap pin as case 27, for the cron-fire guard (t_7fa29503). 4c43110 added
+# `fireselftest` to the gate and did not teach the fake worktrees above about
+# it, so every case that reached a verdict posted "local gates failed:
+# fireselftest" on a tree where the fixture, not the gate, was wrong
+# (t_3e220b56). A grep cannot prove a step runs -- the cases above do that --
+# but it proves the step this file stubs still exists and still sits after
+# guardselftest and before the 12-minute pytest gate, which is the wiring a
+# deleted `run_gate` line silently breaks.
+echo "28) the gate script runs the cron-fire suite between guardselftest and pytest"
+check_has gate-runs-fireselftest 'run_gate "fireselftest"' "$GATE_SRC"
+check_has gate-fireselftest-suite 'bash ops/bin/test-cron-fire-guard' "$GATE_SRC"
+FIRE_LINE=$(line_no 'run_gate "fireselftest"')
+GD_LINE=$(line_no 'run_gate "guardselftest"')
+if [ -n "$FIRE_LINE" ] && [ -n "$GD_LINE" ] && [ -n "$PY_LINE" ] &&
+   [ "$FIRE_LINE" -gt "$GD_LINE" ] && [ "$FIRE_LINE" -lt "$PY_LINE" ]; then
+  FIRE_ORDER=yes
+else
+  FIRE_ORDER=no
+fi
+check gate-fireselftest-between-guard-and-pytest yes "$FIRE_ORDER"
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
