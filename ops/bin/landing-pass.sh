@@ -117,6 +117,9 @@ log() {
 # is never a reason to merge.
 read_head() {
   local j
+  # Reset first: a failed read must never leave the previous head in place, or
+  # "the head did not move" would be a stale answer rather than no answer.
+  H_SHA=""; H_STATE=""; H_FLAGS=""
   j=$("$GH_BIN" pr view "$PR" --json headRefOid,mergeStateStatus,isDraft,isCrossRepository,state 2>/dev/null) || return 1
   read -r H_SHA H_STATE H_FLAGS <<<"$(printf '%s' "$j" | python3 -c '
 import sys, json
