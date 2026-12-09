@@ -184,6 +184,51 @@ def test_declared_identity_selects_the_recipe_and_records_the_signal(tmp_path):
     assert detection["identifier"] == "mini"
 
 
+def test_foreign_ecosystem_bins_do_not_select_a_recipe(tmp_path):
+    """A Rust crate with a ``mini`` binary is not mini-swe-agent.
+
+    No recipe can build a Cargo checkout, so a name that only exists in
+    ``Cargo.toml`` would put a pip source install of a Rust repo at the install
+    gate — the same failure class as a README mention, one ecosystem over.
+    """
+    cargo = _repo(
+        tmp_path / "cargo-repo",
+        {
+            "README.md": "# somebody's agent\n",
+            "Cargo.toml": (
+                '[package]\nname = "somebody"\nversion = "0.1.0"\n\n'
+                '[[bin]]\nname = "mini"\npath = "src/main.rs"\n'
+            ),
+            "src/main.rs": "fn main() {}\n",
+        },
+    )
+    inv = scan(cargo, repo_url="https://github.com/example/somebody")
+    assert inv.harness_family == "generic"
+    assert inv.family_signal == "none"
+
+
+def test_slug_and_single_quoted_toml_are_identity(tmp_path):
+    """The two weakest declared signals still count, and are recorded."""
+    # A checkout with no package metadata falls back to the exact repo slug.
+    slug = _repo(tmp_path / "slug-repo", {"README.md": "# opencode\n"})
+    inv = scan(slug, repo_url="https://github.com/sst/opencode.git")
+    assert inv.harness_family == "opencode"
+    assert inv.family_signal == "repo:slug"
+
+    # TOML allows single quotes; a name declared that way is still identity.
+    quoted = _repo(
+        tmp_path / "quoted-repo",
+        {
+            "README.md": "# pair programmer\n",
+            "pyproject.toml": "[project]\nname = 'aider-chat'\nversion = '0.86.2'\n",
+            "aider/__init__.py": "__version__ = '0.86.2'\n",
+        },
+    )
+    inv = scan(quoted, repo_url="https://github.com/example/quoted")
+    assert inv.harness_family == "aider"
+    assert inv.family_signal == "pyproject:name"
+
+
 def test_foreign_declared_version_is_never_pinned_as_a_third_party_package(tmp_path):
     """An exact-package pin needs a version the repo itself declares for that package."""
     repo = _repo(

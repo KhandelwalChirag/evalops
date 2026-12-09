@@ -33,12 +33,17 @@ IGNORE_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "
 #
 # The onboarding recipe (install command, entrypoint, base image, smoke
 # protocol) is selected by *what the repository declares itself to be*: a
-# console script / npm bin, a package or module name, a Cargo bin, a go module,
-# or the exact repository slug.  Prose is not an identity — OpenHands' README
-# names OpenCode among the agents it can drive and moatless-tools depends on
-# mini-swe-agent, and both were onboarded as that other product (installing
-# ``opencode-ai`` and running ``mini``).  README mentions are recorded as hints
-# for the audit trail and never select a recipe.
+# console script / npm bin, a package or module name, or the exact repository
+# slug.  Prose is not an identity — OpenHands' README names OpenCode among the
+# agents it can drive and moatless-tools depends on mini-swe-agent, and both
+# were onboarded as that other product (installing ``opencode-ai`` and running
+# ``mini``).  README mentions are recorded as hints for the audit trail and
+# never select a recipe.
+#
+# Only metadata from the ecosystems a recipe can install is read.  A Cargo
+# ``[[bin]]`` or a go module says nothing a pip/npm recipe can build, so a
+# Rust crate with a binary called ``mini`` stays generic instead of getting a
+# source install it cannot satisfy — same failure class, one ecosystem over.
 
 FAMILY_IDENTITY: dict[str, dict[str, tuple[str, ...]]] = {
     "mini-swe-agent": {
@@ -300,7 +305,7 @@ def _toml_section(text: str, header: str) -> str:
 
 
 def _toml_name(section: str) -> str:
-    match = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', section)
+    match = re.search(r'(?m)^\s*name\s*=\s*[\'"]([^\'"]+)[\'"]', section)
     return match.group(1).strip() if match else ""
 
 
@@ -316,8 +321,9 @@ def _repo_slug(repo_url: str) -> str:
 def _declared_identities(root: Path) -> list[tuple[str, str, str]]:
     """Identifiers the checked-in metadata declares: (kind, signal, identifier).
 
-    Only declarations count.  A README line such as "OpenHands can drive
-    OpenCode" is not an identity, and neither is a dependency list entry.
+    Only declarations from the python and node metadata a recipe can install
+    count.  A README line such as "OpenHands can drive OpenCode" is not an
+    identity, and neither is a dependency list entry.
     """
     found: list[tuple[str, str, str]] = []
     pyproject = _read(root / "pyproject.toml")
@@ -332,7 +338,7 @@ def _declared_identities(root: Path) -> list[tuple[str, str, str]]:
             ("[tool.poetry.scripts]", "pyproject:poetry.scripts"),
         ):
             for line in _toml_section(pyproject, header).splitlines():
-                match = re.match(r'\s*([A-Za-z0-9_.-]+)\s*=\s*"', line)
+                match = re.match(r'\s*([A-Za-z0-9_.-]+)\s*=\s*[\'"]', line)
                 if match:
                     found.append(("executable", signal, match.group(1)))
     setup_cfg = _read(root / "setup.cfg")
@@ -356,21 +362,6 @@ def _declared_identities(root: Path) -> list[tuple[str, str, str]]:
         elif isinstance(bins, dict):
             for key in bins:
                 found.append(("executable", "package.json:bin", str(key)))
-    cargo = _read(root / "Cargo.toml")
-    if cargo:
-        name = _toml_name(_toml_section(cargo, "[package]"))
-        if name:
-            found.append(("package", "Cargo.toml:package.name", name))
-        for match in re.finditer(r"(?ms)^\[\[bin\]\]\s*$\n(.*?)(?=^\[|\Z)", cargo):
-            bin_name = _toml_name(match.group(1))
-            if bin_name:
-                found.append(("executable", "Cargo.toml:bin", bin_name))
-    go_mod = _read(root / "go.mod")
-    if go_mod:
-        match = re.search(r"(?m)^module\s+(\S+)", go_mod)
-        if match:
-            module = match.group(1).rstrip("/").rsplit("/", 1)[-1]
-            found.append(("package", "go.mod:module", module))
     return found
 
 

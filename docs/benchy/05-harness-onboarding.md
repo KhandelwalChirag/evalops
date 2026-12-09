@@ -79,14 +79,18 @@ This inventory is the agent's initial context and the fallback manifest source.
 
 The harness family (which chooses the install command, the entrypoint template
 and the probe image) is decided by **declared identity only** — a console
-script / npm `bin`, a package or module name, a Cargo `[[bin]]`, a go module, or
-the exact repository slug — and the manifest records the signal that won under
-`metadata.detection`. Prose is not identity: a README that says the project
-*drives* another agent, or a dependency on one, is recorded in
-`metadata.detection.prose_hints` and never selects that agent's recipe. A repo
-that declares no supported harness takes the generic path; two declarations of
-equal strength, or an `exact-package` pin whose version the repo does not
-declare for that package, fail closed as `UNSUPPORTED` with the conflict named.
+script / npm `bin`, a package or module name from the python or node metadata
+the recipe can install, or the exact repository slug — and the manifest records
+the signal that won under `metadata.detection`. Prose is not identity: a README
+that says the project *drives* another agent, or a dependency on one, is
+recorded in `metadata.detection.prose_hints` and never selects that agent's
+recipe. A `Cargo.toml` bin or a go module is not identity either: no current
+recipe can build that checkout, so a Rust crate whose binary happens to share a
+product name stays generic rather than getting a source install it cannot
+satisfy. A repo that declares no supported harness takes the generic path; two
+declarations of equal strength, or an `exact-package` pin whose version the repo
+does not declare for that package, fail closed as `UNSUPPORTED` with the
+conflict named.
 
 ### 3.3 Agent exploration
 
