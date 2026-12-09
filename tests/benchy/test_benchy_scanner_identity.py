@@ -281,6 +281,19 @@ def test_unquoted_setup_cfg_name_is_identity(tmp_path):
     assert inv.family_signal == "setup.cfg:name"
     assert inv.family_identifier == "aider-chat"
 
+    # The TOML path is untouched: a bare (invalid-TOML) pyproject name is still
+    # not identity, so reading INI values did not loosen pyproject parsing.
+    pyproject_bare = _repo(
+        tmp_path / "bare-pyproject",
+        {
+            "README.md": "# pair programmer\n",
+            "pyproject.toml": "[project]\nname = aider-chat\nversion = 0.86.2\n",
+        },
+    )
+    inv = scan(pyproject_bare, repo_url="https://github.com/example/bare-pyproject")
+    assert inv.harness_family == "generic"
+    assert inv.family_signal == "none"
+
 
 def test_foreign_declared_version_is_never_pinned_as_a_third_party_package(tmp_path):
     """An exact-package pin needs a version the repo itself declares for that package."""
