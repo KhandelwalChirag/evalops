@@ -1,0 +1,220 @@
+"""The onboarding recipe must come from what a repo declares, not what it mentions.
+
+The E1d ten-repo sweep onboarded two repos as a *different product* because
+``detect_family`` matched a substring anywhere in the repo URL, the directory
+name, or the first 4000 characters of the README:
+
+* ``OpenHands/OpenHands`` installed ``opencode-ai@<openhands version>`` (a
+  package that never existed at that version) and booted ``opencode``;
+* ``aorwall/moatless-tools`` installed its own source and then ran ``mini``.
+
+Both repos only *mentioned* those agents — OpenHands can drive them, moatless
+depends on mini-swe-agent — so the sweep installed and ran someone else's
+package and reported the repo as BLOCKED. These tests pin the rule: a prose
+mention is recorded as a hint and never selects a recipe.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from benchy.onboarding.scanner import propose_manifest, scan, source_dict
+
+
+def _repo(root: Path, files: dict[str, str]) -> Path:
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    return root
+
+
+OPENHANDS_README = """# OpenHands
+
+An open platform for software development agents.
+
+Agent Canvas runs the open source OpenHands agent out-of-the-box, but can use
+third-party agents such as Claude Code, Codex, Gemini CLI, Pi, and OpenCode.
+"""
+
+
+def test_readme_mention_does_not_select_the_recipe(tmp_path):
+    """OpenHands shape: prose naming OpenCode must not install opencode-ai.
+
+    Real metadata at OpenHands/OpenHands@4788dd6: ``package.json`` declares
+    ``@openhands/agent-canvas`` v1.49.0 with the ``agent-canvas`` bin, and the
+    README says the product "can use third-party agents such as ... OpenCode".
+    The sweep read the README, picked the opencode recipe, and pinned
+    ``opencode-ai@1.49.0`` — OpenHands' own version, for a package that has no
+    such release.
+    """
+    repo = _repo(
+        tmp_path / "OpenHands",
+        {
+            "README.md": OPENHANDS_README,
+            "package.json": (
+                '{"name":"@openhands/agent-canvas","version":"1.49.0",'
+                '"bin":{"agent-canvas":"bin/agent-canvas.mjs"}}'
+            ),
+            "bin/agent-canvas.mjs": "#!/usr/bin/env node\n",
+        },
+    )
+    repo_url = "https://github.com/OpenHands/OpenHands"
+    inv = scan(repo, repo_url=repo_url)
+    payload = propose_manifest(inv, source_dict(repo_url=repo_url, commit="e" * 40))
+    manifest = payload["manifest"]
+
+    assert inv.harness_family == "generic"
+    assert manifest["metadata"]["harness_family"] == "generic"
+    install = manifest["install"]["command"]
+    assert "opencode" not in install
+    assert "1.49.0" not in install
+    assert manifest["metadata"]["install_pin"]["kind"] == "source-commit"
+    # The repo's own declared bin is the entrypoint.
+    assert manifest["entrypoint"]["command_template"].startswith("agent-canvas ")
+    # The prose mention is recorded as an unused hint, with the winning signal.
+    detection = manifest["metadata"]["detection"]
+    assert detection["signal"] == "none"  # no supported harness is declared
+    # ...but the repo's own declaration was read and is what stands in its place.
+    assert detection["version_declared_by"] == "@openhands/agent-canvas"
+    assert "opencode" in detection["prose_hints"]
+
+
+def test_dependency_mention_does_not_select_the_recipe(tmp_path):
+    """moatless shape: a prose mention of mini-swe-agent must not run ``mini``.
+
+    Real metadata at aorwall/moatless-tools@e47eab2: ``pyproject.toml`` declares
+    ``moatless`` v0.1.1 and no console script, and the README's only "mini" is
+    the model id ``gpt-4o-mini`` next to ``swebench_tools`` — which the old
+    ``\\bmini\\b`` + ``"swe"`` matcher read as mini-swe-agent, installing a
+    package the repo never mentions and then running ``mini -c mini.yaml``.
+    """
+    repo = _repo(
+        tmp_path / "moatless-tools",
+        {
+            "README.md": (
+                "# moatless-tools\n\nTools for SWE agents.\n\n"
+                "python3 scripts/run_evaluation.py --model-id gpt-4o-mini-2024-07-18 "
+                "--flow swebench_tools\n\n"
+                "The reference baseline runs on mini-swe-agent.\n"
+            ),
+            "pyproject.toml": (
+                '[project]\nname = "moatless"\nversion = "0.1.1"\n'
+                'dependencies = ["litellm>=1.75"]\n'
+            ),
+            "moatless/__init__.py": '__version__ = "0.1.1"\n',
+        },
+    )
+    repo_url = "https://github.com/aorwall/moatless-tools"
+    inv = scan(repo, repo_url=repo_url)
+    payload = propose_manifest(inv, source_dict(repo_url=repo_url, commit="f" * 40))
+
+    assert inv.harness_family == "generic"
+    # No console script is declared, so the honest answer is "no entrypoint",
+    # not someone else's recipe.
+    assert payload["unsupported"] is True
+    assert "headless entrypoint" in payload["reason"]
+    # The mention is still recorded, as an unused hint.
+    assert "mini-swe-agent" in inv.family_prose_hints
+
+
+def test_declared_identity_selects_the_recipe_and_records_the_signal(tmp_path):
+    """The supported products are still detected, by identity rather than prose."""
+    opencode = _repo(
+        tmp_path / "opencode",
+        {
+            "README.md": "# opencode\n\nThe AI coding agent, built for the terminal.\n",
+            "package.json": '{"name":"opencode","private":true}',
+            "packages/opencode/package.json": (
+                '{"name":"opencode","version":"1.19.5","bin":{"opencode":"./bin/opencode"}}'
+            ),
+        },
+    )
+    inv = scan(opencode, repo_url="https://github.com/sst/opencode")
+    payload = propose_manifest(
+        inv, source_dict(repo_url="https://github.com/sst/opencode", commit="b" * 40)
+    )
+    detection = payload["manifest"]["metadata"]["detection"]
+    assert inv.harness_family == "opencode"
+    assert detection["signal"] == "package.json:bin"
+    assert detection["identifier"] == "opencode"
+    assert detection["prose_hints"] == []
+
+    aider = _repo(
+        tmp_path / "aider",
+        {
+            "README.md": "# aider\n\nAI pair programming in your terminal.\n",
+            "pyproject.toml": (
+                '[project]\nname = "aider-chat"\n'
+                '[project.scripts]\naider = "aider.main:main"\n'
+            ),
+            "aider/__init__.py": '__version__ = "0.86.2"\n',
+        },
+    )
+    inv = scan(aider, repo_url="https://github.com/Aider-AI/aider")
+    payload = propose_manifest(
+        inv, source_dict(repo_url="https://github.com/Aider-AI/aider", commit="a" * 40)
+    )
+    detection = payload["manifest"]["metadata"]["detection"]
+    assert inv.harness_family == "aider"
+    assert detection["signal"] == "pyproject:project.scripts"
+    assert detection["identifier"] == "aider"
+
+    mini = _repo(
+        tmp_path / "mini-swe-agent",
+        {
+            "README.md": "# mini-swe-agent\n\nA minimal SWE agent.\n",
+            "pyproject.toml": (
+                '[project]\nname = "mini-swe-agent"\n'
+                '[project.scripts]\nmini = "minisweagent.run.mini:main"\n'
+                '[tool.setuptools.dynamic]\nversion = {attr = "minisweagent.__version__"}\n'
+            ),
+            "src/minisweagent/__init__.py": '__version__ = "2.4.6"\n',
+        },
+    )
+    inv = scan(mini, repo_url="https://github.com/SWE-agent/mini-swe-agent")
+    payload = propose_manifest(
+        inv, source_dict(repo_url="https://github.com/SWE-agent/mini-swe-agent", commit="c" * 40)
+    )
+    detection = payload["manifest"]["metadata"]["detection"]
+    assert inv.harness_family == "mini-swe-agent"
+    assert detection["signal"] == "pyproject:project.scripts"
+    assert detection["identifier"] == "mini"
+
+
+def test_foreign_declared_version_is_never_pinned_as_a_third_party_package(tmp_path):
+    """An exact-package pin needs a version the repo itself declares for that package."""
+    repo = _repo(
+        tmp_path / "opencode-fork",
+        {
+            "README.md": "# opencode fork\n\nWraps opencode.\n",
+            "package.json": '{"name":"someone-else-agent","version":"0.58.0"}',
+        },
+    )
+    repo_url = "https://github.com/someone-else/opencode"
+    inv = scan(repo, repo_url=repo_url)
+    payload = propose_manifest(inv, source_dict(repo_url=repo_url, commit="1" * 40))
+
+    assert payload["unsupported"] is True
+    reason = payload["reason"]
+    assert "opencode-ai" in reason
+    assert "someone-else-agent" in reason
+
+
+def test_conflicting_declared_identities_name_the_conflict(tmp_path):
+    """Two declared identities must fail closed instead of picking one recipe."""
+    repo = _repo(
+        tmp_path / "both",
+        {
+            "README.md": "# both\n\nTwo agents in one repo.\n",
+            "pyproject.toml": '[project]\nname = "aider-chat"\nversion = "0.86.2"\n',
+            "package.json": '{"name":"opencode","version":"1.19.5"}',
+        },
+    )
+    repo_url = "https://github.com/example/both"
+    inv = scan(repo, repo_url=repo_url)
+    payload = propose_manifest(inv, source_dict(repo_url=repo_url, commit="2" * 40))
+
+    assert payload["unsupported"] is True
+    assert "aider" in payload["reason"]
+    assert "opencode" in payload["reason"]
