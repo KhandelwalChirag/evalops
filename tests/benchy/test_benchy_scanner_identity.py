@@ -228,6 +228,13 @@ def test_slug_and_single_quoted_toml_are_identity(tmp_path):
     assert inv.harness_family == "aider"
     assert inv.family_signal == "pyproject:name"
 
+    # A directory that happens to be called opencode is not identity either —
+    # the directory name was half of the old haystack.
+    folder = _repo(tmp_path / "opencode", {"README.md": "# how to drive opencode\n"})
+    inv = scan(folder, repo_url="")
+    assert inv.harness_family == "generic"
+    assert inv.family_signal == "none"
+
 
 def test_foreign_declared_version_is_never_pinned_as_a_third_party_package(tmp_path):
     """An exact-package pin needs a version the repo itself declares for that package."""

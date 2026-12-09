@@ -404,7 +404,10 @@ def detect_family(repo_url: str, root: Path, readme: str = "") -> FamilyEvidence
             "demo-harness", "repo:fixture-url", repo_url.strip(), hints("demo-harness")
         )
     identities = _declared_identities(root)
-    slug = _repo_slug(repo_url) or root.name.lower()
+    # The slug is the repo's own published name, and only that: a directory
+    # name is not evidence of what the checkout is (that was half of the old
+    # haystack). No repo_url means no slug signal.
+    slug = _repo_slug(repo_url)
     if slug:
         identities.append(("slug", "repo:slug", slug))
     best = -1
