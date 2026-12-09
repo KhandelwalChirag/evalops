@@ -28,6 +28,13 @@ check_has() {
   if printf '%s' "$3" | grep -qF -- "$2"; then echo "  ok   $1 contains [$2]"; pass=$((pass+1));
   else echo "  FAIL $1 -> [$3] does not contain [$2]"; fail=$((fail+1)); fi
 }
+# The gate script's CODE: whole-line comments blanked, everything else verbatim.
+# A wiring pin that greps the raw file is satisfied by a comment that merely
+# quotes the arm it guards, so commenting the arm out (the text still exists as
+# prose) used to leave cases 27/28 green with the step no longer running
+# (t_248746ca). Blanking instead of deleting keeps every line number, so the
+# ordering bounds below still compare line numbers of the real file.
+strip_comments() { sed -E 's/^[[:space:]]*#.*$//'; }
 # Milliseconds, from a monotonic clock. A duration bound must never be read off
 # CLOCK_REALTIME: on this WSL2 host the same `timeout -k 30 2` wait that
 # CLOCK_BOOTTIME measures at 32.20 s reads 29.5 s of `date` time, and 26.6 s
@@ -1384,12 +1391,23 @@ test_gate_runs_the_watchdog_worktree_suite
 # regression here costs seconds, not a full suite. A grep, not another nested
 # run: case 26 already proves "suite fails -> red gate", this proves the step
 # exists and is ordered, which is exactly what a deleted `run_gate` line breaks.
+# Every pin reads $GATE_CODE (comments blanked), and the step's line must be a
+# real `if ! run_gate …` arm: prose quoting the arm, or an unguarded `run_gate`
+# call whose exit nothing checks, cannot stand in for wiring that reds the gate
+# (t_248746ca).
 echo "27) the gate script runs the worktree-sweep suite between sweepselftest and pytest"
 GATE_SRC=$(cat "$LOCALCI")
-check_has gate-runs-watchdogselftest 'run_gate "watchdogselftest"' "$GATE_SRC"
-check_has gate-watchdogselftest-suite 'bash ops/bin/test-watchdog-worktrees' "$GATE_SRC"
-line_no() { printf '%s\n' "$GATE_SRC" | grep -nF "$1" | head -1 | cut -d: -f1; }
-WS_LINE=$(line_no 'run_gate "watchdogselftest"')
+GATE_CODE=$(printf '%s\n' "$GATE_SRC" | strip_comments)
+check_has gate-runs-watchdogselftest 'run_gate "watchdogselftest"' "$GATE_CODE"
+check_has gate-watchdogselftest-suite 'bash ops/bin/test-watchdog-worktrees' "$GATE_CODE"
+line_no() { printf '%s\n' "$GATE_CODE" | grep -nF -- "$1" | head -1 | cut -d: -f1; }
+# The line of the `if ! run_gate "<step>"` / `elif ! run_gate "<step>"` arm, or
+# empty when the step is not wired as a failing arm.
+arm_line() {
+  printf '%s\n' "$GATE_CODE" |
+    grep -nE "^[[:space:]]*(el)?if ! run_gate \"$1\"" | head -1 | cut -d: -f1
+}
+WS_LINE=$(arm_line watchdogselftest)
 SW_LINE=$(line_no 'run_gate "sweepselftest"')
 PY_LINE=$(line_no 'run_gate "pytest"')
 if [ -n "$WS_LINE" ] && [ -n "$SW_LINE" ] && [ -n "$PY_LINE" ] &&
@@ -1410,11 +1428,13 @@ check gate-watchdogselftest-between-sweep-and-pytest yes "$WS_ORDER"
 # (t_3e220b56). A grep cannot prove a step runs -- the cases above do that --
 # but it proves the step this file stubs still exists and still sits after
 # guardselftest and before the 12-minute pytest gate, which is the wiring a
-# deleted `run_gate` line silently breaks.
+# deleted `run_gate` line silently breaks. Comment-blanked and arm-anchored for
+# the same reason as case 27 (t_248746ca): commenting the arm out used to keep
+# this case green while the gate stopped running the suite at all.
 echo "28) the gate script runs the cron-fire suite between guardselftest and pytest"
-check_has gate-runs-fireselftest 'run_gate "fireselftest"' "$GATE_SRC"
-check_has gate-fireselftest-suite 'bash ops/bin/test-cron-fire-guard' "$GATE_SRC"
-FIRE_LINE=$(line_no 'run_gate "fireselftest"')
+check_has gate-runs-fireselftest 'run_gate "fireselftest"' "$GATE_CODE"
+check_has gate-fireselftest-suite 'bash ops/bin/test-cron-fire-guard' "$GATE_CODE"
+FIRE_LINE=$(arm_line fireselftest)
 GD_LINE=$(line_no 'run_gate "guardselftest"')
 if [ -n "$FIRE_LINE" ] && [ -n "$GD_LINE" ] && [ -n "$PY_LINE" ] &&
    [ "$FIRE_LINE" -gt "$GD_LINE" ] && [ "$FIRE_LINE" -lt "$PY_LINE" ]; then
