@@ -209,7 +209,8 @@ elif ! run_gate "install" uv pip install -e ".[dev]"; then
   FAILED="install"
 elif ! run_gate "lockselftest" env -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
     -u LOCAL_CI_LOCK_SINCE -u LOCAL_CI_LOCK_HOST -u LOCAL_CI_ROOT \
-    -u LOCAL_CI_SWEEP_LOG bash ops/bin/test-local-ci-sweep; then
+    -u LOCAL_CI_SWEEP_LOG -u LOCAL_CI_SKIP_STATE -u LOCAL_CI_SKIP_MARKER \
+    -u LOCAL_CI_SKIP_ALARM bash ops/bin/test-local-ci-sweep; then
   # The lock/sweep suite asserts the lock-identity and bound rules this gate
   # itself depends on, so a regression has to cost the PR its green, not wait
   # for an operator to run it by hand (t_d33e630c). It runs the worktree's own

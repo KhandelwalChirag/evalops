@@ -60,6 +60,14 @@ now_ms() {
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/lc-test.XXXXXX")
 mkdir -p "$T/bin" "$T/home/.local/bin" "$T/root" "$T/log"
+
+# The consecutive-skip alarm (t_94e77611) keeps a durable counter and a marker
+# file. Every sweep invocation in this suite must keep them private: the real
+# cron reads /tmp/benchy-local-ci.skips and /tmp/benchy-local-ci.starved, and a
+# synthetic `host=test` skip moving either one would either fire a false WARNING
+# against the live gate or hide a real one. Same rule as the real sweep.log —
+# this file touches production state at no point.
+export LOCAL_CI_SKIP_STATE="$T/skips.count" LOCAL_CI_SKIP_MARKER="$T/starved"
 OLD=$(( $(date +%s) - 7200 ))   # older than the 45-minute default window
 
 # gh stub. The sweep prepends $HOME/.local/bin, where the real gh lives, so
@@ -1443,6 +1451,222 @@ else
   FIRE_ORDER=no
 fi
 check gate-fireselftest-between-guard-and-pytest yes "$FIRE_ORDER"
+
+# ---------------------------------------------------------------------------
+# 29) test-lock-does-not-cover-hosted-wait
+# ---------------------------------------------------------------------------
+# The single-flight lock protects the local suite and nothing else. A landing
+# pass that takes it BEFORE the hosted-CI wait holds it for the hosted wait
+# (20-30 minutes on this host) plus the ~16-minute suite, so the 10-minute
+# `local-ci-sweep` cron -- the designated gate owner -- skips every tick: on
+# 2026-12-09, 15 ticks in a row logged `skipped - already running` against a
+# live holder and nothing was gated for four hours (t_94e77611).
+# `ops/bin/landing-pass.sh` is the only sanctioned sequence (hosted green
+# outside the lock, then lock -> re-check head/ancestry -> gate ->
+# `merge --match-head-commit` -> release). This case drives it against stubs
+# and proves both halves of the contract: the lock is FREE while the pass polls
+# hosted (taken here from the outside, which is exactly what the cron needs),
+# and HELD while the gate runs (still exactly one suite at a time).
+test_lock_does_not_cover_hosted_wait() {
+  local S="$T/landing"
+  local ST="$S/state"
+  local LP="$HERE/landing-pass.sh"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root/ops/reports/ci"
+  # A missing landing pass is the failure this case exists to prevent: the
+  # per-session `pass-*.sh` scripts are not in the repo, so the ordered
+  # sequence has to live in one reviewed file.
+  [ -f "$LP" ] || { echo "  FAIL landing-pass-exists -> missing $LP"; fail=$((fail+1)); return 0; }
+  bash -n "$LP" || { echo "  FAIL landing-pass-syntax -> $LP"; fail=$((fail+1)); return 0; }
+
+  local H=abababab11111111111111111111111111111111
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"state":"OPEN"}\n' "$H" > "$ST/view.json"
+  # gh stub. `pr view` serves the head; `pr merge` records itself (and whether
+  # the pass still held the lock, which it must); the status API decides
+  # whether the pass gates or merges a head the cron already gated.
+  cat > "$S/home/.local/bin/gh" <<'GHLAND'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr merge")
+    printf 'merge lock=%s %s\n' "$([ -d "$FAKE_LOCK" ] && echo present || echo no-lock)" "$*" >> "$FAKE_TRACE"
+    exit 0 ;;
+  "api repos/"*)
+    if [ -f "$FAKE_STATE/statuses.json" ]; then cat "$FAKE_STATE/statuses.json"; else printf '[]\n'; fi ;;
+  *) exit 0 ;;
+esac
+GHLAND
+  # The hosted half of POLICY rule 1, stubbed to be slow the way the real run
+  # is: three calls, `pending` then `pending` then `green`, each recording
+  # whether the pass held the lock AT THAT MOMENT. That record is the case.
+  cat > "$S/bin/hosted-stub.sh" <<'HOSTLAND'
+hosted_verdict() {
+  printf 'hosted lock=%s\n' "$([ -d "$LANDING_LOCK" ] && echo present || echo no-lock)" >> "$FAKE_TRACE"
+  sleep "${FAKE_HOSTED_SLEEP:-0}"
+  n=$(( $(cat "$FAKE_HOSTED_STATE" 2>/dev/null || echo 0) + 1 ))
+  printf '%s\n' "$n" > "$FAKE_HOSTED_STATE"
+  if [ "$n" -ge "${FAKE_HOSTED_GREEN_AT:-3}" ]; then echo green; else echo pending; fi
+}
+hcg_excused() { :; }
+hcg_unexcused() { :; }
+hcg_comment_refusal() { :; }
+HOSTLAND
+  # Gate stub: records that it ran and whether the pass held the lock for it.
+  cat > "$S/bin/gate" <<'GATELAND'
+#!/bin/sh
+printf 'gate lock=%s pr=%s\n' "$([ -d "$LOCAL_CI_LOCK" ] && echo present || echo no-lock)" "$1" >> "$FAKE_TRACE"
+exit 0
+GATELAND
+  chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
+  : > "$S/trace"; : > "$S/gh.calls"; : > "$S/hosted.state"
+
+  # landing_env <trace-file> <hosted-state-file> <sleep>: the pass's environment.
+  landing_env() {
+    printf '%s\n' \
+      HOME="$S/home" FAKE_STATE="$ST" FAKE_TRACE="$1" FAKE_GH_LOG="$S/gh.calls" \
+      FAKE_LOCK="$S/lock" FAKE_HOSTED_STATE="$2" FAKE_HOSTED_SLEEP="$3" \
+      LANDING_ROOT="$S/root" LANDING_LOCK="$S/lock" LANDING_GATE="$S/bin/gate" \
+      LANDING_HOSTED_LIB="$S/bin/hosted-stub.sh" LANDING_HOSTED_POLL=1 \
+      LANDING_LOG="$S/landing.log" LANDING_GH="$S/home/.local/bin/gh"
+  }
+
+  echo "  a) acceptance: the pass polls hosted with the lock free, then gates under it"
+  # shellcheck disable=SC2046
+  env $(landing_env "$S/trace" "$S/hosted.state" 2) bash "$LP" 901 >"$S/out" 2>&1 &
+  local lp=$!
+  # Wait until the pass is inside its hosted wait, then take the lock from the
+  # outside. Before the fix this acquire fails: the pass already owns it.
+  for _ in $(seq 1 200); do grep -q '^hosted' "$S/trace" 2>/dev/null && break; sleep 0.1; done
+  local took=no
+  if lc_acquire "$S/lock"; then took=yes; lc_release "$S/lock" "$LC_RUN" 2>/dev/null || true; fi
+  wait "$lp"; local rc=$?
+  check landing-lock-free-during-hosted-wait yes "$took"
+  check landing-exit 0 "$rc"
+  check landing-hosted-polled 1 "$([ "$(grep -c '^hosted' "$S/trace" 2>/dev/null)" -ge 2 ] && echo 1 || echo 0)"
+  check landing-hosted-never-locked 0 "$(grep -c '^hosted lock=present' "$S/trace" 2>/dev/null || true)"
+  check landing-gate-with-lock 1 "$(grep -c '^gate lock=present' "$S/trace" 2>/dev/null || true)"
+  check_has landing-gate-pr "pr=901" "$(grep '^gate' "$S/trace" 2>/dev/null)"
+  check landing-merge-with-lock 1 "$(grep -c '^merge lock=present' "$S/trace" 2>/dev/null || true)"
+  check_has landing-merge-match-head "--match-head-commit $H" "$(grep '^merge' "$S/trace" 2>/dev/null)"
+  local hosted_idx gate_idx
+  hosted_idx=$(grep -n '^hosted' "$S/trace" | tail -1 | cut -d: -f1)
+  gate_idx=$(grep -n '^gate' "$S/trace" | head -1 | cut -d: -f1)
+  check landing-order-hosted-before-gate yes \
+    "$([ -n "$hosted_idx" ] && [ -n "$gate_idx" ] && [ "$gate_idx" -gt "$hosted_idx" ] && echo yes || echo no)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check landing-lock-released gone "$lk"
+  check_has landing-log-authorised "authorised by local-ci + hosted ci" "$(cat "$S/landing.log" 2>/dev/null)"
+
+  echo "  b) a head the cron already gated green is merged, not re-gated"
+  # Landing a head the cron gated must not spend another ~16 minutes of host
+  # time: that would starve the cron a second time for no measurement.
+  : > "$S/trace"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-09T01:00:00Z"}]\n' > "$ST/statuses.json"
+  # shellcheck disable=SC2046
+  env $(landing_env "$S/trace" "$S/hosted.state" 0) bash "$LP" 901 >"$S/out2" 2>&1
+  local rc2=$?
+  check landing-green-exit 0 "$rc2"
+  check landing-green-no-gate 0 "$(grep -c '^gate' "$S/trace" 2>/dev/null || true)"
+  check landing-green-merge 1 "$(grep -c '^merge' "$S/trace" 2>/dev/null || true)"
+  [ -d "$S/lock" ] && lk2=present || lk2=gone
+  check landing-green-lock-released gone "$lk2"
+}
+test_lock_does_not_cover_hosted_wait
+
+# ---------------------------------------------------------------------------
+# 30) test-consecutive-skip-alarm
+# ---------------------------------------------------------------------------
+# Silent skipping is how four hours disappeared: every 10 minutes the cron
+# logged `skipped - already running` against a live landing pass and nothing
+# said so out loud (t_94e77611). Three consecutive skips now print
+# `WARNING: N consecutive gate skips; holder pid=... age=...s`, write
+# /tmp/benchy-local-ci.starved, and keep counting; the first tick that gets the
+# lock clears both. The counter is durable across ticks, which is what makes a
+# *consecutive* run measurable at all.
+test_consecutive_skip_alarm() {
+  local S="$T/alarm"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root"
+
+  cat > "$S/home/.local/bin/gh" <<'GHALARM'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr merge") exit 0 ;;
+  "api repos/"*) printf '[]\n' ;;
+  *) exit 0 ;;
+esac
+GHALARM
+  printf '#!/bin/sh\nprintf "%%s\\n" "$1" >> "$FAKE_GATE_LOG"\nexit 0\n' > "$S/bin/gate"
+  chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
+  : > "$S/gh.calls"; : > "$S/gate.calls"
+
+  alarm_sweep() {
+    HOME="$S/home" FAKE_STATE="$ST" FAKE_GH_LOG="$S/gh.calls" \
+      FAKE_GATE_LOG="$S/gate.calls" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_SKIP_MARKER="$S/starved" LOCAL_CI_SKIP_STATE="$S/skips" \
+      LOCAL_CI_SKIP_ALARM=3 bash "$SWEEP"
+  }
+  # hold <n>: a live holder (fresh heartbeat, pid not in this namespace -- the
+  # foreign-but-live shape the cron actually sees).
+  hold() {
+    mkdir -p "$S/lock"
+    printf 'pid=999999 run=alarm.%s since=%s beat=%s host=test\n' \
+      "$1" "$(date +%s)" "$(date +%s)" > "$S/lock/owner"
+  }
+  marker() { [ -f "$S/starved" ] && echo present || echo gone; }
+
+  echo "  a) the first two skips stay silent (an overlap is normal here)"
+  hold 1
+  out=$(alarm_sweep); local rc=$?
+  check alarm-skip1-exit 0 "$rc"
+  check alarm-skip1-silent "" "$out"
+  check alarm-skip1-count 1 "$(cat "$S/skips" 2>/dev/null)"
+  check alarm-skip1-no-marker gone "$(marker)"
+
+  echo "  b) the second consecutive skip is still silent"
+  hold 2
+  out=$(alarm_sweep)
+  check alarm-skip2-silent "" "$out"
+  check alarm-skip2-count 2 "$(cat "$S/skips" 2>/dev/null)"
+  check alarm-skip2-no-marker gone "$(marker)"
+
+  echo "  c) acceptance: the third consecutive skip warns and writes the marker"
+  hold 3
+  out=$(alarm_sweep); local rc3=$?
+  check alarm-skip3-exit 0 "$rc3"
+  check_has alarm-skip3-warning "WARNING: 3 consecutive gate skips; holder pid=999999 age=" "$out"
+  check alarm-skip3-age-numeric 1 "$(printf '%s' "$out" | grep -cE 'age=[0-9]+s')"
+  check_has alarm-skip3-logged "WARNING: 3 consecutive gate skips" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check alarm-skip3-marker present "$(marker)"
+  check_has alarm-skip3-marker-text "3 consecutive gate skips" "$(cat "$S/starved" 2>/dev/null)"
+
+  echo "  d) a fourth skip warns again, with its own count"
+  hold 4
+  out=$(alarm_sweep)
+  check_has alarm-skip4-warning "WARNING: 4 consecutive gate skips" "$out"
+
+  echo "  e) acceptance: the first tick that gets the lock clears the marker and count"
+  rm -rf "$S/lock"
+  printf '[{"number":902,"updatedAt":"2026-12-09T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"cccccccc11111111111111111111111111111111","mergeStateStatus":"CLEAN"}\n' > "$ST/view.json"
+  out=$(alarm_sweep); local rc5=$?
+  check alarm-clear-exit 0 "$rc5"
+  check alarm-clear-gate-ran 1 "$(grep -c . "$S/gate.calls" 2>/dev/null || true)"
+  check alarm-clear-marker-gone gone "$(marker)"
+  check alarm-clear-count 0 "$(cat "$S/skips" 2>/dev/null)"
+
+  echo "  f) the count restarts at 1 after the clear"
+  hold 5
+  out=$(alarm_sweep)
+  check alarm-reset-count 1 "$(cat "$S/skips" 2>/dev/null)"
+  check alarm-reset-silent "" "$out"
+}
+test_consecutive_skip_alarm
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]

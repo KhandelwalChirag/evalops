@@ -121,6 +121,23 @@ prompt.
   prevent: it produces non-squash history, duplicate review comments, and
   "already merged" races. Anything that needs a second actor must wait for the
   lock, not work around it.
+- The `local-ci` lock (`/tmp/benchy-local-ci.lock`) is a lock on the **local
+  suite**, not on a landing pass. A pass that has to wait for the hosted `ci`
+  run — 20–30 minutes on this host — waits **outside** it: hosted green first,
+  then take the lock, re-check the head SHA and that master is still an ancestor
+  of it (GitHub's `mergeStateStatus` is not `BEHIND`), gate, `merge
+  --match-head-commit`, release. A pass that takes the lock before the hosted
+  wait starves the 10-minute `local-ci-sweep` cron, the designated gate owner:
+  on 2026-12-09, 15 consecutive ticks logged `skipped - already running` against
+  a live holder and nothing was gated for four hours (t_94e77611). The order
+  lives in `ops/bin/landing-pass.sh`, never in a per-session `pass-*.sh` written
+  in an agent scratch dir — only a reviewed file can be audited and enforced.
+- Starvation is loud, not silent. `local-ci-sweep.sh` counts consecutive
+  `skipped - already running` ticks; three in a row print
+  `WARNING: N consecutive gate skips; holder pid=<pid> age=<n>s` and write
+  `/tmp/benchy-local-ci.starved`, and the first tick that gets the lock clears
+  both. A single skip is still a normal no-op and still exits 0 — the suite is
+  15 minutes and the cron is 10 — but a run of skips must never be quiet again.
 
 ## Marketing policy
 
