@@ -210,7 +210,7 @@ evidence in this release.
 - `benchy handoff evaluate --repo fixture://demo-harness` → `COMPLETED`, 2/2
   scored, bundle verified (15 artifacts).
 - `benchy demo` (Docker) → `COMPLETED`, 2/2, OOM recovered, bundle verified.
-- Full `pytest -q` with Docker active is the integration gate; see HANDOFF.md.
+- Full `pytest -q` with Docker active is the integration gate.
 
 ## Benchy 1.2.0 — complete local-first product
 
@@ -413,7 +413,6 @@ Dashboard, real-task fidelity, and the first Terminal-Bench validation.
 - `docs/FINDINGS.md` — six findings from the first real benchmark run.
 
 ### Documentation
-- `progress.md` — central project status.
 - README/architecture/limits updated; version 1.1.0.
 
 ### Tests
