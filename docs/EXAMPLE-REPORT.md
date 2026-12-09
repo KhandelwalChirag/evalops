@@ -36,18 +36,28 @@ because a truthful failure with an intact denominator is the product working.
 benchy verify docs/example-run/cargo-flight-dispatch-canary --json
 ```
 
-Observed output on 2026-11-16:
+Observed output on 2026-12-04:
 
 ```json
 {
   "ok": true,
   "artifacts_checked": 14,
-  "manifest_digest": "1d173d8187fb4f714e8178c5003b438c9a8a4280b3c6f4cd80e62c755df665fe",
+  "manifest_digest": "113f341be295d7e801aec213f946156f7ecfb278a7912795216a4aa607067fad",
   "errors": [],
   "warnings": [],
   "signature": {"ok": false, "status": "unsigned"}
 }
 ```
+
+On 2026-12-04 the reproduce line was updated inside the committed renders
+(`report.md`, `report.html`) and in `reproduce.txt` so it carries the replayable
+`--model` / `--trials` command; no other rendered content changed.
+`report.json`, `events.jsonl` and every non-report artifact blob in `artifacts/`
+are byte-for-byte identical to the previous bundle; the two `kind: "report"`
+blobs (`report.md`, `report.html`) were replaced because the reproduce line is
+rendered into them, and the manifest was re-sealed (the pre-refresh digest was
+`1d173d81…`). Earlier verification output is recorded in
+[`DOCS-VERIFICATION.md`](DOCS-VERIFICATION.md).
 
 The bundle is unsigned, which is the default for v1 bundles; verification still
 recomputes every artifact hash. The complete generated report is
@@ -104,9 +114,13 @@ is unknown; the authoritative line is the cost-truth block, which says
   Terminal-Bench task can run in a single container.
 
 Provenance: generated on the host home
-`/tmp/opencode/benchy-real-20261114`; the full run remains in that home, and the
-bundle is copied here byte-for-byte. The original run summary is in that home's
-`RUN-REPORT.md`.
+`/tmp/opencode/benchy-real-20261114`; the full run remains in that home.
+`report.json`, `events.jsonl` and every non-report artifact blob are copied
+byte-for-byte; on 2026-12-04 the reproduce line was updated inside the committed
+`report.md`/`report.html` (the two `kind: "report"` blobs were replaced for that
+reason) and in `reproduce.txt` so the documented command carries the required
+`--model` and `--trials` flags, and the manifest was re-sealed. The original run
+summary is in that home's `RUN-REPORT.md`.
 
 ---
 
@@ -121,7 +135,7 @@ The committed website copy is `website/demo/bundle` (generated 2026-11-13). It i
 
 ```bash
 benchy verify website/demo/bundle --json
-# ok: true, artifacts_checked: 18, manifest_digest ce56a532...
+# ok: true, artifacts_checked: 18, manifest_digest 562463ff...
 ```
 
 The command-verification run for this document also produced a fresh demo:

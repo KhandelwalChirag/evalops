@@ -1,2 +1,2 @@
 benchy verify .
-benchy run start --harness harn_cce1deee8652 --benchmark bmkv_3f95ce4ee42b --tasks cargo-flight-dispatch
+benchy run start --harness harn_cce1deee8652 --benchmark bmkv_3f95ce4ee42b --tasks cargo-flight-dispatch --model mep_7b4352756bf2::nvidia/nemotron-3-ultra-550b-a55b --trials 1

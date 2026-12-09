@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from benchy.hashing import sha256_json, sha256_text
+from benchy.onboarding.overlay import overlay_files, overlay_metadata
 
 TEXT_SUFFIXES = {
     ".md", ".txt", ".rst", ".toml", ".yaml", ".yml", ".json", ".cfg", ".ini",
@@ -335,7 +336,17 @@ def _probe_image(family: str, ecosystems: list[str]) -> str:
     return "python:3.12-slim"
 
 
-def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, Any]:
+def probe_base_image(inventory: Inventory) -> str:
+    """The probe image the manifest declares; §1.2 rule 10 compares against it."""
+    return _probe_image(inventory.harness_family, inventory.ecosystems)
+
+
+def propose_manifest(
+    inventory: Inventory,
+    source: dict[str, str],
+    *,
+    overlay_root: str | Path | None = None,
+) -> dict[str, Any]:
     family = inventory.harness_family
     name = {
         "aider": "aider",
@@ -358,7 +369,7 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
         }
     unresolved: list[str] = []
     confidence = 0.6
-    base_image = _probe_image(family, inventory.ecosystems)
+    base_image = probe_base_image(inventory)
     install_pin: dict[str, Any] = {
         "kind": "source-commit",
         "version": version,
@@ -647,16 +658,20 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
                 "artifact": "response.txt",
                 "content": "ok",
                 "instruction": "Create response.txt containing exactly: ok",
-                "max_steps": 4,
             },
             "install_pin": install_pin,
         },
     }
+    # E2a §1.3: the overlay digest is runtime-derived and rides metadata, so it
+    # changes manifest_id. There is deliberately no top-level "overlay" key.
+    if overlay_root is not None and overlay_files(overlay_root):
+        manifest["metadata"]["overlay"] = overlay_metadata(overlay_root, base_image=base_image)
     # Canonicalise through the kernel manifest contract so ids and hashes are
     # the same objects the planner consumes.
+    from benchy.harness_budget import stamp_budget
     from evalops.contracts.harness import HarnessManifest
 
-    canonical = HarnessManifest.from_dict(manifest)
+    canonical = HarnessManifest.from_dict(stamp_budget(manifest))
     return {
         "manifest": canonical.to_dict(),
         "confidence": confidence,

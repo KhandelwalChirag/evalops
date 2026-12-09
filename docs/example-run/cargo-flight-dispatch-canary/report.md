@@ -70,7 +70,7 @@
 
 ```bash
 benchy verify <bundle-dir>
-benchy run start --harness harn_cce1deee8652 --benchmark bmkv_3f95ce4ee42b --tasks cargo-flight-dispatch
+benchy run start --harness harn_cce1deee8652 --benchmark bmkv_3f95ce4ee42b --tasks cargo-flight-dispatch --model mep_7b4352756bf2::nvidia/nemotron-3-ultra-550b-a55b --trials 1
 ```
 
 _Reproduction uses the same frozen manifest, benchmark digest, model id, and verifier contract. Model output is not expected to be byte-identical._
