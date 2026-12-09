@@ -1,0 +1,297 @@
+"""The assistant overlay channel (E2-writer).
+
+Contract: ``ops/specs/E2-additive-authority.md`` §1.1-§1.3 and §3.1 — a bounded
+``overlay`` array on the setup-assistant response is applied by the agent through
+``fs.write`` *before* the manifest is normalized, so the runtime-derived digest
+lands in the same round as the gate run. Attempt 0 stays manifest-only, the
+channel is shape-checked and bounded, a repeated file never burns a second write,
+and no assistant-authored byte may reach the step trace.
+"""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from benchy.artifacts import ArtifactStore
+from benchy.domain import GateCheck
+from benchy.hashing import hash_tree, sha256_text
+from benchy.onboarding.agent import AgentBudgets, AgentSpec, OnboardingAgent
+from benchy.onboarding.assistant import (
+    AssistantLimits,
+    AssistantRequest,
+    AssistantResponse,
+    SetupAssistant,
+)
+from benchy.onboarding.gates import GateOutcome
+from benchy.onboarding.overlay import overlay_files
+from benchy.onboarding.scanner import propose_manifest, scan, source_dict
+from benchy.states import AgentRunStatus
+
+
+class _Reply(SetupAssistant):
+    """A scripted assistant: one reply per round, requests recorded in order."""
+
+    kind = "fake"
+
+    def __init__(self, replies):
+        super().__init__(model="fake-model", limits=AssistantLimits())
+        self.replies = list(replies)
+        self.requests: list[AssistantRequest] = []
+
+    def _invoke(self, request: AssistantRequest):  # pragma: no cover - overridden
+        raise AssertionError("_Reply overrides propose")
+
+    def propose(self, request: AssistantRequest) -> AssistantResponse:
+        self.requests.append(request)
+        if not self.replies:
+            return AssistantResponse(status="error", error="fake assistant has no reply")
+        payload = self.replies.pop(0)
+        return AssistantResponse(
+            status="ok", text=json.dumps(payload, sort_keys=True), parsed=payload,
+            prompt_tokens=1, completion_tokens=1,
+        )
+
+
+def _repo(tmp_path: Path):
+    root = tmp_path / "aider"
+    (root / "aider").mkdir(parents=True)
+    (root / "README.md").write_text("# aider\n\nAI pair programming. Use --yes for headless runs.\n")
+    (root / "pyproject.toml").write_text('[project]\nname = "aider-chat"\nversion = "0.86.2"\n')
+    (root / "aider" / "__init__.py").write_text('__version__ = "0.86.2"\n')
+    inventory = scan(root, repo_url="https://github.com/Aider-AI/aider")
+    source = source_dict(repo_url="https://github.com/Aider-AI/aider", commit="a" * 40, license="Apache-2.0")
+    baseline = propose_manifest(inventory, source)
+    assert baseline["manifest"]["version"] == "0.86.2"
+    return inventory, source, baseline
+
+
+def _agent(inventory, source, replies, probe_root: Path, *, gate_runner=None, artifacts=None):
+    fake = _Reply(replies)
+    spec = AgentSpec(budgets=AgentBudgets(max_steps=400, max_tool_calls=400))
+    agent = OnboardingAgent(
+        inventory=inventory, source=source, spec=spec, assistant=fake,
+        assistant_info=fake.describe(), probe_root=probe_root,
+        gate_runner=gate_runner, artifacts=artifacts,
+    )
+    return agent, fake, probe_root / "overlay"
+
+
+def _gate_outcome(passed: bool, *, fail_gate: str = "install", detail: str = "exit 1") -> GateOutcome:
+    checks = [
+        GateCheck(
+            gate_id=fail_gate, required=True, status="pass" if passed else "fail",
+            detail="install command completed" if passed else detail, evidence="gate-evidence",
+        ),
+        GateCheck(gate_id="one_task", required=True, status="pass", detail="smoke ok"),
+    ]
+    return GateOutcome(checks=checks, verdict="pass" if passed else "fail")
+
+
+def _fails_then_passes():
+    calls: list[dict] = []
+
+    def gate_runner(manifest):
+        calls.append(manifest)
+        return _gate_outcome(len(calls) > 1)
+
+    return gate_runner, calls
+
+
+def _written(root: Path) -> list[str]:
+    return sorted(item.relative_to(root).as_posix() for item in overlay_files(root))
+
+
+def _steps(outcome) -> str:
+    return json.dumps([step.to_dict() for step in outcome.steps], sort_keys=True, default=str)
+
+
+def _decision(outcome, name: str) -> list:
+    return [step for step in outcome.steps if step.kind == "decision" and step.name == name]
+
+
+def test_assistant_overlay_channel_writes_through_fs_write_and_binds_digest(tmp_path, settings):
+    inventory, source, baseline = _repo(tmp_path)
+    manifest = deepcopy(baseline["manifest"])
+    base_image = manifest["metadata"]["probe"]["base_image"]
+    dockerfile = f"FROM {base_image}\nRUN pip install x==1\n"
+    shim = "#!/bin/sh\nexit 0\n"
+    gate_runner, gate_calls = _fails_then_passes()
+    store = ArtifactStore(settings)
+    replies = [
+        {"manifest": deepcopy(manifest)},
+        {
+            "manifest": deepcopy(manifest),
+            "overlay": [
+                {"path": "Dockerfile", "content": dockerfile},
+                {"path": "runtime/shim.sh", "content": shim},
+            ],
+        },
+    ]
+    agent, fake, overlay_root = _agent(
+        inventory, source, replies, tmp_path / "probe",
+        gate_runner=gate_runner, artifacts=store,
+    )
+    outcome = agent.run()
+
+    assert outcome.status is AgentRunStatus.SUCCEEDED, outcome.error
+    assert len(gate_calls) == 2
+    # The bytes reach the overlay through the fs.write tool, not a hidden channel.
+    writes = [step for step in outcome.steps if step.kind == "tool" and step.name == "fs.write"]
+    assert len(writes) == 2
+    assert _written(overlay_root) == ["Dockerfile", "runtime/shim.sh"]
+
+    result_manifest = outcome.proposal.payload["manifest"]
+    block = result_manifest["metadata"]["overlay"]
+    # The digest is the runtime's hash of the written tree, not anything declared.
+    assert block["digest"] == hash_tree(overlay_root) != ""
+    assert block["base_image"] == base_image
+    assert block["file_count"] == 2
+    # It is bound before the gate run of the same round.
+    assert gate_calls[1]["metadata"]["overlay"]["digest"] == hash_tree(overlay_root)
+    assert "overlay" not in manifest["metadata"]
+    assert store.has(block["artifact_sha256"])
+    assert len(fake.requests) == 2
+
+
+def test_assistant_overlay_channel_refuses_a_bad_path_and_feeds_it_back(tmp_path):
+    inventory, source, baseline = _repo(tmp_path)
+    manifest = deepcopy(baseline["manifest"])
+    base_image = manifest["metadata"]["probe"]["base_image"]
+    gate_runner, gate_calls = _fails_then_passes()
+    replies = [
+        {"manifest": deepcopy(manifest)},
+        {
+            "manifest": deepcopy(manifest),
+            "overlay": [
+                {"path": "../escape", "content": "x"},
+                {"path": "Dockerfile", "content": "FROM ubuntu:22.04\nRUN pip install x==1\n"},
+            ],
+        },
+        {
+            "manifest": deepcopy(manifest),
+            "overlay": [{"path": "Dockerfile", "content": f"FROM {base_image}\nRUN pip install x==1\n"}],
+        },
+    ]
+    agent, fake, overlay_root = _agent(
+        inventory, source, replies, tmp_path / "probe", gate_runner=gate_runner
+    )
+    outcome = agent.run()
+
+    assert outcome.status is AgentRunStatus.SUCCEEDED, outcome.error
+    # Round 1 refused every file, so that round never re-ran the gates.
+    assert len(gate_calls) == 2
+    retry_prompt = fake.requests[2].prompt
+    assert "overlay.absolute" in retry_prompt
+    assert "overlay.base_image_mismatch" in retry_prompt
+    assert _written(overlay_root) == ["Dockerfile"]
+    assert outcome.proposal.payload["manifest"]["metadata"]["overlay"]["digest"] == hash_tree(overlay_root)
+
+
+def test_assistant_overlay_channel_is_manifest_only_on_attempt_zero(tmp_path):
+    inventory, source, baseline = _repo(tmp_path)
+    manifest = deepcopy(baseline["manifest"])
+    base_image = manifest["metadata"]["probe"]["base_image"]
+    content = f"FROM {base_image}\nRUN pip install x==1\n"
+    gate_calls: list[dict] = []
+
+    def gate_runner(candidate):
+        gate_calls.append(candidate)
+        return _gate_outcome(True)
+
+    replies = [{"manifest": deepcopy(manifest), "overlay": [{"path": "Dockerfile", "content": content}]}]
+    agent, fake, overlay_root = _agent(
+        inventory, source, replies, tmp_path / "probe", gate_runner=gate_runner
+    )
+    outcome = agent.run()
+
+    assert outcome.status is AgentRunStatus.SUCCEEDED, outcome.error
+    assert _written(overlay_root) == []
+    assert not overlay_root.exists() or overlay_files(overlay_root) == []
+    assert len(gate_calls) == 1  # the manifest was still evaluated
+    assert "overlay" not in outcome.proposal.payload["manifest"]["metadata"]
+    ignored = _decision(outcome, "overlay.ignored")
+    assert len(ignored) == 1
+    recorded = ignored[0].output
+    assert recorded["files"] == [{"path": "Dockerfile", "sha256": sha256_text(content)}]
+    assert content not in json.dumps(recorded)
+
+
+def test_assistant_overlay_channel_is_bounded_and_deduplicated(tmp_path):
+    inventory, source, baseline = _repo(tmp_path)
+    manifest = deepcopy(baseline["manifest"])
+    base_image = manifest["metadata"]["probe"]["base_image"]
+    legal = f"FROM {base_image}\nRUN pip install x==1\n"
+
+    # Bound 1 and bound 2: the response is refused whole, so nothing is written.
+    gate_runner, gate_calls = _fails_then_passes()
+    too_many = [{"path": f"runtime/f{index}.sh", "content": "x"} for index in range(9)]
+    oversized = [{"path": "runtime/big.sh", "content": "x" * (12 * 1024 + 1)}]
+    replies = [
+        {"manifest": deepcopy(manifest)},
+        {"manifest": deepcopy(manifest), "overlay": too_many},
+        {"manifest": deepcopy(manifest), "overlay": oversized},
+    ]
+    agent, fake, overlay_root = _agent(
+        inventory, source, replies, tmp_path / "probe", gate_runner=gate_runner
+    )
+    outcome = agent.run()
+
+    assert _written(overlay_root) == []
+    assert agent.tools.overlay_writes == 0
+    assert len(gate_calls) == 1  # only the manifest-only round ran the gates
+    assert "at most 8 files" in fake.requests[2].prompt
+    fallback = _decision(outcome, "assistant.fallback")
+    assert fallback and "12288" in fallback[0].output["reason"]
+
+    # Dedupe: the same file re-sent on the next repair round is one write, and the
+    # second round does not trip the repeated-identical-tool-call stop.
+    gate_calls = []
+
+    def failing_twice(candidate):
+        gate_calls.append(candidate)
+        return _gate_outcome(len(gate_calls) > 2)
+
+    replies = [
+        {"manifest": deepcopy(manifest)},
+        {"manifest": deepcopy(manifest), "overlay": [{"path": "Dockerfile", "content": legal}]},
+        {"manifest": deepcopy(manifest), "overlay": [{"path": "Dockerfile", "content": legal}]},
+    ]
+    agent2, _, overlay_root2 = _agent(
+        inventory, source, replies, tmp_path / "probe-dedupe", gate_runner=failing_twice
+    )
+    outcome2 = agent2.run()
+
+    assert outcome2.status is AgentRunStatus.SUCCEEDED, outcome2.error
+    assert agent2.tools.overlay_writes == 1
+    assert len([step for step in outcome2.steps if step.name == "fs.write"]) == 1
+    assert _written(overlay_root2) == ["Dockerfile"]
+    assert len(gate_calls) == 3
+    assert not [step for step in outcome2.steps if step.status == "error" and step.name == "fs.write"]
+
+
+def test_assistant_overlay_content_never_enters_the_step_trace(tmp_path):
+    inventory, source, baseline = _repo(tmp_path)
+    manifest = deepcopy(baseline["manifest"])
+    base_image = manifest["metadata"]["probe"]["base_image"]
+    secret_shaped = "uniquely-authored-overlay-bytes-4f1c"
+    content = f"FROM {base_image}\nRUN pip install {secret_shaped}==0.1\n"
+    gate_runner, _ = _fails_then_passes()
+    replies = [
+        {"manifest": deepcopy(manifest)},
+        {"manifest": deepcopy(manifest), "overlay": [{"path": "Dockerfile", "content": content}]},
+    ]
+    agent, _, overlay_root = _agent(
+        inventory, source, replies, tmp_path / "probe", gate_runner=gate_runner
+    )
+    outcome = agent.run()
+
+    assert outcome.status is AgentRunStatus.SUCCEEDED, outcome.error
+    assert _written(overlay_root) == ["Dockerfile"]
+    trace = _steps(outcome)
+    assert secret_shaped not in trace
+    assert content not in trace
+    assert sha256_text(content) in trace
