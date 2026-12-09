@@ -132,9 +132,9 @@ suite level; their tasks have no per-task rows. Recorded here so the "healthy
 task" definition is not read as stronger than the store proves.
 
 Excluded by definition: fixture-model PASS runs (`fixture-model`,
-`fake://benchy`). Re-checked against the store on 2026-12-09: 18 distinct runs /
-32 PASS trials carry a fixture/fake model id. They are harness self-tests, not
-capability measurements, and the 2026-12-02 baseline of 0 was correct about them.
+`fake://benchy`), re-checked against the store on 2026-12-09. They are harness
+self-tests, not capability measurements, and the 2026-12-02 baseline of 0 was
+correct about them.
 
 **Zero-touch PASS = 3 of the 10 counted PASSes, and 3 of the 3 PASSes added
 since 2026-12-05.** The seven earlier PASSes remain `produced_by: manual`; no run
@@ -370,10 +370,10 @@ Benchmark versions are the two registered, healthy suites: **terminal-bench-lite
 2.0.0** (`bmkv_3043d0c8c483`: `add-two-numbers`, `write-greeting`) and
 **task-lite 1.0.0** (`bmkv_9ceae0fa1788`: `count-lines`, `merge-json-keys`,
 `sum-two-files`). Models are three registered NIM endpoints; no `fixture-model`
-was used for any arm. `z-ai/glm-5.3-flash` scored no trial: at ~215 s per model
-call it cannot finish a mini-swe-agent trial inside the 900 s ceiling, and its
-two trials are excluded with class + reason (`LEASE_LOST: worker restarted`),
-not rendered as `MODEL_FAIL`.
+was used for any arm. `z-ai/glm-5.3-flash` scored no trial: at that endpoint's
+latency it cannot finish a mini-swe-agent trial inside the manifest's 900 s
+ceiling, and its two trials are excluded with class + reason
+(`LEASE_LOST: worker restarted`), not rendered as `MODEL_FAIL`.
 
 **Comparable: false.** `config.capabilities` / `config.comparability_key` are
 empty in three of the five runs, finalized by a second `benchy up` started from
