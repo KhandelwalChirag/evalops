@@ -17,12 +17,12 @@ import shutil
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from benchy.artifacts import ArtifactStore
+from benchy.artifacts import ArtifactStore, trial_artifact_name
 from benchy.checkpointing import CheckpointManager
 from benchy.config import Settings
 from benchy.costing import CostStatus, observed_cost_status, price_status
@@ -55,6 +55,7 @@ from benchy.execution.factory import GroupManager
 from benchy.execution.harness_image import HarnessImageError
 from benchy.fake_model import FakeModel
 from benchy.gateway import Gateway, GatewayConfig
+from benchy.harness_budget import bound_for_manifest, setup_budget_evidence
 from benchy.hashing import canonical_json, sha256_json, sha256_text
 from benchy.observability import (
     SPAN_GATEWAY,
@@ -496,7 +497,9 @@ class TrialExecutor:
                 "from": TrialState.RUNNING.value,
                 "to": TrialState.COLLECTING.value,
             })
-            patch, artifacts_map, missing = self._collect(agent_group, task, trial, staging)
+            patch, artifacts_map, missing = self._collect(
+                agent_group, task, trial, staging, attempt.attempt
+            )
             if missing:
                 raise InfraFailure(
                     FailureClass.HARNESS_CRASH,
@@ -776,7 +779,7 @@ class TrialExecutor:
             "model": model.model_id,
             "base_url": gateway.base_url,
             "api_key": "benchy-gateway",
-            "max_steps": str(manifest.manifest.get("capabilities", {}).get("max_steps", 60)),
+            "max_steps": str(bound_for_manifest(manifest.manifest)[0]),
             "workdir": workdir,
             "task_dir": workdir,
             "harness_dir": harness_dir,
@@ -1331,7 +1334,7 @@ class TrialExecutor:
     # -- collect / verify -------------------------------------------------
 
     def _collect(
-        self, group: Any, task: TaskDef, trial: Trial, staging: Path
+        self, group: Any, task: TaskDef, trial: Trial, staging: Path, attempt: int
     ) -> tuple[str, dict[str, str | bytes], list[str]]:
         mode = task.verifier_mode
         artifacts_map: dict[str, str | bytes] = {}
@@ -1349,7 +1352,9 @@ class TrialExecutor:
                     self.store,
                     trial.run_id,
                     content.encode("utf-8") if isinstance(content, str) else content,
-                    f"trial/{trial.trial_id}/artifacts/{normalized}",
+                    trial_artifact_name(
+                        trial.trial_id, attempt, f"artifacts/{normalized}"
+                    ),
                     kind="artifact",
                     media_type="text/plain" if isinstance(content, str) else "application/octet-stream",
                 )
@@ -1365,7 +1370,11 @@ class TrialExecutor:
             except Exception as exc:
                 raise InfraFailure(FailureClass.INFRA_SANDBOX, f"patch collection failed: {exc}", retryable=True) from exc
             artifact = self.artifacts.put_run_text(
-                self.store, trial.run_id, patch, f"trial/{trial.trial_id}/patch", kind="patch"
+                self.store,
+                trial.run_id,
+                patch,
+                trial_artifact_name(trial.trial_id, attempt, "patch"),
+                kind="patch",
             )
             trial.evidence["patch"] = artifact.sha256
             self._event(
@@ -1376,7 +1385,11 @@ class TrialExecutor:
         logs = group.logs(tail=1000) if hasattr(group, "logs") else ""
         if logs:
             artifact = self.artifacts.put_run_text(
-                self.store, trial.run_id, logs, f"trial/{trial.trial_id}/agent.log", kind="log"
+                self.store,
+                trial.run_id,
+                logs,
+                trial_artifact_name(trial.trial_id, attempt, "agent.log"),
+                kind="log",
             )
             trial.evidence["agent_log"] = artifact.sha256
         # Gateway transcript is evidence, even when the run is excluded.
@@ -1386,7 +1399,7 @@ class TrialExecutor:
                 self.store,
                 trial.run_id,
                 transcript.read_text(encoding="utf-8", errors="replace"),
-                f"trial/{trial.trial_id}/transcript.jsonl",
+                trial_artifact_name(trial.trial_id, attempt, "transcript.jsonl"),
                 kind="transcript",
             )
             trial.evidence["transcript"] = artifact.sha256
@@ -1404,17 +1417,40 @@ class TrialExecutor:
         group: Any = None,
     ) -> Trial:
         trial = claim.trial
+        # A ceiling below the harness's own workflow is a setup defect, not a
+        # model failure: exclude it with evidence instead of scoring it.
+        budget_evidence = None
+        if not outcome.excluded and outcome.verdict is not Verdict.PASS:
+            try:
+                budget_evidence = setup_budget_evidence(self._manifest(run).manifest)
+            except Exception:  # noqa: BLE001 - a report must not depend on the row
+                budget_evidence = None
+        if budget_evidence is not None:
+            outcome = replace(
+                outcome,
+                verdict=None,
+                excluded=True,
+                failure_class=FailureClass.SETUP_BUDGET,
+                detail=(
+                    f"applied_steps={budget_evidence['applied_steps']} < "
+                    f"floor_steps={budget_evidence['floor_steps']} "
+                    f"({budget_evidence['floor_source']})"
+                ),
+            )
+        attempt = claim.attempt.attempt
         for repeat in outcome.repeats:
             artifact = self.artifacts.put_run_text(
                 self.store,
                 trial.run_id,
                 repeat.output,
-                f"trial/{trial.trial_id}/verifier/run-{repeat.repeat}.log",
+                trial_artifact_name(trial.trial_id, attempt, f"verifier/run-{repeat.repeat}.log"),
                 kind="verifier",
             )
             trial.evidence[f"verifier_run_{repeat.repeat}"] = artifact.sha256
         verification_payload = outcome.to_dict()
         verification_payload["gateway"] = gateway_stats
+        if budget_evidence is not None:
+            verification_payload["budget"] = budget_evidence
         verification_payload["repeats_requested"] = run.spec.verification.repeats
         timeout_payload = dict((trial.verification or {}).get("timeout") or {})
         if timeout_payload:
@@ -1429,7 +1465,7 @@ class TrialExecutor:
             self.store,
             trial.run_id,
             verification_payload,
-            f"trial/{trial.trial_id}/verification.json",
+            trial_artifact_name(trial.trial_id, attempt, "verification.json"),
             kind="verification",
         )
         trial.evidence["verification"] = artifact.sha256
@@ -1449,13 +1485,18 @@ class TrialExecutor:
             trial.exclude_reason = (
                 f"{outcome.failure_class.value}: {outcome.detail or outcome.confidence}"
             )
-            self._set(
-                trial,
-                TrialState.DEAD,
-                "trial.excluded",
-                {"reason": trial.exclude_reason, "failure_class": trial.failure_class.value,
-                 "confidence": outcome.confidence},
-            )
+            event: dict[str, Any] = {
+                "reason": trial.exclude_reason,
+                "failure_class": trial.failure_class.value,
+                "confidence": outcome.confidence,
+            }
+            if budget_evidence is not None:
+                event["evidence"] = budget_evidence
+                self._record_exclusion(
+                    trial, trial.exclude_reason, outcome.failure_class,
+                    evidence=budget_evidence,
+                )
+            self._set(trial, TrialState.DEAD, "trial.excluded", event)
         else:
             trial.verdict = outcome.verdict
             trial.failure_class = outcome.failure_class
@@ -1704,19 +1745,29 @@ class TrialExecutor:
         self._release(claim)
         return trial
 
-    def _record_exclusion(self, trial: Trial, reason: str, failure_class: FailureClass) -> None:
+    def _record_exclusion(
+        self,
+        trial: Trial,
+        reason: str,
+        failure_class: FailureClass,
+        *,
+        evidence: dict[str, Any] | None = None,
+    ) -> None:
+        payload = {
+            "trial_id": trial.trial_id,
+            "task_id": trial.task_id,
+            "model_id": trial.model_id,
+            "reason": reason,
+            "failure_class": failure_class.value,
+            "recorded_at": time.time(),
+        }
+        if evidence:
+            payload["evidence"] = dict(evidence)
         artifact = self.artifacts.put_run_json(
             self.store,
             trial.run_id,
-            {
-                "trial_id": trial.trial_id,
-                "task_id": trial.task_id,
-                "model_id": trial.model_id,
-                "reason": reason,
-                "failure_class": failure_class.value,
-                "recorded_at": time.time(),
-            },
-            f"trial/{trial.trial_id}/exclusion.json",
+            payload,
+            trial_artifact_name(trial.trial_id, trial.attempts or 1, "exclusion.json"),
             kind="exclusion",
         )
         trial.evidence = {**dict(trial.evidence or {}), "exclusion": artifact.sha256}

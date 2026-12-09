@@ -11,7 +11,7 @@ import threading
 import time
 from typing import Any, Mapping, Optional
 
-from benchy.artifacts import ArtifactStore
+from benchy.artifacts import ArtifactStore, trial_artifact_name
 from benchy.config import Settings
 from benchy.domain import (
     Action,
@@ -553,7 +553,7 @@ class RunService:
                 "failure_class": failure_class.value,
                 "recorded_at": now(),
             },
-            f"trial/{trial.trial_id}/exclusion.json",
+            trial_artifact_name(trial.trial_id, trial.attempts or 1, "exclusion.json"),
             kind="exclusion",
         )
         trial.evidence = {**dict(trial.evidence or {}), "exclusion": artifact.sha256}

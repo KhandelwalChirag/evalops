@@ -1,5 +1,10 @@
 # Marketeer scan — 09:00
 
+Positioning, before anything else: the product is **Benchy, a complete hands-off
+benchmarking suite**; **evalops is the measurement kernel inside it** and is never
+the subject of a post. If a proposed topic frames evalops as the product, drop it
+and propose the suite-level story instead.
+
 1. If `ops/STOP` exists, stop.
 2. Read `ops/marketing/BRAND.md`, `ops/marketing/PLAYBOOK.md`,
    `ops/marketing/queue.json`, and `ops/marketing/metrics.csv`.

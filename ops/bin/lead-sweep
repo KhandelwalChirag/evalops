@@ -34,6 +34,10 @@
 #   LEAD_SWEEP_STALE_MINUTES          age at which a lock is abandoned (default: 45)
 #   LEAD_SWEEP_HOLD                   seconds --noop holds the lock (default: 2)
 #   LEAD_SWEEP_BUDGET                 PRs one pass reviews (default: 3)
+#   LEAD_SWEEP_PR_LIMIT               open PRs fetched for one pass (default: 200).
+#                                     Hitting it prints a loud truncation warning:
+#                                     a silent short page hides older heads from
+#                                     every pass (t_0b51b6fb).
 #   LEAD_SWEEP_GH                     gh binary (default: gh on PATH)
 #   LEAD_SWEEP_GH_REPO                owner/repo the statuses come from
 #                                     (default: KhandelwalChirag/evalops)
@@ -98,6 +102,29 @@ esac
 PR_REPO="${LEAD_SWEEP_GH_REPO:-KhandelwalChirag/evalops}"
 GH_BIN="${LEAD_SWEEP_GH:-gh}"
 PENDING_STALE_MIN="${LEAD_SWEEP_PENDING_STALE_MINUTES:-20}"
+# `gh pr list` returns newest first, so every row past the limit is invisible to
+# the whole pass. Keep the page far above any realistic queue and warn loudly
+# when it is hit (t_0b51b6fb: --limit 20 hid PR #120 and eight more heads while
+# `deferred=0` implied the pass had considered them).
+PR_LIMIT="${LEAD_SWEEP_PR_LIMIT:-200}"
+case "$PR_LIMIT" in
+  ''|*[!0-9]*|0)
+    echo "lead-sweep: LEAD_SWEEP_PR_LIMIT must be a positive number, got '$PR_LIMIT'" >&2
+    exit 2 ;;
+esac
+
+# POLICY rule 1's hosted half, shared with ops/bin/local-ci-sweep.sh so the two
+# merge paths cannot drift (t_cb33cb6e). --merge refused on `local-ci` alone
+# while the hosted `ci` workflow was red; this makes the written rule the code.
+HCG_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/hosted-ci-gate.sh"
+HCG_GH="$GH_BIN"
+HCG_REPO="$PR_REPO"
+HCG_EXCEPTIONS="${LEAD_SWEEP_HOSTED_EXCEPTIONS:-$REPO/ops/ci/hosted-gate-exceptions}"
+# shellcheck source=hosted-ci-gate.sh
+. "$HCG_LIB" 2>/dev/null || {
+  echo "lead-sweep: cannot load $HCG_LIB" >&2
+  exit 2
+}
 
 ACQUIRED=0
 HB_PID=""
@@ -362,8 +389,8 @@ draft_line() {
 
 # Read-only: what this pass would review, and what waits for the gate.
 run_plan() {
-  local json lines num sha ms is_draft lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0 drafts=0
-  json=$("$GH_BIN" pr list --state open --limit 20 \
+  local json lines num sha ms is_draft lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0 drafts=0 listed=0
+  json=$("$GH_BIN" pr list --state open --limit "$PR_LIMIT" \
     --json number,headRefOid,mergeStateStatus,isDraft,state 2>/dev/null) || {
     echo "lead-sweep: cannot list open PRs with $GH_BIN" >&2
     exit 2
@@ -384,6 +411,16 @@ for p in rows:
     echo "lead-sweep: cannot parse the open PR list" >&2
     exit 2
   }
+
+  # A short page is the one failure the pass cannot see for itself: gh returns
+  # newest first, so `--limit 20` dropped the 21st head and older with no line,
+  # no counter, nothing (t_0b51b6fb). A bigger constant alone only moves the
+  # silent cut-off, so a list that reaches the limit says so and names it.
+  listed=$(printf '%s\n' "$lines" | awk 'NF {n++} END {print n + 0}')
+  if [ "$listed" -ge "$PR_LIMIT" ]; then
+    printf 'WARNING: open-PR list hit the limit (%s); older heads are invisible (raise LEAD_SWEEP_PR_LIMIT)\n' "$listed"
+    log "warning: open-PR list hit the limit ($listed); older heads invisible"
+  fi
 
   while IFS=$'\t' read -r num sha ms is_draft; do
     [ -n "${num:-}" ] || continue
@@ -510,15 +547,36 @@ print("%s\t%s\t%s\t%s" % (d.get("headRefOid") or "", d.get("state") or "",
     echo "refused PR #$n: state is ${state:-unknown}"
     exit 1
   fi
+  # POLICY rule 1's second gate, on the same head SHA (t_cb33cb6e). The gate
+  # sweep reads the same library, so the two merge paths cannot disagree about
+  # what "green" means.
+  local verdict jobs excused unexcused which
+  verdict=$(hosted_verdict "$sha")
+  case "$verdict" in
+    green)
+      which="local-ci + hosted ci (both green on the head SHA)" ;;
+    red:*)
+      jobs=${verdict#red:}
+      excused=$(hcg_excused "$jobs")
+      unexcused=$(hcg_unexcused "$jobs" "$excused")
+      if [ -n "$unexcused" ]; then
+        echo "refused PR #$n: hosted ci is red on ${sha:0:12} ($(printf '%s' "$unexcused" | paste -sd ',' -))"
+        exit 1
+      fi
+      which="local-ci + hosted exception ($excused red on master too)" ;;
+    *)
+      echo "refused PR #$n: hosted ci is $verdict on ${sha:0:12}, not success (a missing run is not a pass)"
+      exit 1 ;;
+  esac
   if [ "$DRY_RUN" = 1 ]; then
-    echo "would merge PR #$n ${sha:0:12} (local-ci success, squash)"
+    echo "would merge PR #$n ${sha:0:12} (${which}, squash)"
     exit 0
   fi
   if ! "$GH_BIN" pr merge "$n" --squash --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then
     echo "refused PR #$n: gh pr merge failed (the head moved, or the branch is protected)" >&2
     exit 1
   fi
-  echo "merged PR #$n ${sha:0:12} (local-ci success, squash)"
+  echo "merged PR #$n ${sha:0:12} (${which}, squash)"
   exit 0
 }
 
