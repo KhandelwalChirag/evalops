@@ -35,17 +35,27 @@ check_has() {
 # (t_248746ca). Blanking instead of deleting keeps every line number, so the
 # ordering bounds below still compare line numbers of the real file.
 strip_comments() { sed -E 's/^[[:space:]]*#.*$//'; }
-# Milliseconds, so a duration bound is not truncated by the second-granularity
-# pair of `date +%s` reads that made kill-bounded fail about half the time
-# (t_68ec95e3). GNU date prints nanoseconds for %N; a BSD `date` returns a
-# literal "N", so that case falls back to whole seconds and scales them ×1000
-# to milliseconds (n is in the same unit as GNU's %N, so the /1e6 below is one
-# conversion for both arms).
+# Milliseconds, from a monotonic clock. A duration bound must never be read off
+# CLOCK_REALTIME: on this WSL2 host the same `timeout -k 30 2` wait that
+# CLOCK_BOOTTIME measures at 32.20 s reads 29.5 s of `date` time, and 26.6 s
+# during a clock-sync episode, because the host steps the wall clock while the
+# wait runs. `kill-bounded` asserted that number, so it was a coin flip on a
+# quantity that was never the bound (t_53b11509; the whole-second version of the
+# same bug was t_68ec95e3). /proc/uptime is CLOCK_BOOTTIME, which no time-sync
+# step touches. A host without /proc/uptime (macOS) falls back to `date`: GNU
+# date prints nanoseconds for %N, BSD `date` a literal "N", so that arm scales
+# whole seconds to milliseconds (~1 s resolution) and is the weaker clock.
 now_ms() {
   local n
-  n=$(date +%s%N)
-  case "$n" in *[!0-9]*) n=$(($(date +%s) * 1000000000)) ;; esac
-  echo $((n / 1000000))
+  n=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null) || n=
+  case "${n:-}" in
+    ''|*[!0-9]*)
+      n=$(date +%s%N)
+      case "$n" in *[!0-9]*) n=$(($(date +%s) * 1000000000)) ;; esac
+      n=$((n / 1000000))
+      ;;
+  esac
+  echo "$n"
 }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/lc-test.XXXXXX")
@@ -720,10 +730,12 @@ SLOWGATE
   local t0 t1 elapsed_ms rc505
   t0=$(now_ms)
   # `timeout 45` is this test's own safety kill. The fixed script ends itself at
-  # the 2 s bound plus the 30 s SIGKILL backstop; on this host (GNU coreutils
-  # 8.32) that lands at ~29.3 s, measured -- not the 32 s an earlier comment
-  # assumed. A pre-fix script hangs, so the wrapper turns that RED into a
-  # recorded failure instead of a hanging suite.
+  # the 2 s bound plus the 30 s SIGKILL backstop -- ~32.0 s, measured on the
+  # monotonic clock this case times with (32.18-32.26 s on consecutive runs).
+  # The ~29.3 s an earlier comment quoted was the `date` (wall-clock) reading of
+  # that same wait, short because the host steps CLOCK_REALTIME mid-wait; it is
+  # an artifact of the clock, not the bound. A pre-fix script hangs, so the
+  # wrapper turns that RED into a recorded failure instead of a hanging suite.
   timeout 45 env HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
     FAKE_PR_JSON="$S/pr-505.json" FAKE_UV_MODE=ignore-term \
     FAKE_UV_PID_FILE="$S/uv505.pid" \
@@ -747,12 +759,14 @@ SLOWGATE
   # the backstop is needed the kill also ends `timeout`. The gate must read
   # that as the same bound (see the log line the case asserts above).
   check_has kill-log-sigkilled "=== pytest exit=137 ===" "$(cat "$LOG505" 2>/dev/null)"
-  # Milliseconds, and a 28 s floor. The floor is what proves the ~30 s backstop
-  # actually elapsed: a broken backstop ends this case at ~2 s, and a pre-fix
-  # gate is cut at the wrapper's 45 s. The old code read `date +%s` twice and
-  # compared against >= 30, so a real 29.3 s run printed 29 and failed about
-  # half the time (t_68ec95e3); 28 000 ms leaves ~1.3 s of slack on a value that
-  # measured 29.28 s and 29.27 s on two consecutive runs.
+  # Milliseconds from the monotonic clock, and a 28 s floor. The floor is what
+  # proves the ~30 s backstop actually elapsed: a broken backstop ends this case
+  # at ~2 s. The 40 s ceiling is what discriminates a pre-fix gate, which hangs
+  # until the wrapper's own 45 s kill -- unchanged. The true wait is the 2 s
+  # bound plus the 30 s backstop, and /proc/uptime measures 32.18-32.26 s on
+  # consecutive runs, so a 28 s floor keeps ~4 s of real margin. The old reading
+  # came from `date`, which reported 29.5 s for that same wait and 26.6 s when
+  # the host stepped the wall clock mid-wait, i.e. under the floor (t_53b11509).
   [ "$elapsed_ms" -ge 28000 ] && [ "$elapsed_ms" -le 40000 ] && inb=1 || inb=0
   check kill-bounded "1" "$inb"
   [ -d "$S/lock" ] && lk=present || lk=gone
