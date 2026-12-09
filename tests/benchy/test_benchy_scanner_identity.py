@@ -236,6 +236,52 @@ def test_slug_and_single_quoted_toml_are_identity(tmp_path):
     assert inv.family_signal == "none"
 
 
+def test_unquoted_setup_cfg_name_is_identity(tmp_path):
+    """setup.cfg is INI: a bare ``name = aider-chat`` still selects the recipe.
+
+    ``_toml_name`` required quotes, and a real setup.cfg never writes them, so
+    the ``setup.cfg`` identity signal was dead for every actual checkout: a
+    repo declaring ``aider-chat`` in ``[metadata]`` scanned as ``generic`` and
+    was refused as "no headless entrypoint" instead of getting the aider
+    recipe.  Quoted values and inline comments read the same way.
+    """
+    repo = _repo(
+        tmp_path / "legacy-setup-cfg",
+        {
+            "README.md": "# pair programmer\n",
+            "setup.cfg": "[metadata]\nname = aider-chat\nversion = 0.86.2\n",
+            "aider/__init__.py": '__version__ = "0.86.2"\n',
+        },
+    )
+    repo_url = "https://github.com/example/legacy-aider"
+    inv = scan(repo, repo_url=repo_url)
+    payload = propose_manifest(inv, source_dict(repo_url=repo_url, commit="d" * 40))
+    detection = payload["manifest"]["metadata"]["detection"]
+
+    assert inv.harness_family == "aider"
+    assert inv.family_signal == "setup.cfg:name"
+    assert inv.family_identifier == "aider-chat"
+    assert detection["signal"] == "setup.cfg:name"
+    assert detection["identifier"] == "aider-chat"
+    assert payload.get("unsupported") is not True
+    assert payload["manifest"]["install"]["kind"] == "pip"
+
+    # A quoted value with a trailing comment is the same identity, not a
+    # different (or empty) one.
+    quoted = _repo(
+        tmp_path / "quoted-setup-cfg",
+        {
+            "README.md": "# pair programmer\n",
+            "setup.cfg": '[metadata]\nname = "aider-chat"  # distribution name\n',
+            "aider/__init__.py": '__version__ = "0.86.3"\n',
+        },
+    )
+    inv = scan(quoted, repo_url="https://github.com/example/quoted-aider")
+    assert inv.harness_family == "aider"
+    assert inv.family_signal == "setup.cfg:name"
+    assert inv.family_identifier == "aider-chat"
+
+
 def test_foreign_declared_version_is_never_pinned_as_a_third_party_package(tmp_path):
     """An exact-package pin needs a version the repo itself declares for that package."""
     repo = _repo(

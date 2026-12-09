@@ -309,6 +309,22 @@ def _toml_name(section: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _ini_name(section: str) -> str:
+    """A ``setup.cfg`` value: INI quotes nothing, so ``name = aider-chat`` counts.
+
+    ``setup.cfg`` is configparser, not TOML: real files write the name bare, so
+    requiring quotes (``_toml_name``) made the ``setup.cfg`` identity signal
+    dead for every real checkout — a repo that declares ``aider-chat`` in
+    ``[metadata]`` scanned as ``generic`` and was refused as "no headless
+    entrypoint".  Quotes are still accepted, and an inline ``#``/``;`` comment
+    ends the value the way configparser reads it.
+    """
+    match = re.search(r"(?m)^\s*name\s*=\s*(\"[^\"]*\"|'[^']*'|[^#;\n]+)", section)
+    if not match:
+        return ""
+    return match.group(1).strip().strip("\"'").strip()
+
+
 def _repo_slug(repo_url: str) -> str:
     text = (repo_url or "").strip().replace("\\", "/").rstrip("/")
     if not text or text.lower().startswith("fixture://"):
@@ -343,7 +359,7 @@ def _declared_identities(root: Path) -> list[tuple[str, str, str]]:
                     found.append(("executable", signal, match.group(1)))
     setup_cfg = _read(root / "setup.cfg")
     if setup_cfg:
-        name = _toml_name(_toml_section(setup_cfg, "[metadata]"))
+        name = _ini_name(_toml_section(setup_cfg, "[metadata]"))
         if name:
             found.append(("package", "setup.cfg:name", name))
     for candidate in [root / "package.json", *sorted(root.glob("packages/*/package.json"))]:
