@@ -84,7 +84,8 @@ The guided setup endpoints are specified in
 models, and runs; the existing resource semantics below still apply.
 
 The `/api/v1/system/*` contract is documented in
-[system-health-api.md](system-health-api.md).
+[system-health-api.md](system-health-api.md). That document also defines the
+`build` identity block returned by `GET /api/v1/health`.
 
 ---
 

@@ -16,6 +16,29 @@ from benchy.hashing import sha256_bytes
 from benchy.store import Store
 
 
+def trial_artifact_name(trial_id: str, attempt: int, leaf: str) -> str:
+    """Run-scoped artifact name for evidence recorded by one trial *attempt*.
+
+    A trial can execute more than once in a run: an infra failure retries it, a
+    lost lease requeues it, a preemption restarts it. Every attempt records the
+    same logical artifacts (transcript, verification, collected files) under the
+    same trial id, and some of them legitimately differ byte-for-byte between
+    attempts (the transcript grows, the verification payload changes). Naming
+    both payloads alike puts two manifest entries with one name in the bundle
+    and `benchy verify` can no longer say which bytes the name refers to.
+
+    The attempt is therefore part of the name. Attempt 1 keeps the historical
+    flat layout so single-attempt runs (the common case) keep their names;
+    retries are namespaced under ``attempt-<n>/``. This mirrors the per-attempt
+    checkpoint file that already embedded the attempt number.
+    """
+    number = max(1, int(attempt or 1))
+    base = f"trial/{trial_id}"
+    if number > 1:
+        base = f"{base}/attempt-{number}"
+    return f"{base}/{str(leaf).lstrip('/')}"
+
+
 class ArtifactStore:
     def __init__(self, settings: Settings):
         self.settings = settings

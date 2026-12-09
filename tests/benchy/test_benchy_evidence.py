@@ -91,6 +91,83 @@ def test_secret_scan_rejects_a_configured_secret_in_a_bundle(context, settings, 
     assert any("secret value" in error for error in result.errors)
 
 
+def test_bundle_manifest_names_every_trial_artifact_after_its_own_trial(context, run_factory):
+    # Same task, two trials: the simulated agent writes identical bytes, so the
+    # trials share blob shas under different names. Every name must still belong
+    # to the run that recorded it, or the bundle verifies while citing the wrong
+    # trial (the `artifacts` row keeps only the first name a sha was stored under).
+    run = run_factory(tasks=["write-greeting"], trials_per_task=2)
+    context.worker.drain(timeout_s=60)
+    trials = context.store.list_trials(run.run_id)
+    assert len(trials) == 2
+    rows = context.store.list_artifacts(run.run_id)
+    names = [row["name"] for row in rows]
+    shared = {
+        row["sha256"]
+        for row in rows
+        if len({other["name"] for other in rows if other["sha256"] == row["sha256"]}) > 1
+    }
+    assert shared, "fixture precondition: the two trials share artifact bytes"
+
+    trial_ids = {trial.trial_id for trial in trials}
+    for trial in trials:
+        assert any(name.startswith(f"trial/{trial.trial_id}/") for name in names), (
+            trial.trial_id,
+            names,
+        )
+    for name in names:
+        if name.startswith("trial/"):
+            assert name.split("/")[1] in trial_ids, name
+    assert len(names) == len(set(names)), names
+
+    bundle = Path(context.store.get_run(run.run_id).recovery["bundle"]["path"])
+    result = context.evidence.verify_bundle(bundle)
+    assert result.ok, result.errors  # hashes are fine; the defect is attribution
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    manifest_names = [entry["name"] for entry in manifest["artifacts"]]
+    assert sorted(manifest_names) == sorted(names)
+    assert len(manifest_names) == len(set(manifest_names)), manifest_names
+
+
+def test_retried_trial_keeps_one_name_per_artifact(context, run_factory, monkeypatch):
+    # A trial can run twice: attempt 1 fails after collection (a transport error
+    # retries the trial), attempt 2 verifies for real. The gateway transcript
+    # grows between attempts, so both payloads are stored under the same trial
+    # id with different bytes. Without the attempt in the name the manifest
+    # lists one artifact name twice and `benchy verify` cannot resolve which
+    # bytes the name means -- the hosted flake was exactly this (17 names, 16
+    # unique, in a 2-trial run).
+    real_run = context.executor.verifier.run
+    calls = {"n": 0}
+
+    def fail_first_attempt(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transport error after collection (test)")
+        return real_run(**kwargs)
+
+    monkeypatch.setattr(context.executor.verifier, "run", fail_first_attempt)
+    run = run_factory(tasks=["write-greeting"])
+    context.worker.drain(timeout_s=60)
+    trials = context.store.list_trials(run.run_id)
+    assert len(trials) == 1
+    assert trials[0].attempts == 2, trials[0].attempts  # precondition: retried
+    trial_id = trials[0].trial_id
+
+    rows = context.store.list_artifacts(run.run_id)
+    names = [row["name"] for row in rows]
+    assert len(names) == len(set(names)), names
+    assert any(name.startswith(f"trial/{trial_id}/attempt-2/") for name in names), names
+
+    bundle = Path(context.store.get_run(run.run_id).recovery["bundle"]["path"])
+    result = context.evidence.verify_bundle(bundle)
+    assert result.ok, result.errors
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    manifest_names = [entry["name"] for entry in manifest["artifacts"]]
+    assert sorted(manifest_names) == sorted(names)
+    assert len(manifest_names) == len(set(manifest_names)), manifest_names
+
+
 def test_unknown_price_never_renders_known_zero(context, run_factory):
     run = run_factory(models=["mystery-model"], tasks=["write-greeting"])
     context.worker.drain(timeout_s=40)
