@@ -619,6 +619,11 @@ GITSTUB3
     # exactly the master-wide red that made `fireselftest` look like a timeout
     # misclassification (t_3e220b56).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the watchdog venv/API suite, which the gate runs right after the
+    # worktree-sweep suite (t_9c0f2582). A missing stand-in is a 127 at
+    # `watchdogvenvselftest`, which turns every case below into "local gates
+    # failed" for a fixture reason -- the t_3e220b56 breakage again.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -835,6 +840,10 @@ UVSWEEP
     # (t_7fa29503); without its stand-in the gate reds at fireselftest after
     # this case's subject has already gone green.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the watchdog venv/API suite (t_9c0f2582), which the gate runs
+    # after the worktree-sweep suite; its 127 would land after this case's
+    # subject and red the green arm for the wrong reason.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
     cat > "$wt/ops/bin/test-lead-sweep" <<SWEEPSUITE
@@ -844,7 +853,7 @@ exit $suite_rc
 SWEEPSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" "$wt/ops/bin/test-lead-sweep" \
       "$wt/ops/bin/test-hosted-ci-gate" "$wt/ops/bin/test-shared-checkout-guard" \
-      "$wt/ops/bin/test-cron-fire-guard"
+      "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-venv"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_SWEEP_LOG="$SWEEP_LOG" \
       FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -1014,13 +1023,17 @@ UVSTUB6
     "$SHA_TERM" "$pr" > "$G/pr.json"
   local wt="$G/root/.worktrees/ci-pr-$pr"
   mkdir -p "$wt/ops/bin"
-  # The gate runs six suite self-tests from the worktree before pytest (lock,
-  # hosted, sweep, watchdog, guard, cron-fire); stand-ins keep this case about
-  # the TERM verdict and off the real suites.
+  # The gate runs seven suite self-tests from the worktree before pytest (lock,
+  # hosted, sweep, watchdog, watchdog-venv, guard, cron-fire); stand-ins keep
+  # this case about the TERM verdict and off the real suites.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
+  # ... and the watchdog venv/API suite (t_9c0f2582), which the gate runs after
+  # the worktree-sweep step; a 127 there would kill the gate before the pytest
+  # stub below can write its pid file, and this case would assert nothing.
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
   # ... and the cron-fire guard suite (t_7fa29503), or the gate dies at
   # fireselftest 127 before the pytest stub below can write its pid file.
@@ -1234,6 +1247,11 @@ GITGUARD
     # ... and the cron-fire guard suite, which the gate runs after the guard
     # suite (t_7fa29503). Its 127 is what makes the green arm below exit 1.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the watchdog venv/API suite (t_9c0f2582), which the gate runs
+    # after the worktree-sweep suite; without a stand-in it is a 127 at that
+    # step, so the gate would die before reaching guardselftest and this case
+    # would assert the wrong failure.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
     # The guard suite under test is the real one from this worktree.
     cp "$HERE/test-shared-checkout-guard" "$wt/ops/bin/test-shared-checkout-guard"
     if [ "$hookset" = real ]; then
@@ -1335,6 +1353,11 @@ UVWD
     # ... and the cron-fire guard suite (t_7fa29503), which the gate runs after
     # the worktree-sweep step under test; a missing stand-in reds the green arm.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the watchdog venv/API suite (t_9c0f2582), which the gate runs
+    # between the worktree-sweep step under test and the guard suite. A missing
+    # stand-in is a 127 at `watchdogvenvselftest`, so the green arm would red
+    # for a fixture reason and never reach pytest.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
     # The worktree-sweep suite stand-in records that it ran and returns the
     # verdict the case wants.
     cat > "$wt/ops/bin/test-watchdog-worktrees" <<WDSUITE
@@ -1346,7 +1369,7 @@ WDSUITE
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
       "$wt/ops/bin/test-cron-fire-guard" \
-      "$wt/ops/bin/test-watchdog-worktrees"
+      "$wt/ops/bin/test-watchdog-worktrees" "$wt/ops/bin/test-watchdog-venv"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$WD_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
       FAKE_WD_LOG="$WD_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -1382,6 +1405,110 @@ WDSUITE
 }
 
 test_gate_runs_the_watchdog_worktree_suite
+
+# ---------------------------------------------------------------------------
+# 29) test_gate_runs_the_watchdog_venv_suite
+# ---------------------------------------------------------------------------
+# The gate must RUN ops/bin/test-watchdog-venv, not merely ship it (t_9c0f2582).
+# That file is the acceptance suite for the watchdog's shared-.venv probe and
+# for its API service-root/restart path: nothing invoked it, so a PR could
+# delete `api_check`, the resolver or `venv_probe` and still go green -- the
+# same unpinned-suite hole t_d33e630c, t_59e508a6, t_14614c93 and t_7fa29503
+# closed for the other suites. Driven with a suite stub and a gate stub, so no
+# real watchdog action runs and the nested gate cannot recurse into this file.
+test_gate_runs_the_watchdog_venv_suite() {
+  local S="$T/watchdogvenvgate"
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci"
+  local GH_LOG="$S/gh.calls" UV_LOG="$S/uv.calls" VENV_LOG="$S/venv.calls"
+
+  cat > "$S/home/.local/bin/gh" <<'GHVENV'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHVENV
+  # uv stub: setup gates pass and `run pytest` records that the gate got there,
+  # so a red at watchdogvenvselftest can be told apart from a red at pytest.
+  cat > "$S/home/.local/bin/uv" <<'UVVENV'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest") echo "3 passed in 0.10s"; exit 0 ;;
+  "run python") exit 0 ;;
+esac
+exit 0
+UVVENV
+  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  # run_case <pr> <venv-suite-exit> <sha>
+  run_case() {
+    local pr="$1" suite_rc="$2" sha="$3"
+    local wt="$S/root/.worktrees/ci-pr-$pr"
+    printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+      "$sha" "$pr" > "$S/pr-$pr.json"
+    rm -rf "$S/lock" "$wt"; mkdir -p "$wt/ops/bin"
+    # Stand-ins for the other suites so this case measures the watchdog-venv
+    # step: no ~35 s lock suite, no real guard suite, no recursion.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # The venv/API suite stand-in records that it ran on the environment the
+    # gate handed it, and returns the verdict the case wants. `BENCHY_*` must
+    # be scrubbed by the gate arm: the suite sets its own scratch roots, but a
+    # live caller's overrides would otherwise point it at the real service.
+    cat > "$wt/ops/bin/test-watchdog-venv" <<VENVSUITE
+#!/bin/sh
+printf 'ran service_root=%s\n' "\${BENCHY_SERVICE_ROOT:-__unset__}" >> "\$FAKE_VENV_LOG"
+exit $suite_rc
+VENVSUITE
+    chmod +x "$wt/ops/bin/test-local-ci-sweep" \
+      "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
+      "$wt/ops/bin/test-shared-checkout-guard" \
+      "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-venv"
+    : > "$GH_LOG"; : > "$UV_LOG"; : > "$VENV_LOG"
+    HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
+      FAKE_VENV_LOG="$VENV_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+      LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+      BENCHY_SERVICE_ROOT="$S/caller-service" \
+      bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
+  }
+
+  local SHA_RED=eeeeeeee11111111111111111111111111111111
+  local SHA_OK=ffffffff2222222222222222222222222222222222
+
+  echo "  a) acceptance: a RED watchdog-venv suite fails the gate at watchdogvenvselftest, no pytest"
+  run_case 901 1 "$SHA_RED"; local rc=$?
+  check watchdogvenvselftest-red-exit 1 "$rc"
+  local line; line=$(grep -F "statuses/$SHA_RED" "$GH_LOG" 2>/dev/null | tail -1)
+  check_has watchdogvenvselftest-red-status "state=failure" "$line"
+  check_has watchdogvenvselftest-red-description "local gates failed: watchdogvenvselftest" "$line"
+  local LOGF="$S/root/ops/reports/ci/pr-901-${SHA_RED:0:12}.log"
+  check_has watchdogvenvselftest-red-log "=== watchdogvenvselftest exit=1 ===" "$(cat "$LOGF" 2>/dev/null)"
+  check watchdogvenvselftest-red-ran-suite 1 "$(grep -c . "$VENV_LOG" 2>/dev/null)"
+  check watchdogvenvselftest-red-no-pytest 0 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+  check_has watchdogvenvselftest-red-env-scrubbed "service_root=__unset__" "$(cat "$VENV_LOG" 2>/dev/null)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check watchdogvenvselftest-red-lock-released gone "$lk"
+
+  echo "  b) a green watchdog-venv suite lets the gate reach pytest and post success"
+  run_case 902 0 "$SHA_OK"; local rc2=$?
+  check watchdogvenvselftest-green-exit 0 "$rc2"
+  check_has watchdogvenvselftest-green-status "state=success" \
+    "$(grep -F "statuses/$SHA_OK" "$GH_LOG" 2>/dev/null | tail -1)"
+  check_has watchdogvenvselftest-green-log "=== watchdogvenvselftest exit=0 ===" \
+    "$(cat "$S/root/ops/reports/ci/pr-902-${SHA_OK:0:12}.log" 2>/dev/null)"
+  check watchdogvenvselftest-green-pytest 1 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+}
+
+test_gate_runs_the_watchdog_venv_suite
 
 # ---------------------------------------------------------------------------
 # 27) test_gate_wires_the_watchdog_suite_before_pytest
@@ -1443,6 +1570,28 @@ else
   FIRE_ORDER=no
 fi
 check gate-fireselftest-between-guard-and-pytest yes "$FIRE_ORDER"
+
+# ---------------------------------------------------------------------------
+# 30) test_gate_wires_the_watchdog_venv_suite_before_pytest
+# ---------------------------------------------------------------------------
+# Same cheap pin as cases 27/28, for the watchdog venv/API suite (t_9c0f2582).
+# A grep cannot prove the step runs -- case 29 does that -- but it proves the
+# step this file stubs still exists and still sits after watchdogselftest and
+# before the 12-minute pytest gate, which is the wiring a deleted `run_gate`
+# line silently breaks. Comment-blanked and arm-anchored for the same reason
+# (t_248746ca): commenting the arm out used to keep a grep pin green while the
+# gate stopped running the suite at all.
+echo "30) the gate script runs the watchdog-venv suite between watchdogselftest and pytest"
+check_has gate-runs-watchdogvenvselftest 'run_gate "watchdogvenvselftest"' "$GATE_CODE"
+check_has gate-watchdogvenvselftest-suite 'bash ops/bin/test-watchdog-venv' "$GATE_CODE"
+VENV_LINE=$(arm_line watchdogvenvselftest)
+if [ -n "$VENV_LINE" ] && [ -n "$WS_LINE" ] && [ -n "$PY_LINE" ] &&
+   [ "$VENV_LINE" -gt "$WS_LINE" ] && [ "$VENV_LINE" -lt "$PY_LINE" ]; then
+  VENV_ORDER=yes
+else
+  VENV_ORDER=no
+fi
+check gate-watchdogvenvselftest-between-watchdog-and-pytest yes "$VENV_ORDER"
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]

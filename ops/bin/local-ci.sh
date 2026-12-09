@@ -261,6 +261,21 @@ elif ! run_gate "watchdogselftest" env -u WATCHDOG_KANBAN_DB \
   # than on git-bash: case (k) needs a native Windows pid and skips by design on
   # the WSL gate host.
   FAILED="watchdogselftest"
+elif ! run_gate "watchdogvenvselftest" env -u BENCHY_SERVICE_ROOT \
+    -u BENCHY_SERVICE_DIR -u BENCHY_SHARED_CHECKOUT -u BENCHY_UP_LOG \
+    -u WATCHDOG_KANBAN_DB bash ops/bin/test-watchdog-venv; then
+  # ops/bin/test-watchdog-venv is the acceptance suite for the watchdog's
+  # shared-.venv probe AND for its API service-root/restart path (t_9c0f2582).
+  # Nothing invoked it: a PR could delete `api_check`, the resolver or
+  # `venv_probe` and still go green: the same unpinned-suite hole t_d33e630c /
+  # t_59e508a6 / t_14614c93 / t_7fa29503 closed for the other suites. Every
+  # case is a mktemp scratch root with a stub interpreter and a stub `benchy`,
+  # so it needs no network, no repo and no live API/WSL, and it takes seconds
+  # -- it belongs with the other self-tests, before the 12-minute pytest gate.
+  # The env scrub matters: a live caller's BENCHY_SERVICE_ROOT/DIR would point
+  # the prose cases at the real service checkout, and WATCHDOG_KANBAN_DB at the
+  # live board. An unavailable suite is a red gate, never a skip.
+  FAILED="watchdogvenvselftest"
 elif ! run_gate "guardselftest" env -u BENCHY_SHARED_CHECKOUT -u BENCHY_ALLOW_SHARED_COMMIT \
     bash ops/bin/test-shared-checkout-guard; then
   # ops/bin/test-shared-checkout-guard is the acceptance suite for the
