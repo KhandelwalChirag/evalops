@@ -10,8 +10,10 @@
 # greens, every one of them BEHIND after a single merge.
 #
 # One pass is one atomic step:
-#   1. pick one candidate: oldest updatedAt, not draft, DIRTY, `needs-human`,
-#      or from a fork;
+#   1. pick one candidate: oldest head commit, not draft, DIRTY, `needs-human`,
+#      or from a fork. The queue key is the head's commit date, NOT `updatedAt`:
+#      GitHub bumps `updatedAt` on any comment, so a bot review demoted the PR it
+#      had just reviewed (t_0735cf2c).
 #   2. if its head is BEHIND, `gh pr update-branch` and treat the NEW head as
 #      the candidate -- never gate a head that is already BEHIND;
 #   3. gate that head while this pass holds the lock;
@@ -303,8 +305,11 @@ hosted_red_refusal() {
 }
 
 CANDIDATES=$(gh pr list --state open --limit 100 \
-  --json number,updatedAt,mergeStateStatus,isDraft,isCrossRepository,labels 2>/dev/null) || exit 0
-PICKS=$(printf '%s' "$CANDIDATES" | python3 -c '
+  --json number,createdAt,headRefOid,mergeStateStatus,isDraft,isCrossRepository,labels 2>/dev/null) || exit 0
+# The filters are deliberately unchanged -- t_0735cf2c is an ordering bug, not a
+# selection bug. `createdAt` and `headRefOid` ride along in the same call because
+# the queue key below is derived from them.
+ELIGIBLE=$(printf '%s' "$CANDIDATES" | python3 -c '
 import json, sys
 rows = json.load(sys.stdin) or []
 def named(pr, name):
@@ -313,8 +318,50 @@ rows = [r for r in rows
         if not r.get("isDraft") and not r.get("isCrossRepository")
         and (r.get("mergeStateStatus") or "") != "DIRTY"
         and not named(r, "needs-human")]
-rows.sort(key=lambda r: r.get("updatedAt") or "")
-print("\n".join(str(r.get("number")) for r in rows))' 2>/dev/null) || exit 0
+for r in rows:
+    print("\t".join([str(r.get("number")),
+                     r.get("createdAt") or "",
+                     r.get("headRefOid") or ""]))' 2>/dev/null) || exit 0
+
+# head_key <createdAt> <head sha>: when this head landed, which is the only
+# ordering input a bot cannot move. Keying the queue on `updatedAt` inverted the
+# incentive it exists for: GitHub bumps that field on ANY comment, including a
+# bot review, so reviewing a PR pushed it to the BACK of the queue it had just
+# earned its way to the front of (2026-12-09 22:30: approving #153, #158, #145
+# and requesting changes on #127 demoted all four). A comment must not reorder
+# the queue; a push must -- a new head is new work and goes behind older heads.
+# A failed commit read falls back to `createdAt` (immutable, never comment-bumped)
+# and never to `updatedAt`; "~" sorts last, so an unreadable PR waits at the back
+# instead of jumping the queue on every pass whose read failed.
+head_key() {
+  local created="$1" sha="$2" key=""
+  if [ -n "$sha" ]; then
+    key=$(gh api "repos/$REPO/commits/$sha" --jq '.commit.committer.date' 2>/dev/null)
+    case "$key" in
+      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z) ;;
+      *) key="" ;;
+    esac
+  fi
+  printf '%s\n' "${key:-${created:-~}}"
+}
+
+# "<key>\t<pr>" per eligible PR, then one stable ascending sort: oldest head
+# first, PR number breaking ties so two identical keys still order predictably.
+KEYED=$(
+  while IFS=$'\t' read -r NUM CREATED SHA; do
+    [ -n "${NUM:-}" ] || continue
+    printf '%s\t%s\n' "$(head_key "$CREATED" "$SHA")" "$NUM"
+  done <<< "$ELIGIBLE"
+)
+ORDERED=""
+[ -n "$KEYED" ] && ORDERED=$(printf '%s' "$KEYED" | sort -s -k1,1 -k2,2n)
+PICKS=$(printf '%s\n' "$ORDERED" | cut -f2)
+# Logged so the next "why did the queue reorder" question is answered from
+# sweep.log rather than inferred from whoever's PR moved.
+if [ -n "$ORDERED" ]; then
+  log "queue order: $(printf '%s' "$ORDERED" \
+    | awk -F'\t' 'NF { printf "%sPR #%d key=%s", sep, $2, $1; sep = ", " }')"
+fi
 
 for PR in $PICKS; do
   VIEW=$(view_pr "$PR"); SHA=${VIEW%% *}; MSTATE=${VIEW#* }
