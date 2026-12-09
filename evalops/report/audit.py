@@ -54,6 +54,14 @@ def format_spend(
         return "unknown (price unavailable)"
     text = f"${float(cost_usd):,.4f}"
     if unknown_usage_calls or usd_is_lower_bound:
+        if float(cost_usd) == 0.0:
+            # A floor of zero is not an observation: no call was priced, so
+            # the bundle's own status is UNKNOWN and a dollar zero would
+            # over-claim. Match benchy's ``cost.display`` wording instead.
+            if unknown_usage_calls:
+                calls = "call" if unknown_usage_calls == 1 else "calls"
+                return f"unknown (usage unmeasured: {unknown_usage_calls} unknown-usage {calls})"
+            return "unknown (usage unmeasured)"
         if unknown_usage_calls:
             calls = "call" if unknown_usage_calls == 1 else "calls"
             return f"{text} (lower bound: {unknown_usage_calls} unknown-usage {calls})"
