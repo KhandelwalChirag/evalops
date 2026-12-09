@@ -104,14 +104,21 @@ def resolve_overlay_path(root: str | os.PathLike[str], path: str) -> Path:
     candidate = root_path.joinpath(*parts).resolve()
     if candidate == root_path or not candidate.is_relative_to(root_path):
         _refuse("overlay.escape", "path resolves to overlay_root itself or outside it", raw)
-    for part in parts[:-1]:
+    # §1.2 rules 3/4 are decided on the path the write lands on, never the raw
+    # text: `context/../ok.txt` lands outside all three zones and `context/.git`
+    # lands an excluded name in the tree, both of which the raw parts hide.
+    relative_parts = candidate.relative_to(root_path).parts
+    for part in relative_parts:
         if part in EXCLUDED_DIRS:
             _refuse("overlay.excluded_dir", f"'{part}' is excluded from the overlay", raw)
-    if not ((len(parts) == 1 and parts[0] == DOCKERFILE) or (len(parts) >= 2 and parts[0] in ZONE_DIRS)):
+    if not (
+        (len(relative_parts) == 1 and relative_parts[0] == DOCKERFILE)
+        or (len(relative_parts) >= 2 and relative_parts[0] in ZONE_DIRS)
+    ):
         _refuse("overlay.zone", "writes are confined to Dockerfile, context/** and runtime/**", raw)
-    if len(parts) > MAX_DEPTH:
+    if len(relative_parts) > MAX_DEPTH:
         _refuse("overlay.too_large", f"path depth exceeds {MAX_DEPTH}", raw)
-    if any(pattern.search(parts[-1]) for pattern in _SECRET_NAME_PATTERNS):
+    if any(pattern.search(relative_parts[-1]) for pattern in _SECRET_NAME_PATTERNS):
         _refuse("overlay.secret_path", "secret-bearing file names are refused", raw)
     return candidate
 

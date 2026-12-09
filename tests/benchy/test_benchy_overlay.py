@@ -213,6 +213,14 @@ def test_overlay_write_is_confined_and_digest_is_manifest_identity(tmp_path, set
             "overlay.dockerfile_instruction_denied",
             f"FROM {base_image}\nRUN python -c 'print(1)'\n",
         ),
+        # §1.2 rules 3/4 are decided on the path the write *lands on*, not the raw
+        # text: a '..' segment can step out of a zone, and a trailing excluded
+        # name is the segment that ends up in the tree.
+        ("context/../ok.txt", "overlay.zone", "x"),
+        ("runtime/../ok2.txt", "overlay.zone", "x"),
+        ("context/.git", "overlay.excluded_dir", "x"),
+        ("context/node_modules", "overlay.excluded_dir", "x"),
+        ("context/.venv", "overlay.excluded_dir", "x"),
     ]
     for path, code, content in refusals:
         with pytest.raises(ToolPolicyError) as excinfo:
@@ -220,6 +228,18 @@ def test_overlay_write_is_confined_and_digest_is_manifest_identity(tmp_path, set
         assert getattr(excinfo.value, "code", "") == code, (path, str(excinfo.value))
     assert _state(overlay_root) == before_overlay
     assert _state(Path(inventory.root)) == before_repo
+
+    # '..' that normalises back into a real zone stays legal: the rule is
+    # "decide on the resolved path", not "ban '..'". It lands on context/ok.txt.
+    accept_agent, accept_root = _agent(
+        inventory, source, {"manifest": deepcopy(baseline["manifest"])}, tmp_path / "probe-accept"
+    )
+    accepted = accept_agent.call("fs.write", path="context/../context/ok.txt", content="x")
+    assert accepted["path"] == "context/ok.txt"
+    written = sorted(
+        p.relative_to(accept_root).as_posix() for p in accept_root.rglob("*") if p.is_file()
+    )
+    assert written == ["context/ok.txt"]
 
     agent.tools.overlay_writes = 24
     with pytest.raises(ToolPolicyError) as excinfo:
