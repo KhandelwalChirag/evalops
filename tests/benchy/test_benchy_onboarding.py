@@ -7,7 +7,7 @@ import pytest
 
 from benchy.errors import Conflict
 from benchy.onboarding.agent import AgentBudgets, AgentSpec, OnboardingAgent, ToolPolicyError, BudgetExhausted
-from benchy.onboarding.scanner import scan
+from benchy.onboarding.scanner import propose_manifest, scan, source_dict
 from benchy.states import ManifestStatus
 
 
@@ -406,3 +406,24 @@ def test_fake_upstream_drives_aider_and_opencode_smoke_protocols():
         mini_call["arguments"]
     )["command"]
     assert model.calls[-1]["kind"] == "bash-tool-finish"
+
+
+def test_scanned_manifest_declares_resolved_capability_config(context):
+    """The scanner writes the resolved ceilings, not a code default elsewhere.
+
+    A manifest that leaves temperature or the tool allowlist implicit cannot be
+    used as a comparability input: two runs could differ and look identical.
+    """
+    source = context.onboarding.resolve_source(
+        project_id=context.project.project_id, repo_url="fixture://demo-harness"
+    )
+    inventory = scan(source.local_path, repo_url=source.repo_url)
+    payload = propose_manifest(
+        inventory, source_dict(repo_url=source.repo_url, commit=source.commit)
+    )
+
+    capabilities = payload["manifest"]["capabilities"]
+    assert capabilities["temperature"] == 0.0
+    assert capabilities["tool_allowlist"] == []
+    assert capabilities["max_steps"] == 40
+    assert capabilities["timeout_s"] == 900
