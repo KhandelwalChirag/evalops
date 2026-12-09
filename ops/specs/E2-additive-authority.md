@@ -566,6 +566,21 @@ touches).
     and rule 12's promise (nothing but `FROM` + package `RUN` is expressible) holds
     for the whole composed recipe because the retained lines are runtime-authored,
     not agent-authored;
+  - **The install slot is the overlay's iff the overlay carries a `Dockerfile`
+    file.** No `Dockerfile` — an overlay that contributes launch config only
+    (`runtime/**`) — keeps the generated install `RUN`, exactly as with no
+    overlay at all. A present `Dockerfile` with zero `RUN`s (rule 10's `FROM`
+    alone) makes the slot **empty**: the composed recipe is the runtime lines
+    only and the generated install `RUN` is not emitted, even though the overlay
+    names no package. The rule keys on the file's presence, never on whether any
+    `RUN` survived validation, so the composed recipe is a pure function of the
+    overlay bytes: a repair that deletes its last `RUN` cannot silently fall back
+    to the manifest's install layer, which would run a recipe the overlay bytes
+    do not describe and attribute the failure to `install` instead of to the
+    overlay. `overlay_run_instructions` (`benchy/onboarding/overlay.py:409`)
+    returns `None` for an absent `Dockerfile` and `[]` for a present one with no
+    `RUN`; `render_harness_dockerfile` (`benchy/execution/harness_image.py:551`)
+    reads only `None` as "use the generated install";
   - `overlay/context/**` is copied to `context/overlay/**` so the layout is ready
     for a v2 that permits a destination-restricted `COPY`; under rule 12 nothing
     in it reaches the image (§1.1);

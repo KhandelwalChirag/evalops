@@ -408,11 +408,18 @@ def validate_overlay(root: str | os.PathLike[str], base_image: str) -> list[str]
 
 def overlay_run_instructions(
     root: str | os.PathLike[str], base_image: str
-) -> list[str]:
+) -> list[str] | None:
     """The validated ``RUN`` payloads of ``overlay/Dockerfile`` (§1.5).
 
-    Returns ``[]`` when the overlay carries no Dockerfile: such an overlay only
+    ``None`` means the overlay carries no ``Dockerfile``: such an overlay only
     contributes launch config, so the generated install layer still applies.
+    ``[]`` means a ``Dockerfile`` **is** present and names no ``RUN`` (rule 10's
+    ``FROM`` alone): the overlay owns the install slot and the slot is empty, so
+    the caller must not fall back to the generated install — the composed recipe
+    stays a pure function of the overlay bytes. The two cases are a different
+    overlay identity (different digests) and therefore must not render the same
+    image.
+
     The tree is re-validated first — a frozen manifest arrives from another
     machine, so the build never trusts a tree it did not check (§1.2 rules
     10-12). An invalid tree raises :class:`OverlayPolicyError` carrying the
@@ -426,7 +433,7 @@ def overlay_run_instructions(
         )
     dockerfile = root_path / DOCKERFILE
     if not dockerfile.is_file():
-        return []
+        return None
     runs: list[str] = []
     for instruction in _dockerfile_instructions(dockerfile.read_text(encoding="utf-8")):
         head = instruction.split(None, 1)
