@@ -21,6 +21,7 @@ from evalops.contracts.base import (
     opt_dict,
     opt_int,
     opt_list,
+    opt_number,
     opt_str,
     reject_unknown,
     req_bool,
@@ -300,6 +301,61 @@ class Artifacts:
 
 
 @dataclass(frozen=True)
+class CapabilityBudget:
+    """The harness's own workflow floor and the budget applied on top of it.
+
+    ``floor_source`` names where the floor came from. ``"unknown"`` means no
+    sourced floor exists, so a run under this manifest can never be classified
+    as a setup-budget defect.
+    """
+
+    floor_steps: int = 0
+    floor_source: str = "unknown"
+    multiplier: float = 2.0
+    applied_steps: int = 0
+    floor_timeout_s: int = 0
+    applied_timeout_s: int = 0
+
+    def __post_init__(self) -> None:
+        if self.floor_steps < 0 or self.applied_steps < 0:
+            raise ContractError("capabilities.budget: step limits must be non-negative")
+        if self.floor_timeout_s < 0 or self.applied_timeout_s < 0:
+            raise ContractError("capabilities.budget: timeouts must be non-negative")
+        if not str(self.floor_source).strip():
+            raise ContractError("capabilities.budget.floor_source must name its source")
+        if self.multiplier <= 0:
+            raise ContractError("capabilities.budget.multiplier must be positive")
+        object.__setattr__(self, "multiplier", float(self.multiplier))
+        object.__setattr__(self, "floor_source", str(self.floor_source))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "floor_steps": self.floor_steps,
+            "floor_source": self.floor_source,
+            "multiplier": self.multiplier,
+            "applied_steps": self.applied_steps,
+            "floor_timeout_s": self.floor_timeout_s,
+            "applied_timeout_s": self.applied_timeout_s,
+        }
+
+    @classmethod
+    def from_dict(
+        cls, data: Mapping[str, Any], where: str = "capabilities.budget"
+    ) -> "CapabilityBudget":
+        if not isinstance(data, Mapping):
+            raise ContractError(f"{where}: expected object")
+        reject_unknown(data, set(cls.__dataclass_fields__), where)
+        return cls(
+            floor_steps=opt_int(data, "floor_steps", 0, where),
+            floor_source=opt_str(data, "floor_source", "unknown", where),
+            multiplier=opt_number(data, "multiplier", 2.0, where),
+            applied_steps=opt_int(data, "applied_steps", 0, where),
+            floor_timeout_s=opt_int(data, "floor_timeout_s", 0, where),
+            applied_timeout_s=opt_int(data, "applied_timeout_s", 0, where),
+        )
+
+
+@dataclass(frozen=True)
 class Capabilities:
     resume: ResumeMode = ResumeMode.NONE
     network: bool = True
@@ -312,6 +368,10 @@ class Capabilities:
     # under different settings are different measurements, never a delta.
     temperature: float = 0.0
     tool_allowlist: list[str] = field(default_factory=list)
+    # The floor is the harness's own workflow; the applied limit is what the
+    # scan froze. An unknown floor stays out of the comparability key so a
+    # manifest predating the floor keeps its key.
+    budget: CapabilityBudget = field(default_factory=CapabilityBudget)
 
     def __post_init__(self) -> None:
         if self.max_steps < 0:
@@ -329,7 +389,7 @@ class Capabilities:
             raise ContractError("capabilities.tool_allowlist: tool names must not be empty")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "resume": self.resume.value,
             "network": self.network,
             "max_steps": self.max_steps,
@@ -339,6 +399,11 @@ class Capabilities:
             "temperature": self.temperature,
             "tool_allowlist": list(self.tool_allowlist),
         }
+        # An unknown floor is not a recorded capability: leaving it out keeps a
+        # manifest that predates the floor on its existing comparability key.
+        if self.budget.floor_steps > 0 or self.budget.floor_source != "unknown":
+            data["budget"] = self.budget.to_dict()
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], where: str = "capabilities") -> "Capabilities":
@@ -355,11 +420,13 @@ class Capabilities:
                 "gpu",
                 "temperature",
                 "tool_allowlist",
+                "budget",
             },
             where,
         )
         from evalops.contracts.base import opt_number
 
+        raw_budget = data.get("budget")
         return cls(
             resume=as_enum(ResumeMode, data.get("resume", ResumeMode.NONE.value), f"{where}.resume"),
             network=opt_bool(data, "network", True, where),
@@ -369,6 +436,11 @@ class Capabilities:
             gpu=opt_bool(data, "gpu", False, where),
             temperature=opt_number(data, "temperature", 0.0, where),
             tool_allowlist=[str(tool) for tool in opt_list(data, "tool_allowlist", where)],
+            budget=(
+                CapabilityBudget.from_dict(raw_budget, f"{where}.budget")
+                if isinstance(raw_budget, Mapping)
+                else CapabilityBudget()
+            ),
         )
 
 

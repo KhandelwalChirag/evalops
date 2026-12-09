@@ -14,6 +14,7 @@ from benchy.domain import Arm, HarnessRecord, ModelEndpoint, ModelInfo, ModelRef
 from benchy.hashing import sha256_json
 from benchy.report import build_summary, render_markdown, reproduce_command
 from benchy.states import RunStatus
+from evalops.report.compare import compare_runs
 
 
 def _run(*, trials: int = 3, models: tuple[str, ...] = ("model-a", "model-b")) -> Run:
@@ -201,3 +202,65 @@ def test_report_carries_comparability_key(context, frozen_harness, run_factory):
     )
     assert tight_summary["run"]["capabilities"]["max_steps"] == 12
     assert tight_summary["run"]["comparability_key"] != sealed["comparability_key"]
+
+
+def _bundle(context, run_id: str) -> Path:
+    """The run directory `evalops compare` reads: bundle/report.json."""
+    return Path(context.store.get_run(run_id).recovery["bundle"]["path"])
+
+
+def _tight_harness(context, frozen_harness: HarnessRecord, max_steps: int) -> HarnessRecord:
+    manifest = json.loads(json.dumps(frozen_harness.manifest))
+    manifest["capabilities"]["max_steps"] = max_steps
+    return context.store.save_harness(
+        replace(
+            frozen_harness,
+            manifest_id=f"harn_cmp_steps_{max_steps}",
+            content_hash=sha256_json(manifest),
+            manifest=manifest,
+        )
+    )
+
+
+def test_cross_model_runs_with_identical_capabilities_are_comparable(context, run_factory):
+    """Two real runs, same frozen ceilings, different model arm: a scored delta.
+
+    The comparability key must bind the capability config, never the model arm.
+    The arm is part of the sealed spec hash, so a key over spec_hash made every
+    cross-model comparison — the reason `evalops compare` exists — refuse as
+    "different frozen capability config" while no capability differed.
+    """
+    left = run_factory(models=["fixture-model"], tasks=["write-greeting"])
+    context.worker.drain(timeout_s=60)
+    right = run_factory(models=["mystery-model"], tasks=["write-greeting"])
+    context.worker.drain(timeout_s=60)
+
+    comparison = compare_runs(_bundle(context, left.run_id), _bundle(context, right.run_id))
+
+    assert comparison.a.model == "fixture-model"
+    assert comparison.b.model == "mystery-model"
+    assert comparison.a.capabilities == comparison.b.capabilities
+    assert comparison.comparable is True, comparison.not_comparable_reason
+    assert comparison.not_comparable_reason == ""
+    # A complete recording makes no assumption, so it carries no caveat.
+    assert comparison.warning == ""
+    assert [row.task_id for row in comparison.paired]
+
+
+def test_a_lower_frozen_step_ceiling_is_still_not_comparable(context, frozen_harness, run_factory):
+    """The other direction: a real ceiling change must still refuse the delta."""
+    left = run_factory(models=["fixture-model"], tasks=["write-greeting"])
+    context.worker.drain(timeout_s=60)
+    right = run_factory(
+        models=["fixture-model"],
+        tasks=["write-greeting"],
+        harness=_tight_harness(context, frozen_harness, 12),
+    )
+    context.worker.drain(timeout_s=60)
+
+    comparison = compare_runs(_bundle(context, left.run_id), _bundle(context, right.run_id))
+
+    assert comparison.comparable is False
+    assert "max_steps" in comparison.not_comparable_reason
+    assert "timeout" not in comparison.not_comparable_reason
+

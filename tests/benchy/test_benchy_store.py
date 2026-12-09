@@ -6,8 +6,9 @@ import time
 
 import pytest
 
-from benchy.domain import Checkpoint, Trial
+from benchy.domain import Artifact, Checkpoint, Trial
 from benchy.errors import Conflict, NotFound
+from benchy.hashing import sha256_bytes
 from benchy.states import TrialState
 from benchy.store import Store
 
@@ -496,4 +497,27 @@ def test_half_migrated_setup_job_sequence_is_repaired_not_fatal(settings):
         assert current["job_id"] == "setup_legacy_retry"
     finally:
         reopened.close()
+
+
+def test_run_artifacts_keep_their_own_name_when_two_runs_share_a_blob(context):
+    # `artifacts` is a global content-addressed index: one row per sha256, named
+    # after the first run that stored those bytes. The per-run name lives in
+    # `run_artifacts`, so a later run that stores identical bytes under its own
+    # trial path must read its own name back -- not the earlier run's.
+    data = b"diff --git a/x b/x\n+hello\n"
+    sha = sha256_bytes(data)
+    first = Artifact(sha256=sha, name="trial/trial_AAA/patch", size=len(data))
+    second = Artifact(sha256=sha, name="trial/trial_BBB/patch", size=len(data))
+    context.store.record_artifact("run_first", first, kind="patch")
+    context.store.record_artifact("run_second", second, kind="patch")
+
+    assert [row["name"] for row in context.store.list_artifacts("run_first")] == [
+        "trial/trial_AAA/patch"
+    ]
+    rows = context.store.list_artifacts("run_second")
+    assert [row["name"] for row in rows] == ["trial/trial_BBB/patch"]
+    assert rows[0]["sha256"] == sha
+    assert rows[0]["kind"] == "patch"
+    assert rows[0]["size"] == len(data)
+    assert context.store.get_artifact("run_second", sha)["name"] == "trial/trial_BBB/patch"
 
