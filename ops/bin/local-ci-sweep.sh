@@ -227,6 +227,25 @@ merge_pr() {
   fi
 }
 
+# hosted_refusal <pr> <sha> <jobs> <verb>: the refusal POLICY rule 1 owes, and
+# the remedy it owes *with* it (t_828f7c3c). A block that names no next step is
+# a silencer: PR #132 carried a docker red inherited from a base that was red
+# before the fix merged, so the sweep refused it on every pass and nothing moved
+# its head. Every refusal now either triggers a re-run of the failed jobs on the
+# same head (logged like a gate authorisation) or, once that attempt is spent,
+# names the jobs in a comment and says what would clear them.
+hosted_refusal() {
+  local pr="$1" sha="$2" jobs="$3" verb="$4" names
+  names=$(printf '%s' "$jobs" | paste -sd ',' -)
+  if hcg_retry_red "$pr" "$sha" "$jobs"; then
+    log "PR #$pr head ${sha:0:12}: hosted ci RED ($names); remedy: $HCG_REMEDY -- not $verb this pass, re-deciding next pass"
+    return 0
+  fi
+  log "PR #$pr head ${sha:0:12}: hosted ci RED ($names); not $verb -- $HCG_REMEDY"
+  hcg_comment_refusal "$pr" "$sha" "$jobs" "$HCG_REMEDY"
+  return 0
+}
+
 # hosted_authorises <pr> <sha>: POLICY rule 1's hosted half. 0 authorises the
 # merge and sets HOSTED_WHY to the gate that did it (the merge log must say
 # which one, so a merge on the bootstrap exception is never indistinguishable
@@ -249,8 +268,7 @@ hosted_authorises() {
       excused=$(hcg_excused "$jobs")
       unexcused=$(hcg_unexcused "$jobs" "$excused")
       if [ -n "$unexcused" ]; then
-        log "PR #$pr ${sha:0:12}: hosted ci RED ($(printf '%s' "$unexcused" | paste -sd ',' -)); not merging"
-        hcg_comment_refusal "$pr" "$sha" "$unexcused"
+        hosted_refusal "$pr" "$sha" "$unexcused" merging
         return 1
       fi
       HOSTED_WHY="local-ci + hosted exception ($excused listed in ops/ci/hosted-gate-exceptions, red on master too)"
@@ -267,6 +285,8 @@ hosted_authorises() {
 # not worth a suite; the merge itself still re-decides on the head it merges.
 # A pending run is deliberately not a refusal here: the gate and the hosted run
 # should overlap, or every merge would wait for one and then the other.
+# The refusal carries its remedy (`hosted_refusal`): the failed jobs are re-run
+# once on this head, and only a red that survives that is called real.
 hosted_red_refusal() {
   local pr="$1" sha="$2" verdict jobs excused unexcused
   verdict=$(hosted_verdict "$sha")
@@ -278,8 +298,7 @@ hosted_red_refusal() {
   excused=$(hcg_excused "$jobs")
   unexcused=$(hcg_unexcused "$jobs" "$excused")
   [ -n "$unexcused" ] || return 1
-  log "PR #$pr head ${sha:0:12}: hosted ci RED ($(printf '%s' "$unexcused" | paste -sd ',' -)); not gating"
-  hcg_comment_refusal "$pr" "$sha" "$unexcused"
+  hosted_refusal "$pr" "$sha" "$unexcused" gating
   return 0
 }
 

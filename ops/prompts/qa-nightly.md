@@ -1,6 +1,13 @@
 # QA nightly gate — 22:00
 
-1. If `ops/STOP` exists, stop.
+0. Evidence first, before any gate runs:
+   `mkdir -p ops/reports/qa/raw/$(date +%F)` and append one line —
+   `<ISO ts> fire start` — to `ops/reports/qa/raw/$(date +%F)/progress.log`.
+   That file is the only trace a hung or capped fire leaves: `ops/bin/cron-fire-guard.sh`
+   stops any fire that outlives its wall-clock cap and quotes this file in the cron
+   output record, so it must be written as the gates run, never at the end.
+1. If `ops/STOP` exists, stop. If `ops/reports/qa/raw/$(date +%F)/guard.log` exists, the
+   previous fire was capped — start the report with that line.
 2. Read `AGENTS.md`, `ops/POLICY.md`, and recent merges.
 3. Run each gate in WSL and capture exact output:
    - `.venv/bin/python -m pytest -q`
@@ -13,6 +20,11 @@
      (host prerequisite: GNU `make`; install with
      `wsl -u root bash -lc 'apt-get install -y make'` — as `devstop`, `sudo`
      needs a password the agent cannot supply)
+   After EACH gate returns — pass, fail or timeout — append one line to
+   `ops/reports/qa/raw/$(date +%F)/progress.log` before starting the next one:
+   `<ISO ts> gate=<name> rc=<exit> secs=<elapsed> | <one line of result>`.
+   Never batch these lines at the end: a fire that hangs or is capped must still show the
+   gates it finished.
 4. For every failure, create a card assigned to `lead` with: command, full
    error, expected vs actual, commit SHA, smallest reproduction, and the run or
    bundle path. Link the failing CI run.

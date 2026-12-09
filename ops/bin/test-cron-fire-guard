@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Acceptance test for ops/bin/cron-fire-guard.sh (t_7fa29503).
+#   cd <repo> && bash ops/bin/test-cron-fire-guard      # git-bash
+#   cd <repo> && wsl bash ops/bin/test-cron-fire-guard  # WSL (python3 ledger backend)
+#
+# Everything is a scratch Hermes home and a scratch ops root under mktemp: the
+# suite never reads the live cron ledgers, never writes a live cancel marker and
+# never runs `hermes`. The guard under test is resolved from this file's own
+# directory, so a worktree run tests the worktree copy.
+#
+# What it pins down:
+#   1. a 'running' attempt older than its cap gets the scheduler's cancel marker,
+#      with a reason that names the cap and the elapsed wall clock;
+#   2. a young attempt, a finished attempt and a claimed-but-not-started attempt
+#      inside the cap are left alone;
+#   3. per-job caps win over the default, and every profile's ledger is read;
+#   4. evidence lands in ops/reports/incidents/ and, for a QA job, in
+#      ops/reports/qa/raw/<fire date>/guard.log;
+#   5. a second pass prints nothing (the marker is the dedupe: a cron must not
+#      page twice for one fire) and `--probe` changes nothing.
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+GUARD="$HERE/cron-fire-guard.sh"
+[ -f "$GUARD" ] || { echo "FAIL: missing $GUARD"; exit 1; }
+bash -n "$GUARD" || { echo "FAIL: syntax error in $GUARD"; exit 1; }
+grep -q 'cron/cancels' "$GUARD" || { echo "FAIL: $GUARD does not write the cancel marker"; exit 1; }
+
+pass=0; fail=0
+ok()   { echo "  ok   $1"; pass=$((pass + 1)); }
+bad()  { echo "  FAIL $1"; fail=$((fail + 1)); }
+check() {  # check <label> <expected> <actual>
+  if [ "$2" = "$3" ]; then ok "$1 -> [$3]"; else bad "$1 -> expected [$2] got [$3]"; fi
+}
+check_has() {  # check_has <label> <needle> <haystack>
+  if printf '%s' "$3" | grep -qF -- "$2"; then ok "$1 contains [$2]"; else bad "$1 -> [$3] does not contain [$2]"; fi
+}
+check_lacks() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then bad "$1 -> [$3] still contains [$2]"; else ok "$1 lacks [$2]"; fi
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/fire-guard.XXXXXX") || exit 1
+if command -v cygpath >/dev/null 2>&1; then T=$(cygpath -m "$T"); fi
+cleanup() { rm -rf "$T"; }
+trap cleanup EXIT
+
+ISO() { date -d "@$1" -Is; }          # epoch -> RFC3339 local (what the ledger stores)
+NOW=$(date +%s)
+
+# make_ledger <db> <row>...   row = id|job_id|status|claimed_at|started_at|progress_at
+# claimed_at/started_at/progress_at are epoch seconds, or "" for NULL.
+make_ledger() {
+  local db="$1"; shift
+  mkdir -p "$(dirname "$db")"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 "$db" 'create table executions (id text primary key, job_id text not null, status text not null, claimed_at text not null, started_at text, progress_at text);'
+    local r id job status claimed started prog
+    for r in "$@"; do
+      IFS='|' read -r id job status claimed started prog <<<"$r"
+      [ -n "$claimed" ] && claimed="'$(ISO "$claimed")'"
+      [ -n "$started" ] && started="'$(ISO "$started")'"
+      [ -n "$prog" ] && prog="'$(ISO "$prog")'"
+      sqlite3 "$db" "insert into executions values ('$id', '$job', '$status', ${claimed:-NULL}, ${started:-NULL}, ${prog:-NULL});"
+    done
+  else
+    ROWS="$(printf '%s\n' "$@")" GUARD_DB="$db" python3 - <<'PY'
+import os, sqlite3
+con = sqlite3.connect(os.environ["GUARD_DB"])
+con.execute("create table executions (id text primary key, job_id text not null, status text not null, claimed_at text not null, started_at text, progress_at text)")
+import datetime
+def iso(v):
+    if not v: return None
+    return datetime.datetime.fromtimestamp(int(v)).astimezone().isoformat(timespec="seconds")
+for line in os.environ["ROWS"].splitlines():
+    if not line.strip(): continue
+    i, j, s, c, st, p = line.split("|")
+    con.execute("insert into executions values (?,?,?,?,?,?)", (i, j, s, iso(c), iso(st), iso(p)))
+con.commit()
+PY
+  fi
+}
+marker_status() {  # marker_status <home> <exec> -> present|absent
+  [ -e "$1/cron/cancels/$2.cancel" ] && printf 'present' || printf 'absent'
+}
+marker_text() { cat "$1/cron/cancels/$2.cancel" 2>/dev/null; }
+
+run_guard() {  # run_guard <hermes_home> <ops_root> [args...]
+  local home="$1" root="$2"; shift 2
+  CRON_GUARD_HERMES_HOME="$home" CRON_GUARD_OPS_ROOT="$root" \
+  CRON_GUARD_DEFAULT_CAP=5400 CRON_GUARD_CAPS="47400005d997=60,chief-morning=300" \
+  CRON_GUARD_QA_JOBS="47400005d997" CRON_GUARD_STATE="$home/cache/guard.log" \
+    bash "$GUARD" "$@"
+}
+
+# ---------------------------------------------------------------- case 1: enforce
+echo "case 1: enforce against two profile ledgers"
+H="$T/hermes"; R="$T/repo"
+mkdir -p "$R/ops/reports"
+make_ledger "$H/cron/executions.db" \
+  "d-e4|chief-morning|running|$((NOW-500))|$((NOW-400))|$((NOW-30))" \
+  "d-e5|chief-evening|claimed|$((NOW-200))||"
+make_ledger "$H/profiles/qa/cron/executions.db" \
+  "e1|47400005d997|running|$((NOW-130))|$((NOW-120))|$((NOW-30))" \
+  "e2|qa-young|running|$((NOW-40))|$((NOW-30))|$((NOW-5))" \
+  "e3|qa-finished|completed|$((NOW-900))|$((NOW-800))|$((NOW-700))"
+# The nightly writes per-gate lines as it goes (ops/prompts/qa-nightly.md). Seed
+# two of them so the interrupted-run record can be proved to quote what the fire
+# had actually reported before the cap.
+DAY=$(date -d "@$((NOW-120))" +%F)
+mkdir -p "$R/ops/reports/qa/raw/$DAY"
+printf '%s gate=pytest rc=0 secs=118\n%s gate=docker rc=1 secs=42\n' "$(date -Is)" "$(date -Is)" \
+  >"$R/ops/reports/qa/raw/$DAY/progress.log"
+
+out=$(run_guard "$H" "$R"); rc=$?
+check "exit code" 0 "$rc"
+check "cancel markers written" 2 "$(ls "$H/profiles/qa/cron/cancels" "$H/cron/cancels" 2>/dev/null | grep -c '\.cancel$')"
+check "qa fire cancelled" present "$(marker_status "$H/profiles/qa" e1)"
+check "young fire left alone" absent "$(marker_status "$H/profiles/qa" e2)"
+check "finished fire left alone" absent "$(marker_status "$H/profiles/qa" e3)"
+check "default-profile fire cancelled by its own cap" present "$(marker_status "$H" d-e4)"
+check "claimed-under-cap fire left alone" absent "$(marker_status "$H" d-e5)"
+check "one stdout line per stopped fire" 2 "$(printf '%s\n' "$out" | grep -c 'Cron fire over its wall-clock cap')"
+check_has "line names the cap" "cap 60s" "$out"
+check_has "line names the file that stopped it" "cron-fire-guard" "$out"
+check_has "reason records cap and elapsed" "wall-clock cap 60s exceeded (ran " "$(marker_text "$H/profiles/qa" e1)"
+check_has "evidence in incidents log" "job=47400005d997 exec=e1" "$(cat "$R/ops/reports/incidents/cron-fire-guard.log" 2>/dev/null)"
+QA_LOG="$R/ops/reports/qa/raw/$DAY/guard.log"
+check_has "evidence in the nightly's raw dir" "cap-exceeded job=47400005d997 exec=e1" "$(cat "$QA_LOG" 2>/dev/null)"
+check_lacks "qa raw dir untouched for a non-qa job" "chief-morning" "$(cat "$QA_LOG" 2>/dev/null)"
+DOC=$(ls "$H/profiles/qa/cron/output/47400005d997"/*-interrupted.md 2>/dev/null | head -1)
+DOC_TEXT=$(cat "$DOC" 2>/dev/null)
+check "cron output dir holds a record of the interrupted run" present \
+  "$([ -n "$DOC" ] && echo present || echo absent)"
+check_has "record names the cap" "cap 60s" "$DOC_TEXT"
+check_has "record quotes the per-gate progress written before the cap" "gate=pytest rc=0" "$DOC_TEXT"
+check_has "stdout names the run record" "interrupted.md" "$out"
+
+# ---------------------------------------------------- case 2: idempotent, silent
+echo "case 2: second pass is silent"
+out=$(run_guard "$H" "$R"); rc=$?
+check "exit code" 0 "$rc"
+check "no second page" "" "$out"
+check "marker count unchanged" 2 "$(ls "$H/profiles/qa/cron/cancels" "$H/cron/cancels" 2>/dev/null | grep -c '\.cancel$')"
+
+# ----------------------------------------------------------------- case 3: probe
+echo "case 3: --probe reports, changes nothing"
+H2="$T/hermes2"; R2="$T/repo2"
+mkdir -p "$R2/ops/reports"
+make_ledger "$H2/profiles/qa/cron/executions.db" \
+  "p1|47400005d997|running|$((NOW-130))|$((NOW-120))|$((NOW-30))"
+out=$(run_guard "$H2" "$R2" --probe); rc=$?
+check "exit code" 0 "$rc"
+check_has "probe names what it would stop" "would stop 47400005d997 exec p1" "$out"
+check "probe writes no marker" absent "$(marker_status "$H2/profiles/qa" p1)"
+check "probe writes no incidents log" absent "$([ -e "$R2/ops/reports/incidents/cron-fire-guard.log" ] && echo present || echo absent)"
+
+# --------------------------------------------------------- case 4: nothing to do
+echo "case 4: no ledgers at all is healthy silence"
+H3="$T/hermes3"; R3="$T/repo3"
+mkdir -p "$H3" "$R3/ops/reports"
+out=$(run_guard "$H3" "$R3"); rc=$?
+check "exit code" 0 "$rc"
+check "silent" "" "$out"
+
+echo
+if [ "$fail" -eq 0 ]; then
+  echo "PASS: $pass checks"
+  exit 0
+fi
+echo "FAIL: $fail failed, $pass passed"
+exit 1
