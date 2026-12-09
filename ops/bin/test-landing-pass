@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Acceptance suite for ops/bin/landing-pass.sh -- the sanctioned landing order
 # (t_94e77611). The reordering and the skip alarm are pinned by
-# ops/bin/test-local-ci-sweep cases 30/31; this file exists so landing cases
+# ops/bin/test-local-ci-sweep cases 31/32; this file exists so landing cases
 # stop accreting as hand-numbered blocks in that shared suite.
 #
 # Case 1 (`test-pending-staleness`) pins the rule the pass got wrong in review:
@@ -69,7 +69,7 @@ case "${1:-} ${2:-}" in
 esac
 GHLAND
 # Hosted half of POLICY rule 1: green immediately. This suite is about the
-# local status rule, not about the wait (case 30 pins the wait).
+# local status rule, not about the wait (case 31 pins the wait).
 cat > "$S/bin/hosted-stub.sh" <<'HOSTLAND'
 hosted_verdict() { echo green; }
 hcg_excused() { :; }
@@ -148,7 +148,7 @@ test_pending_staleness() {
   check stale-gate 1 "$(gates)"
   check stale-merge 1 "$(merges)"
   check_has stale-log-none "local-ci is none" "$(cat "$S/landing.log")"
-  check_lacks stale-false-reason "a suite is already running" "$(cat "$S/landing.log")"
+  check_lacks stale-false-reason "already running" "$(cat "$S/landing.log")"
   check_has stale-gate-under-lock "gate lock=present" "$(cat "$S/trace")"
   check_has stale-merge-match-head "--match-head-commit $H" "$(cat "$S/trace")"
   [ -d "$S/lock" ] && lk=present || lk=gone

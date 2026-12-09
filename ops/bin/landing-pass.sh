@@ -63,7 +63,7 @@
 #                            sweep's knob and default)
 #   LANDING_LOG              audit log (default <root>/ops/reports/ci/landing.log)
 #
-# Acceptance tests: ops/bin/test-local-ci-sweep case 30
+# Acceptance tests: ops/bin/test-local-ci-sweep case 31
 # (test-lock-does-not-cover-hosted-wait, the reordering) and
 # ops/bin/test-landing-pass (test-pending-staleness, the status rule).
 set -uo pipefail

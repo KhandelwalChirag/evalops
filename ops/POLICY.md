@@ -76,6 +76,30 @@ exact job name and the card that ends it (`docker` → `t_619c0ca3`, `test (3.13
 - An entry is never added to unblock one PR, and this file must be **empty**
   before anyone describes rule 1 as being enforced without exception.
 
+### The refusal carries its own remedy
+
+A hosted red the exception does not cover is not a full stop, because the red
+can be older than the fix that cleared it: PR #132's `docker` red came from a
+base that was red before that job was fixed on `master`, and a refusal that
+implied no next step left the PR sitting for as long as nobody looked at it
+(t_828f7c3c).
+
+- The first pass over such a head re-runs **only the failed jobs of that head**
+  (`gh run rerun <id> --failed`), once per head, and logs `remedy: re-ran the
+  failed hosted jobs (run <id>) on the same head` the way a merge logs which
+  gate authorised it. The code under test is unchanged, so a re-run that goes
+  green was a flake or an inherited red, and a re-run that stays red is a
+  failure this diff or its base really carries.
+- The attempt is recorded as a comment carrying a `hosted-ci remedy: rerun
+  <sha12>` marker, so the sweep -- which keeps no state between passes -- never
+  re-runs the same head on every tick.
+- Only a red that survives its one re-run is refused, and that refusal comments
+  the job names and what would clear them: push the fix, or `gh pr update-branch`
+  onto a `master` that has it. A pass either applied a remedy or named one; no
+  gate refuses in silence.
+- The remedy never merges and never weakens the gate: it costs one hosted run on
+  code that did not change, and the next pass re-decides on the new verdict.
+
 ## Measurements and the record of record
 
 The board is the working surface; `ops/NORTH_STAR.md` on `master` is what a
