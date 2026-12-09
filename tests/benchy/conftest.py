@@ -71,12 +71,13 @@ def run_factory(context: AppContext, frozen_harness: HarnessRecord, builtins):
         concurrency: dict | None = None,
         retries: dict | None = None,
         start: bool = True,
+        harness: HarnessRecord | None = None,
     ):
         bmv = builtins[benchmark]
         selected_tasks = tasks or bmv.task_ids
         run = context.runs.create(
             project_id=context.project.project_id,
-            harness_manifest_id=frozen_harness.manifest_id,
+            harness_manifest_id=(harness or frozen_harness).manifest_id,
             arms=[
                 {
                     "benchmark_version_id": bmv.benchmark_version_id,
