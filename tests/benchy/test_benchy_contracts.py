@@ -12,6 +12,8 @@ from benchy.hashing import canonical_json, sha256_json
 from benchy.ids import deterministic_id, new_id, valid_id
 from benchy.states import RunStatus, TrialState, ensure_run, ensure_trial
 from benchy.errors import IllegalTransition
+from evalops.contracts.base import ContractError, hash_json
+from evalops.contracts.harness import Capabilities, HarnessManifest
 
 
 def model(ref: str = "fixture-model") -> ModelRef:
@@ -307,3 +309,66 @@ def test_handoff_evaluate_accepts_and_forwards_family(monkeypatch, capsys):
     assert code == 0
     assert args.family == "swe-bench"
     assert captured["benchmark_family"] == "swe-bench"
+
+
+def test_capabilities_carry_temperature_and_tool_allowlist():
+    """A frozen manifest must declare what the harness was allowed to do.
+
+    temperature and the tool allowlist change what a harness can do exactly like
+    max_steps and timeout_s do, so they are part of the capability contract.
+    """
+    caps = Capabilities.from_dict(
+        {
+            "max_steps": 20,
+            "timeout_s": 900,
+            "temperature": 0.2,
+            "tool_allowlist": ["bash", "edit"],
+        }
+    )
+    assert caps.temperature == 0.2
+    assert caps.tool_allowlist == ["bash", "edit"]
+    roundtrip = Capabilities.from_dict(json.loads(json.dumps(caps.to_dict())))
+    assert roundtrip == caps
+
+    # Additive and optional: a manifest written before this change still parses.
+    legacy = Capabilities.from_dict({"max_steps": 20})
+    assert legacy.temperature == 0.0
+    assert legacy.tool_allowlist == []
+
+    # Unknown keys are still rejected, not silently dropped.
+    with pytest.raises(ContractError, match="unknown fields"):
+        Capabilities.from_dict({"temperature": 0.0, "vendor_knob": True})
+
+    # A temperature outside the provider range is a contract error.
+    with pytest.raises(ContractError, match="temperature"):
+        Capabilities.from_dict({"temperature": 2.5})
+
+
+def test_manifest_hash_changes_when_step_limit_changes(frozen_harness):
+    """D2: the id already derives from content, so a ceiling change moves it.
+
+    This is the property the comparability key relies on: a 4-step smoke
+    manifest and a 20-step ladder manifest are different content-addressed
+    objects, not the same harness scored twice.
+    """
+
+    def draft(manifest):
+        data = json.loads(json.dumps(manifest))
+        for key in ("manifest_id", "content_hash", "frozen_at", "created_at"):
+            data.pop(key, None)
+        data["status"] = "draft"
+        return HarnessManifest.from_dict(data)
+
+    base = draft(frozen_harness.manifest)
+    hot = json.loads(json.dumps(frozen_harness.manifest))
+    hot["capabilities"]["max_steps"] = base.capabilities.max_steps + 16
+    hotter = draft(hot)
+
+    assert hash_json(base.identity_payload()) != hash_json(hotter.identity_payload())
+    assert base.manifest_id != hotter.manifest_id
+
+    # A temperature change is a capability change too, and must move the id.
+    warm_manifest = json.loads(json.dumps(frozen_harness.manifest))
+    warm_manifest["capabilities"]["temperature"] = 0.7
+    warm = draft(warm_manifest)
+    assert hash_json(warm.identity_payload()) != hash_json(base.identity_payload())

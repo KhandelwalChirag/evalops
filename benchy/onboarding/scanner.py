@@ -620,6 +620,10 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
             "timeout_s": 900,
             "multi_container": False,
             "gpu": False,
+            # Resolved values, not implied defaults: the frozen manifest is the
+            # object that says what the harness was allowed to do.
+            "temperature": 0.0,
+            "tool_allowlist": [],
         },
         "resources": {"cpus": 2, "memory_mb": 4096, "disk_mb": 10240, "gpus": 0},
         "health": health,
@@ -643,16 +647,16 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
                 "artifact": "response.txt",
                 "content": "ok",
                 "instruction": "Create response.txt containing exactly: ok",
-                "max_steps": 4,
             },
             "install_pin": install_pin,
         },
     }
     # Canonicalise through the kernel manifest contract so ids and hashes are
     # the same objects the planner consumes.
+    from benchy.harness_budget import stamp_budget
     from evalops.contracts.harness import HarnessManifest
 
-    canonical = HarnessManifest.from_dict(manifest)
+    canonical = HarnessManifest.from_dict(stamp_budget(manifest))
     return {
         "manifest": canonical.to_dict(),
         "confidence": confidence,

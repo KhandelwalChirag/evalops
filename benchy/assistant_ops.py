@@ -177,6 +177,9 @@ _FAILURE_CAUSE = {
     FailureClass.INFRA_MODEL.value: "model endpoint or provider infrastructure",
     FailureClass.HARNESS_CRASH.value: "a harness process crash",
     FailureClass.BUDGET_EXHAUSTED.value: "an exhausted budget or timeout",
+    FailureClass.SETUP_BUDGET.value: (
+        "a ceiling below the harness's own workflow (setup defect, not a model failure)"
+    ),
     FailureClass.POLICY_BLOCKED.value: "a policy block",
     FailureClass.CHECKPOINT_FAILED.value: "a checkpoint validation/restore failure",
     FailureClass.LEASE_LOST.value: "a lost worker lease",
@@ -193,6 +196,7 @@ _FAILURE_ACTIONS = {
     FailureClass.INFRA_MODEL.value: ["RESTART_TRIAL", "ESCALATE"],
     FailureClass.HARNESS_CRASH.value: ["RESTART_TRIAL", "ESCALATE"],
     FailureClass.BUDGET_EXHAUSTED.value: ["RAISE_TIMEOUT", "ESCALATE"],
+    FailureClass.SETUP_BUDGET.value: ["RAISE_TIMEOUT", "ESCALATE"],
     FailureClass.POLICY_BLOCKED.value: ["ESCALATE"],
     FailureClass.CHECKPOINT_FAILED.value: ["REBUILD_ENV", "REQUEUE"],
     FailureClass.LEASE_LOST.value: ["REQUEUE"],

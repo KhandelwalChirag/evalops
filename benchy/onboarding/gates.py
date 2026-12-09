@@ -22,6 +22,7 @@ from benchy.execution.base import LocalGroup, SandboxError, build_fsdiff, snapsh
 from benchy.execution.factory import GroupManager
 from benchy.fake_model import FakeModel
 from benchy.gateway import Gateway, GatewayConfig
+from benchy.harness_budget import budget_from_manifest, has_floor
 from benchy.hashing import hash_tree, sha256_json
 from benchy.states import FailureClass
 
@@ -440,7 +441,16 @@ class HarnessGateRunner:
         smoke_meta = metadata.get("smoke") or {}
         artifact = str(smoke_meta.get("artifact") or "response.txt")
         expected = str(smoke_meta.get("content") or "ok")
-        max_steps = str(smoke_meta.get("max_steps") or 4)
+        capabilities = manifest.get("capabilities") or {}
+        # The smoke cell runs the harness at its own workflow floor, never at a
+        # literal step count that cuts the workflow short.
+        budget = budget_from_manifest(manifest)
+        if has_floor(budget):
+            max_steps = str(budget.applied_steps)
+            smoke_timeout_s = int(budget.applied_timeout_s)
+        else:
+            max_steps = str(smoke_meta.get("max_steps") or capabilities.get("max_steps") or 60)
+            smoke_timeout_s = int(capabilities.get("timeout_s") or 300)
         instruction = str(
             smoke_meta.get("instruction")
             or f"Create {artifact} containing exactly: {expected}"
@@ -548,7 +558,7 @@ class HarnessGateRunner:
                 command,
                 cwd=cwd,
                 env=env,
-                timeout=int((manifest.get("capabilities") or {}).get("timeout_s") or 300),
+                timeout=smoke_timeout_s,
                 stdin_closed=True,
             )
             calls = gateway.stats.calls
