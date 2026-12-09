@@ -36,28 +36,6 @@ pytestmark = pytest.mark.skipif(not docker_available(), reason="docker daemon no
 WORKDIR = "/workspace"
 
 
-def ensure_local_image(tag: str) -> None:
-    """Pull ``tag`` unless the daemon already has it.
-
-    ``prepare_git_image`` refuses to derive from a task image that is not
-    local — correct for a trial, where the benchmark builds the task image
-    before the executor asks for a git layer. A test that inspects the image
-    directly has to state that precondition itself: CI runners start with an
-    empty image cache, so the old version passed only on a host that had the
-    image warm from an earlier run. (Hosted docker job 48023042565: ``task
-    image 'python:3.12-slim' is not available locally``.)
-    """
-    inspected = subprocess.run(
-        ["docker", "image", "inspect", tag], capture_output=True, text=True, timeout=60
-    )
-    if inspected.returncode == 0:
-        return
-    pulled = subprocess.run(
-        ["docker", "pull", tag], capture_output=True, text=True, timeout=900
-    )
-    assert pulled.returncode == 0, (pulled.stdout + pulled.stderr)[-2000:]
-
-
 def basic_recipe(**overrides) -> Recipe:
     defaults = dict(
         recipe_id="docker-basic",
@@ -164,7 +142,6 @@ def test_patch_mode_derived_git_image_collects_and_reapplies_the_patch():
         prepare_git_image,
     )
 
-    ensure_local_image("python:3.12-slim")
     prepared = prepare_git_image(
         base_image="python:3.12-slim",
         image_id=docker_image_id,

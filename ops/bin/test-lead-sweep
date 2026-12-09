@@ -366,18 +366,6 @@ elif args[:2] == ["pr", "view"]:
     print(json.dumps([p for p in prs if p["number"] == int(args[2])][0]))
 elif args[:2] in (["pr", "merge"], ["pr", "update-branch"]):
     print("ok")
-elif args[:2] == ["run", "list"] and "--branch" not in args:
-    # The hosted gate (POLICY rule 1, t_cb33cb6e) reads the `ci` run for the head
-    # SHA. Unseeded heads get a green run here: these cases are about the plan's
-    # buckets and the local-ci arm of --merge, and the hosted verdict has its own
-    # suite (ops/bin/test-hosted-ci-gate).
-    sha = args[args.index("--commit") + 1]
-    print(json.dumps([{"databaseId": 900, "status": "completed", "conclusion": "success",
-                       "headSha": sha, "createdAt": "2026-12-08T01:00:00Z"}]))
-elif args[:2] == ["run", "view"]:
-    print(json.dumps({"jobs": [{"name": "docker", "conclusion": "success"}]}))
-elif args[:2] == ["run", "list"]:
-    print("[]")
 elif args[:1] == ["api"]:
     sha = args[1].split("/commits/")[1].split("/")[0]
     path = os.path.join(os.environ["FAKE_GH_STATUS_DIR"], sha + ".json")

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from benchy.artifacts import ArtifactStore, trial_artifact_name
+from benchy.artifacts import ArtifactStore
 from benchy.checkpointing import CheckpointManager
 from benchy.config import Settings
 from benchy.costing import CostStatus, observed_cost_status, price_status
@@ -496,9 +496,7 @@ class TrialExecutor:
                 "from": TrialState.RUNNING.value,
                 "to": TrialState.COLLECTING.value,
             })
-            patch, artifacts_map, missing = self._collect(
-                agent_group, task, trial, staging, attempt.attempt
-            )
+            patch, artifacts_map, missing = self._collect(agent_group, task, trial, staging)
             if missing:
                 raise InfraFailure(
                     FailureClass.HARNESS_CRASH,
@@ -1333,7 +1331,7 @@ class TrialExecutor:
     # -- collect / verify -------------------------------------------------
 
     def _collect(
-        self, group: Any, task: TaskDef, trial: Trial, staging: Path, attempt: int
+        self, group: Any, task: TaskDef, trial: Trial, staging: Path
     ) -> tuple[str, dict[str, str | bytes], list[str]]:
         mode = task.verifier_mode
         artifacts_map: dict[str, str | bytes] = {}
@@ -1351,9 +1349,7 @@ class TrialExecutor:
                     self.store,
                     trial.run_id,
                     content.encode("utf-8") if isinstance(content, str) else content,
-                    trial_artifact_name(
-                        trial.trial_id, attempt, f"artifacts/{normalized}"
-                    ),
+                    f"trial/{trial.trial_id}/artifacts/{normalized}",
                     kind="artifact",
                     media_type="text/plain" if isinstance(content, str) else "application/octet-stream",
                 )
@@ -1369,11 +1365,7 @@ class TrialExecutor:
             except Exception as exc:
                 raise InfraFailure(FailureClass.INFRA_SANDBOX, f"patch collection failed: {exc}", retryable=True) from exc
             artifact = self.artifacts.put_run_text(
-                self.store,
-                trial.run_id,
-                patch,
-                trial_artifact_name(trial.trial_id, attempt, "patch"),
-                kind="patch",
+                self.store, trial.run_id, patch, f"trial/{trial.trial_id}/patch", kind="patch"
             )
             trial.evidence["patch"] = artifact.sha256
             self._event(
@@ -1384,11 +1376,7 @@ class TrialExecutor:
         logs = group.logs(tail=1000) if hasattr(group, "logs") else ""
         if logs:
             artifact = self.artifacts.put_run_text(
-                self.store,
-                trial.run_id,
-                logs,
-                trial_artifact_name(trial.trial_id, attempt, "agent.log"),
-                kind="log",
+                self.store, trial.run_id, logs, f"trial/{trial.trial_id}/agent.log", kind="log"
             )
             trial.evidence["agent_log"] = artifact.sha256
         # Gateway transcript is evidence, even when the run is excluded.
@@ -1398,7 +1386,7 @@ class TrialExecutor:
                 self.store,
                 trial.run_id,
                 transcript.read_text(encoding="utf-8", errors="replace"),
-                trial_artifact_name(trial.trial_id, attempt, "transcript.jsonl"),
+                f"trial/{trial.trial_id}/transcript.jsonl",
                 kind="transcript",
             )
             trial.evidence["transcript"] = artifact.sha256
@@ -1416,13 +1404,12 @@ class TrialExecutor:
         group: Any = None,
     ) -> Trial:
         trial = claim.trial
-        attempt = claim.attempt.attempt
         for repeat in outcome.repeats:
             artifact = self.artifacts.put_run_text(
                 self.store,
                 trial.run_id,
                 repeat.output,
-                trial_artifact_name(trial.trial_id, attempt, f"verifier/run-{repeat.repeat}.log"),
+                f"trial/{trial.trial_id}/verifier/run-{repeat.repeat}.log",
                 kind="verifier",
             )
             trial.evidence[f"verifier_run_{repeat.repeat}"] = artifact.sha256
@@ -1442,7 +1429,7 @@ class TrialExecutor:
             self.store,
             trial.run_id,
             verification_payload,
-            trial_artifact_name(trial.trial_id, attempt, "verification.json"),
+            f"trial/{trial.trial_id}/verification.json",
             kind="verification",
         )
         trial.evidence["verification"] = artifact.sha256
@@ -1729,7 +1716,7 @@ class TrialExecutor:
                 "failure_class": failure_class.value,
                 "recorded_at": time.time(),
             },
-            trial_artifact_name(trial.trial_id, trial.attempts or 1, "exclusion.json"),
+            f"trial/{trial.trial_id}/exclusion.json",
             kind="exclusion",
         )
         trial.evidence = {**dict(trial.evidence or {}), "exclusion": artifact.sha256}

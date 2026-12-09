@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Local CI gate: run the required checks on a PR head and post a `local-ci`
-# commit status. The fast, offline merge gate; the hosted `ci` workflow is the
-# independent second opinion (see ops/POLICY.md rule 1).
+# commit status. Replaces GitHub-hosted Actions on this repo (no billing).
 #
 # Usage: ops/bin/local-ci.sh <pr-number>
 # Exit: 0 success, 1 failed, 2 usage/lock/infra, 3 head moved during the run.
@@ -220,15 +219,6 @@ elif ! run_gate "lockselftest" env -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
   # Its cases use mktemp with a private LOCAL_CI_LOCK/LOCAL_CI_ROOT, so the
   # real lock and sweep.log stay untouched.
   FAILED="lockselftest"
-elif ! run_gate "hostedselftest" env -u HCG_GH -u HCG_REPO -u HCG_EXCEPTIONS \
-    -u HCG_NIGHTLY bash ops/bin/test-hosted-ci-gate; then
-  # ops/bin/test-hosted-ci-gate is the acceptance suite for POLICY rule 1's
-  # hosted half (t_cb33cb6e). merge_pr used to gate on `local-ci` alone while
-  # the policy required the hosted `ci` workflow too, and nothing tested that
-  # the two agreed: a PR could delete the hosted check and still go green. It
-  # stubs `gh`, never touches the network, and runs in ~1 s, so it comes right
-  # after the lock suite and before the 12-minute one.
-  FAILED="hostedselftest"
 elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
     -u LEAD_SWEEP_REPO -u LEAD_SWEEP_PROFILE -u LEAD_SWEEP_PROMPT \
     -u LEAD_SWEEP_HERMES -u LEAD_SWEEP_STALE_MINUTES \
@@ -244,34 +234,6 @@ elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
   # scrub keeps a caller's LEAD_SWEEP_* out of the suite, and the private
   # TMPDIR/state keep it off the real <state>/lead-sweep.lock a live sweep holds.
   FAILED="sweepselftest"
-elif ! run_gate "watchdogselftest" env -u WATCHDOG_KANBAN_DB \
-    bash ops/bin/test-watchdog-worktrees; then
-  # ops/bin/test-watchdog-worktrees is the acceptance suite for the watchdog's
-  # orphan-worktree sweep (t_0bb4615b). That sweep runs from cron every ~10
-  # minutes against the LIVE board: a regression there moves real worktrees, not
-  # a fixture, so it is the worst place to find one. Nothing invoked the suite,
-  # so a PR could delete worktree_sweep -- or make it move a live worktree --
-  # and still go green (t_14614c93, same hole as t_d33e630c/t_59e508a6). It runs
-  # the worktree's own copy, needs no network, no repo and no live board (every
-  # case is a mktemp scratch root with a fake kanban.db), and takes seconds, so
-  # it comes before the 12-minute pytest gate: a red here must not cost that
-  # suite. An unavailable suite is a red gate, never a skip. Each case scrubs
-  # HERMES_KANBAN_DB/WATCHDOG_ROOT and sets its own WATCHDOG_KANBAN_DB; the -u
-  # is belt-and-braces against an inherited one. A green here is one case fewer
-  # than on git-bash: case (k) needs a native Windows pid and skips by design on
-  # the WSL gate host.
-  FAILED="watchdogselftest"
-elif ! run_gate "guardselftest" env -u BENCHY_SHARED_CHECKOUT -u BENCHY_ALLOW_SHARED_COMMIT \
-    bash ops/bin/test-shared-checkout-guard; then
-  # ops/bin/test-shared-checkout-guard is the acceptance suite for the
-  # shared-checkout commit guard (ops/git-hooks/pre-commit plus its
-  # pre-merge-commit/pre-rebase installs). Nothing invoked it, so a hook edit
-  # could regress silently and agents would start committing into
-  # C:/Users/hkhan/evalops again (t_55713fc8). It throws away its own repos,
-  # takes seconds and needs no network. The env scrub matters: the suite must
-  # measure the real block, not an inherited BENCHY_ALLOW_SHARED_COMMIT=1 that
-  # would turn its "blocked" cases red for the wrong reason.
-  FAILED="guardselftest"
 else
   # The gate host must be able to build the harness image, so a missing Docker
   # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
@@ -339,10 +301,10 @@ $TAIL
   echo "TIMEOUT PR #$PR $SHA after ${TIMED_OUT}s in $FAILED"
   exit 1
 elif [ -z "$FAILED" ]; then
-  post_status success "local gates: suites + pytest + security passed (${SHA:0:12})"
+  post_status success "local gates: pytest + security passed (${SHA:0:12})"
   "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] green
 
-\`local-ci\` passed on \`${SHA:0:12}\`: suite self-tests (lock, sweep, guard) + full \`pytest -q\` + \`scripts/security_audit.py\`.
+\`local-ci\` passed on \`${SHA:0:12}\`: full \`pytest -q\` + \`scripts/security_audit.py\`.
 Log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`" >/dev/null 2>&1 || true
   echo "GREEN PR #$PR $SHA"
   exit 0

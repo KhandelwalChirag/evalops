@@ -17,7 +17,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from benchy import build_info
 from benchy.config import Settings
 from benchy.launch import dashboard_url
 
@@ -269,37 +268,6 @@ def _models_check(setup: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _stale_checkout_check(identity: dict[str, Any]) -> dict[str, Any]:
-    """Name checkout drift without making doctor red.
-
-    A wheel install has no git metadata, which is legitimate; only a checkout
-    that is provably behind its local ``origin/master`` is a warning.
-    """
-    behind = identity.get("behind_origin_master")
-    commit = identity.get("commit") or ""
-    short = commit[:12] or "unknown"
-    if isinstance(behind, int) and behind > 0:
-        return _check(
-            "stale checkout",
-            WARN,
-            f"checkout is {behind} commit(s) behind origin/master ({short})",
-            required=False,
-        )
-    if isinstance(behind, int):
-        return _check(
-            "stale checkout",
-            PASS,
-            f"checkout is current with origin/master ({short})",
-            required=False,
-        )
-    return _check(
-        "stale checkout",
-        PASS,
-        "build identity unavailable (not a git checkout)",
-        required=False,
-    )
-
-
 def run_doctor(
     settings: Settings,
     *,
@@ -308,7 +276,6 @@ def run_doctor(
     identity_probe: Callable[[str, int], bool] | None = None,
     home_probe: Callable[[Path], bool] | None = None,
     model_probe: Callable[[Settings], dict[str, Any]] | None = None,
-    build_probe: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run all checks. Probes are injectable so tests never touch the network."""
     runtime = (settings.runtime or "auto").lower()
@@ -319,7 +286,6 @@ def run_doctor(
     identity_probe = identity_probe or dashboard_identity
     home_probe = home_probe or home_writable
     model_probe = model_probe or model_setup
-    build_probe = build_probe or build_info.build_identity
 
     available = bool(port_probe(host, port))
     own_dashboard = False if available else bool(identity_probe(host, port))
@@ -329,7 +295,6 @@ def run_doctor(
         _port_check(host, port, available, own_dashboard),
         _home_check(settings.home, bool(home_probe(settings.home))),
         _models_check(model_probe(settings)),
-        _stale_checkout_check(build_probe()),
     ]
     by_name = {check["name"]: check for check in checks}
     ok = not any(check["status"] == FAIL and check["required"] for check in checks)

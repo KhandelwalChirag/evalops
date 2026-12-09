@@ -29,14 +29,12 @@ Every repair action is a persisted ``Action`` with reason + audit events.
 from __future__ import annotations
 
 import time
-from dataclasses import replace
 from typing import Any, Optional
 
 from benchy.checkpointing import CheckpointManager
 from benchy.context import AppContext
 from benchy.domain import Action, Proposal
-from benchy.errors import Conflict, HandoffBlocked, NotFound, ValidationError
-from benchy.handoff_verdict import build_handoff_verdict
+from benchy.errors import Conflict, NotFound
 from benchy.hashing import now
 from benchy.ids import new_id
 from benchy.states import (
@@ -73,8 +71,7 @@ class HandoffService:
         subdir: str = ".",
         benchmark_version_id: str = "",
         task_ids: list[str] | tuple[str, ...] = (),
-        model_refs: list[str] | tuple[str, ...] = (),
-        arms: list[Any] | tuple[Any, ...] = (),
+        model_refs: list[str] | tuple[str, ...] = ("fixture-model",),
         benchmark_family: str = "terminal-bench",
         freeze: bool = True,
         trials_per_task: int = 1,
@@ -97,67 +94,20 @@ class HandoffService:
             source_id=source.source_id, benchmark_family=benchmark_family
         )
         if record.status not in {ManifestStatus.GATED, ManifestStatus.FROZEN}:
-            raise self._blocked_verdict(record)
+            gates = (record.gate_report or {}).get("checks", [])
+            failing = [c for c in gates if c.get("status") != "pass"]
+            status = record.status.value
+            raise Conflict(
+                f"handoff blocked: harness is {status}; "
+                + "; ".join(str(c.get("detail", "")) for c in failing)[:800]
+            )
         harness = record
         if harness.status is ManifestStatus.GATED:
             if freeze:
                 harness = self.context.onboarding.freeze(harness.manifest_id)
             else:
                 raise Conflict("harness is gated but not frozen; pass freeze=True")
-
-        # Gates come first (D5): a non-onboardable repo fails here even when the
-        # arm/model list is also wrong. Then validate every arm before any run.
-        models = [str(ref).strip() for ref in model_refs if str(ref).strip()]
-        requested_arms = self._normalize_arms(arms)
-        if requested_arms and models:
-            raise ValidationError(
-                "pass either arms or model_refs, not both: the request is ambiguous"
-            )
-        if not requested_arms and not models:
-            raise ValidationError(
-                "a real model ref is required: pass at least one arm "
-                "(benchmark_version_id + model_ids) or a model ref "
-                "(fixture-model is never a default)"
-            )
-        default_bmv = benchmark_version_id or self._default_benchmark_version_id()
-        arm_specs: list[dict[str, Any]] = []
-        for index, arm in enumerate(requested_arms):
-            arm_models = [
-                str(ref).strip() for ref in (arm.get("model_ids") or []) if str(ref).strip()
-            ]
-            if not arm_models and arm.get("model_id"):
-                arm_models = [str(arm["model_id"]).strip()]
-            if not arm_models:
-                raise ValidationError(
-                    f"arm {index + 1} names no model; each arm needs at least one model ref",
-                    fields={"arms": str(index)},
-                )
-            arm_bmv = str(arm.get("benchmark_version_id") or default_bmv)
-            store.get_benchmark_version(arm_bmv)
-            # Resolve every model before creating any run: a typo in a later
-            # arm must not leave a partial matrix on the board.
-            for ref in arm_models:
-                store.resolve_model(ref, project.project_id)
-            arm_specs.extend(
-                {"benchmark_version_id": arm_bmv, "model_ref": ref} for ref in arm_models
-            )
-
-        if arm_specs:
-            return self._evaluate_arms(
-                source=source,
-                harness=harness,
-                arm_specs=arm_specs,
-                task_ids=list(task_ids),
-                trials_per_task=trials_per_task,
-                budget=budget,
-                verification_repeats=verification_repeats,
-                metadata=metadata,
-                idempotency_key=idempotency_key,
-                wait=wait,
-                timeout_s=timeout_s,
-            )
-
-        bmv_id = default_bmv
+        bmv_id = benchmark_version_id or self._default_benchmark_version_id()
         task_list = list(task_ids)
         if not task_list:
             bmv = store.get_benchmark_version(bmv_id)
@@ -168,7 +118,7 @@ class HandoffService:
             arms=[
                 {
                     "benchmark_version_id": bmv_id,
-                    "model_ids": list(models),
+                    "model_ids": list(model_refs),
                 }
             ],
             benchmark_version_id=bmv_id,
@@ -192,9 +142,6 @@ class HandoffService:
             },
             "plan": plan.to_dict(),
             "run": self._run_public(store.get_run(started.run_id)),
-            "bundle_digest": "",
-            "verify": "PENDING",
-            "artifacts_checked": 0,
         }
         if wait:
             from benchy.demo import wait_for_run
@@ -222,121 +169,7 @@ class HandoffService:
                     "artifacts_checked": verified.artifacts_checked,
                 }
             result["verification"] = verification
-            result["bundle_digest"] = str(bundle_info.get("digest") or "")
-            result["verify"] = "OK" if verification["ok"] else "FAIL"
-            result["artifacts_checked"] = int(verification.get("artifacts_checked", 0))
         return result
-
-    def _blocked_verdict(self, record: Any) -> HandoffBlocked:
-        """Persist a structured refusal and return the error that carries it."""
-        verdict = build_handoff_verdict(record=record, at=now())
-        artifact = self.context.artifacts.put_json(
-            verdict.body(), name=f"handoff-verdict-{record.manifest_id}.json"
-        )
-        path = str(self.context.artifacts.blob_path(artifact.sha256))
-        return HandoffBlocked(
-            replace(
-                verdict, artifact={"path": path, "sha256": artifact.sha256}
-            ).to_dict()
-        )
-
-    @staticmethod
-    def _normalize_arms(arms: Any) -> list[dict[str, Any]]:
-        normalized: list[dict[str, Any]] = []
-        for raw in arms or ():
-            if hasattr(raw, "model_dump"):
-                raw = raw.model_dump()
-            normalized.append(dict(raw))
-        return normalized
-
-    def _evaluate_arms(
-        self,
-        *,
-        source: Any,
-        harness: Any,
-        arm_specs: list[dict[str, Any]],
-        task_ids: list[str],
-        trials_per_task: int,
-        budget: dict[str, Any] | None,
-        verification_repeats: int,
-        metadata: dict[str, Any] | None,
-        idempotency_key: str,
-        wait: bool,
-        timeout_s: float,
-    ) -> dict[str, Any]:
-        """One standard single-arm run per (benchmark, model), sequentially."""
-        from benchy.demo import wait_for_run
-
-        store = self.context.store
-        project = self.context.project
-        entries: list[dict[str, Any]] = []
-        for index, spec in enumerate(arm_specs):
-            bmv_id, model_ref = spec["benchmark_version_id"], spec["model_ref"]
-            bmv = store.get_benchmark_version(bmv_id)
-            # D6: explicit task ids apply to every arm; otherwise each arm uses
-            # its own benchmark version's tasks (never a union across suites).
-            run = self.context.runs.create(
-                project_id=project.project_id,
-                harness_manifest_id=harness.manifest_id,
-                arms=[{"benchmark_version_id": bmv_id, "model_ids": [model_ref]}],
-                benchmark_version_id=bmv_id,
-                task_ids=list(task_ids) or list(bmv.task_ids),
-                trials_per_task=int(trials_per_task),
-                budget=budget,
-                verification={"repeats": int(verification_repeats)},
-                metadata=dict(metadata or {}),
-                idempotency_key=(f"{idempotency_key}:{index}" if idempotency_key else ""),
-            )
-            self.context.runs.plan(run.run_id)
-            started = self.context.runs.start(run.run_id, reason="handoff evaluate")
-            finished, bundle_info, verified = started, {}, None
-            if wait:
-                finished = wait_for_run(self.context, started.run_id, timeout_s=timeout_s)
-                self.repair_run(finished.run_id, auto=True)
-                finished = store.get_run(finished.run_id)
-                bundle_info = (finished.recovery or {}).get("bundle") or {}
-                if bundle_info.get("path"):
-                    verified = self.context.evidence.verify_bundle(
-                        bundle_info["path"], check_secrets=True
-                    )
-            entries.append(
-                {
-                    "benchmark_version_id": bmv_id,
-                    "model_ref": model_ref,
-                    "run_id": finished.run_id,
-                    "status": finished.status.value,
-                    "bundle_digest": str(bundle_info.get("digest") or ""),
-                    "verify": (
-                        ("OK" if verified.ok else "FAIL")
-                        if verified is not None
-                        else ("PENDING" if not wait else "FAIL")
-                    ),
-                    "artifacts_checked": int(verified.artifacts_checked) if verified else 0,
-                    "totals": self._run_public(finished).get("totals", {}),
-                }
-            )
-        totals = {
-            "arms": len(entries),
-            "verify_ok": sum(1 for entry in entries if entry["verify"] == "OK"),
-            "verify_failed": sum(1 for entry in entries if entry["verify"] == "FAIL"),
-        }
-        overall = (
-            "PENDING"
-            if not wait
-            else ("OK" if totals["verify_failed"] == 0 else "FAIL")
-        )
-        return {
-            "source": source.to_dict(),
-            "harness": {
-                "manifest_id": harness.manifest_id,
-                "name": harness.name,
-                "status": harness.status.value,
-                "content_hash": harness.content_hash,
-            },
-            "verify": overall,
-            "totals": totals,
-            "arms": entries,
-        }
 
     def _default_benchmark_version_id(self) -> str:
         from benchy.benchmarks import ensure_builtins

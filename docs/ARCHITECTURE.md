@@ -107,34 +107,3 @@ This implementation follows `../benchmark-product-doc/` (sections 01–07):
 domain research, product definition, architecture decisions (D1–D9), the
 agentic automation layer, supervision, status, and the Spike D spec. Where
 implementation reality diverged, the docs carry a build-status note.
-
-## Benchy product modules (as shipped)
-
-The diagram above is the evalops kernel. The product adds `benchy/` on top of
-it; `benchy/` imports `evalops/`, never the reverse.
-
-```text
-benchy/
-  api.py            FastAPI control plane, SSE, problem+json, static web
-  domain.py         projects, sources, benchmarks, tasks, runs, trials, actions, agents
-  states.py         one validated state machine per entity
-  store.py          SQLite (WAL) repositories, event store, queue, leases, idempotency
-  planner.py        deterministic task subset, cost/time/capacity plan
-  run_service.py    create → plan → start → pause/resume/cancel/retry → finalize
-  worker.py         durable claim/heartbeat/lease/fencing loop and startup recovery
-  executor.py       one trial: fresh group → gateway → collect → verifier repeats
-  guardian.py       deterministic signals, recovery audit, proposal-only diagnosis hook
-  health.py         reproducible env, gold passes repeatedly, untouched env fails
-  verification.py   isolated verifier, repeats, disagreement exclusion
-  gateway.py        per-trial OpenAI-compatible proxy, transcripts, cost, token caps
-  onboarding/       scanner, typed-tool agent, nine deterministic gates, freeze
-  benchmarks.py     Terminal-Bench-style, patch-mode, custom suite loaders
-  report.py         projections, Markdown/JSON/HTML, portable bundle + offline verify
-  cli.py            product CLI
-  web/              dependency-free SPA (no build step)
-  fixtures/         demo harness (a real subprocess agent) and fixture material
-```
-
-The `evalops/` package underneath supplies the hardened primitives: canonical
-hashing, sandbox contracts, the existing Docker provider, pricing helpers, and
-the original benchmark harness adapters.

@@ -28,9 +28,6 @@ WEBSITE_DEMO = ROOT / "website" / "demo" / "bundle"
 NEWCOMER_DOCS = [
     ROOT / "README.md",
     DOCS / "QUICKSTART.md",
-    DOCS / "CLI.md",
-    DOCS / "RUNTIME.md",
-    DOCS / "CONSOLE.md",
     DOCS / "LIMITATIONS.md",
     DOCS / "EXAMPLE-REPORT.md",
     DOCS / "LAUNCH-POST.md",

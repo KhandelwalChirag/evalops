@@ -21,12 +21,6 @@ Usage::
     python scripts/harness_matrix.py plan --json
     python scripts/harness_matrix.py run --json --require-pass
     python scripts/harness_matrix.py run --cell mini-swe-agent-no-git
-    python scripts/harness_matrix.py register --home ~/.benchy --json
-
-``register`` freezes the ladder harness profile (``ladder_cells()``) without
-running anything. The smoke cells stay at ``max_steps=4``; a real-model ladder
-trial needs a budget that can cover the harness prompt's own workflow, so it
-uses the registered ladder manifest instead of the smoke cell.
 
 Exit codes for ``run``: 0 all attempted cells passed (or none were selected),
 1 at least one cell failed, 2 ``--require-pass`` was requested and no real pass
@@ -42,7 +36,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
@@ -102,13 +96,6 @@ class Cell:
     metadata: dict[str, Any]
     assertions: dict[str, Any] = field(default_factory=dict)
     notes: str = ""
-    # Optional explicit store id. The matrix smoke cells derive
-    # ``harn_matrix_<cell id>``; a capability-measurement profile declares its
-    # own id so a run records which budget produced its number.
-    harness_id: str = ""
-
-    def record_id(self) -> str:
-        return self.harness_id or f"harn_matrix_{_slug(self.id)}"
 
     def manifest(self) -> dict[str, Any]:
         return {
@@ -355,53 +342,9 @@ def _opencode_cell() -> Cell:
     )
 
 
-def _ladder_mini_cell() -> Cell:
-    """The capability budget the north-star ladder measures with.
-
-    ``_mini_cell()`` is the matrix smoke cell: it exists to prove the derived
-    image seam works, with a deterministic fixture model, and it is deliberately
-    cheap (``max_steps=4``). Reusing it for a real-model ladder trial is a
-    measurement bug: mini-swe-agent 2.4.6's own ``mini.yaml`` prompt prescribes
-    a six-step workflow ("analyze, reproduce, edit, verify, edge cases,
-    submit"), so a four-step ceiling kills an agent that follows the
-    instructions before it can edit anything. The trial then scores
-    ``MODEL_FAIL`` for a harness budget, not for model output.
-
-    This profile keeps the exact same pinned install, entrypoint and image
-    assertions as the smoke cell and changes only the agent budget: enough
-    steps to cover the prompt's own workflow with room to explore, and a trial
-    timeout that a 20-step run fits inside. It is registered by ``register``,
-    never run by the smoke matrix.
-    """
-    smoke = _mini_cell()
-    return replace(
-        smoke,
-        id="ladder-mini-swe-agent",
-        harness_id="harn_ladder_mini-swe-agent-2.4.6",
-        entrypoint={**smoke.entrypoint, "timeout_s": 900},
-        capabilities={"timeout_s": 900, "max_steps": 20},
-        notes=(
-            "North-star ladder budget for mini-swe-agent 2.4.6: max_steps=20, "
-            "timeout_s=900. Same source pin, entrypoint and derived-image "
-            "assertions as the matrix smoke cell; only the agent budget "
-            "differs, because the smoke cell's 4-step cap is below the "
-            "prompt's own 6-step workflow and cannot measure capability."
-        ),
-    )
-
-
 def cells() -> list[Cell]:
-    """The matrix definition. Ordered cheapest/no-git first.
-
-    These are smoke cells: they run with the deterministic fixture model and
-    must stay cheap. Capability measurements use ``ladder_cells()``.
-    """
+    """The matrix definition. Ordered cheapest/no-git first."""
     return [_mini_cell(), _aider_cell(), _opencode_cell()]
-
-
-def ladder_cells() -> list[Cell]:
-    """Harness profiles frozen for real-model north-star ladder trials."""
-    return [_ladder_mini_cell()]
 
 
 def select_cells(all_cells: Iterable[Cell], requested: Iterable[str]) -> list[Cell]:
@@ -665,101 +608,6 @@ def plan_matrix(
     }
 
 
-def register_cells(
-    all_cells: list[Cell],
-    *,
-    home: Path,
-    progress: Optional[Callable[[str], None]] = None,
-) -> dict[str, Any]:
-    """Freeze the selected cells' manifests in the store without running a task.
-
-    This is the ladder's registration path. It writes each manifest exactly as
-    declared; the matrix runner instead clamps ``timeout_s`` to its own trial
-    bound, so a smoke run cannot be used to freeze a longer ladder timeout.
-
-    A record that already exists with the same content hash is left alone and
-    reported as ``unchanged``. A record whose content hash differs is a hard
-    refusal: replacing a frozen manifest in place would silently re-label every
-    earlier measurement made with it.
-    """
-    from benchy.config import Settings
-    from benchy.context import AppContext
-    from benchy.domain import HarnessRecord, SourceRepo
-    from benchy.errors import NotFound
-    from benchy.hashing import sha256_json
-    from benchy.states import ManifestStatus
-
-    say = progress or (lambda _message: None)
-    home.mkdir(parents=True, exist_ok=True)
-    settings = Settings.load(home)
-    settings.runtime = "docker"
-    context = AppContext.create(settings, runtime="docker", start_worker=False)
-    results: list[dict[str, Any]] = []
-    try:
-        for cell in all_cells:
-            manifest = cell.manifest()
-            content_hash = sha256_json(manifest)
-            harness_id = cell.record_id()
-            try:
-                existing = context.store.get_harness(harness_id)
-            except NotFound:
-                existing = None
-            if existing is not None and existing.content_hash != content_hash:
-                raise SystemExit(
-                    f"refusing to replace frozen harness {harness_id}: stored content "
-                    f"hash {existing.content_hash} != declared {content_hash}; declare "
-                    "a new cell id instead of mutating a frozen manifest"
-                )
-            if existing is None:
-                source_id = f"src_matrix_{_slug(cell.id)}"
-                context.store.save_source(
-                    SourceRepo(
-                        source_id=source_id,
-                        project_id=context.project.project_id,
-                        repo_url=cell.source_url,
-                        commit=cell.source_commit,
-                    )
-                )
-                context.store.save_harness(
-                    HarnessRecord(
-                        manifest_id=harness_id,
-                        project_id=context.project.project_id,
-                        source_id=source_id,
-                        status=ManifestStatus.FROZEN,
-                        name=cell.harness,
-                        version=cell.version,
-                        content_hash=content_hash,
-                        manifest=manifest,
-                        confidence=1.0,
-                        engine="docker",
-                    )
-                )
-                status = "created"
-            else:
-                status = "unchanged"
-            results.append(
-                {
-                    "id": cell.id,
-                    "harness_id": harness_id,
-                    "name": cell.harness,
-                    "version": cell.version,
-                    "status": status,
-                    "content_hash": content_hash,
-                    "capabilities": dict(cell.capabilities),
-                }
-            )
-            say(f"{status.upper():9} {harness_id} ({cell.harness} {cell.version})")
-    finally:
-        context.close()
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "benchy.harness-matrix.register",
-        "generated_at": time.time(),
-        "home": str(home),
-        "cells": results,
-    }
-
-
 def run_matrix(
     all_cells: list[Cell],
     *,
@@ -847,7 +695,7 @@ def run_matrix(
             manifest.setdefault("capabilities", {})["timeout_s"] = int(trial_timeout_s)
             manifest.setdefault("entrypoint", {})["timeout_s"] = int(trial_timeout_s)
             source_id = f"src_matrix_{_slug(cell.id)}"
-            harness_id = cell.record_id()
+            harness_id = f"harn_matrix_{_slug(cell.id)}"
             context.store.save_source(
                 SourceRepo(
                     source_id=source_id,
@@ -1037,11 +885,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     plan = sub.add_parser("plan", help="show the matrix and skip reasons without running")
     _add_common(plan)
-    register = sub.add_parser(
-        "register",
-        help="freeze the ladder harness manifests in the store (runs nothing)",
-    )
-    _add_common(register)
     run = sub.add_parser("run", help="run the real Docker E2E cells")
     _add_common(run)
     run.add_argument(
@@ -1088,30 +931,8 @@ def _print_human(payload: Mapping[str, Any]) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    home = Path(args.home).expanduser() if args.home else Path.home() / ".benchy"
-    if args.command == "register":
-        requested = list(args.cell) or [cell.id for cell in ladder_cells()]
-        selected = select_cells(cells() + ladder_cells(), requested)
-        payload = register_cells(
-            selected,
-            home=home,
-            progress=(lambda message: print(message, file=sys.stderr, flush=True))
-            if not args.json
-            else None,
-        )
-        _write_json(payload, args.output)
-        if args.json:
-            print(json.dumps(payload, indent=2, sort_keys=True))
-        else:
-            for cell in payload["cells"]:
-                caps = cell.get("capabilities") or {}
-                print(
-                    f"{cell['status']:>9}  {cell['harness_id']:<34}  "
-                    f"max_steps={caps.get('max_steps')} timeout_s={caps.get('timeout_s')}"
-                )
-        return 0
-
     all_cells = select_cells(cells(), args.cell)
+    home = Path(args.home).expanduser() if args.home else Path.home() / ".benchy"
     if args.command == "plan":
         version = docker_version()
         docker_ok = bool(version)

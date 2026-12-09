@@ -200,31 +200,7 @@ Expected shape:
 check. `benchy ci <run_id>` is the strict gate: it exits nonzero on a scored
 failure, any exclusion, missing evidence, or an unverifiable bundle.
 
-## 6. What the acceptance demo proves
-
-`benchy demo` executes the same path the console does, with a fixture model, so
-an install can be proven without a key or a network:
-
-1. Start locally; a default project and built-in catalog are created.
-2. Resolve the fixture harness repo to a 40-hex commit and scan it.
-3. A bounded onboarding agent proposes a headless manifest; nine required gates
-   run (clone, install, reproducible build, headless boot, one task, gateway
-   transcript, clean exit, no task mutation, resources).
-4. Freeze the manifest.
-5. Plan two Terminal-Bench-style tasks, one model, two verifier repeats.
-6. Run each trial in a fresh group, through a per-trial model gateway.
-7. A planted OOM kills the first attempt; Guardian classifies `INFRA_SANDBOX`,
-   records a `RESTART_TRIAL` action, and retries in a fresh sandbox.
-8. Both trials pass reproducibly; cost and tokens are recorded.
-9. The run exports a content-addressed bundle with report, events, verification,
-   and artifacts.
-10. `benchy verify <bundle>` recomputes the manifest digest and every artifact
-    hash without the API or the original database.
-
-Each acceptance test in [16-mvp-acceptance.md](benchy/16-mvp-acceptance.md) maps
-to an executable test; see [20-implementation.md](benchy/20-implementation.md).
-
-## 7. CLI-only path
+## 6. CLI-only path
 
 If you prefer the terminal, `benchy up` still has to be running for API-backed
 commands:
@@ -252,14 +228,12 @@ benchy run verify <run_id>
 benchy ci <run_id>
 ```
 
-The full command surface, with every flag, is in [`CLI.md`](CLI.md). Every data
-command supports `--json`;
+The README lists the full command surface. Every data command supports `--json`;
 exit codes are stable (`0` success, `1` failed measurement/verification, `2`
-usage/API error, `3` infrastructure error, `4` reachable but not healthy —
-`benchy health` got an answer that was not `status: "ok"` — or a refused handoff,
-where `benchy handoff evaluate` printed a `BLOCKED`/`UNSUPPORTED` verdict).
+usage/API error, `3` infrastructure error, `4` reachable but not healthy — `benchy
+health` got an answer that was not `status: "ok"`).
 
-## 8. Housekeeping
+## 7. Housekeeping
 
 Inspect retention without deleting anything:
 
@@ -283,7 +257,7 @@ If a worker crashes or a node is preempted, restart `benchy up` and read
 [`RECOVERY.md`](RECOVERY.md). Recovery is auditable: a requeued or excluded trial
 always carries a reason and evidence, and mid-trial resume is not implemented.
 
-## 9. Troubleshooting
+## 8. Troubleshooting
 
 | Symptom | Cause / action |
 |---|---|

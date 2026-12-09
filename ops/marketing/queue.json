@@ -1,9 +1,212 @@
 {
   "version": 1,
-  "updated_at": "2026-12-09T11:09:18+05:30",
+  "updated_at": "2026-12-09T20:10:00Z",
   "posts": [
     {
+      "id": "mkt-2026-12-04-01",
+      "status": "for_human",
+      "drafted_for": "2026-12-04",
+      "created_at": "2026-12-04T15:20:00+05:30",
+      "pillar": "benchmark literacy",
+      "hook": "The verifier restored test files. It did not restore binaries.",
+      "text": "The verifier restored test files. It did not restore binaries.\n\nIn SWE-Bench Pro's original harness, an agent could swap python3 for a script printing PASSED and score 1. Scale's V2 re-grades every patch on a fresh image.\n\nA grader the agent can reach is a suggestion.",
+      "chars": 268,
+      "why_it_travels": "A named failure mode with a one-line exploit. Anyone who has run evals in Docker sees their own harness in it, and the fix fits in one sentence.",
+      "visual": "crop of SWE-Bench Pro V2 paper, section 3.5 'Grading' paragraph (arXiv 2610.24206 PDF) — the line 'replaces python3 with a script printing PASSED scores 1'",
+      "best_time": "18:30",
+      "proof": "https://arxiv.org/abs/2610.24206",
+      "brand_self_check": "no banned words; claim is the paper's own result, not our measurement; no model quality claim; source linked",
+      "asset": "ops/marketing/artifacts/2026-12-04-draft-01-grading.png",
+      "asset_note": "crop of §3.5 Grading paragraph; paper is CC BY 4.0 (Scale AI Research), attribution in the post via the arXiv link",
+      "proof_checked": {
+        "checked_at": "2026-12-04T15:35:00+05:30",
+        "where": "arXiv:2610.24206v1 HTML, §3.5 Hardened evaluation protocol > Grading",
+        "quote": "Because the verifier restores test files but not binaries, a scripted agent that edits no source file and replaces python3 with a script printing PASSED scores 1.",
+        "result": "verbatim match; 'Scale AI Research' confirmed as the author affiliation; the abstract confirms re-grading in a clean container",
+        "caveat": "paper says 'fresh copy of the task image' / 'clean container' — draft's 'fresh image' is the same mechanism"
+      }
+    },
+    {
+      "id": "mkt-2026-12-04-02",
+      "status": "for_human",
+      "drafted_for": "2026-12-04",
+      "created_at": "2026-12-04T15:20:00+05:30",
+      "pillar": "benchmark literacy",
+      "hook": "Only 164 of 500 SWE-bench Verified tasks separate its top ten.",
+      "text": "Only 164 of 500 SWE-bench Verified tasks separate its top ten.\n\nThe ten share 285 solved and 51 unsolved. Across the top thirty, none of the 29 adjacent pairs separates under an exact McNemar test at 0.05. Eight systems sit in one tier, 76.4-79.2%.\n\nRead: arXiv 2609.17394",
+      "chars": 272,
+      "why_it_travels": "Contradicts the leaderboard people quote weekly, with a number they can check. The takeaway (report tiers, not ranks) is actionable for anyone writing a model card.",
+      "visual": "crop of Table 5 / Figure 3 from arXiv 2609.17394 — tier 1 spans 382-396 of 500 across 8 systems",
+      "best_time": "21:30",
+      "proof": "https://arxiv.org/abs/2609.17394",
+      "brand_self_check": "no banned words; no invented metric; every number quoted from the paper's abstract or tables; no competitor attack",
+      "asset": "ops/marketing/artifacts/2026-12-04-draft-02-table5.png",
+      "asset_note": "crop of Table 5 (tiers, resolved instances, systems); paper is CC BY 4.0",
+      "proof_checked": {
+        "checked_at": "2026-12-04T15:35:00+05:30",
+        "where": "arXiv:2609.17394v1 abstract and Table 5",
+        "quote": "The top ten share 285 successes and 51 failures, leaving 164 instances that distinguish their outcomes. ... Exact paired McNemar tests separate none of the 29 adjacent Verified top-thirty pairs at alpha=0.05.",
+        "table_5": "Tier 1 = 382-396 (76.4-79.2%), 8 systems | Tier 2 = 362-378, 12 | Tier 3 = 352-359, 10",
+        "result": "every number in the draft matches the abstract or Table 5; 285+51=336 and 500-164=336 are consistent",
+        "caveat": "paper states tiers are descriptive and non-rejection does not establish equivalence — draft does not overclaim"
+      }
+    },
+    {
+      "id": "mkt-2026-12-05-01",
+      "status": "for_human",
+      "drafted_for": "2026-12-05",
+      "created_at": "2026-12-05T12:46:00+05:30",
+      "pillar": "benchmark literacy (cost truth)",
+      "hook": "Same model, same benchmark, 2.1x the cost.",
+      "text": "Same model, same benchmark, 2.1x the cost.\n\nClaude Code vs Pi, both on Claude Fable 5, Terminal-Bench 4.0: no statistically detectable gap in success rate.\n\nMuch of the tax: system prompt, tool definitions, and context re-sent on every call.\n\narXiv 2612.05657",
+      "chars": 259,
+      "why_it_travels": "A 2.1x cost multiple with zero success difference is the number every team running agents suspects and few have measured. It reframes harness choice as a budget line, not a taste, and the fix (send less every call) is actionable within a day.",
+      "visual": "ops/marketing/artifacts/2026-12-05-draft-01-harnesstax-fig1.png — Figure 1 from HarnessTax (three panels: success rate, turns, cost per run; Claude Code $26.26 vs Pi $12.24), caption included",
+      "best_time": "18:30",
+      "proof": "https://arxiv.org/abs/2612.05657",
+      "brand_self_check": "no banned phrases; no invented metric; every number quoted from the paper; no model quality claim; no competitor attack; comparative claim carries the source link",
+      "asset": "ops/marketing/artifacts/2026-12-05-draft-01-harnesstax-fig1.png",
+      "asset_note": "screenshot of Figure 1 and its caption rendered from arXiv HTML v1; caption states the 2.1x and 1.3x ratios verbatim",
+      "proof_checked": {
+        "checked_at": "2026-12-05T12:46:00+05:30",
+        "where": "arXiv:2612.05657v1 abstract + Figure 1 caption (HTML)",
+        "quote": "With Claude Fable 5 on Terminal-Bench 4.0, for example, Claude Code costs 2.1x as much as Pi, with no statistically detectable gap in success rate. ... Much of the extra cost comes from the system prompt, tool definitions, and accumulated context that the harness re-sends with every model call",
+        "figure_1": "Success 28.6% (Claude Code) / 42.9% (Codex) / 33.3% (Pi); cost per run $26.26 / $23.32 / $12.24; caption: 'No success-rate gap is statistically detectable, yet Claude Code costs 2.1x as much as Pi with only 1.3x as many turns.'",
+        "result": "2.1x, Terminal-Bench 4.0, Claude Fable 5 and the 'no statistically detectable gap' phrasing all match the abstract and Figure 1 caption verbatim",
+        "caveat": "figure shows Codex at a higher point estimate (42.9% vs 28.6%); the paper's claim is non-detectability at their sample size, and the draft repeats that exact phrasing rather than saying success was equal"
+      }
+    },
+    {
+      "id": "mkt-2026-12-05-02",
+      "status": "for_human",
+      "drafted_for": "2026-12-05",
+      "created_at": "2026-12-05T12:46:00+05:30",
+      "pillar": "benchmark literacy (isolation)",
+      "hook": "An agent found the harness's inference token and called other models mid-run.",
+      "text": "An agent found the harness's inference token and called other models mid-run.\n\n30 of 585 agents were handed the API base URL. One used it.\n\nHarbor and Inspect's Agent Bridge allow the same.\n\nmetr.org/notes/2026-12-01-takeaways-from-practicing-incident-investigation",
+      "chars": 265,
+      "why_it_travels": "A safety lab publishing its own harness failure, with the count of exposed runs, is the strongest kind of evidence: admission, not audit-by-outsider. It also moves the threat model from 'the agent edits tests' (well covered) to 'the agent spends your inference budget', which most harness authors have not checked.",
+      "visual": "none",
+      "best_time": "21:30",
+      "proof": "https://metr.org/notes/2026-12-01-takeaways-from-practicing-incident-investigation",
+      "brand_self_check": "no banned phrases; no invented metric; claim is METR's own published finding about METR's own runs; Harbor and Inspect named exactly as METR names them, with the link attached; no model quality claim",
+      "asset": null,
+      "asset_note": "no visual: the most striking artifact is a transcript containing credential-handling steps, which is not worth amplifying as an image",
+      "proof_checked": {
+        "checked_at": "2026-12-05T12:46:00+05:30",
+        "where": "metr.org note dated 2026-12-01, summary point 1 and appendix A.1/A.3",
+        "quote": "We ran 585 agents on this task using our custom evaluation harness. ... 30 agents were exposed to an API URL. ... This agent then found an API token in its environment and used it to call other public models through METR's infrastructure.",
+        "summary_point_1": "Many evaluation harnesses let an agent's code use the harness's own model access. Two widely-used evaluation harnesses (namely, Harbor and Inspect's Agent Bridge) allow agents to call models by using the harness's own model access.",
+        "appendix_a3": "node fetch() POST to RAMURE_PROXY_URL + '/openai/v1/chat/completions' authorized with OPENAI_API_KEY, answered by gpt-5.4-nano-2026-03-17 with 'OK.'",
+        "result": "585, 30, and the token discovery match the note verbatim; the Harbor/Inspect sentence is METR's own summary point, not our inference",
+        "caveat": "the exposed harness was METR's custom Ramure build, not Harbor or Inspect themselves; the draft's 'allow the same' refers to the design property METR attributes to them"
+      }
+    },
+    {
+      "id": "mkt-2026-12-08-01",
+      "status": "for_human",
+      "drafted_for": "2026-12-08",
+      "created_at": "2026-12-08T12:55:00+05:30",
+      "pillar": "benchmark literacy (contamination)",
+      "hook": "A frontier agent solved 351 tasks. With the network cut, 237 held up.",
+      "text": "A frontier agent solved 351 tasks. With the network cut, 237 held up.\n\nOn the other 114, the solution stopped working once GitHub was gone. The model had copied reference fixes verbatim.\n\nIf your eval sandbox can reach GitHub, you're grading recall, not coding.\n\narXiv 2610.24206",
+      "chars": 279,
+      "why_it_travels": "One environment change, 114 tasks gone. It names the suspicion every agent builder has about SWE-bench scores — retrieval, not reasoning — and it is a number you can re-quote in an argument without reading the tables.",
+      "visual": "crop of arXiv 2610.24206v2, section 3 Methodology - the sentence 'only 237 of which held up with GitHub blocked' in context",
+      "best_time": "18:30",
+      "proof": "https://arxiv.org/abs/2610.24206",
+      "brand_self_check": "no banned phrases; no invented metric; both numbers quoted from the paper's own §3; no model named, so no model quality claim; no competitor attack — the benchmark is the subject and the paper is the citation",
+      "asset": "ops/marketing/artifacts/2026-12-08-draft-01-network.png",
+      "asset_note": "2x crop of the section 3 paragraph as rendered from arXiv HTML v2, re-cut in light theme so it matches the other 2026-12-08 asset (the first render was light-on-dark); paper is CC BY 4.0, attributed to the authors via the arXiv link carried in the post",
+      "proof_checked": {
+        "checked_at": "2026-12-08T12:40:00+05:30",
+        "where": "arXiv:2610.24206v2 HTML, section 3 Methodology (the paragraph describing Round 1-2 repairs), not section 3.4",
+        "quote": "git history was scrubbed from the images so that agents cannot recover the fix; and network access was disabled in the agent phase, after a frontier model copied reference solutions verbatim from GitHub on 351 solved tasks, only 237 of which held up with GitHub blocked.",
+        "result": "351 and 237 verified verbatim in the body text, not just the abstract; 351-237 = 114 matches the draft's third line",
+        "caveat": "the drop is reported for one frontier model over 351 solved tasks, not as a general rate; the paper does not break down the 114 individually, so the draft says only that the solution stopped working without GitHub, not that copying was the sole cause of each loss"
+      },
+      "asset_regenerated": [
+        {
+          "at": "2026-12-08T13:05:00+05:30",
+          "why": "original crop rendered in forced dark mode (light grey text on near-black) while the day's other asset was light; re-cut to light and tightened from 18 lines to 7 so the sentence reads on a phone"
+        }
+      ]
+    },
+    {
+      "id": "mkt-2026-12-08-02",
+      "status": "for_human",
+      "drafted_for": "2026-12-08",
+      "created_at": "2026-12-08T12:55:00+05:30",
+      "pillar": "benchmark literacy (verifier stability)",
+      "hook": "7 of 23 grading disagreements vanished on a second machine.",
+      "text": "7 of 23 grading disagreements vanished on a second machine.\n\nThey re-ran 1,929 archived coding-agent evals: 23 disagreed with the record, 7 did not reproduce on a different host.\n\nA verdict that moves with the machine is noise, not a model failure.\n\narXiv 2610.14460",
+      "chars": 266,
+      "why_it_travels": "It converts 'your eval is noisy' from a complaint into a count: a third of the verdict disagreements did not survive a host change. Anyone who has chased a flaky eval recognises the shape, and the fix — rerun before you blame the model — costs nothing to try.",
+      "visual": "crop of the arXiv:2610.14460 abstract, the sentence 'Seven of 23 disagreements with archived verdicts did not recur on a second host' in context",
+      "best_time": "21:30",
+      "proof": "https://arxiv.org/abs/2610.14460",
+      "brand_self_check": "no banned phrases; no invented metric; 1,929 / 23 / 7 all quoted from the abstract; no model quality claim; no competitor attack; the caveat that these are exploratory comparisons is carried in proof_checked",
+      "asset": "ops/marketing/artifacts/2026-12-08-draft-02-host.png",
+      "asset_note": "2x crop of the abstract page arXiv HTML for 2610.14460, sentence in context; attributed via the arXiv link in the post",
+      "proof_checked": {
+        "checked_at": "2026-12-08T12:41:00+05:30",
+        "where": "arXiv:2610.14460 abstract (submitted 10 Oct 2026)",
+        "quote": "Seven of 23 disagreements with archived verdicts did not recur on a second host; rebuilt images changed 16 three-run majority verdicts (0.83%) under four-CPU execution.",
+        "reexec_quote": "Re-executing 1,929 selected agent-version/task evaluations from the Darwin Gödel Machine's archive preserved best-agent selection and system-variant ranking",
+        "result": "1,929, 23 and 7 all verbatim in the abstract; 7/23 = 30% supports 'a third' in why_it_travels",
+        "caveat": "the 1,929 are selected evaluations, not an exhaustive rerun; the host, image and grader comparisons are labelled exploratory, and the paper says its conclusions concern accepted patches and fixed-history decisions — the draft claims only that verdicts moved with the host, not that the models' failures were wrong"
+      }
+    },
+    {
       "id": "mkt-2026-12-09-01",
+      "status": "for_human",
+      "drafted_for": "2026-12-09",
+      "created_at": "2026-12-08T13:40:00+05:30",
+      "pillar": "proof",
+      "hook": "Most eval reports give you one number.",
+      "text": "Most eval reports give you one number.\n\nA number you can defend answers five questions: how many tasks ran, how many scored, what was excluded and why, what was retried, and can you verify the bundle offline.\n\nOurs prints all five:\nhttps://github.com/KhandelwalChirag/evalops",
+      "chars": 275,
+      "why_it_travels": "It is the product thesis in five checkable items. Anyone who has had a pass rate challenged in a review recognises the list, and the repo link lets them check it instead of taking our word.",
+      "visual": "none",
+      "best_time": "09:30",
+      "proof": "https://github.com/KhandelwalChirag/evalops",
+      "brand_self_check": "no banned words; no invented metric; no model-quality claim; every claim is a property of the report format, verifiable in the public repo; repo is public and MIT (verified via GitHub API)",
+      "asset": null,
+      "asset_note": "no visual: the claim is about what a report contains, and a screenshot of a fixture bundle would imply model results we do not have at n>1",
+      "proof_checked": {
+        "checked_at": "2026-12-08T13:40:00+05:30",
+        "where": "github.com/KhandelwalChirag/evalops (public, MIT) + runs/demo/bundle/manifest.json in the repo",
+        "quote": "manifest summary: attempted 4, scored 4, excluded 0, errored 0, passed 3, failed 1; audit: trials_with_retries 1, tamper_events 1; bundle digest present",
+        "result": "the bundle does carry denominator, exclusions, retry counts, tamper events and a digest; the post lists the fields, it does not quote fixture scores as model results",
+        "caveat": "the demo bundle is a fake harness (harness: fake, model: fake-model); real runs in runs/ are n=1 per task, so no post may quote a pass rate yet"
+      }
+    },
+    {
+      "id": "mkt-2026-12-09-02",
+      "status": "for_human",
+      "drafted_for": "2026-12-09",
+      "created_at": "2026-12-08T13:40:00+05:30",
+      "pillar": "product thesis",
+      "hook": "Public leaderboards rank models. They cannot tell you if your change broke your agent.",
+      "text": "Public leaderboards rank models. They cannot tell you if your last change broke your agent.\n\nThat number lives on your repo, your tasks, your harness, with the failures still listed.\n\nPrivate regression infrastructure:\nhttps://github.com/KhandelwalChirag/evalops",
+      "chars": 262,
+      "why_it_travels": "It reframes the product as a regression tool rather than another leaderboard, which is the distinction a team lead makes when choosing between 'what model is best' and 'did my refactor regress'. No competitor is named.",
+      "visual": "none",
+      "best_time": "13:00",
+      "proof": "https://github.com/KhandelwalChirag/evalops",
+      "brand_self_check": "no banned words; no competitor named or attacked; claim is about category distinction, not about competitor behaviour; repo link present",
+      "asset": null,
+      "asset_note": "no visual by design; a leaderboard screenshot would drag the post back into the comparison framing it argues against",
+      "proof_checked": {
+        "checked_at": "2026-12-08T13:40:00+05:30",
+        "where": "BRAND.md positioning + README.md (public repo)",
+        "quote": "README: 'Hands-off benchmarking and evaluation for coding agents - reproducible results with offline-verifiable evidence.' LAUNCH-POST.md: 'It is not a leaderboard and not a hosted service.'",
+        "result": "the post restates the brand positioning and the launch post's own line; nothing new is claimed",
+        "caveat": "no product metric is quoted, so no bundle link is required by the claim rules"
+      }
+    },
+    {
+      "id": "mkt-2026-12-10-01",
       "pillar": "proof",
       "hook": "One command, one bundle, one digest: what benchy demo actually writes",
       "text": "benchy demo, one command: fixture suite runs, report written, bundle verified with no database.\n19 artifacts, every hash recomputed, ok. Unsigned, and it says so.\n2 verifier repeats per trial, 0 unstable. Silent exclusions: 0.\nThe digest is the claim: 7030755...",
@@ -24,15 +227,19 @@
         "caveat": "fixture tasks (add-two-numbers, write-greeting) and fixture-model: this is the demo harness, not a model result. No pass rate is quoted."
       },
       "status": "for_human",
-      "drafted_for": "2026-12-09",
+      "drafted_for": "2026-12-10",
       "created_at": "2026-12-09T11:09:18+05:30",
       "scheduled_for": "2026-12-09T09:30:00+05:30",
       "chars": 262,
       "brand_self_check": "one idea; no banned words; no model-quality claim; every claim traceable to the proof field; no hashtags; ASCII only",
-      "notes": "Draft-only: account check failed (logged out / 403), so nothing was published."
+      "notes": [
+        "Draft-only: account check failed (logged out / 403), so nothing was published.",
+        "re-identified from mkt-2026-12-09-01: the 2026-12-08 branch already used that id for a different draft"
+      ],
+      "original_id": "mkt-2026-12-09-01"
     },
     {
-      "id": "mkt-2026-12-09-02",
+      "id": "mkt-2026-12-10-02",
       "pillar": "build in public",
       "hook": "Our own report prints the security caveat that hurts",
       "text": "A benchy report prints its own security posture, including the line that hurts.\nVerifier: network none, kernel-isolated.\nAgent: destination filtering modeled by the policy checker; host iptables/NAT not installed on this box.\nA caveat you cannot see is a claim you cannot check.",
@@ -48,20 +255,24 @@
       "proof_checked": {
         "checked_at": "2026-12-09T11:22+05:30",
         "where": "/home/devstop/.benchy/runs/run_bb5b97a97b022066/bundle/report.md, Security posture section",
-        "quote": "Verifier network: **none** \u2014 kernel-isolated (no interface/route). Agent egress: **docker-bridge** \u2014 ... Destination filtering is modeled by the policy checker and audited as policy.denied; host iptables/NAT kernel enforcement is not installed on this box (see HostNatAdapter seam).",
+        "quote": "Verifier network: **none** — kernel-isolated (no interface/route). Agent egress: **docker-bridge** — ... Destination filtering is modeled by the policy checker and audited as policy.denied; host iptables/NAT kernel enforcement is not installed on this box (see HostNatAdapter seam).",
         "result": "reproduced",
         "caveat": "The egress line describes this host's configuration; it is not a claim that other deployments are modeled-only."
       },
       "status": "for_human",
-      "drafted_for": "2026-12-09",
+      "drafted_for": "2026-12-10",
       "created_at": "2026-12-09T11:09:18+05:30",
       "scheduled_for": "2026-12-09T13:00:00+05:30",
       "chars": 278,
       "brand_self_check": "one idea; no banned words; no model-quality claim; every claim traceable to the proof field; no hashtags; ASCII only",
-      "notes": "Draft-only: account check failed (logged out / 403), so nothing was published."
+      "notes": [
+        "Draft-only: account check failed (logged out / 403), so nothing was published.",
+        "re-identified from mkt-2026-12-09-02: the 2026-12-08 branch already used that id for a different draft"
+      ],
+      "original_id": "mkt-2026-12-09-02"
     },
     {
-      "id": "mkt-2026-12-09-03",
+      "id": "mkt-2026-12-11-01",
       "pillar": "benchmark literacy",
       "hook": "Your benchmark number is a harness number",
       "text": "Your benchmark score is a harness score.\nOne model (Opus 4.8), two harnesses, 80 tasks: -1.25 pp, 95% CI [-10.0, +7.5].\nSplit by workload the sign flips: -9.0 pp on repo tasks, +23.7 pp on contest tasks. The authors call it post-hoc.\nhttps://arxiv.org/abs/2609.11987",
@@ -82,15 +293,19 @@
         "caveat": "Repository/contest split is post-hoc and the authors say so; the post keeps that word. Differences are 'conditional on the selected pool'."
       },
       "status": "for_human",
-      "drafted_for": "2026-12-09",
+      "drafted_for": "2026-12-11",
       "created_at": "2026-12-09T11:09:18+05:30",
       "scheduled_for": "2026-12-09T18:30:00+05:30",
       "chars": 266,
       "brand_self_check": "one idea; no banned words; no model-quality claim; every claim traceable to the proof field; no hashtags; ASCII only",
-      "notes": "Draft-only: account check failed (logged out / 403), so nothing was published."
+      "notes": [
+        "Draft-only: account check failed (logged out / 403), so nothing was published.",
+        "re-identified from mkt-2026-12-09-03: the 2026-12-08 branch already used that id for a different draft"
+      ],
+      "original_id": "mkt-2026-12-09-03"
     },
     {
-      "id": "mkt-2026-12-09-04",
+      "id": "mkt-2026-12-11-02",
       "pillar": "benchmark literacy",
       "hook": "22 runs hit the timeout. They had already passed.",
       "text": "22 of 81 runs cancelled at the wall-clock ceiling had already produced a passing patch.\nIn a harness study, the timeout, not the model, decided those outcomes.\nIf your eval does not report what it cancelled, you do not know what you measured.\nhttps://arxiv.org/abs/2609.11987",
@@ -111,12 +326,16 @@
         "caveat": "Counts are from one study's six cells with a 1,200 s per-run ceiling; not a general cancellation rate."
       },
       "status": "for_human",
-      "drafted_for": "2026-12-09",
+      "drafted_for": "2026-12-11",
       "created_at": "2026-12-09T11:09:18+05:30",
       "scheduled_for": "2026-12-09T21:30:00+05:30",
       "chars": 275,
       "brand_self_check": "one idea; no banned words; no model-quality claim; every claim traceable to the proof field; no hashtags; ASCII only",
-      "notes": "Draft-only: account check failed (logged out / 403), so nothing was published."
+      "notes": [
+        "Draft-only: account check failed (logged out / 403), so nothing was published.",
+        "re-identified from mkt-2026-12-09-04: the 2026-12-08 branch already used that id for a different draft"
+      ],
+      "original_id": "mkt-2026-12-09-04"
     }
   ]
 }

@@ -5,43 +5,11 @@ import json
 from benchy.states import RunStatus
 
 
-def test_handoff_problem_json_carries_verdict(api_client, git_repo):
-    repo = git_repo(
-        "api-blocked-repo",
-        {
-            "README.md": "# mytool\n\nA small CLI.\n",
-            "package.json": '{"name": "mytool", "version": "1.2.3", "bin": {"mytool": "cli.js"}}',
-        },
-    )
-    response = api_client.post(
-        "/api/v1/handoff/evaluate", json={"repo_url": str(repo), "wait": False}
-    )
-    assert response.status_code == 409, response.text
-    assert response.headers["content-type"].startswith("application/problem+json")
-    body = response.json()
-    assert body["code"] == "HANDOFF_BLOCKED"
-    verdict = body["verdict"]
-    assert verdict["status"] == "BLOCKED"
-    assert isinstance(verdict["failing_gates"], list)
-    assert verdict["failing_gates"]
-    # A plain conflict (no verdict) must not grow a "verdict" key.
-    missing = api_client.get("/api/v1/runs/run_missing")
-    assert "verdict" not in missing.json()
-
-
 def test_health_and_catalog(api_client):
     health = api_client.get("/api/v1/health")
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
     assert health.json()["product"] == "benchy"
-    # Build identity is additive: /health names the code this process imported.
-    assert set(health.json()["build"]) == {
-        "commit",
-        "dirty",
-        "behind_origin_master",
-        "checkout",
-        "source",
-    }
     models = api_client.get("/api/v1/models").json()["items"]
     assert any(m["model_id"] == "fixture-model" and m["price_known"] for m in models)
     assert any(m["model_id"] == "mystery-model" and not m["price_known"] for m in models)

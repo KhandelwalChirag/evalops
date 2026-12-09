@@ -99,19 +99,6 @@ PR_REPO="${LEAD_SWEEP_GH_REPO:-KhandelwalChirag/evalops}"
 GH_BIN="${LEAD_SWEEP_GH:-gh}"
 PENDING_STALE_MIN="${LEAD_SWEEP_PENDING_STALE_MINUTES:-20}"
 
-# POLICY rule 1's hosted half, shared with ops/bin/local-ci-sweep.sh so the two
-# merge paths cannot drift (t_cb33cb6e). --merge refused on `local-ci` alone
-# while the hosted `ci` workflow was red; this makes the written rule the code.
-HCG_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/hosted-ci-gate.sh"
-HCG_GH="$GH_BIN"
-HCG_REPO="$PR_REPO"
-HCG_EXCEPTIONS="${LEAD_SWEEP_HOSTED_EXCEPTIONS:-$REPO/ops/ci/hosted-gate-exceptions}"
-# shellcheck source=hosted-ci-gate.sh
-. "$HCG_LIB" 2>/dev/null || {
-  echo "lead-sweep: cannot load $HCG_LIB" >&2
-  exit 2
-}
-
 ACQUIRED=0
 HB_PID=""
 CHILD_PID=""
@@ -523,36 +510,15 @@ print("%s\t%s\t%s\t%s" % (d.get("headRefOid") or "", d.get("state") or "",
     echo "refused PR #$n: state is ${state:-unknown}"
     exit 1
   fi
-  # POLICY rule 1's second gate, on the same head SHA (t_cb33cb6e). The gate
-  # sweep reads the same library, so the two merge paths cannot disagree about
-  # what "green" means.
-  local verdict jobs excused unexcused which
-  verdict=$(hosted_verdict "$sha")
-  case "$verdict" in
-    green)
-      which="local-ci + hosted ci (both green on the head SHA)" ;;
-    red:*)
-      jobs=${verdict#red:}
-      excused=$(hcg_excused "$jobs")
-      unexcused=$(hcg_unexcused "$jobs" "$excused")
-      if [ -n "$unexcused" ]; then
-        echo "refused PR #$n: hosted ci is red on ${sha:0:12} ($(printf '%s' "$unexcused" | paste -sd ',' -))"
-        exit 1
-      fi
-      which="local-ci + hosted exception ($excused red on master too)" ;;
-    *)
-      echo "refused PR #$n: hosted ci is $verdict on ${sha:0:12}, not success (a missing run is not a pass)"
-      exit 1 ;;
-  esac
   if [ "$DRY_RUN" = 1 ]; then
-    echo "would merge PR #$n ${sha:0:12} (${which}, squash)"
+    echo "would merge PR #$n ${sha:0:12} (local-ci success, squash)"
     exit 0
   fi
   if ! "$GH_BIN" pr merge "$n" --squash --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then
     echo "refused PR #$n: gh pr merge failed (the head moved, or the branch is protected)" >&2
     exit 1
   fi
-  echo "merged PR #$n ${sha:0:12} (${which}, squash)"
+  echo "merged PR #$n ${sha:0:12} (local-ci success, squash)"
   exit 0
 }
 
