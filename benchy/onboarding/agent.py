@@ -25,11 +25,22 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from benchy.domain import AgentStep, Proposal
-from benchy.hashing import canonical_json, hash_tree, now, sha256_json, sha256_text
+from benchy.harness_budget import budget_from_manifest, derive_budget
+from benchy.hashing import canonical_json, file_digest, hash_tree, now, sha256_json, sha256_text
 from benchy.ids import new_id
+from benchy.onboarding.classify import (
+    ATTEMPT_TIMEOUT_S,
+    MAX_ATTEMPTS,
+    MAX_OVERLAY_WRITES,
+    RAISE_APPLIED_BUDGET,
+    SETUP_FIXABLE,
+    SETUP_PHASE_TIMEOUT_S,
+    RepairDecision,
+    decide,
+)
 from benchy.onboarding.assistant import (
     AssistantBudgetExceeded,
     AssistantRequest,
@@ -161,6 +172,9 @@ HTTP_ALLOWLIST = (
 MAX_COMMAND_ROUNDS = 1
 MAX_COMMANDS_PER_ROUND = 5
 MAX_REPAIR_ITERATIONS = 2
+# E2c: one log entry quotes a failure detail; the classifier already redacts
+# and bounds what it stores, so the audit trail quotes a shorter excerpt.
+_REPAIR_DETAIL_LIMIT = 600
 
 # High-signal manifest fields compared between the assistant proposal and the
 # deterministic baseline. Identity/status/source are intentionally excluded
@@ -296,6 +310,8 @@ class AgentOutcome:
     completion_tokens: int = 0
     cost_usd: float = 0.0
     gate_outcome: Optional[Any] = None
+    # E2c: {bucket, rule_id, reason_code, evidence} for a non-frozen exit.
+    classification: dict[str, Any] = field(default_factory=dict)
 
 
 class ProbeTools:
@@ -528,6 +544,10 @@ class OnboardingAgent:
         self._assistant_trace: list[dict[str, Any]] = []
         self._gate_attempts: list[dict[str, Any]] = []
         self._command_rounds = 0
+        # E2c: the bounded repair loop's state (§3.1/§3.4).
+        self._repair_log: list[dict[str, Any]] = []
+        self._last_failures: list[dict[str, Any]] = []
+        self._setup_started = now()
 
     # -- trace ------------------------------------------------------------
 
@@ -896,10 +916,13 @@ class OnboardingAgent:
                     passed=None,
                     repairs=repairs,
                 )
+            gate_started = time.time()
             gate_outcome = self._run_gates(manifest, attempt=repairs)
+            attempt = len(self._gate_attempts) - 1
             passed = _gate_passed(gate_outcome)
             failures = _gate_failures(gate_outcome)
             if passed:
+                self._last_failures = []
                 return self._proposal_outcome(
                     manifest=manifest,
                     parsed=parsed,
@@ -908,15 +931,33 @@ class OnboardingAgent:
                     passed=True,
                     repairs=repairs,
                 )
-            if repairs >= MAX_REPAIR_ITERATIONS:
-                return self._proposal_outcome(
+            # §3.1/§3.3: the table decides; the counter increments on this gate
+            # run, so a classification that stops the loop never burns one.
+            decision = decide(
+                failures,
+                budget=self._budget(manifest),
+                attempt=attempt,
+                writes=self.tools.overlay_writes,
+                elapsed_s=now() - self._setup_started,
+                attempt_s=time.time() - gate_started,
+            )
+            self._log_repair_attempt(
+                attempt=attempt,
+                decision=decision,
+                gate_runs=len(self._gate_attempts),
+                failing_after=failures,
+            )
+            if decision.stop:
+                return self._classification_outcome(
                     manifest=manifest,
+                    gates=gate_outcome,
+                    decision=decision,
                     parsed=parsed,
                     baseline=baseline,
-                    gates=gate_outcome,
-                    passed=False,
                     repairs=repairs,
                 )
+            if decision.classification.action == RAISE_APPLIED_BUDGET:
+                manifest = _raise_applied_budget(manifest or {})
             repairs += 1
             prior_manifest = manifest
             validation_errors = []
@@ -1164,6 +1205,79 @@ class OnboardingAgent:
         )
         return outcome
 
+    # -- bounded repair loop (§3) ------------------------------------------
+
+    def _budget(self, manifest: Mapping[str, Any] | None) -> dict[str, Any]:
+        return budget_from_manifest(manifest or {}).to_dict()
+
+    def _log_repair_attempt(
+        self,
+        *,
+        attempt: int,
+        decision: RepairDecision,
+        gate_runs: int,
+        failing_after: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        entry = _repair_log_entry(
+            attempt=attempt,
+            decision=decision,
+            gate_runs=gate_runs,
+            failing_before=self._last_failures,
+            failing_after=failing_after,
+            overlay_root=self.tools.overlay_root,
+        )
+        self._repair_log.append(entry)
+        self._last_failures = list(failing_after)
+        return entry
+
+    def _persist_repair_log(self) -> None:
+        if self.artifacts is None or not self._repair_log:
+            return
+        try:
+            self.artifacts.put_json(
+                [dict(entry) for entry in self._repair_log],
+                name="overlay-repair-log.json",
+            )
+        except Exception as exc:  # noqa: BLE001 - evidence failure is recorded
+            self._record(
+                "error",
+                "repair.log_persist",
+                output={"reason": redact_secrets(str(exc))[:600]},
+                status="error",
+            )
+
+    def _classification_outcome(
+        self,
+        *,
+        manifest: Mapping[str, Any] | None,
+        gates: Any,
+        decision: RepairDecision,
+        parsed: dict[str, Any],
+        baseline: dict[str, Any],
+        repairs: int,
+    ) -> AgentOutcome:
+        outcome = self._proposal_outcome(
+            manifest=dict(manifest or {}),
+            parsed=parsed,
+            baseline=baseline,
+            gates=gates,
+            passed=False,
+            repairs=repairs,
+        )
+        classification = decision.as_dict()
+        classification["evidence"] = {
+            **classification["evidence"],
+            "last_failing_gates": _failure_pairs(_gate_failures(gates)),
+        }
+        outcome.report["classification"] = classification
+        outcome.report["repair_log"] = [dict(entry) for entry in self._repair_log]
+        outcome.report["status"] = (
+            "unsupported" if decision.status == "UNSUPPORTED" else "blocked"
+        )
+        outcome.classification = classification
+        self._persist_repair_log()
+        return outcome
+
     # -- proposal construction -------------------------------------------
 
     def _normalize_manifest(
@@ -1301,6 +1415,7 @@ class OnboardingAgent:
             "rules": rules,
             "comparison": payload["comparison"],
             "gate_attempts": self._gate_attempts,
+            "repair_log": [dict(entry) for entry in self._repair_log],
             "gate_verdict": _gate_verdict(gates) if gates is not None else "",
         }
         self._record(
@@ -1327,6 +1442,8 @@ class OnboardingAgent:
                 "proposer": f"assistant:{getattr(self.assistant, 'kind', 'unknown')}",
             },
         )
+        if passed is not False:
+            self._persist_repair_log()
         return AgentOutcome(
             status=AgentRunStatus.SUCCEEDED,
             steps=self.steps,
@@ -1664,3 +1781,230 @@ def _manifest_policy_errors(manifest: dict[str, Any]) -> list[str]:
 
 def bounded_status(status: str) -> str:
     return "error" if status == "error" else status
+
+
+# -- E2c: repair audit trail and the standalone bounded loop ---------------
+
+
+def _failure_pairs(failures: Iterable[Mapping[str, Any]]) -> list[dict[str, str]]:
+    pairs = []
+    for failure in failures or ():
+        pairs.append(
+            {
+                "name": str(failure.get("gate") or failure.get("name") or ""),
+                "detail": redact_secrets(str(failure.get("detail") or ""))[:_REPAIR_DETAIL_LIMIT],
+            }
+        )
+    return pairs
+
+
+def _repair_log_entry(
+    *,
+    attempt: int,
+    decision: RepairDecision | None,
+    gate_runs: int,
+    failing_before: Iterable[Mapping[str, Any]],
+    failing_after: Iterable[Mapping[str, Any]],
+    overlay_root: Optional[Path],
+    at: float | None = None,
+) -> dict[str, Any]:
+    """One §3.4 object per attempt: what was decided, written, and observed."""
+    applied = decision is not None and not decision.stop
+    files: list[dict[str, Any]] = []
+    if overlay_root is not None:
+        for path in overlay_files(overlay_root):
+            try:
+                files.append(
+                    {
+                        "path": path.relative_to(Path(overlay_root)).as_posix(),
+                        "sha256": file_digest(path),
+                        "bytes": path.stat().st_size,
+                    }
+                )
+            except OSError:  # pragma: no cover - a vanished overlay file
+                continue
+    return {
+        "attempt": int(attempt),
+        "rule_id": decision.classification.rule_id if decision is not None else "",
+        "bucket": decision.classification.bucket if decision is not None else SETUP_FIXABLE,
+        "action": (
+            decision.classification.action if applied else "NONE"
+        ),
+        "files": files,
+        "overlay_digest_after": (
+            overlay_digest(overlay_root) if overlay_root is not None else ""
+        ),
+        "gate_runs": int(gate_runs),
+        "failing_before": _failure_pairs(failing_before),
+        "failing_after": _failure_pairs(failing_after),
+        "at": now() if at is None else at,
+    }
+
+
+def _raise_applied_budget(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """§3.2: raise ``applied_*`` to E1c2's derived value. Never a floor."""
+    raised = json.loads(canonical_json(dict(manifest or {})))
+    derived = derive_budget(raised)
+    if derived.floor_source == "unknown":  # never invent a floor
+        return raised
+    caps = dict(raised.get("capabilities") or {})
+    budget = dict(caps.get("budget") or {})
+    budget["applied_steps"] = max(
+        int(budget.get("applied_steps") or 0), int(derived.applied_steps)
+    )
+    budget["applied_timeout_s"] = max(
+        int(budget.get("applied_timeout_s") or 0), int(derived.applied_timeout_s)
+    )
+    caps["budget"] = budget
+    raised["capabilities"] = caps
+    return raised
+
+
+@dataclass
+class RepairOutcome:
+    status: str  # FROZEN | UNSUPPORTED | BLOCKED
+    classification: dict[str, Any]
+    log: list[dict[str, Any]]
+    gate_runs: int
+    manifest: dict[str, Any]
+    gate_outcome: Any = None
+
+
+class RepairLoop:
+    """Bounded repair-first loop over full nine-gate runs (spec §3).
+
+    The table decides the bucket; a human-authored ``propose`` callback may
+    apply an ``OVERLAY_WRITE`` (it is the only LLM-bearing seam, and it is never
+    called to *classify*). ``RAISE_APPLIED_BUDGET`` is applied here from E1c2's
+    derived value. The counter increments on the gate run, never on the write.
+    """
+
+    def __init__(
+        self,
+        gate_runner: Callable[[dict[str, Any]], Any],
+        *,
+        tools: Any = None,
+        artifacts: Any = None,
+        max_attempts: int = MAX_ATTEMPTS,
+        max_writes: int = MAX_OVERLAY_WRITES,
+        setup_budget_s: float = SETUP_PHASE_TIMEOUT_S,
+        attempt_timeout_s: float = ATTEMPT_TIMEOUT_S,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.gate_runner = gate_runner
+        self.tools = tools
+        self.artifacts = artifacts
+        self.max_attempts = int(max_attempts)
+        self.max_writes = int(max_writes)
+        self.setup_budget_s = float(setup_budget_s)
+        self.attempt_timeout_s = float(attempt_timeout_s)
+        self.clock = clock
+        self.overlay_root = getattr(tools, "overlay_root", None) if tools else None
+        self.log: list[dict[str, Any]] = []
+
+    def _writes(self) -> int:
+        return int(getattr(self.tools, "overlay_writes", 0) or 0) if self.tools else 0
+
+    def _budget(self, manifest: Mapping[str, Any]) -> dict[str, Any]:
+        return budget_from_manifest(manifest or {}).to_dict()
+
+    def _finish(
+        self,
+        status: str,
+        classification: dict[str, Any],
+        manifest: dict[str, Any],
+        gate_outcome: Any,
+        gate_runs: int,
+    ) -> RepairOutcome:
+        if self.artifacts is not None and self.log:
+            self.artifacts.put_json(
+                [dict(entry) for entry in self.log], name="overlay-repair-log.json"
+            )
+        return RepairOutcome(
+            status=status,
+            classification=classification,
+            log=[dict(entry) for entry in self.log],
+            gate_runs=gate_runs,
+            manifest=dict(manifest),
+            gate_outcome=gate_outcome,
+        )
+
+    def run(
+        self,
+        manifest: Mapping[str, Any],
+        *,
+        propose: Optional[Callable[[Any, dict[str, Any], int], Any]] = None,
+    ) -> RepairOutcome:
+        current = dict(manifest or {})
+        previous: list[dict[str, Any]] = []
+        last_decision: RepairDecision | None = None
+        started = self.clock()
+        gate_runs = 0
+        while True:
+            attempt_started = self.clock()
+            gate_outcome = self.gate_runner(current)
+            attempt_s = self.clock() - attempt_started
+            gate_runs += 1
+            failures = _gate_failures(gate_outcome)
+            if _gate_passed(gate_outcome):
+                self.log.append(
+                    _repair_log_entry(
+                        attempt=gate_runs - 1,
+                        decision=last_decision,
+                        gate_runs=gate_runs,
+                        failing_before=previous,
+                        failing_after=[],
+                        overlay_root=self.overlay_root,
+                    )
+                )
+                classification = {
+                    "bucket": SETUP_FIXABLE,
+                    "rule_id": (
+                        last_decision.classification.rule_id if last_decision else ""
+                    ),
+                    "reason_code": "",
+                    "evidence": {},
+                }
+                return self._finish(
+                    "FROZEN", classification, current, gate_outcome, gate_runs
+                )
+            decision = decide(
+                failures,
+                budget=self._budget(current),
+                attempt=gate_runs - 1,
+                writes=self._writes(),
+                elapsed_s=self.clock() - started,
+                attempt_s=attempt_s,
+                max_attempts=self.max_attempts,
+                max_writes=self.max_writes,
+                setup_budget_s=self.setup_budget_s,
+                attempt_timeout_s=self.attempt_timeout_s,
+            )
+            self.log.append(
+                _repair_log_entry(
+                    attempt=gate_runs - 1,
+                    decision=decision,
+                    gate_runs=gate_runs,
+                    failing_before=previous,
+                    failing_after=failures,
+                    overlay_root=self.overlay_root,
+                )
+            )
+            previous = [dict(failure) for failure in failures]
+            if decision.stop:
+                classification = decision.as_dict()
+                classification["evidence"] = {
+                    **classification["evidence"],
+                    "last_failing_gates": _failure_pairs(failures),
+                }
+                return self._finish(
+                    decision.status, classification, current, gate_outcome, gate_runs
+                )
+            last_decision = decision
+            if decision.classification.action == RAISE_APPLIED_BUDGET:
+                current = _raise_applied_budget(current)
+            elif propose is not None:
+                updated = propose(decision.classification, current, gate_runs)
+                if isinstance(updated, Mapping):
+                    current = dict(updated)
+

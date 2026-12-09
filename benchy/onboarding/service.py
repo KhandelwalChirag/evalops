@@ -386,6 +386,13 @@ class OnboardingService:
             pass
         manifest_id = str(manifest.get("manifest_id") or new_id("harn"))
         gate_report = gates.to_report(manifest_id)
+        # E2c: the repair loop's verdict classification rides in the existing
+        # gate report object (no new bundle field); every non-frozen exit needs
+        # exactly one reason code.
+        classification = (outcome.report or {}).get("classification")
+        if isinstance(classification, dict) and classification:
+            gate_report = dict(gate_report)
+            gate_report["classification"] = dict(classification)
         status = ManifestStatus.GATED if gates.passed else ManifestStatus.REJECTED
         confidence = float((outcome.proposal.confidence if outcome.proposal else 0.0) or 0.0)
         if not gates.passed:
