@@ -5,20 +5,12 @@
 #
 # Offline and hermetic: a fake `docker` first on PATH answers `ps`/`rm` from a
 # fixture rows file and records every argv, so this suite never lists, stops or
-# removes a real container. The reaper under test is resolved from this file's
-# own directory, so a worktree run tests the worktree copy.
-#
-# What it pins down:
-#   a) a 45 m-old managed container with a run id is selected, and only then;
-#   b) the same container 2 m old is skipped as younger than the live-gate
-#      window (the safety property: a live gate is bounded at ~18 min);
-#   c) a container without `benchy.managed=true` is skipped;
-#   d) `benchy.run=none` is skipped (a human judges those, never this script);
-#   e) a name that does not start with `benchy-` is skipped;
-#   f) `--run <id>` without `--yes` prints the plan and removes nothing;
-#   g) `--yes` echoes `reaped <id> <name> <run> <age>` per removal, and only
-#      for the selected container;
-#   h) an unreachable daemon exits 0 and says so.
+# removes a real container. It pins (a) a 45 m-old managed sandbox is selected;
+# (b) the same one 2 m old is skipped as younger than the live-gate window;
+# (c) a missing `benchy.managed=true`, (d) `benchy.run=none` and (e) a foreign
+# name are all skipped; (f) `--run <id>` without `--yes` removes nothing;
+# (g) `--yes` echoes `reaped <id> <name> <run> <age>` per removal; (h) an
+# unreachable daemon exits 0 and says so.
 set -u
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REAP="$HERE/container-reap.sh"

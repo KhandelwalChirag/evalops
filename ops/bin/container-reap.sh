@@ -1,34 +1,25 @@
 #!/usr/bin/env bash
 # Ops-plane reaper for benchy sandbox containers a killed gate left `Up`.
 #
-# A gate run is `timeout -k 30 <bound> uv run pytest -q` (ops/bin/local-ci.sh).
-# When the bound is hit the suite is SIGTERMed and then SIGKILLed, so no Python
-# `finally`/atexit can tear its sandboxes down: the trial containers stay `Up`,
-# each holding ~300 MB and a harness exec'd onto a dead gateway. Only
-# `factory.gc() -> DockerProvider.reconcile(run_id)` removes them, and that only
-# fires when some later run re-drives the same run id -- a run id that is never
-# re-driven leaks its sandboxes forever.
+# The gate runs the suite under `timeout -k`, so a slow suite is SIGTERMed and
+# then SIGKILLed: no Python teardown can run, and the trial containers stay `Up`
+# (each ~300 MB plus a harness exec'd onto a dead gateway). Only
+# `factory.gc() -> reconcile(run_id)` removes them, and only when a later run
+# re-drives the same run id; `benchy clean --containers` refuses running
+# containers by design. A run id that is never re-driven therefore leaked its
+# sandboxes forever, which is what this script owns.
 #
-# `benchy clean --containers` (benchy/retention.py) removes STOPPED containers
-# only, and that invariant must stay: a running container may be a live run's
-# sandbox. So this reaper lives in the ops plane, owns nothing in the product,
-# and is deliberately narrow. It never touches a container unless ALL of:
-#   * its name starts with `benchy-`;
-#   * it carries `benchy.managed=true`;
-#   * `benchy.run` is present and is not `none` (`none` is a human judgement);
-#   * it is running, and at least --older-than old (default 30m).
-# The age gate is the safety property: a live gate is itself bounded by
-# `timeout -k` (observed full suite ~18 min), so a managed container older than
-# 30 m cannot belong to a live gate, even when two gates run concurrently.
-# `--run run_<id> --yes` is the operator override: that run was named, so its
-# sandboxes are reaped regardless of age.
+# It is deliberately narrow: a container is selected only when ALL hold --
+# name starts `benchy-`, `benchy.managed=true`, `benchy.run` present and not
+# `none` (that is a human judgement), it is running, and it is at least
+# `--older-than` old (default 30m). The age gate is the safety property: a live
+# gate is itself bounded by `timeout -k` (observed ~18 min), so a managed
+# container older than 30 m cannot belong to one. `--run run_<id> --yes` is the
+# operator override for a named dead run.
 #
-# Default is a PLAN: one line per container, `id name run trial age
-# selected|skipped: <reason>`, and nothing is mutated. `--yes` applies it and
-# echoes `reaped <id> <name> <run> <age>` per removal -- nothing durable records
-# a reap, so stdout and the gate log are the audit trail.
-#
-# Acceptance test: ops/bin/test-container-reap (fake docker, no live state).
+# Default is a PLAN (`id name run trial age selected|skipped: <reason>`), and
+# nothing durable records a reap, so stdout plus the gate log are the audit
+# trail. Acceptance test: ops/bin/test-container-reap (fake docker).
 set -uo pipefail
 
 OLDER_THAN=30m
