@@ -1531,6 +1531,13 @@ def _manifest_policy_errors(manifest: dict[str, Any]) -> list[str]:
             errors.append("capabilities.timeout_s is unreasonably large (max 7200)")
         if int(caps.get("max_steps") or 0) > 1000:
             errors.append("capabilities.max_steps is unreasonably large (max 1000)")
+        if not 0.0 <= float(caps.get("temperature", 0.0)) <= 2.0:
+            errors.append("capabilities.temperature must be between 0 and 2")
+        allowlist = caps.get("tool_allowlist", [])
+        if not isinstance(allowlist, list) or any(
+            not str(tool).strip() for tool in allowlist
+        ):
+            errors.append("capabilities.tool_allowlist must be a list of non-empty tool names")
         if float(resources.get("cpus") or 0) <= 0 or float(resources.get("cpus") or 0) > 64:
             errors.append("resources.cpus must be between 0 and 64")
         if int(resources.get("memory_mb") or 0) <= 0 or int(resources.get("memory_mb") or 0) > 262_144:
