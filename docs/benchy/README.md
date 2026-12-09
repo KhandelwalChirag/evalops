@@ -5,7 +5,7 @@
 **Measurement kernel:** evalops
 **Last updated:** 2026-10-27
 
-Benchy is the hands-off benchmarking and evaluation platform for coding agents.
+Benchy is a complete hands-off benchmarking suite for coding agents.
 A user connects a GitHub repository, selects benchmarks and models, and Benchy
 handles harness discovery, environment construction, execution, recovery,
 verification, and reporting.
