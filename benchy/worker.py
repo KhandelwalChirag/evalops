@@ -861,14 +861,16 @@ class Worker:
 
         A drain is a short-lived worker, so it claims the home like one: a
         `benchy up` that starts mid-drain is refused instead of revoking this
-        process's live leases as "worker restarted" (t_84f3c7ef). When another
-        worker already owns the home the drain does nothing — the caller waits
-        for that worker (``demo.wait_for_run``) rather than racing it.
+        process's live leases as "worker restarted" (t_84f3c7ef).
+
+        Raises ``Conflict`` when another worker already owns the home. It used
+        to return silently, which made "a worker owns this home" look like "the
+        queue is empty": ``benchy planted`` then read zero trials and answered
+        ``detected=False`` — a product failure produced by a busy home. Callers
+        that can wait for the owner (``demo.wait_for_run``) check ownership and
+        handle this refusal; everyone else must surface it.
         """
-        try:
-            self.claim_home()
-        except Conflict:
-            return
+        self.claim_home()
         was_running = self.running
         try:
             self._drain(timeout_s)

@@ -155,7 +155,16 @@ def wait_for_run(context: AppContext, run_id: str, *, timeout_s: float = 120.0) 
         if owned:
             time.sleep(0.1)
         else:
-            context.worker.drain(timeout_s=min(5.0, max(1.0, deadline - time.time())))
+            try:
+                context.worker.drain(timeout_s=min(5.0, max(1.0, deadline - time.time())))
+            except Conflict:
+                # A worker claimed the home between ownership checks. Re-check
+                # now: a worker of this build means wait for it (do not drain
+                # under it); a worker of another build raises from
+                # _execution_owner, naming the build that would finalise the run.
+                owned = _execution_owner(context, run_id)
+                time.sleep(0.1)
+                continue
             run = context.store.get_run(run_id)
             if run.status in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}:
                 report = context.store.get_report(run_id)

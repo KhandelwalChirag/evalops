@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -24,6 +25,7 @@ from benchy import build_info, demo
 from benchy.config import Settings
 from benchy.context import AppContext
 from benchy.errors import Conflict
+from benchy.planted import run_planted_failure
 from benchy.report import build_summary
 from evalops.report.compare import compare_runs
 
@@ -281,3 +283,103 @@ def test_compare_still_pairs_two_bundles_from_one_build(tmp_path):
     comparison = compare_runs(a, b)
 
     assert comparison.comparable is True
+
+
+# -- one home per worker, and the nightly gate keeps its own -----------------
+#
+# `claim_home` refuses *any* second worker, which is right for the queue but
+# broke the documented gate: `ops/prompts/qa-nightly.md` ran `benchy demo` on
+# the default home, which the live service's worker owns, so every nightly fire
+# would fail step 3. The gate now gives demo a home of its own; these tests pin
+# both halves — the gate sequence stays green, and a demo that *does* target a
+# busy home refuses instead of starting a second worker or reporting a false
+# empty result.
+
+
+def _demo_settings(home):
+    settings = Settings.load(home)
+    settings.runtime = "process"
+    settings.sim_delay = 0.0
+    settings.worker_poll_s = 0.02
+    settings.lease_ttl_s = 5
+    settings.heartbeat_s = 1
+    settings.max_workers = 2
+    settings.auto_worker = False
+    return settings
+
+
+def test_the_gate_demo_stays_green_while_a_worker_owns_the_default_home(tmp_path):
+    """`benchy demo --home <fresh>` → `benchy verify <bundle>` is unaffected."""
+    service = AppContext.create(
+        _demo_settings(tmp_path / "service-home"), start_worker=True
+    )
+    gate = AppContext.create(_demo_settings(tmp_path / "gate-demo-home"), start_worker=True)
+    try:
+        run = demo.run_demo(gate, timeout_s=120)
+        bundle = (run.recovery or {}).get("bundle") or {}
+
+        assert run.status.value == "COMPLETED", run.recovery
+        assert bundle.get("path"), run.recovery
+        verified = gate.evidence.verify_bundle(bundle["path"])
+        assert verified.ok, verified.errors
+    finally:
+        gate.close()
+        service.close()
+
+
+def test_a_demo_targeting_a_busy_home_fails_closed(settings):
+    """No `--home`: the demo's local worker is refused, never doubled up."""
+    owner = AppContext.create(settings, runtime="simulated", start_worker=True)
+    try:
+        with pytest.raises(Conflict) as refused:
+            AppContext.create(settings, runtime="simulated", start_worker=True)
+        detail = str(refused.value)
+        assert "another benchy worker is executing this home" in detail
+        assert str(os.getpid()) in detail
+    finally:
+        owner.close()
+
+
+def test_the_nightly_gate_runs_the_demo_in_its_own_home():
+    """The prompt and the one-worker guard cannot drift apart again."""
+    prompt = (
+        Path(__file__).resolve().parents[2] / "ops" / "prompts" / "qa-nightly.md"
+    ).read_text(encoding="utf-8")
+    demo_lines = [line for line in prompt.splitlines() if "benchy demo --" in line or ("benchy demo" in line and "bin/benchy demo" in line)]
+
+    assert demo_lines, "qa-nightly.md no longer documents the demo gate"
+    for line in demo_lines:
+        assert "--home" in line, (
+            "the demo gate must run in its own home: the default home is owned by "
+            "the live service's worker and one home admits one worker (t_84f3c7ef)"
+        )
+
+
+def test_a_busy_home_is_a_refusal_not_an_empty_queue(settings):
+    """`drain` must not turn "someone else owns this home" into "nothing to do"."""
+    owner, other = _two_contexts(settings)
+    try:
+        owner.worker.start()
+        with pytest.raises(Conflict) as refused:
+            other.worker.drain(timeout_s=1)
+        detail = str(refused.value)
+        assert "another benchy worker is executing this home" in detail
+        assert str(os.getpid()) in detail
+    finally:
+        owner.worker.stop()
+        other.close()
+        owner.close()
+
+
+def test_planted_fails_closed_on_a_busy_home_instead_of_detected_false(settings):
+    """The reported symptom: a busy home read as `detected=False` for every case."""
+    owner, other = _two_contexts(settings)
+    try:
+        owner.worker.start()
+        with pytest.raises(Conflict) as refused:
+            run_planted_failure(other, "oom", timeout_s=10)
+        assert "another benchy worker is executing this home" in str(refused.value)
+    finally:
+        owner.worker.stop()
+        other.close()
+        owner.close()

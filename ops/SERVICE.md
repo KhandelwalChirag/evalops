@@ -42,6 +42,13 @@ of five arms with pre-`#110` code.
   `build.consistent` is `false`.
 - Recover from a refusal by `ops/bin/benchy-service restart` (same checkout as
   the caller) or by running the measurement from the service checkout.
+- The nightly gate (`ops/prompts/qa-nightly.md`) runs `benchy demo` in a fresh
+  `mktemp -d` home and verifies the bundle it printed. The default `~/.benchy`
+  belongs to the service's worker; a demo there is refused by design, not raced.
+- A worker started by **old** code writes no heartbeat row, so no new guard sees
+  it, and a run it finalises carries no `build` block — it reads as "legacy" to
+  `compare`. Only stopping that process closes the window; `benchy-service
+  status`'s exit 5 (`FOREIGN CHECKOUT:`) is how you find it.
 
 ## Why not the shared checkout
 
