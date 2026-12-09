@@ -31,10 +31,11 @@ from __future__ import annotations
 import base64
 import re
 import shlex
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from benchy.execution.base import SandboxError, write_harness
 from benchy.hashing import sha256_json
@@ -498,6 +499,7 @@ def harness_image_identity(
     content_hash: str,
     install: HarnessInstallPlan,
     base_user: str = "",
+    overlay_digest: str = "",
 ) -> dict[str, Any]:
     identity = {
         "schema": IMAGE_SCHEMA,
@@ -511,6 +513,12 @@ def harness_image_identity(
     # A non-root base adds a restore instruction to the Dockerfile, so it must
     # also change the tag; a root base renders exactly the pre-fix text.
     identity.update(_user_identity(base_user))
+    # §1.5: the overlay is the install layer, so two overlays never share a
+    # cached image. The key is additive: without an overlay the payload is
+    # byte-identical to the pre-overlay identity, which is E2b's Leg A baseline.
+    overlay_digest = str(overlay_digest or "").strip()
+    if overlay_digest:
+        identity["overlay_digest"] = overlay_digest
     return identity
 
 
@@ -526,6 +534,7 @@ def harness_image_tag(
     content_hash: str,
     install: HarnessInstallPlan,
     base_user: str = "",
+    overlay_digest: str = "",
 ) -> str:
     identity = harness_image_identity(
         base_image_id=base_image_id,
@@ -533,6 +542,7 @@ def harness_image_tag(
         content_hash=content_hash,
         install=install,
         base_user=base_user,
+        overlay_digest=overlay_digest,
     )
     digest = sha256_json(identity)[:16]
     return f"{HARNESS_IMAGE_PREFIX}-{_slug(str(manifest.get('name') or 'harness'))}-{digest}"
@@ -542,7 +552,17 @@ def render_harness_dockerfile(
     base_image: str,
     install: HarnessInstallPlan,
     base_user: str = "",
+    overlay_runs: Sequence[str] = (),
 ) -> str:
+    """The derived recipe: base image + the install layer + the exec-user restore.
+
+    ``overlay_runs`` are the validated ``RUN`` payloads of ``overlay/Dockerfile``
+    (§1.5). They take the *install slot*, not the whole recipe: ``FROM``,
+    ``USER root``, the ``ENV PIP_…`` line, the source ``COPY``/``WORKDIR`` pair
+    and the exec-user restore tail stay runtime-authored, so an overlay can
+    neither drop the harness from the image nor escalate past the base image's
+    user. The overlay's own ``FROM`` is not passed in — it is never re-emitted.
+    """
     lines = [
         f"FROM {base_image}",
         "USER root",
@@ -555,21 +575,89 @@ def render_harness_dockerfile(
                 "WORKDIR /opt/benchy-harness",
             ]
         )
-    run = install.command
-    if install.runtime_check:
-        run += f" && {install.runtime_check}"
-    if "\n" in run or "\r" in run:
-        raise HarnessImageError(
-            "the harness install command contains a newline; docker parses each "
-            "Dockerfile line as an instruction, so the RUN payload must be a "
-            "single line. Encode embedded payloads (see _pypi_install_command) "
-            "instead of emitting raw newlines."
-        )
-    lines.append(f"RUN {run}")
+    overlay_runs = [str(run).strip() for run in overlay_runs if str(run).strip()]
+    if overlay_runs:
+        # The overlay *is* the install layer; its runtime check (if any) is the
+        # overlay author's, and the generated install command is not emitted.
+        lines.extend(f"RUN {run}" for run in overlay_runs)
+    else:
+        run = install.command
+        if install.runtime_check:
+            run += f" && {install.runtime_check}"
+        if "\n" in run or "\r" in run:
+            raise HarnessImageError(
+                "the harness install command contains a newline; docker parses each "
+                "Dockerfile line as an instruction, so the RUN payload must be a "
+                "single line. Encode embedded payloads (see _pypi_install_command) "
+                "instead of emitting raw newlines."
+            )
+        lines.append(f"RUN {run}")
     # Give the container back to the task image's exec user: the harness layer
     # adds tooling, it must never escalate the agent to root.
     lines.extend(_user_restore_lines(base_user))
     return "\n".join(lines) + "\n"
+
+
+OVERLAY_DIR = "/opt/benchy-overlay"
+
+
+def _overlay_block(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """The frozen ``metadata.overlay`` block, or ``{}`` when there is none."""
+    return dict(_manifest_metadata(manifest).get("overlay") or {})
+
+
+def _materialise_overlay_build_root(
+    store: Any, overlay: Mapping[str, Any], destination: Path
+) -> Path:
+    """Re-materialise the frozen overlay from its stored tar (§1.5).
+
+    The probe workdir is never consulted: a frozen manifest can arrive on any
+    machine, so the bytes come from the content-addressed artifact and the
+    tree is verified against the manifest digest before it is used.
+    """
+    from benchy.onboarding.overlay import OverlayIntegrityError, materialise_overlay
+
+    if store is None:
+        raise HarnessImageError(
+            "the manifest declares an overlay but no artifact store is available; "
+            "refusing to build an image that silently drops the overlay install layer"
+        )
+    try:
+        return materialise_overlay(
+            store,
+            str(overlay.get("artifact_sha256") or ""),
+            str(overlay.get("digest") or ""),
+            destination,
+        )
+    except OverlayIntegrityError as exc:
+        raise HarnessImageError(
+            f"the stored overlay does not match the manifest digest: {exc}",
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 - a missing/corrupt blob is infra
+        raise HarnessImageError(
+            f"cannot materialise the stored overlay: {exc}", detail=str(exc)
+        ) from exc
+
+
+def _overlay_run_payloads(overlay_root: Path, base_image: str) -> list[str]:
+    """Validated ``RUN`` payloads of the overlay Dockerfile (§1.2, §1.5).
+
+    A tree that fails the rules is a hard error carrying the §1.2 code: the
+    build never falls back to the generated install layer for an overlay the
+    runtime refused, because that would run a recipe the manifest does not
+    describe.
+    """
+    from benchy.onboarding.overlay import OverlayPolicyError, overlay_run_instructions
+
+    try:
+        return overlay_run_instructions(overlay_root, base_image)
+    except OverlayPolicyError as exc:
+        raise HarnessImageError(
+            f"the overlay was refused by §1.2 ({exc.code}): {exc.message}",
+            base_image=base_image,
+            detail=exc.code,
+        ) from exc
 
 
 def prepare_harness_image(
@@ -584,6 +672,7 @@ def prepare_harness_image(
     image_exists: Callable[[str], bool],
     build: Callable[[HarnessImagePlan, Path], None],
     lock_for: Optional[Callable[[str], Any]] = None,
+    overlay_store: Any = None,
 ) -> PreparedHarnessImage:
     """Return a derived harness image, building it once per cache key.
 
@@ -592,6 +681,12 @@ def prepare_harness_image(
     is part of the derived Dockerfile and tag, so a non-root task image keeps
     its privilege boundary through the harness layer. ``build`` receives the
     plan and a prepared build context directory.
+
+    When ``manifest.metadata.overlay`` exists, its Dockerfile's ``RUN`` payloads
+    take the generated install slot (§1.5) and the digest enters the cache
+    identity. ``overlay_store`` (an ``ArtifactStore``-shaped object with
+    ``get_bytes``) re-materialises the frozen overlay from its stored tar, so
+    the build never trusts a live workdir.
     """
     if not str(base_image or "").strip():
         raise HarnessImageError("the task does not declare a base image for the harness")
@@ -643,12 +738,16 @@ def prepare_harness_image(
             exec_user=effective_user,
         )
 
+    overlay = _overlay_block(manifest)
+    overlay_digest = str(overlay.get("digest") or "").strip()
+
     tag = harness_image_tag(
         base_image_id=base_id,
         manifest=manifest,
         content_hash=content_hash,
         install=install,
         base_user=exec_user,
+        overlay_digest=overlay_digest,
     )
     identity = harness_image_identity(
         base_image_id=base_id,
@@ -656,6 +755,7 @@ def prepare_harness_image(
         content_hash=content_hash,
         install=install,
         base_user=exec_user,
+        overlay_digest=overlay_digest,
     )
 
     def _exists() -> bool:
@@ -686,19 +786,6 @@ def prepare_harness_image(
                 install=install.to_dict(),
                 exec_user=effective_user,
             )
-        plan = HarnessImagePlan(
-            tag=tag,
-            base_image=str(base_image),
-            base_image_id=base_id,
-            harness_name=str(manifest.get("name") or ""),
-            harness_version=str(manifest.get("version") or ""),
-            harness_content_hash=content_hash,
-            install=install,
-            dockerfile=render_harness_dockerfile(
-                str(base_image), install, base_user=exec_user
-            ),
-            cache_key=sha256_json(identity),
-        )
         if install.needs_source and not source_available:
             raise HarnessImageError(
                 f"harness {manifest.get('name')!r} needs its source tree to build "
@@ -708,11 +795,40 @@ def prepare_harness_image(
             )
         import tempfile
 
-        with tempfile.TemporaryDirectory(prefix="benchy-harness-build-") as tmp:
+        with tempfile.TemporaryDirectory(
+            prefix="benchy-harness-build-"
+        ) as tmp, tempfile.TemporaryDirectory(prefix="benchy-overlay-") as overlay_tmp:
             context = Path(tmp)
+            overlay_root: Path | None = None
+            overlay_runs: list[str] = []
+            if overlay_digest:
+                overlay_root = _materialise_overlay_build_root(
+                    overlay_store, overlay, Path(overlay_tmp)
+                )
+                overlay_runs = _overlay_run_payloads(overlay_root, str(base_image))
+            plan = HarnessImagePlan(
+                tag=tag,
+                base_image=str(base_image),
+                base_image_id=base_id,
+                harness_name=str(manifest.get("name") or ""),
+                harness_version=str(manifest.get("version") or ""),
+                harness_content_hash=content_hash,
+                install=install,
+                dockerfile=render_harness_dockerfile(
+                    str(base_image), install, base_user=exec_user, overlay_runs=overlay_runs
+                ),
+                cache_key=sha256_json(identity),
+            )
             (context / "Dockerfile").write_text(plan.dockerfile, encoding="utf-8")
             if plan.install.needs_source:
                 write_harness(Path(str(source_path)), context / "harness", source_subdir)
+            if overlay_root is not None:
+                # §1.5: overlay/context/** -> context/overlay/**. Under rule 12
+                # nothing here is COPY-able yet; the layout exists for a v2 that
+                # permits a destination-restricted COPY.
+                source_context = overlay_root / "context"
+                if source_context.is_dir():
+                    shutil.copytree(source_context, context / "context" / "overlay")
             try:
                 build(plan, context)
             except HarnessImageError:
