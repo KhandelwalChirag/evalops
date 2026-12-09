@@ -107,6 +107,7 @@ class FailureClass(StrEnum):
     INFRA_MODEL = "INFRA_MODEL"
     HARNESS_CRASH = "HARNESS_CRASH"
     BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
+    SETUP_BUDGET = "SETUP_BUDGET"
     POLICY_BLOCKED = "POLICY_BLOCKED"
     CHECKPOINT_FAILED = "CHECKPOINT_FAILED"
     LEASE_LOST = "LEASE_LOST"
@@ -218,6 +219,7 @@ EXCLUDABLE_FAILURES = frozenset(
         FailureClass.INFRA_MODEL,
         FailureClass.HARNESS_CRASH,
         FailureClass.BUDGET_EXHAUSTED,
+        FailureClass.SETUP_BUDGET,
         FailureClass.POLICY_BLOCKED,
         FailureClass.CHECKPOINT_FAILED,
         FailureClass.LEASE_LOST,

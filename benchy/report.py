@@ -639,8 +639,9 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             1 for event in store.list_events(run.run_id, kind="run.resumed", limit=10000)
         ),
     }
-    exclusions = [
-        {
+    exclusions = []
+    for t in excluded:
+        row = {
             "trial_id": t.trial_id,
             "task_id": t.task_id,
             "model_id": t.model_id,
@@ -649,8 +650,10 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             "attempts": t.attempts,
             "confidence": (t.verification or {}).get("confidence", ""),
         }
-        for t in excluded
-    ]
+        budget = (t.verification or {}).get("budget")
+        if budget:
+            row["evidence"] = dict(budget)
+        exclusions.append(row)
     per_model_rows = []
     for row in sorted(per_model.values(), key=lambda r: r["model_id"]):
         model_status = normalize_status(
