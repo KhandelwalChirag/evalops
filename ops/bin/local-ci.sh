@@ -244,6 +244,23 @@ elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
   # scrub keeps a caller's LEAD_SWEEP_* out of the suite, and the private
   # TMPDIR/state keep it off the real <state>/lead-sweep.lock a live sweep holds.
   FAILED="sweepselftest"
+elif ! run_gate "watchdogselftest" env -u WATCHDOG_KANBAN_DB \
+    bash ops/bin/test-watchdog-worktrees; then
+  # ops/bin/test-watchdog-worktrees is the acceptance suite for the watchdog's
+  # orphan-worktree sweep (t_0bb4615b). That sweep runs from cron every ~10
+  # minutes against the LIVE board: a regression there moves real worktrees, not
+  # a fixture, so it is the worst place to find one. Nothing invoked the suite,
+  # so a PR could delete worktree_sweep -- or make it move a live worktree --
+  # and still go green (t_14614c93, same hole as t_d33e630c/t_59e508a6). It runs
+  # the worktree's own copy, needs no network, no repo and no live board (every
+  # case is a mktemp scratch root with a fake kanban.db), and takes seconds, so
+  # it comes before the 12-minute pytest gate: a red here must not cost that
+  # suite. An unavailable suite is a red gate, never a skip. Each case scrubs
+  # HERMES_KANBAN_DB/WATCHDOG_ROOT and sets its own WATCHDOG_KANBAN_DB; the -u
+  # is belt-and-braces against an inherited one. A green here is one case fewer
+  # than on git-bash: case (k) needs a native Windows pid and skips by design on
+  # the WSL gate host.
+  FAILED="watchdogselftest"
 elif ! run_gate "guardselftest" env -u BENCHY_SHARED_CHECKOUT -u BENCHY_ALLOW_SHARED_COMMIT \
     bash ops/bin/test-shared-checkout-guard; then
   # ops/bin/test-shared-checkout-guard is the acceptance suite for the
@@ -255,6 +272,19 @@ elif ! run_gate "guardselftest" env -u BENCHY_SHARED_CHECKOUT -u BENCHY_ALLOW_SH
   # measure the real block, not an inherited BENCHY_ALLOW_SHARED_COMMIT=1 that
   # would turn its "blocked" cases red for the wrong reason.
   FAILED="guardselftest"
+elif ! run_gate "fireselftest" env -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAULT_CAP \
+    -u CRON_GUARD_CAPS -u CRON_GUARD_QA_JOBS -u CRON_GUARD_OPS_ROOT -u CRON_GUARD_STATE \
+    bash ops/bin/test-cron-fire-guard; then
+  # ops/bin/test-cron-fire-guard is the acceptance suite for the cron wall-clock
+  # cap (t_7fa29503: a qa-nightly fire spent 6.9 h in one model call because the
+  # cron guard is an INACTIVITY limit that the agent's own stream heartbeat keeps
+  # resetting). Like the worktree sweep, the guard runs unattended against LIVE
+  # ledgers: a regression would either fail to stop a runaway fire or cancel a
+  # healthy one. Every case is a mktemp Hermes home and a mktemp ops root, so it
+  # needs no network, no repo and no live cron state, and it takes seconds --
+  # it goes before the 12-minute pytest gate. An unavailable suite is a red gate,
+  # never a skip.
+  FAILED="fireselftest"
 else
   # The gate host must be able to build the harness image, so a missing Docker
   # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
