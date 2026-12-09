@@ -1410,5 +1410,113 @@ else
 fi
 check gate-fireselftest-between-guard-and-pytest yes "$FIRE_ORDER"
 
+# ---------------------------------------------------------------------------
+# 29) a hosted-red refusal carries its own remedy (t_828f7c3c)
+# ---------------------------------------------------------------------------
+# PR #132 carried a `docker` red that its base carried before the fix merged, so
+# the sweep refused it on every pass and nothing moved its head -- the refusal
+# implied no next step, and the PR just went quiet. The remedy is one re-run of
+# the failed hosted jobs on the same head, logged like a gate authorisation;
+# only a red that survives that is called real, and that refusal names the jobs
+# and what would clear them. This case runs the sweep end to end for all three.
+S29="$T/remedy29"
+ST29="$S29/state"
+rm -rf "$S29"; mkdir -p "$ST29" "$S29/home/.local/bin" "$S29/bin" "$S29/root"
+cat > "$S29/home/.local/bin/gh" <<'GHSTUB29'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+cmd="${1:-} ${2:-}"
+case "$cmd" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    case "$*" in
+      *"--json comments"*)
+        if [ -f "$FAKE_STATE/comments.json" ]; then cat "$FAKE_STATE/comments.json";
+        else printf '{"comments":[]}\n'; fi ;;
+      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+    esac ;;
+  "pr merge") exit 0 ;;
+  "pr comment")
+    while [ $# -gt 1 ]; do
+      case "$1" in --body-file) cp "$2" "$FAKE_STATE/comment.txt" ;; esac
+      shift
+    done ;;
+  "run list")
+    prev=""; f=""
+    for a in "$@"; do
+      case "$prev" in
+        --commit) f="runs.$a.json" ;;
+        --branch) f="runs.master.json" ;;
+      esac
+      prev="$a"
+    done
+    if [ -f "$FAKE_STATE/$f" ]; then cat "$FAKE_STATE/$f"; else printf '[]\n'; fi ;;
+  "run view") cat "$FAKE_STATE/jobs.$3.json" 2>/dev/null || exit 1 ;;
+  "run rerun") [ "${FAKE_RERUN_FAIL:-0}" = 1 ] && exit 1; printf 'ok\n' ;;
+  "api repos/"*)
+    sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
+    if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
+    printf '[]\n' ;;
+  *) exit 1 ;;
+esac
+GHSTUB29
+chmod +x "$S29/home/.local/bin/gh"
+printf '#!/bin/sh\nprintf "gated %%s\\n" "$1" >> "$FAKE_GATE_LOG"\nexit 0\n' > "$S29/bin/gate"
+chmod +x "$S29/bin/gate"
+
+H29=8888888888888888888888888888888888888888
+printf '[{"number":401,"updatedAt":"2026-12-08T01:00:00Z","mergeStateStatus":"UNSTABLE","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST29/prs.json"
+printf '{"headRefOid":"%s","mergeStateStatus":"UNSTABLE"}\n' "$H29" > "$ST29/view.json"
+printf '[{"databaseId":920,"status":"completed","conclusion":"success"}]\n' > "$ST29/runs.master.json"
+printf '{"jobs":[{"name":"docker","conclusion":"success"}]}\n' > "$ST29/jobs.920.json"
+printf '[{"databaseId":930,"status":"completed","conclusion":"failure","headSha":"%s","createdAt":"2026-12-08T01:30:00Z"}]\n' "$H29" > "$ST29/runs.$H29.json"
+printf '{"jobs":[{"name":"docker","conclusion":"failure"},{"name":"test (3.13)","conclusion":"success"}]}\n' > "$ST29/jobs.930.json"
+run29() {
+  rm -rf "$S29/lock"; : > "$S29/gh.calls"; : > "$S29/sweep.log"; : > "$S29/gate.calls"
+  rm -f "$ST29/comment.txt"
+  HOME="$S29/home" LOCAL_CI_ROOT="$S29/root" LOCAL_CI_SWEEP_LOG="$S29/sweep.log" \
+    LOCAL_CI_LOCK="$S29/lock" LOCAL_CI_GATE="$S29/bin/gate" \
+    LOCAL_CI_HOSTED_EXCEPTIONS="$S29/none" \
+    FAKE_GH_LOG="$S29/gh.calls" FAKE_GATE_LOG="$S29/gate.calls" FAKE_STATE="$ST29" \
+    bash "$SWEEP"
+}
+
+echo "  a) inherited red: re-runs the failed jobs on the same head, and says so"
+run29 >/dev/null; rc=$?
+check remedy-first-exit 0 "$rc"
+check_has remedy-first-rerun "run rerun 930 --repo KhandelwalChirag/evalops --failed" "$(cat "$S29/gh.calls")"
+check remedy-first-rerun-once 1 "$(grep -c 'run rerun' "$S29/gh.calls")"
+check_has remedy-first-logged "remedy: re-ran the failed hosted jobs (run 930) on the same head" "$(cat "$S29/sweep.log")"
+check_has remedy-first-not-gating "hosted ci RED (docker:failure); remedy: re-ran" "$(cat "$S29/sweep.log")"
+# The pass must not spend 15 minutes of host time gating a head whose own run it
+# just restarted, and it must not merge on a verdict it has not seen yet.
+check remedy-first-no-gate 0 "$(grep -c 'gated' "$S29/gate.calls" 2>/dev/null || true)"
+check remedy-first-no-merge 0 "$(grep -c 'pr merge' "$S29/gh.calls")"
+check_has remedy-first-comment "hosted-ci remedy: re-ran the failed hosted jobs" "$(cat "$ST29/comment.txt" 2>/dev/null)"
+check_has remedy-first-comment-jobs "- docker:failure" "$(cat "$ST29/comment.txt" 2>/dev/null)"
+
+echo "  b) the re-run came back red too: refuse, naming the jobs and what clears it"
+# The remedy comment is now on the thread, so the sweep must not re-run again --
+# it must call the red real. Refusing in silence is what t_828f7c3c is about.
+printf '{"comments":[{"body":"hosted-ci remedy: re-ran the failed hosted jobs\\n\\n<!-- hosted-ci remedy: rerun %s -->"}]}\n' \
+  "${H29:0:12}" > "$ST29/comments.json"
+run29 >/dev/null; rc=$?
+check remedy-second-exit 0 "$rc"
+check remedy-second-no-rerun 0 "$(grep -c 'run rerun' "$S29/gh.calls")"
+check_has remedy-second-logged "hosted ci RED (docker:failure); not gating -- the re-run on this head was already tried" "$(cat "$S29/sweep.log")"
+check remedy-second-no-gate 0 "$(grep -c 'gated' "$S29/gate.calls" 2>/dev/null || true)"
+check_has remedy-second-comment "- docker:failure" "$(cat "$ST29/comment.txt" 2>/dev/null)"
+check_has remedy-second-comment-tried "Already tried on this head" "$(cat "$ST29/comment.txt" 2>/dev/null)"
+check_has remedy-second-comment-clears "gh pr update-branch" "$(cat "$ST29/comment.txt" 2>/dev/null)"
+
+echo "  c) the re-run went green: the head lands, both gates named"
+printf '{"jobs":[{"name":"docker","conclusion":"success"},{"name":"test (3.13)","conclusion":"success"}]}\n' > "$ST29/jobs.930.json"
+printf '[{"databaseId":930,"status":"completed","conclusion":"success","headSha":"%s","createdAt":"2026-12-08T01:30:00Z"}]\n' "$H29" > "$ST29/runs.$H29.json"
+printf '[{"context":"local-ci","state":"success","created_at":"2026-12-08T01:00:00Z"}]\n' > "$ST29/statuses.$H29.json"
+run29 >/dev/null; rc=$?
+check remedy-green-exit 0 "$rc"
+check_has remedy-green-merge "pr merge 401" "$(cat "$S29/gh.calls")"
+check_has remedy-green-authorised "authorised by local-ci + hosted ci" "$(cat "$S29/sweep.log")"
+
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
