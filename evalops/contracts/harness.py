@@ -307,12 +307,26 @@ class Capabilities:
     timeout_s: int = 900
     multi_container: bool = False
     gpu: bool = False
+    # temperature and the tool allowlist change what the harness can do exactly
+    # like the step limit does, so they are frozen into the manifest: two runs
+    # under different settings are different measurements, never a delta.
+    temperature: float = 0.0
+    tool_allowlist: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.max_steps < 0:
             raise ContractError("capabilities.max_steps: must be non-negative")
         if self.timeout_s <= 0:
             raise ContractError("capabilities.timeout_s: must be positive")
+        # Normalize so int 0 and float 0.0 hash identically after a round trip.
+        object.__setattr__(self, "temperature", float(self.temperature))
+        if not 0.0 <= self.temperature <= 2.0:
+            raise ContractError("capabilities.temperature: must be between 0 and 2")
+        object.__setattr__(
+            self, "tool_allowlist", [str(tool) for tool in self.tool_allowlist]
+        )
+        if any(not tool.strip() for tool in self.tool_allowlist):
+            raise ContractError("capabilities.tool_allowlist: tool names must not be empty")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -322,6 +336,8 @@ class Capabilities:
             "timeout_s": self.timeout_s,
             "multi_container": self.multi_container,
             "gpu": self.gpu,
+            "temperature": self.temperature,
+            "tool_allowlist": list(self.tool_allowlist),
         }
 
     @classmethod
@@ -329,8 +345,21 @@ class Capabilities:
         if not isinstance(data, Mapping):
             raise ContractError(f"{where}: expected object")
         reject_unknown(
-            data, {"resume", "network", "max_steps", "timeout_s", "multi_container", "gpu"}, where
+            data,
+            {
+                "resume",
+                "network",
+                "max_steps",
+                "timeout_s",
+                "multi_container",
+                "gpu",
+                "temperature",
+                "tool_allowlist",
+            },
+            where,
         )
+        from evalops.contracts.base import opt_number
+
         return cls(
             resume=as_enum(ResumeMode, data.get("resume", ResumeMode.NONE.value), f"{where}.resume"),
             network=opt_bool(data, "network", True, where),
@@ -338,6 +367,8 @@ class Capabilities:
             timeout_s=opt_int(data, "timeout_s", 900, where),
             multi_container=opt_bool(data, "multi_container", False, where),
             gpu=opt_bool(data, "gpu", False, where),
+            temperature=opt_number(data, "temperature", 0.0, where),
+            tool_allowlist=[str(tool) for tool in opt_list(data, "tool_allowlist", where)],
         )
 
 

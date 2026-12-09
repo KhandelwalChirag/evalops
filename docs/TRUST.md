@@ -21,6 +21,32 @@ the enforcement broke. Run `uv run pytest -q` to check all of them.
 | 13 | Artifact paths cross the boundary as declared | Copy-out mirrors the declared absolute path (`/app/app` → `<staging>/app/app`); undeclared paths never leave the agent env | `test_docker_integration.py::test_copy_out_preserves_nested_declared_paths`, `test_artifact_mode.py::test_nested_artifact_paths_are_staged_at_their_declared_path` |
 | 14 | Cost has receipts, in every verification mode | The gateway transcript is stored, added to the manifest, and hashed into evidence **before** the patch/artifact branch; harness bounds are recorded in `harness_config` | `test_run_and_supervisor.py::test_gateway_transcript_is_a_bundle_artifact` |
 
+## Benchy product guarantees
+
+The kernel claims above are inherited by the product layer. These are the
+guarantees the product adds on top, and the test that fails if the enforcement
+breaks.
+
+| Guarantee | Mechanism | Test |
+|---|---|---|
+| Verifier isolation / gold restore | fresh verifier group; verifier files written after patch | `test_benchy_execution.py::test_verifier_isolation_restores_gold_after_patch` |
+| Denominator integrity | `Trial.excluded`, failure class, reason, evidence; report projection | `test_benchy_execution.py` flaky-verifier tests |
+| Verifier repeatability | `verification.repeats`, confidence `n/m PASS`, `VERIFIER_UNSTABLE` | `test_benchy_execution.py`, `test_benchy_evidence.py` |
+| Cost truth | `cost_status` (`KNOWN` / `KNOWN_FREE` / `UNKNOWN`), `unknown_price_calls`, token caps, preflight estimates | `test_benchy_cost.py` |
+| Bounded recovery | lease/fence, retry budget, typed actions, OOM test | `test_benchy_worker.py`, `test_benchy_e2e.py` |
+| No silent exclusions after recovery | lease expiry, worker restart, and node preempt write exclusion evidence, honour `retries.max_infra`, and record outcomes in `recovery_audit` | `test_benchy_recovery.py` |
+| No duplicate completed trials | terminal trial is the resume unit; deterministic ids | `test_benchy_worker.py` |
+| Evidence tamper detection | manifest digest + artifact hashes + root report hashes | `test_benchy_evidence.py` |
+| No secrets in sandbox/bundle | sanitized process env, gateway placeholder, bundle secret scan | `test_benchy_security.py`, `test_benchy_evidence.py` |
+| Control-plane auth, limits, CSRF | opt-in token; per-client bucket; origin + signed double-submit guard; hardening headers | `test_benchy_auth.py` |
+| Keys stay references | `env://`/`secret-file://`/`keyring://`; raw key rejected; `0600` files; redacted logs | `test_benchy_security.py`, `test_benchy_setup.py` |
+| No telemetry by default | OTel off unless enabled; no analytics in the SPA | `test_benchy_security.py` |
+| Dependencies pinned and audited | exact versions + sha256 in `uv.lock`; offline audit + `pip-audit` hand-off | `test_benchy_dependencies.py` |
+| Agent cannot mutate measurement | typed tool allowlist; no write/test/verifier/gold verbs | `test_benchy_onboarding.py` |
+| Checkpoints fail closed | digest/hash compatibility; reject and restart clean | `test_benchy_worker.py::test_corrupt_checkpoint…` |
+| Egress posture is disclosed | verifier `--network none`; Docker agent metadata pinning is real, destination filtering is modeled and audited | `test_benchy_egress.py`, report `security` block |
+| Task health before scoring | reproducible env, gold 3×, untouched fails | `test_benchy_health.py` |
+
 ## What "reproducible" does and does not mean
 
 - **Does:** the environment fingerprint, task definition, harness commit, model

@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import pytest
 
 from benchy.checkpointing import CheckpointManager
 from benchy.domain import Action
-from benchy.errors import ValidationError
+from benchy.errors import Conflict, HandoffBlocked, ValidationError
+from benchy.hashing import sha256_file
 from benchy.states import ActionStatus, ActionType, ManifestStatus, RunStatus, TrialState
 
 HEX = set("0123456789abcdef")
@@ -42,6 +44,56 @@ def test_handoff_evaluate_full_path(context, builtins):
     assert len(result["checkpoints"]) == 2
     for item in result["checkpoints"]:
         assert item["trial_id"] in run["trial_counts"] or item["kind"]  # shape
+
+
+def test_handoff_checkpoints_stay_one_per_trial_when_an_attempt_is_retried(
+    context, builtins, monkeypatch
+):
+    # Hosted ci run 48046336735 failed test_handoff_evaluate_full_path with
+    # ``assert len(result["checkpoints"]) == 2`` -> ``3 == 2``: one trial's first
+    # attempt hit a retryable infra failure, so the run recorded a MID_TRIAL
+    # checkpoint for attempt 1 *and* a TRIAL_BOUNDARY checkpoint for attempt 2.
+    # The handoff inventory is the run's set of trial boundaries, so it reports
+    # one restorable checkpoint per trial whatever the attempt count; the
+    # superseded capture stays durable as evidence.
+    real_run = context.executor.verifier.run
+    calls = {"n": 0}
+
+    def fail_first_attempt(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transport error after collection (test)")
+        return real_run(**kwargs)
+
+    monkeypatch.setattr(context.executor.verifier, "run", fail_first_attempt)
+    result = context.handoff().evaluate(
+        repo_url="fixture://demo-harness",
+        task_ids=list(builtins["terminal_bench"].task_ids[:2]),
+        model_refs=["fixture-model"],
+        freeze=True,
+        wait=True,
+        timeout_s=120.0,
+    )
+    run = result["run"]
+    assert run["status"] == RunStatus.COMPLETED.value
+    trials = context.store.list_trials(run["run_id"])
+    assert len(trials) == 2
+    assert sorted(trial.attempts for trial in trials) == [1, 2], trials
+    # Nothing is dropped: every capture is still durable evidence.
+    assert len(context.store.list_checkpoints(run["run_id"])) == 3
+
+    checkpoints = result["checkpoints"]
+    assert len(checkpoints) == 2, checkpoints
+    assert sorted(item["trial_id"] for item in checkpoints) == sorted(
+        trial.trial_id for trial in trials
+    )
+    retried = next(trial for trial in trials if trial.attempts == 2)
+    boundary = next(item for item in checkpoints if item["trial_id"] == retried.trial_id)
+    assert boundary["attempt"] == 2, boundary
+    assert boundary["kind"] == "TRIAL_BOUNDARY", boundary
+    # The inventory endpoint reports the same one-boundary-per-trial set.
+    inventory = context.handoff().checkpoints_for_run(run["run_id"])
+    assert len(inventory["checkpoints"]) == 2
 
 
 def test_checkpoint_capture_validate_restore_fail_closed(context):
@@ -178,6 +230,69 @@ def test_handoff_rejects_ungated_repo(context, tmp_path):
         assert "harness" in str(exc).lower() or "headless" in str(exc).lower()
     else:
         raise AssertionError("expected handoff to reject an ungated repo")
+
+
+BLOCKED_REPO_FILES = {
+    "README.md": "# mytool\n\nA small CLI.\n",
+    "package.json": '{"name": "mytool", "version": "1.2.3", "bin": {"mytool": "cli.js"}}',
+}
+
+
+def test_blocked_handoff_returns_verdict_artifact(context, git_repo):
+    repo = git_repo("generic-cli", BLOCKED_REPO_FILES)
+    with pytest.raises(Conflict) as excinfo:
+        context.handoff().evaluate(repo_url=str(repo), wait=False)
+    error = excinfo.value
+    assert isinstance(error, HandoffBlocked)
+    assert error.status == 409
+    assert error.code == "HANDOFF_BLOCKED"
+    verdict = error.verdict
+    assert verdict["status"] == "BLOCKED"
+    assert verdict["harness_status"] == ManifestStatus.REJECTED.value
+    assert verdict["failing_gates"], verdict
+    for gate in verdict["failing_gates"]:
+        assert set(gate) == {"name", "status", "required", "detail"}
+        assert gate["status"] != "pass"
+    assert verdict["diagnosis"]
+    assert verdict["next_step"]
+    assert verdict["checks"] >= len(verdict["failing_gates"]) > 0
+    artifact = verdict["artifact"]
+    assert sha256_file(artifact["path"]) == artifact["sha256"]
+
+
+def test_unsupported_handoff_verdict_status_is_unsupported(context, git_repo):
+    repo = git_repo(
+        "gui-extension", {"README.md": "# cline\n\nA VS Code extension. No headless CLI.\n"}
+    )
+    with pytest.raises(Conflict) as excinfo:
+        context.handoff().evaluate(repo_url=str(repo), wait=False)
+    error = excinfo.value
+    assert isinstance(error, HandoffBlocked)
+    assert error.status == 409
+    assert error.code == "HANDOFF_UNSUPPORTED"
+    verdict = error.verdict
+    assert verdict["status"] == "UNSUPPORTED"
+    assert verdict["status"] != "BLOCKED"
+    assert verdict["harness_status"] == ManifestStatus.UNSUPPORTED.value
+    assert verdict["failing_gates"] == []
+    assert verdict["next_step"] == (
+        "the scanner found no runnable agent entrypoint; this repo is not onboardable "
+        "without an overlay (see epic E2)"
+    )
+    assert sha256_file(verdict["artifact"]["path"]) == verdict["artifact"]["sha256"]
+
+
+def test_verdict_artifact_is_offline_recomputable(context, git_repo):
+    repo = git_repo("generic-cli-offline", BLOCKED_REPO_FILES)
+    with pytest.raises(Conflict) as excinfo:
+        context.handoff().evaluate(repo_url=str(repo), wait=False)
+    verdict = excinfo.value.verdict
+    artifact = verdict["artifact"]
+    # The artifact is content-addressed: its declared sha256 is the file's.
+    assert sha256_file(artifact["path"]) == artifact["sha256"]
+    # And the bytes on disk are the verdict itself (minus the self-reference).
+    body = json.loads(Path(artifact["path"]).read_text())
+    assert body == {key: value for key, value in verdict.items() if key != "artifact"}
 
 
 def test_handoff_api_and_cli_paths(tmp_path, api_client, context, builtins):
