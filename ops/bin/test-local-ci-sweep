@@ -627,6 +627,9 @@ GITSTUB3
     # exactly the master-wide red that made `fireselftest` look like a timeout
     # misclassification (t_3e220b56).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the landing-order suite (t_94e77611) the gate runs before the
+    # sweep suite. Same reason: no stand-in is a 127 at that step.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -843,6 +846,7 @@ UVSWEEP
     # (t_7fa29503); without its stand-in the gate reds at fireselftest after
     # this case's subject has already gone green.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
     cat > "$wt/ops/bin/test-lead-sweep" <<SWEEPSUITE
@@ -1033,6 +1037,7 @@ UVSTUB6
   # ... and the cron-fire guard suite (t_7fa29503), or the gate dies at
   # fireselftest 127 before the pytest stub below can write its pid file.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
   : > "$G/gh.calls"
   HOME="$G/home" FAKE_GH_LOG="$G/gh.calls" FAKE_PR_JSON="$G/pr.json" \
     FAKE_UV_PID="$G/uv.pid" \
@@ -1242,6 +1247,7 @@ GITGUARD
     # ... and the cron-fire guard suite, which the gate runs after the guard
     # suite (t_7fa29503). Its 127 is what makes the green arm below exit 1.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
     # The guard suite under test is the real one from this worktree.
     cp "$HERE/test-shared-checkout-guard" "$wt/ops/bin/test-shared-checkout-guard"
     if [ "$hookset" = real ]; then
@@ -1343,6 +1349,7 @@ UVWD
     # ... and the cron-fire guard suite (t_7fa29503), which the gate runs after
     # the worktree-sweep step under test; a missing stand-in reds the green arm.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
     # The worktree-sweep suite stand-in records that it ran and returns the
     # verdict the case wants.
     cat > "$wt/ops/bin/test-watchdog-worktrees" <<WDSUITE
@@ -1514,6 +1521,7 @@ UVFIRE
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
     # The cron-fire suite stand-in records that it ran and returns the verdict
     # the case wants.
     cat > "$wt/ops/bin/test-cron-fire-guard" <<FIRESUITE

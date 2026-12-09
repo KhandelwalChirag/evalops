@@ -31,7 +31,12 @@
 # Rule 1's hosted half is satisfied by step 2: the verdict is read on the exact
 # head SHA, which is immutable, and step 3 proves the head did not move before
 # the merge. An already-green `local-ci` status on that SHA is reused (the cron
-# did the work); only a head with no usable status is gated here.
+# did the work); only a head with no usable status is gated here. "Usable" uses
+# the same staleness rule as local-ci-sweep.sh: a `pending` older than
+# PENDING_STALE_MIN has no live run behind it and is re-gated, not treated as a
+# suite in flight. Without that rule a `pending` abandoned by a killed run made
+# this pass decline the PR forever with a false reason and exit 0 -- the same
+# silent no-op class the reordering exists to remove.
 #
 # Usage: ops/bin/landing-pass.sh <pr-number> [--dry-run]
 #
@@ -52,10 +57,15 @@
 #   LANDING_HOSTED_POLL      seconds between hosted polls (default 30)
 #   LANDING_HOSTED_TIMEOUT   seconds to wait for a hosted green (default 2700)
 #   LANDING_HEARTBEAT_SECONDS lock heartbeat while the pass holds it (default 60)
+#   LANDING_PENDING_STALE_MIN a `local-ci` pending older than this minutes has
+#                            no live run behind it and is re-gated (default
+#                            LOCAL_CI_PENDING_STALE_MINUTES, then 20 -- the
+#                            sweep's knob and default)
 #   LANDING_LOG              audit log (default <root>/ops/reports/ci/landing.log)
 #
-# Acceptance test: ops/bin/test-local-ci-sweep, case 30
-# (test-lock-does-not-cover-hosted-wait).
+# Acceptance tests: ops/bin/test-local-ci-sweep case 30
+# (test-lock-does-not-cover-hosted-wait, the reordering) and
+# ops/bin/test-landing-pass (test-pending-staleness, the status rule).
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -67,6 +77,7 @@ GATE="${LANDING_GATE:-$ROOT/ops/bin/local-ci.sh}"
 LOG="${LANDING_LOG:-$ROOT/ops/reports/ci/landing.log}"
 POLL="${LANDING_HOSTED_POLL:-30}"
 TIMEOUT="${LANDING_HOSTED_TIMEOUT:-2700}"
+PENDING_STALE_MIN="${LANDING_PENDING_STALE_MIN:-${LOCAL_CI_PENDING_STALE_MINUTES:-20}}"
 HEARTBEAT_SECONDS="${LANDING_HEARTBEAT_SECONDS:-60}"
 DRY_RUN=0
 PR=""
@@ -89,6 +100,11 @@ done
 for n in "$POLL" "$TIMEOUT"; do
   case "$n" in ''|*[!0-9]*|0) echo "landing-pass: poll/timeout must be positive, got '$n'" >&2; exit 2 ;; esac
 done
+case "$PENDING_STALE_MIN" in
+  ''|*[!0-9]*|0)
+    echo "landing-pass: LANDING_PENDING_STALE_MIN must be positive, got '$PENDING_STALE_MIN'" >&2
+    exit 2 ;;
+esac
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 # A copied script (e.g. /tmp/qa-landing.sh) has no sibling libraries: fall back
@@ -140,25 +156,60 @@ print("%s\t%s\t%s" % (d.get("headRefOid") or "", d.get("mergeStateStatus") or "U
   return 0
 }
 
-# local_ci_state <sha>: newest `local-ci` verdict on that commit.
-# success -> reuse it (the cron already spent the suite); pending -> a suite is
-# running, do not start a second one; failure -> red is terminal (PR #46);
-# error/none/? -> no usable measurement, gate it.
+# local_ci_state <sha>: the newest `local-ci` verdict on that commit, with the
+# same staleness rule as local-ci-sweep.sh's status_of(). Returning "pending"
+# for ANY pending was a silent permanent refusal: a status left behind by an
+# abandoned run (killed cron, timeout -- t_34f22cb3, t_ae7736eb) has no live
+# suite behind it, so the pass declined that PR forever, logged a false reason
+# and exited 0 with nothing to alarm.
+#   success          -> reuse it (the cron already spent the suite)
+#   pending (fresh)  -> a suite is running; do not start a second one
+#   pending (stale)  -> none: no live run, gate it under the lock
+#   failure          -> red is terminal (PR #46)
+#   error            -> no measurement, gate it -- but two consecutive errors on
+#                       one SHA is a retry loop, reported as `gate-error-loop`
+#   none/other       -> no usable measurement, gate it
 local_ci_state() {
-  local rows
-  rows=$("$GH_BIN" api "repos/$REPO/commits/$1/statuses?per_page=100" 2>/dev/null) || { echo '?'; return 0; }
+  local rows rc
+  rows=$("$GH_BIN" api "repos/$REPO/commits/$1/statuses?per_page=100" 2>/dev/null); rc=$?
+  [ "$rc" = 0 ] || { echo '?'; return 0; }
   printf '%s' "$rows" | python3 -c '
-import json, sys
+import json, sys, time
+from datetime import datetime, timezone
+stale = int(sys.argv[1]) * 60
 try:
     rows = json.load(sys.stdin) or []
 except Exception:
     print("?"); raise SystemExit
+def order(r):
+    try:
+        return datetime.strptime(r["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return 0.0
 rows = [r for r in rows if (r.get("context") or "") == "local-ci"]
 if not rows:
     print("none"); raise SystemExit
-rows.sort(key=lambda r: r.get("created_at") or "")
-print(rows[-1].get("state") or "none")
-' 2>/dev/null || echo '?'
+rows.sort(key=order)
+newest = rows[-1]
+if (newest.get("state") or "") == "pending":
+    # A fresh pending is a run happening now; an abandoned one is re-gateable.
+    print("pending" if (time.time() - order(newest)) < stale else "none")
+    raise SystemExit
+term = [r for r in rows if (r.get("state") or "") != "pending"]
+if not term:
+    print("none"); raise SystemExit
+state = term[-1].get("state") or "none"
+if state == "error":
+    errors = 0
+    for r in reversed(term):
+        if (r.get("state") or "") == "error":
+            errors += 1
+        else:
+            break
+    print("gate-error-loop" if errors >= 2 else "none")
+else:
+    print(state)
+' "$PENDING_STALE_MIN" 2>/dev/null || echo '?'
 }
 
 # ---------------------------------------------------------------- 1. the head
@@ -226,7 +277,8 @@ log "PR #$PR head ${LAND_SHA:0:12}: $HOSTED_WHY"
 LC_STATE=$(local_ci_state "$LAND_SHA")
 log "PR #$PR head ${LAND_SHA:0:12}: local-ci is $LC_STATE"
 case "$LC_STATE" in
-  pending) log "PR #$PR head ${LAND_SHA:0:12}: a local suite is already running; not landing this pass"; exit 0 ;;
+  pending) log "PR #$PR head ${LAND_SHA:0:12}: local-ci is pending (fresh: a suite is running); not landing this pass"; exit 0 ;;
+  gate-error-loop) log "PR #$PR head ${LAND_SHA:0:12}: local-ci is gate-error-loop (2 consecutive errors on one SHA); not landing this pass, needs a human"; exit 0 ;;
   failure) log "PR #$PR head ${LAND_SHA:0:12}: local-ci is failure (a result, not a race); not landing"; exit 1 ;;
 esac
 

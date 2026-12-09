@@ -230,6 +230,16 @@ elif ! run_gate "hostedselftest" env -u HCG_GH -u HCG_REPO -u HCG_EXCEPTIONS \
   # stubs `gh`, never touches the network, and runs in ~1 s, so it comes right
   # after the lock suite and before the 12-minute one.
   FAILED="hostedselftest"
+elif ! run_gate "landingselftest" env -u LANDING_ROOT -u LANDING_LOCK -u LANDING_GATE \
+    -u LANDING_GH -u LANDING_HOSTED_LIB -u LANDING_PENDING_STALE_MIN \
+    -u LOCAL_CI_PENDING_STALE_MINUTES bash ops/bin/test-landing-pass; then
+  # ops/bin/test-landing-pass is the acceptance suite for the local-ci status
+  # rule of the sanctioned landing order (t_94e77611): a `pending` left by an
+  # abandoned run must be re-gated under the lock, not read as "a suite is
+  # running" forever. Treating any pending as live declined that PR silently
+  # with exit 0, i.e. the same no-op class this gate exists to keep out of the
+  # merge path. It stubs gh/hosted/gate, needs no network, and takes ~2 s.
+  FAILED="landingselftest"
 elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
     -u LEAD_SWEEP_REPO -u LEAD_SWEEP_PROFILE -u LEAD_SWEEP_PROMPT \
     -u LEAD_SWEEP_HERMES -u LEAD_SWEEP_STALE_MINUTES \
