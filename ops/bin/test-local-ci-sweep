@@ -1391,6 +1391,8 @@ test_gate_runs_the_watchdog_worktree_suite
 # regression here costs seconds, not a full suite. A grep, not another nested
 # run: case 26 already proves "suite fails -> red gate", this proves the step
 # exists and is ordered, which is exactly what a deleted `run_gate` line breaks.
+# Shape, not verdict: case 26 is the nested run that proves a red
+# watchdogselftest reds the gate.
 # Every pin reads $GATE_CODE (comments blanked), and the step's line must be a
 # real `if ! run_gate …` arm: prose quoting the arm, or an unguarded `run_gate`
 # call whose exit nothing checks, cannot stand in for wiring that reds the gate
@@ -1431,6 +1433,9 @@ check gate-watchdogselftest-between-sweep-and-pytest yes "$WS_ORDER"
 # deleted `run_gate` line silently breaks. Comment-blanked and arm-anchored for
 # the same reason as case 27 (t_248746ca): commenting the arm out used to keep
 # this case green while the gate stopped running the suite at all.
+# Shape, not verdict: case 29 is the nested run that proves a red fireselftest
+# reds the gate; dropping the `FAILED="fireselftest"` body line leaves this case
+# green (measured on fc21ebf, t_7eafd716).
 echo "28) the gate script runs the cron-fire suite between guardselftest and pytest"
 check_has gate-runs-fireselftest 'run_gate "fireselftest"' "$GATE_CODE"
 check_has gate-fireselftest-suite 'bash ops/bin/test-cron-fire-guard' "$GATE_CODE"
@@ -1443,6 +1448,113 @@ else
   FIRE_ORDER=no
 fi
 check gate-fireselftest-between-guard-and-pytest yes "$FIRE_ORDER"
+
+# ---------------------------------------------------------------------------
+# 29) test_gate_reds_on_a_cron_fire_failure
+# ---------------------------------------------------------------------------
+# The symmetric case to 26, for the step t_7fa29503 added after it. Cases 27/28
+# pin only the ARM's shape (`^[[:space:]]*(el)?if ! run_gate "<step>"`) and its
+# ordering; neither one runs the gate, so neither can tell an arm that reds the
+# gate from an arm that matches and throws its verdict away. Dropping the body
+# line `FAILED="fireselftest"` leaves both pins green and leaves the gate
+# posting `success` on a red cron-fire suite -- measured on fc21ebf: the whole
+# file stays at pass=187 fail=0 while the gate stops redding. This nested case
+# is what proves the VERDICT: the real gate, a red cron-fire suite stub, and the
+# status it posts. Nested with a suite stub and a gh stub, so no live fire runs
+# and the gate cannot recurse into this file.
+test_gate_reds_on_a_cron_fire_failure() {
+  local S="$T/firegate"
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci"
+  local GH_LOG="$S/gh.calls" UV_LOG="$S/uv.calls" FIRE_LOG="$S/fire.calls"
+
+  cat > "$S/home/.local/bin/gh" <<'GHFIRE'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHFIRE
+  # uv stub: setup gates pass and `run pytest` records that the gate got there,
+  # so a red at fireselftest can be told apart from a red at pytest.
+  cat > "$S/home/.local/bin/uv" <<'UVFIRE'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest") echo "3 passed in 0.10s"; exit 0 ;;
+  "run python") exit 0 ;;
+esac
+exit 0
+UVFIRE
+  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  # run_case <pr> <cron-fire-suite-exit> <sha>
+  run_case() {
+    local pr="$1" suite_rc="$2" sha="$3"
+    local wt="$S/root/.worktrees/ci-pr-$pr"
+    printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+      "$sha" "$pr" > "$S/pr-$pr.json"
+    rm -rf "$S/lock" "$wt"; mkdir -p "$wt/ops/bin"
+    # Stand-ins for every suite the gate runs BEFORE fireselftest, so this case
+    # measures the cron-fire step and does not spend ~35 s or recurse into this
+    # file. A missing stand-in is a 127 at that step, so the gate would die for
+    # the wrong reason (t_3e220b56).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
+    # The cron-fire suite stand-in records that it ran and returns the verdict
+    # the case wants.
+    cat > "$wt/ops/bin/test-cron-fire-guard" <<FIRESUITE
+#!/bin/sh
+printf 'ran\n' >> "\$FAKE_FIRE_LOG"
+exit $suite_rc
+FIRESUITE
+    chmod +x "$wt/ops/bin/test-local-ci-sweep" \
+      "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
+      "$wt/ops/bin/test-shared-checkout-guard" \
+      "$wt/ops/bin/test-watchdog-worktrees" "$wt/ops/bin/test-cron-fire-guard"
+    : > "$GH_LOG"; : > "$UV_LOG"; : > "$FIRE_LOG"
+    HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
+      FAKE_FIRE_LOG="$FIRE_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+      LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+      bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
+  }
+
+  # 40-hex SHAs, built from repeated runs so the literals cannot drift.
+  local SHA_RED SHA_OK
+  SHA_RED="$(printf 'e%.0s' {1..8})$(printf '3%.0s' {1..32})"
+  SHA_OK="$(printf 'f%.0s' {1..8})$(printf '4%.0s' {1..32})"
+  local lk
+
+  echo "  a) acceptance: a RED cron-fire suite fails the gate at fireselftest, no pytest"
+  run_case 901 1 "$SHA_RED"; local rc=$?
+  check fireselftest-red-exit 1 "$rc"
+  local line; line=$(grep -F "statuses/$SHA_RED" "$GH_LOG" 2>/dev/null | tail -1)
+  check_has fireselftest-red-status "state=failure" "$line"
+  check_has fireselftest-red-description "local gates failed: fireselftest" "$line"
+  local LOGF="$S/root/ops/reports/ci/pr-901-${SHA_RED:0:12}.log"
+  check_has fireselftest-red-log "=== fireselftest exit=1 ===" "$(cat "$LOGF" 2>/dev/null)"
+  check fireselftest-red-ran-suite 1 "$(grep -c . "$FIRE_LOG" 2>/dev/null)"
+  check fireselftest-red-no-pytest 0 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check fireselftest-red-lock-released gone "$lk"
+
+  echo "  b) a green cron-fire suite lets the gate reach pytest and post success"
+  run_case 902 0 "$SHA_OK"; local rc2=$?
+  check fireselftest-green-exit 0 "$rc2"
+  check_has fireselftest-green-status "state=success" \
+    "$(grep -F "statuses/$SHA_OK" "$GH_LOG" 2>/dev/null | tail -1)"
+  check_has fireselftest-green-log "=== fireselftest exit=0 ===" \
+    "$(cat "$S/root/ops/reports/ci/pr-902-${SHA_OK:0:12}.log" 2>/dev/null)"
+  check fireselftest-green-pytest 1 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+}
+
+test_gate_reds_on_a_cron_fire_failure
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
