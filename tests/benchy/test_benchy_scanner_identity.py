@@ -88,6 +88,8 @@ def test_dependency_mention_does_not_select_the_recipe(tmp_path):
     the model id ``gpt-4o-mini`` next to ``swebench_tools`` — which the old
     ``\\bmini\\b`` + ``"swe"`` matcher read as mini-swe-agent, installing a
     package the repo never mentions and then running ``mini -c mini.yaml``.
+    The closing sentence is added by this fixture so the prose-hint path is
+    exercised as well; the upstream README never says it.
     """
     repo = _repo(
         tmp_path / "moatless-tools",
