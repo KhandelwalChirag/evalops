@@ -54,7 +54,7 @@
 #   LANDING_HEARTBEAT_SECONDS lock heartbeat while the pass holds it (default 60)
 #   LANDING_LOG              audit log (default <root>/ops/reports/ci/landing.log)
 #
-# Acceptance test: ops/bin/test-local-ci-sweep, case 29
+# Acceptance test: ops/bin/test-local-ci-sweep, case 30
 # (test-lock-does-not-cover-hosted-wait).
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
