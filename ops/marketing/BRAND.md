@@ -2,9 +2,13 @@
 
 ## Positioning
 
-Benchy is private regression infrastructure for coding agents. It is not a
-leaderboard. The promise is a defensible number with evidence, produced without
-hand-building the environment.
+Benchy is a **complete hands-off benchmarking suite** for coding agents: a repo
+URL goes in, verified evidence comes out, and no human touches the environment in
+between. It is not a leaderboard.
+
+**evalops is the measurement kernel inside the suite** — one component of it. It
+is never the product, never the headline, and never the subject of a launch post,
+even though the repository is named `evalops`.
 
 ## Voice
 
@@ -14,6 +18,8 @@ hand-building the environment.
 - Never "revolutionary", "game-changing", "10x", "blazing", "seamless".
 - Never claim a model is good or bad from one run.
 - Never compare to a competitor without a linked source.
+- Never open with the implementation: lead with what the user gets, then name parts.
+
 
 ## Content pillars
 
