@@ -316,8 +316,10 @@ def _ini_name(section: str) -> str:
     requiring quotes (``_toml_name``) made the ``setup.cfg`` identity signal
     dead for every real checkout — a repo that declares ``aider-chat`` in
     ``[metadata]`` scanned as ``generic`` and was refused as "no headless
-    entrypoint".  Quotes are still accepted, and an inline ``#``/``;`` comment
-    ends the value the way configparser reads it.
+    entrypoint".  Quotes are accepted as well, and a trailing ``#``/``;`` is
+    dropped: configparser's default would keep that text inside the value, and
+    the name it starts with is still the declared one (the version guard, not
+    this parser, decides whether the recipe can be pinned).
     """
     match = re.search(r"(?m)^\s*name\s*=\s*(\"[^\"]*\"|'[^']*'|[^#;\n]+)", section)
     if not match:
