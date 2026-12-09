@@ -10,8 +10,9 @@
 # greens, every one of them BEHIND after a single merge.
 #
 # One pass is one atomic step:
-#   1. pick one candidate: oldest updatedAt, not draft, DIRTY, `needs-human`,
-#      or from a fork;
+#   1. pick one candidate: oldest updatedAt, not draft, `needs-human`, or from a
+#      fork. A DIRTY head is picked too, so the pass can say so on the PR
+#      instead of dropping it silently (t_63768a91);
 #   2. if its head is BEHIND, `gh pr update-branch` and treat the NEW head as
 #      the candidate -- never gate a head that is already BEHIND;
 #   3. gate that head while this pass holds the lock;
@@ -302,6 +303,35 @@ hosted_red_refusal() {
   return 0
 }
 
+# conflict_note <pr> <sha>: say on the PR, once per head, that the head is not
+# being gated because it cannot merge. A DIRTY head was either dropped at pick
+# time with no trace at all, or (when GitHub still answered UNKNOWN at pick time
+# and DIRTY by the time the pass read it) gated anyway -- 15 minutes of host
+# time for a green nobody could merge, whose eventual failure showed up as
+# whatever stage tripped on the head (t_63768a91: `hostedselftest exit=127` on
+# #106, a conflict with nothing to do with the self-test). `update-branch`
+# cannot clear a conflict, so the note names the one thing that can: a rebase.
+# The marker is the dedupe and the sweep stays stateless across passes; a
+# rebased head is a new SHA and therefore a new note.
+conflict_note() {
+  local pr="$1" sha="$2" marker body
+  marker="conflicts with master: ${sha:0:12}"
+  hcg_marker_seen "$pr" "$marker" && return 0
+  body=$(mktemp "${TMPDIR:-/tmp}/lcdirty.XXXXXX") || return 0
+  {
+    echo "not gated: ${sha:0:12} conflicts with \`master\`."
+    echo
+    echo "GitHub reports \`mergeStateStatus: DIRTY\` for this head, so it cannot be merged however green the gate goes. \`gh pr update-branch\` cannot clear a conflict either -- the branch needs a real rebase onto \`master\`."
+    echo
+    echo "The gate has not run on this head, and this is not a test failure: no stage was started. Rebase, push, and the next pass gates the new head."
+    echo
+    echo "<!-- $marker -->"
+  } >"$body"
+  hcg_comment "$pr" "$body"
+  rm -f "$body"
+  log "PR #$pr ${sha:0:12}: commented 'conflicts with master; needs a rebase'"
+}
+
 CANDIDATES=$(gh pr list --state open --limit 100 \
   --json number,updatedAt,mergeStateStatus,isDraft,isCrossRepository,labels 2>/dev/null) || exit 0
 PICKS=$(printf '%s' "$CANDIDATES" | python3 -c '
@@ -309,9 +339,12 @@ import json, sys
 rows = json.load(sys.stdin) or []
 def named(pr, name):
     return any((l or {}).get("name") == name for l in (pr.get("labels") or []))
+# DIRTY is NOT filtered here: GitHub answers UNKNOWN until it has computed the
+# mergeability, so a pick-time filter misses the head that turns DIRTY by the
+# time the pass reads it -- and a filtered head gets no explanation at all. The
+# loop classifies it (conflict_note) and moves on to the next candidate.
 rows = [r for r in rows
         if not r.get("isDraft") and not r.get("isCrossRepository")
-        and (r.get("mergeStateStatus") or "") != "DIRTY"
         and not named(r, "needs-human")]
 rows.sort(key=lambda r: r.get("updatedAt") or "")
 print("\n".join(str(r.get("number")) for r in rows))' 2>/dev/null) || exit 0
@@ -320,6 +353,17 @@ for PR in $PICKS; do
   VIEW=$(view_pr "$PR"); SHA=${VIEW%% *}; MSTATE=${VIEW#* }
   # Empty or malformed answer: do not guess a SHA.
   if [ -z "$SHA" ] || [ "$SHA" = "$VIEW" ]; then continue; fi
+
+  # A DIRTY head cannot merge however green it gets (merge_pr refuses it), so
+  # gating it spends the pass and then throws the result away. Classify it BEFORE
+  # the gate, say why on the PR, and move on: this is the classification
+  # t_63768a91 asked for, and it comes before the BEHIND arm because
+  # update-branch cannot clear a conflict.
+  if [ "$MSTATE" = DIRTY ]; then
+    log "PR #$PR head ${SHA:0:12} is DIRTY (conflicts with master); needs a rebase, not a gate"
+    conflict_note "$PR" "$SHA"
+    continue
+  fi
 
   # Step 2: never gate a BEHIND head -- its green dies the moment anything
   # merges. Update first, then gate the head GitHub made.

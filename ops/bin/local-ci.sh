@@ -195,6 +195,45 @@ run_gate() {
   return $rc
 }
 
+# Gate-owned acceptance suites test this gate's own tooling, and the stages run
+# them from the PR's worktree. That is a hazard the moment a stage is newer than
+# the head under test: PR #106's head predates ops/bin/test-hosted-ci-gate, so
+# `bash ops/bin/test-hosted-ci-gate` died with exit 127 two minutes in and the
+# verdict read it as the PR's red. The same mistake one step earlier was
+# `fireselftest`, which reddened every candidate on a helper the fake worktrees
+# did not carry (t_3e220b56, t_63768a91).
+#
+# So a stage may only require a file from the PR's tree when its absence is
+# safe. Absence is safe here: a head cut before the suite existed cannot have
+# broken it, and this checkout still holds a copy that tests the gate's own
+# wiring. Run that copy, and name the reason in the log so a green is never
+# silently a different check than the stage claims.
+#
+# The one unsafe absence is a head that HAD the suite and dropped it. That is
+# not an absence, it is a gate weakening -- the suite is what reds a PR for
+# breaking the gate -- so it reds here, with the reason in the log.
+run_suite() {  # run_suite <stage> <suite path relative to the repo> [env args...]
+  local stage="$1" rel="$2" path
+  shift 2
+  if [ -f "$WT/$rel" ]; then
+    path="$WT/$rel"
+  elif git -C "$WT" log -1 --format=%H -- "$rel" 2>/dev/null | grep -q .; then
+    echo "=== $stage ===" >>"$LOG"
+    echo "$rel is missing from this head but in its history: a head may not delete a gate suite" >>"$LOG"
+    echo "=== $stage exit=1 ===" >>"$LOG"
+    return 1
+  elif [ -f "$ROOT/$rel" ]; then
+    path="$ROOT/$rel"
+    echo "=== $stage: $rel is absent on this head (cut before it existed); running the gate's own copy ===" >>"$LOG"
+  else
+    # Nothing to run anywhere. That is this checkout's problem, not the PR's:
+    # skip with the reason instead of a 127 the verdict would blame on the head.
+    echo "=== $stage skipped: $rel is absent on this head and in the gate checkout ($ROOT) ===" >>"$LOG"
+    return 0
+  fi
+  run_gate "$stage" env "$@" bash "$path"
+}
+
 FAILED=""
 TIMED_OUT=""
 {
@@ -207,9 +246,10 @@ if ! run_gate "venv" uv venv --python 3.12; then
   FAILED="venv"
 elif ! run_gate "install" uv pip install -e ".[dev]"; then
   FAILED="install"
-elif ! run_gate "lockselftest" env -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
+elif ! run_suite "lockselftest" ops/bin/test-local-ci-sweep \
+    -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
     -u LOCAL_CI_LOCK_SINCE -u LOCAL_CI_LOCK_HOST -u LOCAL_CI_ROOT \
-    -u LOCAL_CI_SWEEP_LOG bash ops/bin/test-local-ci-sweep; then
+    -u LOCAL_CI_SWEEP_LOG; then
   # The lock/sweep suite asserts the lock-identity and bound rules this gate
   # itself depends on, so a regression has to cost the PR its green, not wait
   # for an operator to run it by hand (t_d33e630c). It runs the worktree's own
@@ -220,8 +260,8 @@ elif ! run_gate "lockselftest" env -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
   # Its cases use mktemp with a private LOCAL_CI_LOCK/LOCAL_CI_ROOT, so the
   # real lock and sweep.log stay untouched.
   FAILED="lockselftest"
-elif ! run_gate "hostedselftest" env -u HCG_GH -u HCG_REPO -u HCG_EXCEPTIONS \
-    -u HCG_NIGHTLY bash ops/bin/test-hosted-ci-gate; then
+elif ! run_suite "hostedselftest" ops/bin/test-hosted-ci-gate \
+    -u HCG_GH -u HCG_REPO -u HCG_EXCEPTIONS -u HCG_NIGHTLY; then
   # ops/bin/test-hosted-ci-gate is the acceptance suite for POLICY rule 1's
   # hosted half (t_cb33cb6e). merge_pr used to gate on `local-ci` alone while
   # the policy required the hosted `ci` workflow too, and nothing tested that
@@ -229,23 +269,24 @@ elif ! run_gate "hostedselftest" env -u HCG_GH -u HCG_REPO -u HCG_EXCEPTIONS \
   # stubs `gh`, never touches the network, and runs in ~1 s, so it comes right
   # after the lock suite and before the 12-minute one.
   FAILED="hostedselftest"
-elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
-    -u LEAD_SWEEP_REPO -u LEAD_SWEEP_PROFILE -u LEAD_SWEEP_PROMPT \
-    -u LEAD_SWEEP_HERMES -u LEAD_SWEEP_STALE_MINUTES \
-    TMPDIR="$SWEEP_SELFTEST_DIR/tmp" LEAD_SWEEP_STATE="$SWEEP_SELFTEST_DIR/state" \
-    bash ops/bin/test-lead-sweep; then
+elif ! run_suite "sweepselftest" ops/bin/test-lead-sweep \
+    -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD -u LEAD_SWEEP_REPO -u LEAD_SWEEP_PROFILE \
+    -u LEAD_SWEEP_PROMPT -u LEAD_SWEEP_HERMES -u LEAD_SWEEP_STALE_MINUTES \
+    TMPDIR="$SWEEP_SELFTEST_DIR/tmp" LEAD_SWEEP_STATE="$SWEEP_SELFTEST_DIR/state"; then
   # ops/bin/test-lead-sweep is the acceptance suite for the lead review sweep:
   # it pins that ops/prompts/lead-review.md does not run this gate (the
   # regression that had the 2-hourly lead cron killed twice by its own timeout)
   # and that lead-sweep --plan/--merge keep their contracts. Nothing invoked it,
   # so a PR could break either and still go green (t_59e508a6). ~15 s, no
-  # network, no gh (the suite stubs it on PATH), no Docker. An unavailable
-  # suite is a red gate, never a skip -- a skipped check is the bug. The env
+  # network, no gh (the suite stubs it on PATH), no Docker. A suite that runs
+  # and fails is a red gate, never a skip -- a skipped check is the bug; only a
+  # suite absent from the head AND from this checkout skips, because then no
+  # measurement exists to blame on the PR (run_suite, t_63768a91). The env
   # scrub keeps a caller's LEAD_SWEEP_* out of the suite, and the private
   # TMPDIR/state keep it off the real <state>/lead-sweep.lock a live sweep holds.
   FAILED="sweepselftest"
-elif ! run_gate "watchdogselftest" env -u WATCHDOG_KANBAN_DB \
-    bash ops/bin/test-watchdog-worktrees; then
+elif ! run_suite "watchdogselftest" ops/bin/test-watchdog-worktrees \
+    -u WATCHDOG_KANBAN_DB; then
   # ops/bin/test-watchdog-worktrees is the acceptance suite for the watchdog's
   # orphan-worktree sweep (t_0bb4615b). That sweep runs from cron every ~10
   # minutes against the LIVE board: a regression there moves real worktrees, not
@@ -255,14 +296,16 @@ elif ! run_gate "watchdogselftest" env -u WATCHDOG_KANBAN_DB \
   # the worktree's own copy, needs no network, no repo and no live board (every
   # case is a mktemp scratch root with a fake kanban.db), and takes seconds, so
   # it comes before the 12-minute pytest gate: a red here must not cost that
-  # suite. An unavailable suite is a red gate, never a skip. Each case scrubs
+  # suite. A suite that runs and fails is a red gate, never a skip; only one
+  # absent from the head and from this checkout skips, naming that reason
+  # (run_suite, t_63768a91). Each case scrubs
   # HERMES_KANBAN_DB/WATCHDOG_ROOT and sets its own WATCHDOG_KANBAN_DB; the -u
   # is belt-and-braces against an inherited one. A green here is one case fewer
   # than on git-bash: case (k) needs a native Windows pid and skips by design on
   # the WSL gate host.
   FAILED="watchdogselftest"
-elif ! run_gate "guardselftest" env -u BENCHY_SHARED_CHECKOUT -u BENCHY_ALLOW_SHARED_COMMIT \
-    bash ops/bin/test-shared-checkout-guard; then
+elif ! run_suite "guardselftest" ops/bin/test-shared-checkout-guard \
+    -u BENCHY_SHARED_CHECKOUT -u BENCHY_ALLOW_SHARED_COMMIT; then
   # ops/bin/test-shared-checkout-guard is the acceptance suite for the
   # shared-checkout commit guard (ops/git-hooks/pre-commit plus its
   # pre-merge-commit/pre-rebase installs). Nothing invoked it, so a hook edit
@@ -272,9 +315,9 @@ elif ! run_gate "guardselftest" env -u BENCHY_SHARED_CHECKOUT -u BENCHY_ALLOW_SH
   # measure the real block, not an inherited BENCHY_ALLOW_SHARED_COMMIT=1 that
   # would turn its "blocked" cases red for the wrong reason.
   FAILED="guardselftest"
-elif ! run_gate "fireselftest" env -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAULT_CAP \
-    -u CRON_GUARD_CAPS -u CRON_GUARD_QA_JOBS -u CRON_GUARD_OPS_ROOT -u CRON_GUARD_STATE \
-    bash ops/bin/test-cron-fire-guard; then
+elif ! run_suite "fireselftest" ops/bin/test-cron-fire-guard \
+    -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAULT_CAP \
+    -u CRON_GUARD_CAPS -u CRON_GUARD_QA_JOBS -u CRON_GUARD_OPS_ROOT -u CRON_GUARD_STATE; then
   # ops/bin/test-cron-fire-guard is the acceptance suite for the cron wall-clock
   # cap (t_7fa29503: a qa-nightly fire spent 6.9 h in one model call because the
   # cron guard is an INACTIVITY limit that the agent's own stream heartbeat keeps
@@ -282,8 +325,9 @@ elif ! run_gate "fireselftest" env -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAU
   # ledgers: a regression would either fail to stop a runaway fire or cancel a
   # healthy one. Every case is a mktemp Hermes home and a mktemp ops root, so it
   # needs no network, no repo and no live cron state, and it takes seconds --
-  # it goes before the 12-minute pytest gate. An unavailable suite is a red gate,
-  # never a skip.
+  # it goes before the 12-minute pytest gate. A suite that runs and fails is a
+  # red gate, never a skip; only one absent from the head and from this
+  # checkout skips, naming that reason (run_suite, t_63768a91).
   FAILED="fireselftest"
 else
   # The gate host must be able to build the harness image, so a missing Docker
