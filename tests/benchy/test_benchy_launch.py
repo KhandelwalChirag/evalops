@@ -366,6 +366,101 @@ def test_doctor_passes_when_benchy_dashboard_holds_the_port(
     assert "already running" in cli_payload["checks"]["dashboard_port"]["detail"]
 
 
+def _build_body(checkout: str, *, commit: str = "c" * 40, behind: int = 0,
+                dirty: bool = False) -> bytes:
+    return json.dumps(
+        {
+            "status": "ok",
+            "product": "benchy",
+            "build": {
+                "commit": commit,
+                "dirty": dirty,
+                "behind_origin_master": behind,
+                "checkout": checkout,
+                "source": "git",
+            },
+        }
+    ).encode()
+
+
+def test_doctor_port_check_names_the_running_servers_checkout(tmp_path, monkeypatch):
+    """dashboard_port names the checkout the SERVER runs (t_0657eb91).
+
+    Without it a reader who finds a foreign or stale server on 8787 has to
+    guess between the shared checkout, the service checkout and a worktree --
+    the drift that made a stale server report "ok" in the first place.
+    """
+    home = tmp_path / "home"
+    body = _build_body("benchy-service", behind=4, dirty=True)
+    with _health_stub(body=body) as server:
+        port = server.server_port
+        settings = _settings(home, monkeypatch, BENCHY_PORT=str(port))
+        _patch_non_port_doctor_probes(monkeypatch)
+
+        identity = doctor.dashboard_identity("127.0.0.1", port)
+        payload = doctor.run_doctor(
+            settings,
+            port_probe=doctor.port_available,
+            identity_probe=doctor.dashboard_identity,
+        )
+
+    assert identity is not None
+    assert identity["build"]["checkout"] == "benchy-service"
+    check = payload["checks"]["dashboard_port"]
+    assert check["status"] == "pass"
+    assert "benchy-service" in check["detail"]
+    assert "c" * 12 in check["detail"]
+    assert "4 commit(s) behind its origin/master" in check["detail"]
+    assert "dirty tree" in check["detail"]
+
+
+def test_doctor_names_the_servers_checkout_not_the_calling_checkout(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    body = _build_body("benchy-service")
+    with _health_stub(body=body) as server:
+        port = server.server_port
+        settings = _settings(home, monkeypatch, BENCHY_PORT=str(port))
+        _patch_non_port_doctor_probes(monkeypatch)
+        payload = doctor.run_doctor(
+            settings,
+            port_probe=doctor.port_available,
+            identity_probe=doctor.dashboard_identity,
+            # The doctor runs from the shared checkout; the message must not
+            # describe THIS tree, it must describe the server's.
+            build_probe=lambda: {
+                "commit": "e" * 40,
+                "dirty": False,
+                "behind_origin_master": 0,
+                "checkout": "evalops",
+                "source": "git",
+            },
+        )
+
+    detail = payload["checks"]["dashboard_port"]["detail"]
+    assert "benchy-service" in detail
+    assert "evalops" not in detail
+    assert "behind its origin/master" not in detail
+
+
+def test_doctor_says_so_when_the_server_reports_no_build(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    with _health_stub(body=b'{"status": "ok", "product": "benchy"}') as server:
+        port = server.server_port
+        settings = _settings(home, monkeypatch, BENCHY_PORT=str(port))
+        _patch_non_port_doctor_probes(monkeypatch)
+        payload = doctor.run_doctor(
+            settings,
+            port_probe=doctor.port_available,
+            identity_probe=doctor.dashboard_identity,
+        )
+
+    detail = payload["checks"]["dashboard_port"]["detail"]
+    assert "already running" in detail
+    assert "did not report its build checkout" in detail
+
+
 def test_doctor_fails_when_foreign_server_holds_the_port(
     tmp_path, monkeypatch, capsys
 ):

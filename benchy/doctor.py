@@ -66,8 +66,13 @@ def port_available(host: str, port: int) -> bool:
     return True
 
 
-def dashboard_identity(host: str, port: int) -> bool:
-    """True only when the listener on host:port answers as a Benchy dashboard."""
+def dashboard_identity(host: str, port: int) -> dict[str, Any] | None:
+    """The health payload when host:port answers as a Benchy dashboard.
+
+    Returning the whole payload (not just a bool) lets the port check name the
+    checkout the *server* is executing -- the local cwd says nothing about the
+    process answering on the port (t_0657eb91).
+    """
     address = (host or "").strip()
     if address.lower() in _WILDCARD_HOSTS:
         address = "127.0.0.1"
@@ -84,8 +89,10 @@ def dashboard_identity(host: str, port: int) -> bool:
             body = response.read(DASHBOARD_IDENTITY_BYTES)
         payload = json.loads(body.decode("utf-8", "replace"))
     except Exception:  # noqa: BLE001 - a probe never raises or prints the body
-        return False
-    return isinstance(payload, dict) and payload.get("product") == "benchy"
+        return None
+    if isinstance(payload, dict) and payload.get("product") == "benchy":
+        return payload
+    return None
 
 
 def home_writable(home: Path) -> bool:
@@ -201,17 +208,31 @@ def _docker_check(runtime: str, reachable: bool) -> dict[str, Any]:
 
 
 def _port_check(
-    host: str, port: int, available: bool, own_dashboard: bool = False
+    host: str, port: int, available: bool, own_dashboard: Any = False
 ) -> dict[str, Any]:
     target = f"{host or '127.0.0.1'}:{port}"
     if available:
         return _check("dashboard_port", PASS, f"dashboard port {target} is available")
     if own_dashboard:
-        return _check(
-            "dashboard_port",
-            PASS,
-            f"Benchy dashboard already running on {target}",
-        )
+        detail = f"Benchy dashboard already running on {target}"
+        # The identity is the server's own /health payload, so this names the
+        # checkout the *server* runs, not the caller's (t_0657eb91). A legacy
+        # bool from an injected probe carries no build facts.
+        identity = own_dashboard if isinstance(own_dashboard, dict) else None
+        build = identity.get("build") if identity is not None else None
+        if isinstance(build, dict):
+            checkout = build.get("checkout") or "unknown"
+            commit = str(build.get("commit") or "")[:12] or "unknown"
+            detail += f" (server checkout {checkout} at {commit}"
+            behind = build.get("behind_origin_master")
+            if isinstance(behind, int) and behind > 0:
+                detail += f", {behind} commit(s) behind its origin/master"
+            if build.get("dirty") is True:
+                detail += ", dirty tree"
+            detail += ")"
+        elif identity is not None:
+            detail += " (the server did not report its build checkout)"
+        return _check("dashboard_port", PASS, detail)
     return _check(
         "dashboard_port",
         FAIL,
@@ -305,7 +326,7 @@ def run_doctor(
     *,
     docker_probe: Callable[[], bool] | None = None,
     port_probe: Callable[[str, int], bool] | None = None,
-    identity_probe: Callable[[str, int], bool] | None = None,
+    identity_probe: Callable[[str, int], Any] | None = None,
     home_probe: Callable[[Path], bool] | None = None,
     model_probe: Callable[[Settings], dict[str, Any]] | None = None,
     build_probe: Callable[[], dict[str, Any]] | None = None,
@@ -322,11 +343,13 @@ def run_doctor(
     build_probe = build_probe or build_info.build_identity
 
     available = bool(port_probe(host, port))
-    own_dashboard = False if available else bool(identity_probe(host, port))
+    # Keep the payload, not just its truthiness: the port check names the
+    # server's build checkout from it (t_0657eb91).
+    identity = False if available else identity_probe(host, port)
     checks = [
         _python_check(),
         _docker_check(runtime, bool(docker_probe())),
-        _port_check(host, port, available, own_dashboard),
+        _port_check(host, port, available, identity),
         _home_check(settings.home, bool(home_probe(settings.home))),
         _models_check(model_probe(settings)),
         _stale_checkout_check(build_probe()),

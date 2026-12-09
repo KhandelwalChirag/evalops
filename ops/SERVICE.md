@@ -48,3 +48,31 @@ ops/bin/benchy-service status
 The service checkout is a clone of the GitHub repo with its own `.env`, so it
 survives reboots, `git worktree prune`, and the watchdog's orphan-worktree
 sweep — none of which can move it.
+
+## Watchdog restart
+
+The watchdog never starts the API from the tree it happens to run in: a cron or
+task worktree is rebuilt from `origin/master` and carries no `.venv`, so
+`.venv/bin/benchy up` dies with ENOENT and an unwary message blames the API for
+a missing binary (2026-12-09 16:46, `t_0657eb91`). It starts from one named
+checkout instead:
+
+1. `BENCHY_SERVICE_ROOT` when set. An unusable value is reported, never
+   silently replaced by the checkout below it.
+2. `/home/devstop/benchy-service` (override with `BENCHY_SERVICE_DIR`) when it
+   has an environment: its own `.venv/bin/benchy`, or the one shared venv at
+   `/mnt/c/Users/hkhan/evalops/.venv` (`BENCHY_SHARED_CHECKOUT`) running the
+   checkout with `python -m benchy.cli` (POLICY §Shared toolchain).
+3. Otherwise it starts nothing and reports
+   `no service checkout with an environment — API not started`. Never
+   "API is down and did not start" for a binary that was never found.
+
+Health is probed before any of this, so a running API stays silent even when no
+local environment exists. Both the probe and `up` use
+`BENCHY_SERVICE_HOST`/`BENCHY_SERVICE_PORT` (default `127.0.0.1:8787`, the same
+variables `benchy-service` reads). `BENCHY_UP_LOG` overrides
+`/tmp/benchy-up.log`.
+
+`benchy doctor`'s `dashboard_port` check names the checkout and commit the
+running server reports on `/health`, so a reader never has to guess which tree
+owns port 8787.
