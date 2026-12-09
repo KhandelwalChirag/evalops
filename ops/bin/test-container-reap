@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Acceptance test for ops/bin/container-reap.sh (t_350ec0c2).
+#   cd <repo> && bash ops/bin/test-container-reap      # git-bash
+#   cd <repo> && wsl bash ops/bin/test-container-reap  # WSL (the gate host)
+#
+# Offline and hermetic: a fake `docker` first on PATH answers `ps`/`rm` from a
+# fixture rows file and records every argv, so this suite never lists, stops or
+# removes a real container. The reaper under test is resolved from this file's
+# own directory, so a worktree run tests the worktree copy.
+#
+# What it pins down:
+#   a) a 45 m-old managed container with a run id is selected, and only then;
+#   b) the same container 2 m old is skipped as younger than the live-gate
+#      window (the safety property: a live gate is bounded at ~18 min);
+#   c) a container without `benchy.managed=true` is skipped;
+#   d) `benchy.run=none` is skipped (a human judges those, never this script);
+#   e) a name that does not start with `benchy-` is skipped;
+#   f) `--run <id>` without `--yes` prints the plan and removes nothing;
+#   g) `--yes` echoes `reaped <id> <name> <run> <age>` per removal, and only
+#      for the selected container;
+#   h) an unreachable daemon exits 0 and says so.
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REAP="$HERE/container-reap.sh"
+[ -f "$REAP" ] || { echo "FAIL: missing $REAP"; exit 1; }
+bash -n "$REAP" || { echo "FAIL: syntax error in $REAP"; exit 1; }
+
+pass=0; fail=0
+ok()   { echo "  ok   $1"; pass=$((pass + 1)); }
+bad()  { echo "  FAIL $1"; fail=$((fail + 1)); }
+check() {  # check <label> <expected> <actual>
+  if [ "$2" = "$3" ]; then ok "$1 -> [$3]"; else bad "$1 -> expected [$2] got [$3]"; fi
+}
+check_has() {  # check_has <label> <needle> <haystack>
+  if printf '%s' "$3" | grep -qF -- "$2"; then ok "$1 contains [$2]"
+  else bad "$1 -> [$3] does not contain [$2]"; fi
+}
+check_lacks() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then bad "$1 -> [$3] still contains [$2]"
+  else ok "$1 lacks [$2]"; fi
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/container-reap.XXXXXX") || exit 1
+cleanup() { rm -rf "$T"; }
+trap cleanup EXIT
+mkdir -p "$T/bin"
+PS_FILE="$T/ps.txt"
+DOCKER_LOG="$T/docker.calls"
+: >"$DOCKER_LOG"
+
+# Fake docker: `ps` prints the fixture rows, `rm` succeeds, both record argv.
+cat >"$T/bin/docker" <<'FAKEDOCKER'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
+case "${1:-}" in
+  ps)
+    if [ "${FAKE_DOCKER_DOWN:-0}" = 1 ]; then
+      echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock." >&2
+      exit 1
+    fi
+    cat "$FAKE_DOCKER_PS"
+    exit 0 ;;
+  rm) exit 0 ;;
+esac
+exit 0
+FAKEDOCKER
+chmod +x "$T/bin/docker"
+PATH="$T/bin:$PATH"
+export PATH FAKE_DOCKER_LOG="$DOCKER_LOG" FAKE_DOCKER_PS="$PS_FILE"
+unset FAKE_DOCKER_DOWN 2>/dev/null || true
+
+NOW=$(date +%s)
+# ps_row <id> <name> <state> <age-s> <managed> <run> <trial>
+ps_row() {
+  printf '%s|%s|%s|%s|%s|%s|%s\n' "$1" "$2" "$3" \
+    "$(date -d "@$((NOW - $4))" '+%Y-%m-%d %H:%M:%S %z') IST" "$5" "$6" "$7"
+}
+# reap <extra-args...>: run the reaper against the current fixture rows.
+reap() { : >"$DOCKER_LOG"; out=$(bash "$REAP" "$@" 2>&1); rc=$?; }
+removals() { grep -c '^rm ' "$DOCKER_LOG" 2>/dev/null || true; }
+
+OLD_ID=aaaaaaaaaaaa OLD=benchy-trial_9c30-agent-ce825470ea
+RUN=run_80ee249184edb851 TRIAL=trial_9c3082f6b0efde29
+
+# ------------------------------------------------------------------ case a
+echo "case a: a 45 m-old managed sandbox is selected (default 30m window)"
+ps_row "$OLD_ID" "$OLD" running 2700 true "$RUN" "$TRIAL" >"$PS_FILE"
+reap
+check "exit code" 0 "$rc"
+check_has "selected" "selected" "$out"
+check_has "plan shows the age" "45m" "$out"
+check_has "plan shows the run" "$RUN" "$out"
+check "nothing removed in plan mode" 0 "$(removals)"
+check_has "summary names the plan" "plan only; 1 selected" "$out"
+
+# ------------------------------------------------------- case b: age gate
+echo "case b: the same container 2 m old is younger than the live-gate window"
+ps_row "$OLD_ID" "$OLD" running 120 true "$RUN" "$TRIAL" >"$PS_FILE"
+reap
+check "exit code" 0 "$rc"
+check_has "skip reason" "younger than the live-gate window" "$out"
+check_lacks "not selected" "selected" "$out"
+check_has "says nothing to reap" "nothing to reap" "$out"
+check "nothing removed" 0 "$(removals)"
+# A tighter window selects the same 2 m-old container: the age is the gate.
+reap --older-than 90s
+check_has "90s window selects it" "selected" "$out"
+
+# --------------------------------------------------- case c: managed label
+echo "case c: a container without benchy.managed=true is skipped"
+ps_row "$OLD_ID" "$OLD" running 2700 "" "$RUN" "$TRIAL" >"$PS_FILE"
+reap
+check_has "skip reason" "benchy.managed is not true" "$out"
+check_has "says nothing to reap" "nothing to reap" "$out"
+check "nothing removed" 0 "$(removals)"
+ps_row "$OLD_ID" "$OLD" running 2700 false "$RUN" "$TRIAL" >"$PS_FILE"
+reap --yes
+check_has "managed=false is skipped too" "benchy.managed is not true" "$out"
+check "nothing removed even with --yes" 0 "$(removals)"
+
+# ------------------------------------------------------- case d: run=none
+echo "case d: benchy.run=none is never selected (a human judges those)"
+ps_row "$OLD_ID" "benchy-agent-fdab860260" running 93600 true none "" >"$PS_FILE"
+reap --yes
+check_has "skip reason" "benchy.run is none" "$out"
+check "nothing removed" 0 "$(removals)"
+
+# ------------------------------------------------------ case e: name prefix
+echo "case e: a name that does not start with benchy- is skipped"
+ps_row "$OLD_ID" "postgres-db" running 2700 true "$RUN" "$TRIAL" >"$PS_FILE"
+reap
+check_has "skip reason" "name does not start with benchy-" "$out"
+check "nothing removed" 0 "$(removals)"
+
+# ------------------------------------- case f: --run without --yes is a plan
+echo "case f: --run <id> without --yes prints the plan and removes nothing"
+YOUNG_ID=bbbbbbbbbbbb YOUNG=benchy-trial_bafb-agent-180eb39f9b
+YOUNG_RUN=run_1111222233334444 YOUNG_TRIAL=trial_bafbdf1034603f50
+{ ps_row "$YOUNG_ID" "$YOUNG" running 120 true "$YOUNG_RUN" "$YOUNG_TRIAL"
+  ps_row "$OLD_ID" "$OLD" running 2700 true "$RUN" "$TRIAL"; } >"$PS_FILE"
+reap --run "$YOUNG_RUN"
+check "exit code" 0 "$rc"
+check_has "names the run's sandbox" "$YOUNG" "$out"
+check_has "selected despite its age" "selected" "$out"
+check_has "the other run is skipped" "benchy.run is not $YOUNG_RUN" "$out"
+check "no removal invoked" 0 "$(removals)"
+check_has "summary names the plan" "plan only; 1 selected" "$out"
+
+# ----------------------------------- case g: --yes reaps and echoes identity
+echo "case g: --yes reaps only the selected container and echoes id+name+run+age"
+reap --older-than 30m --yes
+check "exit code" 0 "$rc"
+check "exactly one removal" 1 "$(removals)"
+check_has "removal names the id" "rm -f $OLD_ID" "$(cat "$DOCKER_LOG")"
+check_lacks "young sandbox untouched" "$YOUNG_ID" "$(cat "$DOCKER_LOG")"
+check_has "removal echo carries id" "reaped $OLD_ID" "$out"
+check_has "removal echo carries name" "$OLD " "$out"
+check_has "removal echo carries run" "$RUN" "$out"
+check_has "removal echo carries age" "45m" "$out"
+check_has "summary counts the reap" "reaped 1 of 1" "$out"
+# An explicitly named run is reaped whatever its age, once --yes is given.
+reap --run "$YOUNG_RUN" --yes
+check "exit code" 0 "$rc"
+check "named run removed" 1 "$(removals)"
+check_has "named run id" "rm -f $YOUNG_ID" "$(cat "$DOCKER_LOG")"
+check_has "named run echoed" "reaped $YOUNG_ID $YOUNG $YOUNG_RUN 2m" "$out"
+
+# -------------------------------------------------- case h: no docker daemon
+echo "case h: an unreachable daemon exits 0 and says so"
+: >"$PS_FILE"
+FAKE_DOCKER_DOWN=1 reap
+check "exit code" 0 "$rc"
+check_has "says so" "docker daemon unreachable" "$out"
+check_has "says nothing to reap" "nothing to reap" "$out"
+check "no removal attempted" 0 "$(removals)"
+
+echo
+if [ "$fail" -eq 0 ]; then
+  echo "PASS: $pass checks"
+  exit 0
+fi
+echo "FAIL: $fail failed, $pass passed"
+exit 1

@@ -285,6 +285,15 @@ elif ! run_gate "fireselftest" env -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAU
   # it goes before the 12-minute pytest gate. An unavailable suite is a red gate,
   # never a skip.
   FAILED="fireselftest"
+elif ! run_gate "reapelftest" bash ops/bin/test-container-reap; then
+  # ops/bin/test-container-reap is the acceptance suite for the post-verdict
+  # sandbox reaper (t_350ec0c2). That reaper runs unattended against the LIVE
+  # Docker daemon after every gate, so a regression there can remove a running
+  # container: it must cost the PR its green, not wait for a human to run the
+  # suite. Every case puts a fake `docker` first on PATH -- no daemon, no repo,
+  # no network -- and it takes seconds, so it goes before the 12-minute pytest
+  # gate. An unavailable suite is a red gate, never a skip.
+  FAILED="reapelftest"
 else
   # The gate host must be able to build the harness image, so a missing Docker
   # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
@@ -320,6 +329,28 @@ fi
 
 echo "finished $(date -Is)" >>"$LOG"
 
+# Host hygiene AFTER the verdict (t_350ec0c2). The suite is run under
+# `timeout -k`, so a killed gate leaves managed sandbox containers `Up` with
+# nothing to own them: no Python teardown can run under SIGKILL, and
+# `benchy clean --containers` refuses running containers by design. The ops
+# reaper ages out anything a live gate could still own (default 30m against a
+# ~18m bounded suite), so this is one best-effort call, after `post_status`, and
+# its failure is logged but never allowed to change the verdict. Resolved from
+# LOCAL_CI_ROOT so a copied gate or a test root without the script simply skips.
+REAP_BIN="$ROOT/ops/bin/container-reap.sh"
+finish() {
+  local rc="$1"
+  {
+    echo "--- container-reap --older-than 30m --yes (best effort, post-verdict) ---"
+    if [ -f "$REAP_BIN" ]; then
+      bash "$REAP_BIN" --older-than 30m --yes 2>&1 || echo "container-reap: failed (ignored)"
+    else
+      echo "container-reap: not installed at $REAP_BIN; nothing to reap"
+    fi
+  } >>"$LOG"
+  exit "$rc"
+}
+
 # $SHA was read before the ~12-minute run. If the PR head moved (a push, a
 # rebase, a merge of master), the result belongs to a head nobody can merge on,
 # while the new head would carry no status at all. Re-read the head *before any
@@ -350,7 +381,7 @@ Full log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`
 $TAIL
 \`\`\`" >/dev/null 2>&1 || true
   echo "TIMEOUT PR #$PR $SHA after ${TIMED_OUT}s in $FAILED"
-  exit 1
+  finish 1
 elif [ -z "$FAILED" ]; then
   post_status success "local gates: suites + pytest + security passed (${SHA:0:12})"
   "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] green
@@ -358,7 +389,7 @@ elif [ -z "$FAILED" ]; then
 \`local-ci\` passed on \`${SHA:0:12}\`: suite self-tests (lock, sweep, guard) + full \`pytest -q\` + \`scripts/security_audit.py\`.
 Log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`" >/dev/null 2>&1 || true
   echo "GREEN PR #$PR $SHA"
-  exit 0
+  finish 0
 else
   post_status failure "local gates failed: $FAILED (${SHA:0:12})"
   TAIL=$(tail -n 30 "$LOG" 2>/dev/null | sed 's/`/\\`/g')
@@ -370,5 +401,5 @@ else
 $TAIL
 \`\`\`" >/dev/null 2>&1 || true
   echo "RED PR #$PR $SHA at $FAILED"
-  exit 1
+  finish 1
 fi

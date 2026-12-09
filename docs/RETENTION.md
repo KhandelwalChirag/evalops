@@ -81,6 +81,22 @@ planning and deletion, an image that gained a container, or a filesystem path
 that no longer matches the planned item is skipped and reported under
 `skipped`.
 
+Because `benchy clean --containers` only ever removes **stopped** containers, a
+container left running by a killed gate has no owner: the local gate runs the
+suite under `timeout -k`, so a suite that is SIGTERMed and then SIGKILLed can
+leave its sandboxes `Up` with no Python teardown able to run. `ops/bin/container-reap.sh`
+fills exactly that gap from the ops plane, not from retention: it selects a
+container only when its name starts with `benchy-`, it carries
+`benchy.managed=true`, `benchy.run` is present and is not `none`, it is running,
+and it is at least `--older-than` old (default `30m`, comfortably beyond the
+~18-minute bounded suite, so a live gate's sandboxes can never be selected).
+`--run run_<id> --yes` is the explicit operator override for a named dead run.
+It plans by default and removes only with `--yes`, it never touches
+`benchy.run=none` containers or anything unmanaged, and it is separate from
+`benchy clean` so the "retention never deletes a running container" invariant
+stays literally true while a killed gate's orphans still get reaped. The gate
+calls it once, best effort, after the verdict is posted.
+
 ## Disk preflight
 
 Every `benchy run start` and `benchy demo` performs a `statvfs` check on the
