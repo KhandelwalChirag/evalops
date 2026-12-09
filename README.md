@@ -1,11 +1,14 @@
 # Benchy
 
-**Hands-off benchmarking and evaluation for coding agents.** Connect a repository,
-pick benchmarks and models, and get a reproducible, defensible result — locally,
-with the evidence to prove it.
+**A complete hands-off benchmarking suite for coding agents.** Point it at a
+repository, pick benchmarks and models, and get a reproducible, defensible result
+with evidence you can verify offline — without building the environment by hand.
 
 Local-first by default: one API, one worker, and a web console on your machine,
-SQLite and filesystem storage, no account, no hosted service, no telemetry.
+SQLite and filesystem storage, no account, no hosted service, no telemetry. The
+measurement kernel inside the suite — task/recipe/trial, verifier isolation,
+gateway, taxonomy, content-addressed evidence — is the `evalops` package that
+ships with it; it is one component, not a separate product to adopt.
 
 ![Benchy run console](docs/benchy/images/run-console.png)
 
