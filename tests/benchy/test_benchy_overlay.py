@@ -103,6 +103,12 @@ def test_overlay_write_is_confined_and_digest_is_manifest_identity(tmp_path, set
         ("context/..", "overlay.escape", "x"),
         (".git/config", "overlay.excluded_dir", "x"),
         ("runtime/.env", "overlay.secret_path", "x"),
+        # Rule 5's set is write_harness's ignore list (.aws, .ssh) plus the probe
+        # read guard's (.p12, .pfx) — anchored, so .aws.bak stays legal below.
+        ("context/.aws", "overlay.secret_path", "x"),
+        ("context/.ssh", "overlay.secret_path", "x"),
+        ("context/server.p12", "overlay.secret_path", "x"),
+        ("context/server.pfx", "overlay.secret_path", "x"),
         ("context/blob.bin", "overlay.binary", "a\x00b"),
         ("context/huge.txt", "overlay.too_large", "x" * (200 * 1024 + 1)),
         ("context/a/b/c/d.txt", "overlay.too_large", "x"),
@@ -221,6 +227,32 @@ def test_overlay_write_is_confined_and_digest_is_manifest_identity(tmp_path, set
     assert excinfo.value.code == "overlay.budget_exhausted"
     agent.tools.overlay_writes = 0
     assert _state(overlay_root) == before_overlay
+
+    # Path-type collisions are not legal destinations (§1.2 rule 4), in either
+    # order: target-is-a-directory and parent-is-not-a-directory are refused as
+    # overlay.zone before any temp file exists, so the tree hash never moves and
+    # no .overlay-tmp is left behind (it would be counted, digested and tarred).
+    collide_agent, collide_root = _agent(
+        inventory, source, {"manifest": deepcopy(baseline["manifest"])}, tmp_path / "probe-collide"
+    )
+    collide_agent.call("fs.write", path="context/p", content="x")
+    frozen = _state(collide_root)
+    with pytest.raises(ToolPolicyError) as excinfo:
+        collide_agent.call("fs.write", path="context/p/q", content="x")
+    assert excinfo.value.code == "overlay.zone", str(excinfo.value)
+    assert _state(collide_root) == frozen
+
+    collide_agent.call("fs.write", path="context/d/q", content="x")
+    frozen = _state(collide_root)
+    with pytest.raises(ToolPolicyError) as excinfo:
+        collide_agent.call("fs.write", path="context/d", content="x")
+    assert excinfo.value.code == "overlay.zone", str(excinfo.value)
+    assert _state(collide_root) == frozen
+    assert not [item for item in collide_root.rglob("*") if item.name.endswith(".overlay-tmp")]
+
+    # Rule 5 stays anchored: these names only *contain* a denied token.
+    assert collide_agent.call("fs.write", path="context/.aws.bak", content="x")["path"] == "context/.aws.bak"
+    assert collide_agent.call("fs.write", path="context/my.ssh.txt", content="x")["path"] == "context/my.ssh.txt"
 
     # Rule 12's accept arm: FROM <base_image> plus a package-manager RUN is the
     # overlay's real use case and must stay expressible.

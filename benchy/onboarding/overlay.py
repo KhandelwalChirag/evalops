@@ -48,12 +48,16 @@ RUN_PREFIXES = (
     ("bundle",),
 )
 
-# Rule 5: the secret-name patterns already used for bundle/workspace scanning.
+# Rule 5: the secret-name patterns already used for bundle/workspace scanning —
+# the probe's read guard (``agent.py``: .env*, .pem/.key/.p12/.pfx, id_rsa*) plus
+# ``write_harness``'s ignore list (``base.py``: .aws, .ssh). Anchored to the whole
+# name or the suffix, so ``.aws.bak`` and ``my.ssh.txt`` stay legal.
 _SECRET_NAME_PATTERNS = tuple(
     re.compile(p)
     for p in (
         r"secret", r"credential", r"^id_rsa", r"^\.env", r"\.env$", r"\.pem$",
         r"\.key$", r"^\.npmrc$", r"^\.pypirc$", r"^\.netrc$",
+        r"^\.aws$", r"^\.ssh$", r"\.p12$", r"\.pfx$",
     )
 )
 
@@ -137,6 +141,32 @@ def _check_tree_budget(root: Path, target: Path, extra_bytes: int, path: str) ->
         _refuse("overlay.too_large", f"the overlay is limited to {MAX_FILES} files", path)
     if sum(item.stat().st_size for item in others) + extra_bytes > MAX_TREE_BYTES:
         _refuse("overlay.too_large", "the overlay tree is limited to 1 MiB", path)
+
+
+def _check_destination_type(root: Path, target: Path, path: str) -> None:
+    """Refuse a destination whose type makes the write impossible (§1.2 rule 4).
+
+    A target that already exists as a directory, or a parent component that
+    exists as anything but a directory, is not a legal file destination inside
+    a zone. Both are refused with ``overlay.zone`` *before* a temp file is
+    created, so a failed write cannot leave a ``.overlay-tmp`` in the tree.
+    """
+    root_path = Path(root).resolve()
+    relative = target.relative_to(root_path).parts
+    for index in range(1, len(relative)):
+        ancestor = root_path.joinpath(*relative[:index])
+        if ancestor.exists() and not ancestor.is_dir():
+            _refuse(
+                "overlay.zone",
+                f"{ancestor.relative_to(root_path).as_posix()} is a file, not a directory",
+                path,
+            )
+    if target.is_dir():
+        _refuse(
+            "overlay.zone",
+            f"{target.relative_to(root_path).as_posix()} is a directory, not a file",
+            path,
+        )
 
 
 def _dockerfile_instructions(text: str) -> list[str]:
@@ -316,13 +346,20 @@ def write_overlay_file(
     if len(data) > MAX_FILE_BYTES:
         _refuse("overlay.too_large", "a single overlay file is limited to 200 KiB", str(path))
     _check_tree_budget(root_path, target, len(data), str(path))
+    _check_destination_type(root_path, target, str(path))
     relative = target.relative_to(root_path.resolve()).as_posix()
     if relative == DOCKERFILE:
         _check_dockerfile(data.decode("utf-8"), base_image, str(path))
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.parent / f".{target.name}.overlay-tmp"
-    temporary.write_bytes(data)
-    os.replace(temporary, target)
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, target)
+    except BaseException:
+        # Never leave a temp file inside the overlay: it would be counted,
+        # digested and tarred by the next propose (§1.7).
+        temporary.unlink(missing_ok=True)
+        raise
     return {
         "path": relative,
         "sha256": sha256_bytes(data),
