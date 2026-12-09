@@ -42,6 +42,13 @@ PYTEST_TIMEOUT="${LOCAL_CI_PYTEST_TIMEOUT:-2700}"
 # job's own kill an hour later -- the PR sat on `pending` all day (t_ae7736eb).
 # -k SIGKILLs the tree 30 s after the bound so the pass always ends itself.
 PYTEST_KILL_AFTER=30
+# Tests never get the product's default port or the operator's live home
+# (t_64ffb812). 127.0.0.1:8787 is the console a stranger opens after the launch
+# post; a suite that binds it, or a gate that lets a test inherit it, puts
+# whatever is serving there at the mercy of the tests. A distinct free port and
+# a scratch home are pinned for the pytest step below and written to the log, so
+# "no test used the product default" is a fact a run can be audited for.
+DEFAULT_PRODUCT_PORT="${BENCHY_DEFAULT_PORT:-8787}"
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
@@ -181,6 +188,49 @@ export UV_PROJECT_ENVIRONMENT="$WT/.venv"
 SWEEP_SELFTEST_DIR="$WT/.sweepselftest"
 mkdir -p "$SWEEP_SELFTEST_DIR/tmp" "$SWEEP_SELFTEST_DIR/state" 2>/dev/null || true
 
+# The port and home the suite runs against (t_64ffb812). The port is free and
+# never the product default; the home is scratch inside the worktree, so a test
+# that starts a server cannot write the operator's ~/.benchy. Both are chosen
+# once per run and recorded in the log below.
+TEST_HOME="$WT/.benchy-test-home"
+TEST_PORT=$(python3 - "$DEFAULT_PRODUCT_PORT" <<'PY'
+import socket, sys
+
+default = int(sys.argv[1])
+
+
+def free(port: int) -> bool:
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+for candidate in range(default + 14, default + 63):  # 8801..8849 for 8787
+    if candidate != default and free(candidate):
+        print(candidate)
+        break
+else:  # no free port in the band: an ephemeral one is still not the default
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        print(sock.getsockname()[1])
+PY
+)
+# A gate that cannot name a distinct test port must not run the suite at all:
+# an empty BENCHY_PORT would silently hand the tests the product default, which
+# is the failure this line exists to prevent (t_64ffb812).
+case "$TEST_PORT" in
+  ''|*[!0-9]*) echo "local-ci: cannot pick a test port (python3 missing?)" >&2; exit 2 ;;
+esac
+if [ "$TEST_PORT" = "$DEFAULT_PRODUCT_PORT" ]; then
+  echo "local-ci: test port $TEST_PORT is the product default; refusing" >&2
+  exit 2
+fi
+
 run_gate() {
   local name="$1"; shift
   echo "=== $name ===" >>"$LOG"
@@ -201,6 +251,9 @@ TIMED_OUT=""
   echo "PR #$PR  $URL"
   echo "head $SHA  base $BASE  branch $BRANCH"
   echo "started $(date -Is)"
+  # The audit line for t_64ffb812: what the suite was allowed to use, and the
+  # product default it was not. A run whose tests bound 8787 cannot hide it here.
+  echo "test env: BENCHY_PORT=$TEST_PORT (product default $DEFAULT_PRODUCT_PORT is reserved for the live console) BENCHY_HOME=$TEST_HOME"
 } >"$LOG"
 
 if ! run_gate "venv" uv venv --python 3.12; then
@@ -294,6 +347,7 @@ else
   # verdict and the TERM trap still interrupts `wait` (t_48169610). -k 30 is the
   # SIGKILL backstop, so a suite that ignores TERM cannot outlive the bound.
   if run_gate "pytest" env BENCHY_REQUIRE_DOCKER=1 \
+      BENCHY_PORT="$TEST_PORT" BENCHY_HOME="$TEST_HOME" \
       timeout -k "$PYTEST_KILL_AFTER" "$PYTEST_TIMEOUT" uv run pytest -q; then
     if ! run_gate "security" uv run python scripts/security_audit.py; then
       FAILED="security"
