@@ -533,6 +533,166 @@ GATESTUB
 test_behind_head_is_updated_before_gating
 
 # ---------------------------------------------------------------------------
+# 20b) test-behind-by-ancestry
+# ---------------------------------------------------------------------------
+# "Is this head behind master?" must be answered by the object graph, never by
+# `mergeStateStatus`. On 2026-12-09 five reviewed PRs (#127 #119 #116 #115 #113)
+# sat at `mergeStateStatus: UNKNOWN` while every head was several commits behind
+# master: the BEHIND arm never fired, and their `local-ci: failure` -- a red that
+# master itself had already fixed -- is terminal, so nothing could move them for
+# nine hours (t_96bf89e5).
+#
+# The decision is exercised against REAL git and REAL commits, with a local bare
+# repo standing in for origin: a stub that answers "behind" proves nothing about
+# a sweep that never asks git at all. The checkout's own
+# refs/remotes/origin/master is deliberately rewound before case (a), so that
+# case only passes if the sweep decides on a freshly fetched base instead of on
+# whatever ref happened to be lying around.
+test-behind-by-ancestry() {
+  local S="$T/ancestry"
+  local ST="$S/state" REPO="$S/repo" ORIGIN="$S/origin.git"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$REPO"
+
+  # --- one real object graph: master is two commits ahead of the PR head ----
+  git init -q --bare "$ORIGIN"
+  git -C "$REPO" init -q
+  git -C "$REPO" symbolic-ref HEAD refs/heads/master
+  # `origin` is a local path: no network and no gh, but `git fetch` is real.
+  git -C "$REPO" config protocol.file.allow always
+  local i
+  for i in 1 2 3 4 5; do
+    printf 'c%s\n' "$i" > "$REPO/head.txt"
+    git -C "$REPO" add head.txt
+    git -C "$REPO" -c user.name=t -c user.email=t@example.invalid commit -q -m "c$i"
+  done
+  local C3 C5 H_NEW
+  C3=$(git -C "$REPO" rev-parse 'master~2')   # the PR head: two commits behind
+  C5=$(git -C "$REPO" rev-parse master)       # the base that head does not contain
+  H_NEW=2222222222222222222222222222222222222222
+  git -C "$REPO" remote add origin "$ORIGIN"
+  git -C "$REPO" push -q origin master:master
+  git -C "$REPO" fetch -q origin master
+  check anc-fixture-behind-by 2 "$(git -C "$REPO" rev-list --count "$C3..origin/master")"
+
+  # gh stub: the same shape as case 20's, plus `pr update-branch` recording that
+  # it was asked and installing the head GitHub creates.
+  cat > "$S/home/.local/bin/gh" <<'GHANC'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    case "$*" in
+      *"--json comments"*) printf '{"comments":[]}\n' ;;
+      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+    esac ;;
+  "pr update-branch")
+    [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
+    cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr merge") exit 0 ;;
+  "run list")
+    prev=""; f=""; hsha=""
+    for a in "$@"; do
+      case "$prev" in
+        --commit) hsha="$a" ;;
+        --branch) f="runs.master.json" ;;
+      esac
+      prev="$a"
+    done
+    if [ -n "$f" ]; then cat "$FAKE_STATE/$f" 2>/dev/null || printf '[]\n'
+    elif [ -n "$hsha" ]; then
+      printf '[{"databaseId":900,"status":"completed","conclusion":"success","headSha":"%s","createdAt":"2026-12-09T01:00:00Z"}]\n' "$hsha"
+    else printf '[]\n'; fi ;;
+  "run view")
+    printf '{"jobs":[{"name":"docker","conclusion":"success"},{"name":"test (3.13)","conclusion":"success"}]}\n' ;;
+  "api repos/"*)
+    sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
+    if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
+    printf '[]\n'; exit 0 ;;
+  *) exit 1 ;;
+esac
+GHANC
+  # Gate stub: records the PR and the head it was handed. No git stub anywhere in
+  # $S/home/.local/bin, so the sweep runs the real binary against $REPO.
+  cat > "$S/bin/gate" <<'GATEANC'
+#!/bin/sh
+printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
+sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "$FAKE_STATE/view.json" 2>/dev/null | head -1 >> "$FAKE_GATE_SHA_LOG"
+exit 0
+GATEANC
+  chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
+
+  sweeper() {
+    HOME="$S/home" LOCAL_CI_ROOT="$REPO" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
+      FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" bash "$SWEEP"
+  }
+  resetA() {
+    rm -rf "$ST" "$S/lock" "$S/sweep.log"; mkdir -p "$ST"
+    : > "$S/gh.calls"; : > "$S/gate.calls"; : > "$S/gate.sha"
+  }
+  # one_pr <number> <head> <merge state, as GitHub reports it>
+  one_pr() {
+    printf '[{"number":%s,"updatedAt":"2026-12-09T00:32:00Z","mergeStateStatus":"%s","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' \
+      "$1" "$3" > "$ST/prs.json"
+    printf '{"headRefOid":"%s","mergeStateStatus":"%s"}\n' "$2" "$3" > "$ST/view.json"
+  }
+
+  echo "  a) mergeStateStatus UNKNOWN + head two commits behind -> update-branch once, stale head not gated"
+  resetA
+  one_pr 127 "$C3" UNKNOWN
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_NEW" > "$ST/view.updated.json"
+  # Leave the checkout believing master is C3. Only a fetch before the decision
+  # can see the two commits the head lacks -- the online shape of #127.
+  git -C "$REPO" update-ref refs/remotes/origin/master "$C3"
+  out=$(sweeper 2>&1); rc=$?
+  check anc-unknown-exit 0 "$rc"
+  check anc-unknown-update-once 1 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+  check_has anc-unknown-update-cmd "pr update-branch 127" "$(cat "$S/gh.calls")"
+  # The stale head is not gated and its status is not even read: a verdict on a
+  # tree that can no longer merge is not information.
+  check anc-stale-not-gated 0 "$(grep -cF "$C3" "$S/gate.sha")"
+  check anc-stale-no-status-read 0 "$(grep -cF "commits/$C3" "$S/gh.calls")"
+  check anc-unknown-new-head-gated "$H_NEW" "$(head -1 "$S/gate.sha")"
+  check_has anc-unknown-log-reason "ancestry" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  b) the same PR with a head that contains master -> no update-branch call"
+  resetA
+  one_pr 128 "$C5" UNKNOWN
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_NEW" > "$ST/view.updated.json"
+  out=$(sweeper 2>&1); rc=$?
+  check anc-current-exit 0 "$rc"
+  check anc-current-no-update 0 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+  # Not "nothing happened": the current head still goes to the gate.
+  check anc-current-gated "$C5" "$(head -1 "$S/gate.sha" 2>/dev/null)"
+
+  echo "  c) an up-to-date head with local-ci: failure is still terminal"
+  resetA
+  one_pr 129 "$C5" UNKNOWN
+  printf '[{"context":"local-ci","state":"failure","created_at":"2026-12-09T00:32:00Z"}]\n' \
+    > "$ST/statuses.$C5.json"
+  out=$(sweeper 2>&1); rc=$?
+  check anc-red-exit 0 "$rc"
+  check anc-red-no-update 0 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+  check anc-red-not-gated 0 "$(grep -c . "$S/gate.calls")"
+  check_has anc-red-log "local-ci is failure; not gating" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  d) a head this checkout cannot resolve is 'cannot tell', never 'behind'"
+  # The safety half: git's 1 is "no" but 128 is "I do not know", and reading the
+  # latter as BEHIND would update-branch every PR in a checkout that cannot
+  # answer -- a host-time sink, not a gate.
+  resetA
+  one_pr 130 9999999999999999999999999999999999999999 UNKNOWN
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_NEW" > "$ST/view.updated.json"
+  out=$(sweeper 2>&1); rc=$?
+  check anc-unresolvable-exit 0 "$rc"
+  check anc-unresolvable-no-update 0 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+}
+
+test-behind-by-ancestry
+
+# ---------------------------------------------------------------------------
 # 21) test_gate_bound_and_signals
 # ---------------------------------------------------------------------------
 # A hung suite must cost a bounded time and leave a resolved status, and a
