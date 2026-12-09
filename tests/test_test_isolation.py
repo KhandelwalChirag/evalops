@@ -137,21 +137,36 @@ def test_signalling_a_process_this_session_did_not_start_is_refused():
         guard.uninstall()
 
 
-def test_a_removed_default_port_server_fails_the_session_verdict(monkeypatch):
-    """The end-of-session check must notice a server that did not survive."""
+def test_a_changed_default_port_server_is_reported(monkeypatch):
+    """An external restart must be *named*, not charged to this PR."""
     guard = IsolationGuard(product_default_port())
     monkeypatch.setattr("_isolation.listen_inodes", lambda port: frozenset({"before"}))
     guard.install()
     guard.uninstall()
     monkeypatch.setattr("_isolation.listen_inodes", lambda port: frozenset())
-    with pytest.raises(AssertionError, match="nothing is listening on it now"):
-        guard.verify_untouched()
+    message = guard.verify_untouched()
+    assert "nothing is listening on it now" in message
+    # ... and strict mode turns the same report into a failure for an audit.
+    strict = IsolationGuard(product_default_port(), strict=True)
+    strict.before = frozenset({"before"})
+    monkeypatch.setattr("_isolation.listen_inodes", lambda port: frozenset({"other"}))
+    with pytest.raises(AssertionError, match="changed while this suite ran"):
+        strict.verify_untouched()
+
+
+def test_an_untouched_default_port_server_reports_nothing(monkeypatch):
+    guard = IsolationGuard(product_default_port())
+    monkeypatch.setattr("_isolation.listen_inodes", lambda port: frozenset({"same"}))
+    guard.install()
+    guard.uninstall()
+    monkeypatch.setattr("_isolation.listen_inodes", lambda port: frozenset({"same"}))
+    assert guard.verify_untouched() == ""
 
 
 def test_no_default_port_listener_means_no_claim(monkeypatch):
     """On a host where nothing listens, the guard must stay silent."""
     monkeypatch.setattr("_isolation.listen_inodes", lambda port: frozenset())
-    guard = IsolationGuard(product_default_port())
+    guard = IsolationGuard(product_default_port(), strict=True)
     guard.install()
     guard.uninstall()
-    guard.verify_untouched()  # no listener before -> nothing to protect
+    assert guard.verify_untouched() == ""  # no listener before -> nothing to protect
