@@ -26,6 +26,8 @@ from benchy.execution.base import (
     SandboxError,
     apply_fsdiff,
     build_fsdiff,
+    harness_tree_hash,
+    harness_tree_snapshot,
     safe_relative,
     seed_file,
     snapshot_tree,
@@ -157,6 +159,9 @@ class DockerGroup:
 
     def tree_hash(self, path: str | None = None) -> str:
         return self.sandbox.tree_hash(path)
+
+    def tree_file_hashes(self, path: str | None = None) -> dict[str, str]:
+        return self.sandbox.tree_file_hashes(path)
 
     def snapshot(self) -> dict[str, str]:
         """Capture the workspace as text for full checkpoint fsdiff payloads.

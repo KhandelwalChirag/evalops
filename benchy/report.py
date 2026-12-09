@@ -182,6 +182,48 @@ def _capability_snapshot(store: Store, run: Run) -> dict[str, Any]:
     }
 
 
+def _overlay_block(harness: Any) -> dict[str, Any]:
+    """The §1.3 ``metadata.overlay`` block of the run's harness, or ``{}``."""
+    manifest = (getattr(harness, "manifest", None) or {}) if harness is not None else {}
+    metadata = manifest.get("metadata") or {}
+    overlay = metadata.get("overlay") if isinstance(metadata, dict) else None
+    return dict(overlay) if isinstance(overlay, dict) else {}
+
+
+def harness_tree_integrity(trials: list[Trial], overlay_digest: str) -> dict[str, Any]:
+    """Run-level projection of the per-trial §1.4 surface-1 assertion.
+
+    One trial is the common case; with several, the run is identical only when
+    every trial that recorded an assertion was identical, and the first mismatch
+    supplies the reported pair and ``changed_paths``.
+    """
+    entries = [
+        dict((trial.verification or {}).get("harness_tree") or {})
+        for trial in trials
+        if (trial.verification or {}).get("harness_tree")
+        and "identical" in ((trial.verification or {}).get("harness_tree") or {})
+    ]
+    if not entries:
+        return {}
+    # Report the first *mismatching* pair when there is one, so a run whose
+    # ``identical`` is False is explained by the pair printed next to it.
+    first = next(
+        (entry for entry in entries if entry.get("identical") is not True), entries[0]
+    )
+    changed: list[str] = []
+    for entry in entries:
+        changed.extend(str(path) for path in entry.get("changed_paths") or [])
+    payload: dict[str, Any] = {
+        "harness_tree_before": first.get("harness_tree_before", ""),
+        "harness_tree_after": first.get("harness_tree_after", ""),
+        "identical": all(entry.get("identical") is True for entry in entries),
+        "overlay_digest": overlay_digest,
+    }
+    if changed:
+        payload["changed_paths"] = changed[:50]
+    return payload
+
+
 def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
     trials = store.list_trials(run.run_id)
     actions = store.list_actions(run.run_id)
@@ -206,6 +248,14 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
     excluded = [t for t in trials if t.excluded]
     scored = passed + failed
     terminal = [t for t in trials if t.state in {TrialState.VERDICT, TrialState.DEAD}]
+    try:
+        harness_row = store.get_harness(run.spec.harness_manifest_id)
+    except Exception:  # noqa: BLE001 - a report must render without the manifest row
+        harness_row = None
+    overlay_block = _overlay_block(harness_row)
+    harness_integrity = harness_tree_integrity(
+        trials, str(overlay_block.get("digest") or "")
+    )
     unknown_price_calls = sum(
         int(_gateway(t).get("unknown_price_calls", 0)) for t in trials
     )
@@ -653,6 +703,22 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         budget = (t.verification or {}).get("budget")
         if budget:
             row["evidence"] = dict(budget)
+        if t.failure_class is FailureClass.HARNESS_TREE_MUTATED:
+            tree = (t.verification or {}).get("harness_tree") or {}
+            if tree:
+                row["evidence"] = {
+                    key: tree[key]
+                    for key in (
+                        "surface",
+                        "leg",
+                        "harness_tree_before",
+                        "harness_tree_after",
+                        "overlay_digest",
+                        "harness_dir",
+                        "changed_paths",
+                    )
+                    if key in tree
+                }
         exclusions.append(row)
     per_model_rows = []
     for row in sorted(per_model.values(), key=lambda r: r["model_id"]):
@@ -716,6 +782,8 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         ],
         "all_terminal_trials_have_evidence": all(bool(t.evidence) for t in terminal),
     }
+    if harness_integrity:
+        integrity["harness_tree"] = harness_integrity
     return {
         "schema_version": 1,
         "generated_at": now(),
@@ -1104,6 +1172,34 @@ class EvidenceService:
         if self.store is None or self.artifacts is None:
             raise RuntimeError("export requires the local store")
         run = self.store.get_run(run_id)
+        try:
+            harness_row = self.store.get_harness(run.spec.harness_manifest_id)
+        except Exception:  # noqa: BLE001 - an old bundle must still export
+            harness_row = None
+        overlay_block = _overlay_block(harness_row)
+        # §4 item 2: when the manifest declares an overlay, its tar (already
+        # stored content-addressed by the write path) becomes a run artifact, so
+        # ``export_bundle`` copies it and ``verify_bundle`` checks the bytes.
+        if (
+            self.artifacts is not None
+            and overlay_block.get("digest")
+            and overlay_block.get("artifact_sha256")
+        ):
+            try:
+                overlay_bytes = self.artifacts.get_bytes(
+                    str(overlay_block["artifact_sha256"])
+                )
+            except FileNotFoundError:
+                overlay_bytes = b""
+            if overlay_bytes:
+                self.artifacts.put_run_bytes(
+                    self.store,
+                    run_id,
+                    overlay_bytes,
+                    f"overlay-{str(overlay_block['digest'])[:12]}.tar",
+                    kind="overlay",
+                    media_type="application/x-tar",
+                )
         bundle = self.settings.run_bundle_dir(run_id)
         if bundle.exists():
             shutil.rmtree(bundle)
@@ -1147,11 +1243,8 @@ class EvidenceService:
             "plan": run.plan.to_dict() if run.plan else None,
             "harness": {
                 "manifest_id": run.spec.harness_manifest_id,
-                "content_hash": (
-                    self.store.get_harness(run.spec.harness_manifest_id).content_hash
-                    if self.store.get_harness(run.spec.harness_manifest_id)
-                    else ""
-                ),
+                "content_hash": harness_row.content_hash if harness_row else "",
+                **({"overlay": dict(overlay_block)} if overlay_block else {}),
             },
             "benchmark": (
                 {
@@ -1333,6 +1426,47 @@ class EvidenceService:
             events_sha = sha256_file(events_path)
             if manifest.get("events_sha256") and events_sha != manifest["events_sha256"]:
                 errors.append("events.jsonl hash mismatch")
+        # §4 item 3: offline consistency of the overlay evidence. These are
+        # additive checks on fields that already exist; the layout is unchanged.
+        integrity = ((manifest.get("summary") or {}).get("integrity")) or {}
+        harness_overlay = ((manifest.get("harness") or {}).get("overlay")) or {}
+        overlay_digest = str(harness_overlay.get("digest") or "")
+        tree_assertion = integrity.get("harness_tree")
+        if tree_assertion is None:
+            if overlay_digest:
+                errors.append(
+                    "harness_tree_assertion_missing: an overlay manifest has no "
+                    "integrity.harness_tree assertion"
+                )
+        elif tree_assertion.get("identical") is not True:
+            errors.append(
+                "harness_tree_assertion_missing: integrity.harness_tree does not "
+                "record a byte-identical harness tree"
+            )
+        if overlay_digest:
+            if str((tree_assertion or {}).get("overlay_digest") or "") != overlay_digest:
+                errors.append(
+                    "overlay_digest_mismatch: integrity.harness_tree.overlay_digest "
+                    "does not match metadata.overlay.digest"
+                )
+            declared_sha = str(harness_overlay.get("artifact_sha256") or "")
+            overlay_artifacts = [
+                item for item in artifacts if item.get("kind") == "overlay"
+            ]
+            matching = [
+                item
+                for item in overlay_artifacts
+                if not declared_sha or str(item.get("sha256") or "") == declared_sha
+            ]
+            if not overlay_artifacts or not matching:
+                errors.append(
+                    "overlay_artifact_missing: the manifest declares an overlay but "
+                    "the bundle carries no matching overlay artifact"
+                )
+            else:
+                errors.extend(
+                    self._verify_overlay_bytes(bundle, matching[0], overlay_digest)
+                )
         verification = manifest.get("summary", {}).get("verification", {})
         for item in verification.get("detail", []):
             verdicts = set(item.get("verdicts") or [])
@@ -1419,6 +1553,37 @@ class EvidenceService:
             signature=signature_info,
             sbom=sbom_info,
         )
+
+    def _verify_overlay_bytes(
+        self, bundle: Path, artifact: dict[str, Any], digest: str
+    ) -> list[str]:
+        """Recompute ``hash_tree`` over the overlay tar's bytes, offline."""
+        import io
+        import tarfile
+        import tempfile
+
+        from evalops.core.hashing import hash_tree
+
+        sha = str(artifact.get("sha256") or "")
+        path = bundle / "artifacts" / sha
+        if not path.exists():
+            return [f"overlay_artifact_missing: no blob for {sha[:12]}…"]
+        try:
+            with tempfile.TemporaryDirectory(prefix="benchy-overlay-verify-") as tmp:
+                with tarfile.open(fileobj=io.BytesIO(path.read_bytes()), mode="r:") as archive:
+                    try:
+                        archive.extractall(tmp, filter="data")
+                    except TypeError:  # pragma: no cover - Python < 3.12
+                        archive.extractall(tmp)
+                actual = hash_tree(tmp)
+        except (OSError, tarfile.TarError, ValueError) as exc:
+            return [f"overlay_digest_mismatch: overlay artifact is unreadable ({exc})"]
+        if actual != digest:
+            return [
+                "overlay_digest_mismatch: the overlay tar's hash_tree "
+                f"{actual} does not match metadata.overlay.digest {digest}"
+            ]
+        return []
 
     def _secret_scan(self, bundle: Path) -> list[str]:
         errors: list[str] = []
