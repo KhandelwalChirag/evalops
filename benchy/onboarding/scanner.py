@@ -647,16 +647,16 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
                 "artifact": "response.txt",
                 "content": "ok",
                 "instruction": "Create response.txt containing exactly: ok",
-                "max_steps": 4,
             },
             "install_pin": install_pin,
         },
     }
     # Canonicalise through the kernel manifest contract so ids and hashes are
     # the same objects the planner consumes.
+    from benchy.harness_budget import stamp_budget
     from evalops.contracts.harness import HarnessManifest
 
-    canonical = HarnessManifest.from_dict(manifest)
+    canonical = HarnessManifest.from_dict(stamp_budget(manifest))
     return {
         "manifest": canonical.to_dict(),
         "confidence": confidence,
