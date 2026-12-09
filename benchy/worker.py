@@ -7,12 +7,16 @@ is requeued with `LEASE_LOST` and disclosed.
 
 from __future__ import annotations
 
+import os
+import socket
 import threading
 import time
 from typing import Any, Callable, Optional
 
+from benchy import build_info
 from benchy.artifacts import ArtifactStore
 from benchy.config import Settings
+from benchy.errors import Conflict
 from benchy.execution.factory import GroupManager
 from benchy.executor import TrialExecutor
 from benchy.hashing import now, now_at_least
@@ -72,6 +76,15 @@ class Worker:
         self.runs = runs
         self.holder_id = holder_id
         self.node_id = node_id
+        # Identity of *this process*. One home has one worker: a second one is
+        # refused at start, because two workers on one queue revoke each
+        # other's live leases as "worker restarted" (LEASE_LOST, t_84f3c7ef).
+        self.host = socket.gethostname() or "localhost"
+        self._started_at = time.time()
+        # Nanoseconds, not seconds: two Worker objects in one process (tests,
+        # an embedded API) must not collide on the same key.
+        self.worker_key = f"{self.host}:{os.getpid()}:{time.time_ns()}"
+        self._last_registry_beat = 0.0
         # A callable that executes one claimed setup job. Durable setup jobs are
         # opt-in so a bare Worker (tests, embedded use) never grows a dependency
         # on the setup service.
@@ -98,9 +111,52 @@ class Worker:
 
     # -- lifecycle --------------------------------------------------------
 
+    def _registry_ttl_s(self) -> float:
+        return max(15.0, float(self.settings.heartbeat_s) * 3)
+
+    def claim_home(self) -> None:
+        """Register this process as the home's one worker, or refuse.
+
+        Called before ``recover``: recovery revokes ACTIVE leases held under
+        this worker identity, so a worker that is going to be refused must not
+        run it against another live process's queue.
+        """
+        others = self.store.register_worker(
+            worker_key=self.worker_key,
+            host=self.host,
+            pid=os.getpid(),
+            holder_id=self.holder_id,
+            build=build_info.executing_identity(),
+            ttl_s=self._registry_ttl_s(),
+        )
+        if not others:
+            self._last_registry_beat = time.time()
+            return
+        other = others[0]
+        raise Conflict(
+            "another benchy worker is executing this home: "
+            f"{build_info.describe(other['build'])}, pid {other['pid']} on {other['host']} "
+            f"(holder {other['holder_id']}). Two workers on one queue expire each "
+            "other's live leases and report LEASE_LOST, so this process will not "
+            "start a second one. Stop the other worker, or give this one its own "
+            "BENCHY_HOME."
+        )
+
+    def _registry_beat(self) -> None:
+        # A heartbeat row, not a hot loop: one UPDATE a second is enough for a
+        # 15 s TTL and keeps the queue poll free of write amplification.
+        if time.time() - self._last_registry_beat < 1.0:
+            return
+        self._last_registry_beat = time.time()
+        try:
+            self.store.heartbeat_worker(self.worker_key)
+        except Exception:  # noqa: BLE001 - a heartbeat must never stop the worker
+            pass
+
     def start(self) -> "Worker":
         if self._thread and self._thread.is_alive():
             return self
+        self.claim_home()
         self.recover(fresh_process=True)
         self._thread = threading.Thread(target=self._loop, name="benchy-worker", daemon=True)
         self._thread.start()
@@ -118,6 +174,10 @@ class Worker:
             setup_threads = list(self._setup_inflight.values())
         for thread in setup_threads:
             thread.join(timeout=5)
+        try:
+            self.store.unregister_worker(self.worker_key)
+        except Exception:  # noqa: BLE001 - shutdown must not raise on the registry
+            pass
 
     @property
     def running(self) -> bool:
@@ -140,6 +200,7 @@ class Worker:
 
     def tick(self) -> int:
         self.cycles += 1
+        self._registry_beat()
         self.service_preempt_requests()
         self.service_setup_jobs()
         self.expire_leases()
@@ -796,7 +857,29 @@ class Worker:
     # -- test / CLI helpers ----------------------------------------------
 
     def drain(self, timeout_s: float = 60.0) -> None:
-        """Process work until the queue is empty or the timeout expires."""
+        """Process work until the queue is empty or the timeout expires.
+
+        A drain is a short-lived worker, so it claims the home like one: a
+        `benchy up` that starts mid-drain is refused instead of revoking this
+        process's live leases as "worker restarted" (t_84f3c7ef). When another
+        worker already owns the home the drain does nothing — the caller waits
+        for that worker (``demo.wait_for_run``) rather than racing it.
+        """
+        try:
+            self.claim_home()
+        except Conflict:
+            return
+        was_running = self.running
+        try:
+            self._drain(timeout_s)
+        finally:
+            if not was_running:
+                try:
+                    self.store.unregister_worker(self.worker_key)
+                except Exception:  # noqa: BLE001 - shutdown must not raise
+                    pass
+
+    def _drain(self, timeout_s: float) -> None:
         deadline = time.time() + timeout_s
         self.recover()
         while time.time() < deadline:
