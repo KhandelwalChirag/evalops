@@ -32,6 +32,26 @@ class Conflict(BenchyError):
     title = "Conflict"
 
 
+class HandoffBlocked(Conflict):
+    """A refused handoff that carries a structured BLOCKED/UNSUPPORTED verdict.
+
+    Stays a ``Conflict`` so every existing ``except Conflict`` caller and the
+    409 problem+json contract keep working; the verdict rides alongside.
+    """
+
+    status = 409
+    code = "HANDOFF_BLOCKED"
+    title = "Handoff blocked"
+
+    def __init__(self, verdict: dict, *, detail: str = ""):
+        verdict = dict(verdict or {})
+        super().__init__(detail or str(verdict.get("diagnosis") or self.title))
+        self.verdict = verdict
+        if self.verdict.get("status") == "UNSUPPORTED":
+            self.code = "HANDOFF_UNSUPPORTED"
+            self.title = "Handoff unsupported"
+
+
 class PolicyError(BenchyError):
     status = 403
     code = "POLICY_BLOCKED"

@@ -26,7 +26,7 @@ from benchy.context import AppContext
 from benchy.costing import display_cost, normalize_status
 from benchy.demo import run_demo, wait_for_run
 from benchy.doctor import run_doctor
-from benchy.errors import BenchyError
+from benchy.errors import BenchyError, HandoffBlocked
 from benchy.hashing import canonical_json
 from benchy.launch import dashboard_source, dashboard_url
 from benchy.report import EvidenceService
@@ -37,6 +37,7 @@ EXIT_FAILED_MEASUREMENT = 1
 EXIT_USAGE = 2
 EXIT_INFRA = 3
 EXIT_DEGRADED = 4  # API reachable but not reporting status=ok
+EXIT_BLOCKED = 4  # handoff refused: the printed verdict is BLOCKED/UNSUPPORTED
 
 
 def _print(value: Any, as_json: bool = False) -> None:
@@ -1092,7 +1093,28 @@ def _parse_arm_specs(values: list[str] | None) -> list[dict[str, Any]]:
     return [_parse_arm_spec(value) for value in (values or [])]
 
 
+def _print_handoff_verdict(verdict: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        _print(verdict, True)
+        return
+    print(f"status     {verdict.get('status')}")
+    print(
+        f"harness    {verdict.get('manifest_id')} "
+        f"{verdict.get('harness_status')}"
+    )
+    for gate in verdict.get("failing_gates") or []:
+        required = "  required" if gate.get("required") else ""
+        print(f"gate       {gate.get('name')}  {gate.get('status')}{required}")
+    print(f"diagnosis  {verdict.get('diagnosis')}")
+    print(f"next       {verdict.get('next_step')}")
+    artifact = verdict.get("artifact") or {}
+    if artifact:
+        print(f"artifact   {artifact.get('path')}  sha256={artifact.get('sha256')}")
+
+
 def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
+    """Evaluate a repo. Exit codes: 0 ok, 1 failed measurement, 2 usage, 4 blocked."""
+
     context = _local_context(args)
     try:
         models = [m.strip() for m in args.model.split(",") if m.strip()]
@@ -1113,21 +1135,26 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return EXIT_USAGE
         handoff = context.handoff()
-        payload = handoff.evaluate(
-            repo_url=args.repo,
-            commit=args.commit,
-            subdir=args.subdir,
-            benchmark_version_id=args.benchmark,
-            task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
-            model_refs=models,
-            arms=arms,
-            benchmark_family=args.family,
-            freeze=not args.no_freeze,
-            trials_per_task=args.trials,
-            verification_repeats=args.repeats,
-            wait=not args.no_wait,
-            timeout_s=args.timeout,
-        )
+        try:
+            payload = handoff.evaluate(
+                repo_url=args.repo,
+                commit=args.commit,
+                subdir=args.subdir,
+                benchmark_version_id=args.benchmark,
+                task_ids=[t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else [],
+                model_refs=models,
+                arms=arms,
+                benchmark_family=args.family,
+                freeze=not args.no_freeze,
+                trials_per_task=args.trials,
+                verification_repeats=args.repeats,
+                wait=not args.no_wait,
+                timeout_s=args.timeout,
+            )
+        except HandoffBlocked as exc:
+            # A refusal is a verdict, not a crash: print it and exit 4.
+            _print_handoff_verdict(exc.verdict, args.json)
+            return EXIT_BLOCKED
         _print(payload, args.json)
         if "arms" in payload:
             if not args.json:
@@ -1284,7 +1311,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     run_parser = sub.add_parser("run", help="run lifecycle")
-    run_sub = run_parser.add_subparsers(dest="run_command")
+    run_sub = run_parser.add_subparsers(required=True)
     p = run_sub.add_parser("start", help="create, plan, and start a run")
     common(p)
     p.add_argument("--harness", required=True)
@@ -1375,7 +1402,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # harness
     harness = sub.add_parser("harness", help="harness onboarding")
-    h_sub = harness.add_subparsers(dest="harness_command")
+    h_sub = harness.add_subparsers(required=True)
     p = h_sub.add_parser("scan", help="clone, scan, propose, and gate a repo")
     common(p, needs_api=False)
     p.add_argument("--repo", required=True, help="HTTPS repo URL or fixture://demo-harness")
@@ -1427,7 +1454,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # benchmarks
     benchmarks = sub.add_parser("benchmarks", help="benchmark catalog")
-    b_sub = benchmarks.add_subparsers(dest="benchmarks_command")
+    b_sub = benchmarks.add_subparsers(required=True)
     p = b_sub.add_parser("list", help="list benchmark versions")
     common(p)
     p.set_defaults(func=cmd_benchmarks_list)
@@ -1461,7 +1488,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # models
     models = sub.add_parser("models", help="model catalog and endpoints")
-    m_sub = models.add_subparsers(dest="models_command")
+    m_sub = models.add_subparsers(required=True)
     p = m_sub.add_parser("list", help="list models")
     common(p)
     p.add_argument("--provider", default="")
@@ -1533,7 +1560,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # agents / settings
     agents = sub.add_parser("agents", help="onboarding agent traces")
-    a_sub = agents.add_subparsers(dest="agents_command")
+    a_sub = agents.add_subparsers(required=True)
     p = a_sub.add_parser("list", help="list agent runs")
     common(p)
     p.set_defaults(func=cmd_agents_list)
@@ -1543,8 +1570,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_settings)
 
     handoff = sub.add_parser("handoff", help="repository evaluation handoff (repo -> run -> checkpoints -> repair)")
-    hf_sub = handoff.add_subparsers(dest="handoff_command")
+    hf_sub = handoff.add_subparsers(required=True)
     p = hf_sub.add_parser("evaluate", help="clone, gate, freeze, plan, run, repair, and verify a repo")
+    p.description = (
+        "Clone, gate, freeze, plan, run, repair, and verify a repo. A repo that "
+        "fails the onboarding gates prints a BLOCKED/UNSUPPORTED verdict (with the "
+        "artifact path and sha256) and exits 4 (EXIT_BLOCKED)."
+    )
     common(p, needs_api=False)
     p.add_argument("--repo", required=True, help="HTTPS repo URL, file path, or fixture://demo-harness")
     p.add_argument("--commit", default="")
@@ -1582,11 +1614,11 @@ def build_parser() -> argparse.ArgumentParser:
     from benchy.providers_cli import register_providers_subcommands
 
     providers = sub.add_parser("providers", help="execution providers and conformance")
-    pr_sub = providers.add_subparsers(dest="providers_command")
+    pr_sub = providers.add_subparsers(required=True)
     register_providers_subcommands(pr_sub)
 
     nodes = sub.add_parser("nodes", help="execution nodes (drain/preempt)")
-    nd_sub = nodes.add_subparsers(dest="nodes_command")
+    nd_sub = nodes.add_subparsers(required=True)
     nd_sub._register_providers = None  # placeholder for symmetry
     # Reuse Track-V handlers under the nodes namespace.
     p = nd_sub.add_parser("list", help="list registered nodes")
@@ -1609,7 +1641,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=lambda args: _providers_nodes_preempt(args))
 
     autoscale = sub.add_parser("autoscale", help="autoscaling status and policy")
-    as_sub = autoscale.add_subparsers(dest="autoscale_command")
+    as_sub = autoscale.add_subparsers(required=True)
 
     p = as_sub.add_parser("status", help="show autoscaling state")
     p.add_argument("--json", action="store_true")
@@ -1633,8 +1665,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not getattr(args, "command", None):
         parser.print_help()
         return EXIT_OK
+    func = getattr(args, "func", None)
+    if func is None:
+        # A parent command with no runnable action must not crash on args.func.
+        parser.print_help(sys.stderr)
+        return EXIT_USAGE
     try:
-        return int(args.func(args))
+        return int(func(args))
     except ApiError as exc:
         print(f"API error ({exc.status}): {exc.payload.get('detail', exc.payload)}", file=sys.stderr)
         return EXIT_INFRA if exc.status == 0 else EXIT_USAGE
