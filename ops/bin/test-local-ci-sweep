@@ -1556,5 +1556,174 @@ FIRESUITE
 
 test_gate_reds_on_a_cron_fire_failure
 
+# ---------------------------------------------------------------------------
+# 30-32) the other three gate arms: a red step reds the gate, it is not
+#        swallowed by its own `FAILED=` line
+# ---------------------------------------------------------------------------
+# Case 29 proved the verdict for `fireselftest`; a per-arm mutation sweep then
+# found the same fail-open still live for `install`, `lockselftest` and
+# `hostedselftest` (t_1a9bf730). Replacing one arm's `FAILED="<arm>"` with `:`
+# -- the arm, its step and the step's exit code all stay -- leaves the whole
+# file at pass=198 fail=0 on 401f9b7, measured per arm. No case runs those three
+# steps against the real gate, so a discarded verdict has nothing to red, and
+# the gate posts `success` on a red suite. A shape pin cannot see it (the arm
+# line is untouched), and case 29's fixture cannot either: its stale/head-moved
+# control reds the FIRST uv call, so it never reaches `install` and nothing
+# exercises the later arms. Only running the gate and reading the status it
+# posts can. Deleting one of those arms is caught by the same red half: a gate
+# that never runs the step cannot fail at it either.
+#
+# gate_arm_case <arm> <pr> <step-exit> <sha> -- one nested gate run. Every step
+# before <arm> passes via a stand-in, `run pytest` passes and records that the
+# gate got past the suites, and <arm>'s own step returns <step-exit>:
+#   install        -> the `uv pip install` stub exits <step-exit>
+#   lockselftest   -> the worktree's test-local-ci-sweep stand-in does
+#   hostedselftest -> the worktree's test-hosted-ci-gate stand-in does
+# Exposes ARM_GH_LOG/ARM_UV_LOG/ARM_LOGF/ARM_LOCK for the caller's assertions
+# and returns the gate's exit code. Nested with stubs, so no live suite runs and
+# the gate cannot recurse into this file.
+gate_arm_case() {
+  local arm="$1" pr="$2" step_rc="$3" sha="$4"
+  local S="$T/armgate-$arm-$pr"
+  local install_rc=0
+  [ "$arm" = install ] && install_rc="$step_rc"
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci"
+  ARM_GH_LOG="$S/gh.calls"; ARM_UV_LOG="$S/uv.calls"; ARM_LOCK="$S/lock"
+  ARM_LOGF="$S/root/ops/reports/ci/pr-$pr-${sha:0:12}.log"
+
+  cat > "$S/home/.local/bin/gh" <<'GHARM'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHARM
+  # uv stub: `venv` passes, `run pytest` passes and records that the gate got
+  # past every suite, so a red at <arm> is told apart from a red at pytest.
+  # `pip install` is the install arm's step under test; the other two arms need
+  # it to pass so the chain can reach their step.
+  cat > "$S/home/.local/bin/uv" <<'UVARM'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python") exit 0 ;;
+  "pip install") exit "${FAKE_INSTALL_RC:-0}" ;;
+  "run pytest") echo "3 passed in 0.10s"; exit 0 ;;
+  "run python") exit 0 ;;
+esac
+exit 0
+UVARM
+  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  local wt="$S/root/.worktrees/ci-pr-$pr"
+  rm -rf "$S/lock" "$wt"; mkdir -p "$wt/ops/bin"
+  printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+    "$sha" "$pr" > "$S/pr-$pr.json"
+  # Passing stand-ins for every suite the gate runs; <arm>'s stand-in is then
+  # rewritten to the verdict this half wants. A missing stand-in is a 127 at
+  # that step, which would red the gate for the fixture's reason, not the arm's
+  # (t_3e220b56).
+  local suite
+  for suite in test-local-ci-sweep test-lead-sweep test-hosted-ci-gate \
+      test-shared-checkout-guard test-watchdog-worktrees test-cron-fire-guard; do
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/$suite"
+  done
+  case "$arm" in
+    lockselftest)   printf '#!/bin/sh\nexit %s\n' "$step_rc" > "$wt/ops/bin/test-local-ci-sweep" ;;
+    hostedselftest) printf '#!/bin/sh\nexit %s\n' "$step_rc" > "$wt/ops/bin/test-hosted-ci-gate" ;;
+  esac
+
+  HOME="$S/home" FAKE_GH_LOG="$ARM_GH_LOG" FAKE_UV_LOG="$ARM_UV_LOG" \
+    FAKE_INSTALL_RC="$install_rc" FAKE_PR_JSON="$S/pr-$pr.json" \
+    LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+    LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+    bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
+}
+
+test_gate_reds_on_an_install_failure() {
+  # 40-hex SHAs, built from repeated runs so the literals cannot drift.
+  local SHA_RED SHA_OK rc rc2 lk
+  SHA_RED="$(printf 'a%.0s' {1..8})$(printf '5%.0s' {1..32})"
+  SHA_OK="$(printf 'b%.0s' {1..8})$(printf '6%.0s' {1..32})"
+
+  echo "  a) acceptance: a RED install reds the gate at install, no pytest"
+  gate_arm_case install 903 1 "$SHA_RED"; rc=$?
+  check install-red-exit 1 "$rc"
+  check_has install-red-status "state=failure" \
+    "$(grep -F "statuses/$SHA_RED" "$ARM_GH_LOG" 2>/dev/null | tail -1)"
+  check_has install-red-description "local gates failed: install" \
+    "$(grep -F "statuses/$SHA_RED" "$ARM_GH_LOG" 2>/dev/null | tail -1)"
+  check_has install-red-log "=== install exit=1 ===" "$(cat "$ARM_LOGF" 2>/dev/null)"
+  check install-red-no-pytest 0 "$(grep -c 'run pytest' "$ARM_UV_LOG" 2>/dev/null)"
+  [ -d "$ARM_LOCK" ] && lk=present || lk=gone
+  check install-red-lock-released gone "$lk"
+
+  echo "  b) a green install lets the gate reach pytest and post success"
+  gate_arm_case install 904 0 "$SHA_OK"; rc2=$?
+  check install-green-exit 0 "$rc2"
+  check_has install-green-status "state=success" \
+    "$(grep -F "statuses/$SHA_OK" "$ARM_GH_LOG" 2>/dev/null | tail -1)"
+  check_has install-green-log "=== install exit=0 ===" "$(cat "$ARM_LOGF" 2>/dev/null)"
+  check install-green-pytest 1 "$(grep -c 'run pytest' "$ARM_UV_LOG" 2>/dev/null)"
+}
+
+test_gate_reds_on_a_lock_selftest_failure() {
+  local SHA_RED SHA_OK rc rc2 lk
+  SHA_RED="$(printf 'c%.0s' {1..8})$(printf '7%.0s' {1..32})"
+  SHA_OK="$(printf 'd%.0s' {1..8})$(printf '8%.0s' {1..32})"
+
+  echo "  a) acceptance: a RED lock suite reds the gate at lockselftest, no pytest"
+  gate_arm_case lockselftest 905 1 "$SHA_RED"; rc=$?
+  check lockselftest-red-exit 1 "$rc"
+  check_has lockselftest-red-status "state=failure" \
+    "$(grep -F "statuses/$SHA_RED" "$ARM_GH_LOG" 2>/dev/null | tail -1)"
+  check_has lockselftest-red-description "local gates failed: lockselftest" \
+    "$(grep -F "statuses/$SHA_RED" "$ARM_GH_LOG" 2>/dev/null | tail -1)"
+  check_has lockselftest-red-log "=== lockselftest exit=1 ===" "$(cat "$ARM_LOGF" 2>/dev/null)"
+  check lockselftest-red-no-pytest 0 "$(grep -c 'run pytest' "$ARM_UV_LOG" 2>/dev/null)"
+  [ -d "$ARM_LOCK" ] && lk=present || lk=gone
+  check lockselftest-red-lock-released gone "$lk"
+
+  echo "  b) a green lock suite lets the gate reach pytest and post success"
+  gate_arm_case lockselftest 906 0 "$SHA_OK"; rc2=$?
+  check lockselftest-green-exit 0 "$rc2"
+  check_has lockselftest-green-status "state=success" \
+    "$(grep -F "statuses/$SHA_OK" "$ARM_GH_LOG" 2>/dev/null | tail -1)"
+  check_has lockselftest-green-log "=== lockselftest exit=0 ===" "$(cat "$ARM_LOGF" 2>/dev/null)"
+  check lockselftest-green-pytest 1 "$(grep -c 'run pytest' "$ARM_UV_LOG" 2>/dev/null)"
+}
+
+test_gate_reds_on_a_hosted_selftest_failure() {
+  local SHA_RED SHA_OK rc rc2 lk
+  SHA_RED="$(printf 'e%.0s' {1..8})$(printf '9%.0s' {1..32})"
+  SHA_OK="$(printf 'f%.0s' {1..8})$(printf 'a%.0s' {1..32})"
+
+  echo "  a) acceptance: a RED hosted suite reds the gate at hostedselftest, no pytest"
+  gate_arm_case hostedselftest 907 1 "$SHA_RED"; rc=$?
+  check hostedselftest-red-exit 1 "$rc"
+  check_has hostedselftest-red-status "state=failure" \
+    "$(grep -F "statuses/$SHA_RED" "$ARM_GH_LOG" 2>/dev/null | tail -1)"
+  check_has hostedselftest-red-description "local gates failed: hostedselftest" \
+    "$(grep -F "statuses/$SHA_RED" "$ARM_GH_LOG" 2>/dev/null | tail -1)"
+  check_has hostedselftest-red-log "=== hostedselftest exit=1 ===" "$(cat "$ARM_LOGF" 2>/dev/null)"
+  check hostedselftest-red-no-pytest 0 "$(grep -c 'run pytest' "$ARM_UV_LOG" 2>/dev/null)"
+  [ -d "$ARM_LOCK" ] && lk=present || lk=gone
+  check hostedselftest-red-lock-released gone "$lk"
+
+  echo "  b) a green hosted suite lets the gate reach pytest and post success"
+  gate_arm_case hostedselftest 908 0 "$SHA_OK"; rc2=$?
+  check hostedselftest-green-exit 0 "$rc2"
+  check_has hostedselftest-green-status "state=success" \
+    "$(grep -F "statuses/$SHA_OK" "$ARM_GH_LOG" 2>/dev/null | tail -1)"
+  check_has hostedselftest-green-log "=== hostedselftest exit=0 ===" "$(cat "$ARM_LOGF" 2>/dev/null)"
+  check hostedselftest-green-pytest 1 "$(grep -c 'run pytest' "$ARM_UV_LOG" 2>/dev/null)"
+}
+
+test_gate_reds_on_an_install_failure
+test_gate_reds_on_a_lock_selftest_failure
+test_gate_reds_on_a_hosted_selftest_failure
+
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
