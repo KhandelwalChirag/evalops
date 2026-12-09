@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "updated_at": "2026-12-09T20:10:00Z",
+  "updated_at": "2026-12-09T21:20:00Z",
   "posts": [
     {
       "id": "mkt-2026-12-04-01",
-      "status": "for_human",
+      "status": "published",
       "drafted_for": "2026-12-04",
       "created_at": "2026-12-04T15:20:00+05:30",
       "pillar": "benchmark literacy",
@@ -24,11 +24,14 @@
         "quote": "Because the verifier restores test files but not binaries, a scripted agent that edits no source file and replaces python3 with a script printing PASSED scores 1.",
         "result": "verbatim match; 'Scale AI Research' confirmed as the author affiliation; the abstract confirms re-grading in a clean container",
         "caveat": "paper says 'fresh copy of the task image' / 'clean container' — draft's 'fresh image' is the same mechanism"
-      }
+      },
+      "published_at": "2026-12-09",
+      "published_via": "human copy-paste (X automation context blocked, card t_f8677b02)",
+      "url": "unknown"
     },
     {
       "id": "mkt-2026-12-04-02",
-      "status": "for_human",
+      "status": "published",
       "drafted_for": "2026-12-04",
       "created_at": "2026-12-04T15:20:00+05:30",
       "pillar": "benchmark literacy",
@@ -49,11 +52,14 @@
         "table_5": "Tier 1 = 382-396 (76.4-79.2%), 8 systems | Tier 2 = 362-378, 12 | Tier 3 = 352-359, 10",
         "result": "every number in the draft matches the abstract or Table 5; 285+51=336 and 500-164=336 are consistent",
         "caveat": "paper states tiers are descriptive and non-rejection does not establish equivalence — draft does not overclaim"
-      }
+      },
+      "published_at": "2026-12-09",
+      "published_via": "human copy-paste (X automation context blocked, card t_f8677b02)",
+      "url": "unknown"
     },
     {
       "id": "mkt-2026-12-05-01",
-      "status": "for_human",
+      "status": "published",
       "drafted_for": "2026-12-05",
       "created_at": "2026-12-05T12:46:00+05:30",
       "pillar": "benchmark literacy (cost truth)",
@@ -74,11 +80,14 @@
         "figure_1": "Success 28.6% (Claude Code) / 42.9% (Codex) / 33.3% (Pi); cost per run $26.26 / $23.32 / $12.24; caption: 'No success-rate gap is statistically detectable, yet Claude Code costs 2.1x as much as Pi with only 1.3x as many turns.'",
         "result": "2.1x, Terminal-Bench 4.0, Claude Fable 5 and the 'no statistically detectable gap' phrasing all match the abstract and Figure 1 caption verbatim",
         "caveat": "figure shows Codex at a higher point estimate (42.9% vs 28.6%); the paper's claim is non-detectability at their sample size, and the draft repeats that exact phrasing rather than saying success was equal"
-      }
+      },
+      "published_at": "2026-12-09",
+      "published_via": "human copy-paste (X automation context blocked, card t_f8677b02)",
+      "url": "unknown"
     },
     {
       "id": "mkt-2026-12-05-02",
-      "status": "for_human",
+      "status": "published",
       "drafted_for": "2026-12-05",
       "created_at": "2026-12-05T12:46:00+05:30",
       "pillar": "benchmark literacy (isolation)",
@@ -100,11 +109,14 @@
         "appendix_a3": "node fetch() POST to RAMURE_PROXY_URL + '/openai/v1/chat/completions' authorized with OPENAI_API_KEY, answered by gpt-5.4-nano-2026-03-17 with 'OK.'",
         "result": "585, 30, and the token discovery match the note verbatim; the Harbor/Inspect sentence is METR's own summary point, not our inference",
         "caveat": "the exposed harness was METR's custom Ramure build, not Harbor or Inspect themselves; the draft's 'allow the same' refers to the design property METR attributes to them"
-      }
+      },
+      "published_at": "2026-12-09",
+      "published_via": "human copy-paste (X automation context blocked, card t_f8677b02)",
+      "url": "unknown"
     },
     {
       "id": "mkt-2026-12-08-01",
-      "status": "for_human",
+      "status": "published",
       "drafted_for": "2026-12-08",
       "created_at": "2026-12-08T12:55:00+05:30",
       "pillar": "benchmark literacy (contamination)",
@@ -130,11 +142,14 @@
           "at": "2026-12-08T13:05:00+05:30",
           "why": "original crop rendered in forced dark mode (light grey text on near-black) while the day's other asset was light; re-cut to light and tightened from 18 lines to 7 so the sentence reads on a phone"
         }
-      ]
+      ],
+      "published_at": "2026-12-09",
+      "published_via": "human copy-paste (X automation context blocked, card t_f8677b02)",
+      "url": "unknown"
     },
     {
       "id": "mkt-2026-12-08-02",
-      "status": "for_human",
+      "status": "published",
       "drafted_for": "2026-12-08",
       "created_at": "2026-12-08T12:55:00+05:30",
       "pillar": "benchmark literacy (verifier stability)",
@@ -155,11 +170,14 @@
         "reexec_quote": "Re-executing 1,929 selected agent-version/task evaluations from the Darwin Gödel Machine's archive preserved best-agent selection and system-variant ranking",
         "result": "1,929, 23 and 7 all verbatim in the abstract; 7/23 = 30% supports 'a third' in why_it_travels",
         "caveat": "the 1,929 are selected evaluations, not an exhaustive rerun; the host, image and grader comparisons are labelled exploratory, and the paper says its conclusions concern accepted patches and fixed-history decisions — the draft claims only that verdicts moved with the host, not that the models' failures were wrong"
-      }
+      },
+      "published_at": "2026-12-09",
+      "published_via": "human copy-paste (X automation context blocked, card t_f8677b02)",
+      "url": "unknown"
     },
     {
       "id": "mkt-2026-12-09-01",
-      "status": "for_human",
+      "status": "published",
       "drafted_for": "2026-12-09",
       "created_at": "2026-12-08T13:40:00+05:30",
       "pillar": "proof",
@@ -179,11 +197,14 @@
         "quote": "manifest summary: attempted 4, scored 4, excluded 0, errored 0, passed 3, failed 1; audit: trials_with_retries 1, tamper_events 1; bundle digest present",
         "result": "the bundle does carry denominator, exclusions, retry counts, tamper events and a digest; the post lists the fields, it does not quote fixture scores as model results",
         "caveat": "the demo bundle is a fake harness (harness: fake, model: fake-model); real runs in runs/ are n=1 per task, so no post may quote a pass rate yet"
-      }
+      },
+      "published_at": "2026-12-09",
+      "published_via": "human copy-paste (X automation context blocked, card t_f8677b02)",
+      "url": "unknown"
     },
     {
       "id": "mkt-2026-12-09-02",
-      "status": "for_human",
+      "status": "published",
       "drafted_for": "2026-12-09",
       "created_at": "2026-12-08T13:40:00+05:30",
       "pillar": "product thesis",
@@ -203,7 +224,10 @@
         "quote": "README: 'Hands-off benchmarking and evaluation for coding agents - reproducible results with offline-verifiable evidence.' LAUNCH-POST.md: 'It is not a leaderboard and not a hosted service.'",
         "result": "the post restates the brand positioning and the launch post's own line; nothing new is claimed",
         "caveat": "no product metric is quoted, so no bundle link is required by the claim rules"
-      }
+      },
+      "published_at": "2026-12-09",
+      "published_via": "human copy-paste (X automation context blocked, card t_f8677b02)",
+      "url": "unknown"
     },
     {
       "id": "mkt-2026-12-10-01",
