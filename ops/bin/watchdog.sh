@@ -19,6 +19,19 @@ venv_sh() {
   else wsl bash -lc "$1"; fi
 }
 
+# Run the API START snippet across that same boundary. It differs from venv_sh
+# on purpose: `wsl bash -lc` returns the moment the snippet returns and then
+# tears its session down, so a snippet that only backgrounds the server and
+# exits is a no-op (no log, no process, health 000 — t_0657eb91, qa round 2).
+# The snippet therefore waits for health in its own session (api_start_snippet).
+# WATCHDOG_START_RUNNER substitutes a runner that models that teardown, so the
+# acceptance suite can pin the deployed shape without a real git-bash host.
+start_sh() {
+  if [ -n "${WATCHDOG_START_RUNNER:-}" ]; then "$WATCHDOG_START_RUNNER" "$1"
+  elif [ -n "${WSL_DISTRO_NAME:-}" ] || [ -d /mnt/c ]; then bash -c "$1"
+  else wsl bash -lc "$1"; fi
+}
+
 # Healthy means the editable install works, not just that the directory shape
 # exists: the 2026-12-02 breakage had pyvenv.cfg and no bin/ at all, and a
 # half-rebuilt venv can have a python that cannot `import benchy`. Detect only:
@@ -369,6 +382,16 @@ SERVICE_CHECKOUT=${BENCHY_SERVICE_DIR:-/home/devstop/benchy-service}
 SERVICE_HOST=${BENCHY_SERVICE_HOST:-127.0.0.1}
 SERVICE_PORT=${BENCHY_SERVICE_PORT:-8787}
 UP_LOG=${BENCHY_UP_LOG:-/tmp/benchy-up.log}
+# The Linux-side helpers this script ships with (ops/bin/...). The snippet handed
+# to WSL must name them in WSL spelling: cron runs this script from git-bash,
+# where its own directory is /c/Users/... and WSL cannot resolve that.
+SELF_BIN=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+case "$SELF_BIN" in
+  /[A-Za-z]/*) SELF_BIN="/mnt/${SELF_BIN:1:1}${SELF_BIN:2}" ;;
+esac
+# Seconds a freshly started server gets to answer health. The wait runs INSIDE
+# the start snippet, not in this caller (see api_start_snippet).
+SERVICE_WAIT=${WATCHDOG_SERVICE_WAIT:-60}
 SERVICE_MODE=''
 SERVICE_ROOT=''
 SERVICE_WHY=''
@@ -391,15 +414,6 @@ service_env() {
   return 1
 }
 
-# Start command for a resolved mode+root, quoted for the WSL snippet.
-service_command() {
-  case "$1" in
-    venv) printf "'%s/.venv/bin/benchy'" "$2" ;;
-    shared) printf "'%s/.venv/bin/python' -m benchy.cli" "$SHARED_ROOT" ;;
-    *) return 1 ;;
-  esac
-}
-
 # Resolve into SERVICE_ROOT; on failure return 1 and set SERVICE_WHY. It sets
 # globals rather than echoing: `x=$(fn)` would run in a subshell and drop the
 # reason and the mode.
@@ -420,8 +434,24 @@ api_healthy() {
   venv_sh "curl -fsS 'http://$SERVICE_HOST:$SERVICE_PORT/api/v1/health' >/dev/null 2>&1"
 }
 
+# Launch on the Linux side. The snippet carries NO shell variables on purpose:
+# `wsl.exe` re-parses the command line, so `$i` / `$(…)` written here would be
+# expanded by an intermediate shell before the Linux bash ran them (observed:
+# the wait loop exited on its first test because `$i` arrived empty). Every
+# value is substituted at build time and the waiting logic lives in
+# ops/bin/benchy-api-start — a real file, directly testable, and the thing that
+# keeps the session open until health answers. Not `benchy-service start`: that
+# one always uses the shared interpreter and its own home/log, while this path
+# stays mode-aware (per-checkout venv or the shared venv) and honours
+# BENCHY_UP_LOG / BENCHY_SERVICE_PORT / BENCHY_HOST.
+api_start_snippet() {
+  # $1 = service root, $2 = venv|shared, $3 = shared checkout
+  printf "bash '%s' '%s' '%s' '%s' '%s' '%s' '%s' '%s'\n" \
+    "$SELF_BIN/benchy-api-start" "$1" "$2" "$3" "$SERVICE_HOST" "$SERVICE_PORT" "$UP_LOG" "$SERVICE_WAIT"
+}
+
 api_check() {
-  local cmd
+  local root rc
   # Health first, and independent of any venv: when the API is up there is
   # nothing to start, so a missing local environment must stay silent.
   api_healthy && return 0
@@ -429,27 +459,25 @@ api_check() {
     add "Benchy API: $SERVICE_WHY"
     return 0
   fi
-  local root=$SERVICE_ROOT
-  cmd=$(service_command "$SERVICE_MODE" "$root") || return 0
-  venv_sh "cd '$root' || exit 1
-if command -v setsid >/dev/null 2>&1; then
-  setsid nohup $cmd up --host '$SERVICE_HOST' --port '$SERVICE_PORT' >'$UP_LOG' 2>&1 < /dev/null &
-else
-  nohup $cmd up --host '$SERVICE_HOST' --port '$SERVICE_PORT' >'$UP_LOG' 2>&1 < /dev/null &
-fi" >/dev/null 2>&1
-  # Give `up` a bounded window to become healthy. 4 s was too short: a cold
-  # start printed "Started server process" and bound the port after the check,
-  # so the watchdog reported "did not start" for a server that then answered
-  # 200 (observed twice on 2026-12-09). 60 s matches ops/bin/benchy-service.
-  local i
-  for i in $(seq 1 60); do
-    if api_healthy; then
-      add "Benchy API was down; started it from $root."
-      return 0
-    fi
-    sleep 1
-  done
-  add "Benchy API is down and did not start from $root (see $UP_LOG)."
+  root=$SERVICE_ROOT
+  rc=0
+  # The helper owns the bounded wait, so it must run in the foreground here:
+  # returning early is what killed the server on the deployed path.
+  start_sh "$(api_start_snippet "$root" "$SERVICE_MODE" "$SHARED_ROOT")" >/dev/null 2>&1 || rc=$?
+  # rc=0 means the snippet itself saw health; re-probe once anyway, because a
+  # server can come up just after the window or die in between.
+  if api_healthy; then
+    add "Benchy API was down; started it from $root."
+    return 0
+  fi
+  # Report what actually happened. "did not start" is only honest for rc=4,
+  # where the binary really did run and the server really did fail to answer.
+  case "$rc" in
+    3) add "Benchy API: cannot start from $root — not a usable checkout (no benchy/__init__.py or no interpreter)." ;;
+    5) add "Benchy API: the start command produced no log at $UP_LOG — it never ran, so the API was not started (root $root)." ;;
+    4) add "Benchy API is down and did not start from $root (see $UP_LOG)." ;;
+    *) add "Benchy API: the start command did not complete from $root — API not started (rc=$rc; the fault is the start path, not the API — see ops/SERVICE.md)." ;;
+  esac
 }
 
 # `--api-only` runs just the API check and prints the messages it would add;

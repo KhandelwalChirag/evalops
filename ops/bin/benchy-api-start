@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# benchy-api-start — launch `benchy up` from a service checkout and hold the
+# calling session open until it answers health.
+#
+# The watchdog calls this ACROSS the git-bash -> `wsl bash -lc` boundary, which
+# returns the moment its snippet returns and then tears that session down. A
+# fire-and-forget launch loses that race: the child is killed before it opens
+# its redirect, so there is no log, no process and health 000, and a bare
+# "did not start" blames the API (t_0657eb91). Holding this script in the
+# foreground is what keeps the child alive, exactly as ops/bin/benchy-service
+# `cmd_start` waits in its own shell.
+#
+# It is a file rather than an inline snippet on purpose: `wsl.exe` re-parses the
+# command line, so a `$i`, `$(…)` or `$((…))` written in the snippet is expanded
+# by an intermediate shell before the Linux bash sees it (observed: the wait
+# loop exited immediately because `$i` arrived empty). The caller passes a
+# single command with every value already substituted.
+#
+# Usage: benchy-api-start <dir> <venv|shared> <shared-root> <host> <port> <log> <wait-seconds>
+# Exit:  0 healthy
+#        3 <dir> is not a usable benchy checkout
+#        4 launched (a log exists) but not healthy inside the window
+#        5 nothing was ever launched (no log appeared at all)
+set -uo pipefail
+
+usage() {
+  echo "usage: benchy-api-start <dir> <venv|shared> <shared-root> <host> <port> <log> <wait-seconds>" >&2
+  exit 2
+}
+[ $# -ge 7 ] || usage
+dir=$1
+mode=$2
+shared=$3
+host=$4
+port=$5
+log=$6
+wait_s=$7
+case $wait_s in ''|*[!0-9]*) usage ;; esac
+
+[ -d "$dir" ] || exit 3
+cd "$dir" || exit 3
+
+# venv: the checkout owns its environment. shared: the one shared venv at the
+# repo root runs this checkout with `python -m benchy.cli` (POLICY §Shared
+# toolchain) — cwd stays the checkout, so `import benchy` resolves to it.
+case $mode in
+  venv)   cmd=("$dir/.venv/bin/benchy") ;;
+  shared) [ -f "$dir/benchy/__init__.py" ] || exit 3
+          cmd=("$shared/.venv/bin/python" -m benchy.cli) ;;
+  *)      exit 3 ;;
+esac
+[ -x "${cmd[0]}" ] || exit 3
+
+# Detach the server so it outlives this shell, then STAY IN THIS SHELL until it
+# answers. Leaving earlier is what killed it across the boundary.
+if command -v setsid >/dev/null 2>&1; then
+  setsid nohup "${cmd[@]}" up --host "$host" --port "$port" >"$log" 2>&1 < /dev/null &
+else
+  nohup "${cmd[@]}" up --host "$host" --port "$port" >"$log" 2>&1 < /dev/null &
+fi
+
+i=0
+while [ "$i" -lt "$wait_s" ]; do
+  if curl -fsS "http://$host:$port/api/v1/health" >/dev/null 2>&1; then exit 0; fi
+  i=$((i + 1))
+  sleep 1
+done
+[ -e "$log" ] || exit 5
+exit 4

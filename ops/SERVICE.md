@@ -73,6 +73,26 @@ local environment exists. Both the probe and `up` use
 variables `benchy-service` reads). `BENCHY_UP_LOG` overrides
 `/tmp/benchy-up.log`.
 
+The launch itself is `ops/bin/benchy-api-start`, which starts `up` from the
+resolved checkout and then **stays in that shell until `/api/v1/health`
+answers** (`WATCHDOG_SERVICE_WAIT`, default 60 s). That foreground wait is not
+cosmetic: cron runs the watchdog in git-bash, the launch crosses
+`wsl bash -lc`, and that session tears down whatever is still attached to it the
+moment its snippet returns — a fire-and-forget launch dies before it opens its
+log, leaving no log, no process and health 000 (2026-12-09, second report on
+`t_0657eb91`). The snippet handed to WSL carries **no shell variables** for the
+same reason (`wsl.exe` re-parses the command line and expands them before the
+Linux shell sees them); every value is an argument.
+
+The report distinguishes the three ways a restart can fail, so a reader is never
+sent to the wrong place:
+
+| what happened | what the watchdog prints |
+| --- | --- |
+| launched, never answered | `API is down and did not start from <root> (see <log>)` |
+| no log at all — nothing ran | `the start command produced no log at <log> — it never ran` |
+| no usable service environment | `no service checkout with an environment — API not started` |
+
 `benchy doctor`'s `dashboard_port` check names the checkout and commit the
 running server reports on `/health`, so a reader never has to guess which tree
 owns port 8787.
