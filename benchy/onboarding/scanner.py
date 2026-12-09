@@ -12,7 +12,7 @@ import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from benchy.hashing import sha256_json, sha256_text
 from benchy.onboarding.overlay import overlay_files, overlay_metadata
@@ -346,7 +346,6 @@ def propose_manifest(
     source: dict[str, str],
     *,
     overlay_root: str | Path | None = None,
-    overlay_rule_ids: Iterable[str] = (),
 ) -> dict[str, Any]:
     family = inventory.harness_family
     name = {
@@ -666,9 +665,7 @@ def propose_manifest(
     # E2a §1.3: the overlay digest is runtime-derived and rides metadata, so it
     # changes manifest_id. There is deliberately no top-level "overlay" key.
     if overlay_root is not None and overlay_files(overlay_root):
-        manifest["metadata"]["overlay"] = overlay_metadata(
-            overlay_root, base_image=base_image, rule_ids=overlay_rule_ids
-        )
+        manifest["metadata"]["overlay"] = overlay_metadata(overlay_root, base_image=base_image)
     # Canonicalise through the kernel manifest contract so ids and hashes are
     # the same objects the planner consumes.
     from benchy.harness_budget import stamp_budget

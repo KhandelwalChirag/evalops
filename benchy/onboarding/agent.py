@@ -315,7 +315,6 @@ class ProbeTools:
         self.overlay_root = Path(overlay_root).resolve() if overlay_root else None
         self.overlay_base_image = ""
         self.overlay_writes = 0
-        self.overlay_rule_ids: list[str] = []
 
     def _confine(self, path: str, *, allow_proposal: bool = False) -> Path:
         candidate = (self.root / path.lstrip("/")).resolve()
@@ -335,7 +334,7 @@ class ProbeTools:
         except OverlayPolicyError as exc:
             raise ToolPolicyError(str(exc), code=exc.code, path=str(path)) from exc
 
-    def write(self, path: str, content: str, rule_id: str = "") -> dict[str, Any]:
+    def write(self, path: str, content: str) -> dict[str, Any]:
         """Add one file to the overlay. The probe repo is never writable."""
         self._confine_overlay(path)
         assert self.overlay_root is not None
@@ -350,8 +349,6 @@ class ProbeTools:
         except OverlayPolicyError as exc:
             raise ToolPolicyError(str(exc), code=exc.code, path=str(path)) from exc
         self.overlay_writes += 1
-        if rule_id:
-            self.overlay_rule_ids.append(str(rule_id))
         return record
 
     def list(self, path: str = ".") -> dict[str, Any]:
@@ -612,9 +609,7 @@ class OnboardingAgent:
             "fs.read": lambda: self.tools.read(kwargs.get("path", "README.md")),
             "fs.stat": lambda: self.tools.stat(kwargs.get("path", ".")),
             "fs.write": lambda: self.tools.write(
-                str(kwargs.get("path", "")),
-                kwargs.get("content", ""),
-                str(kwargs.get("rule_id", "") or ""),
+                str(kwargs.get("path", "")), kwargs.get("content", "")
             ),
             "shell.run": lambda: self.tools.shell(kwargs.get("command", ""), int(kwargs.get("timeout", 30))),
             "git.clone": lambda: self.tools.git_clone(kwargs.get("url", ""), kwargs.get("commit", "")),
@@ -1232,9 +1227,7 @@ class OnboardingAgent:
         probe = metadata.get("probe") if isinstance(metadata.get("probe"), dict) else {}
         base_image = str((probe or {}).get("base_image") or self.tools.overlay_base_image or "")
         try:
-            block = overlay_metadata(
-                root, base_image=base_image, rule_ids=self.tools.overlay_rule_ids
-            )
+            block = overlay_metadata(root, base_image=base_image)
             if self.artifacts is not None:
                 store_overlay(self.artifacts, root)
         except OverlayPolicyError as exc:

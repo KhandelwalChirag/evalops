@@ -16,7 +16,7 @@ import posixpath
 import re
 import tarfile
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, NoReturn
+from typing import Any, NoReturn
 
 from benchy.hashing import hash_tree, sha256_bytes
 
@@ -31,6 +31,22 @@ DOCKERFILE = "Dockerfile"
 ZONE_DIRS = ("context", "runtime")
 EXCLUDED_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
 DENIED_DESTINATIONS = ("/opt/benchy-harness", "/workspace", "/tests")
+
+# Rule 12: after the single FROM <base_image>, the only instruction an overlay
+# may express is a RUN whose leading tokens are one of these package managers.
+RUN_PREFIXES = (
+    ("pip",),
+    ("pip3",),
+    ("python", "-m", "pip"),
+    ("npm",),
+    ("npx",),
+    ("apt-get",),
+    ("apk",),
+    ("uv",),
+    ("go",),
+    ("cargo",),
+    ("bundle",),
+)
 
 # Rule 5: the secret-name patterns already used for bundle/workspace scanning.
 _SECRET_NAME_PATTERNS = tuple(
@@ -177,16 +193,31 @@ def _resolve_destination(workdir: str, destination: str) -> str:
 
 
 def _denied_destination(resolved: str) -> str | None:
-    """The denied root a resolved destination equals, sits under, or would create."""
+    """The denied root a resolved destination equals or sits under (§1.2 rule 11)."""
     if not resolved.startswith("/"):
         return None
     for denied in DENIED_DESTINATIONS:
         if resolved == denied or resolved.startswith(denied + "/"):
             return denied
-        # A directory copy into an ancestor would materialise the denied dir too.
-        if denied.startswith(resolved.rstrip("/") + "/"):
-            return denied
     return None
+
+
+def _run_tokens(rest: str) -> list[str]:
+    """A RUN payload's leading tokens, in shell or exec/JSON form."""
+    body = rest.strip()
+    if body.startswith("["):
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed]
+    return body.split()
+
+
+def _run_is_allowed(rest: str) -> bool:
+    tokens = _run_tokens(rest)
+    return any(tuple(tokens[: len(prefix)]) == prefix for prefix in RUN_PREFIXES)
 
 
 def _check_dockerfile(text: str, base_image: str, path: str) -> None:
@@ -197,30 +228,28 @@ def _check_dockerfile(text: str, base_image: str, path: str) -> None:
     if not base_image or not match or match.group(1) != base_image:
         _refuse(
             "overlay.base_image_mismatch",
-            f"the first instruction must be 'FROM {base_image or '<manifest base image>'}'",
+            f"the first instruction must be 'FROM {base_image or '<manifest base image>'}', got "
+            f"{instructions[0] if instructions else '<no instructions>'}",
             path,
         )
     # Rule 11 is decided on the destination the *builder* resolves: relative
-    # destinations join the active WORKDIR (default '/'), then normpath.
+    # destinations join the active WORKDIR (default '/'), then normpath. It runs
+    # before rule 12, so a COPY/ADD into the harness tree keeps its narrower code.
     workdir = "/"
+    unresolvable_workdir = False
     for instruction in instructions:
         head = instruction.split(None, 1)
         keyword = head[0].upper()
         rest = head[1].strip() if len(head) > 1 else ""
         if keyword == "FROM":
-            workdir = "/"
+            workdir, unresolvable_workdir = "/", False
             continue
         if keyword == "WORKDIR":
             value = rest.strip().strip("\"'")
-            if not value:
-                continue
             if "$" in value:
-                _refuse(
-                    "overlay.dockerfile_destination_denied",
-                    "WORKDIR cannot be resolved statically, so COPY destinations cannot be proved safe",
-                    path,
-                )
-            workdir = _resolve_destination(workdir, value)
+                unresolvable_workdir = True
+            elif value:
+                workdir = _resolve_destination(workdir, value)
             continue
         if keyword not in {"COPY", "ADD"}:
             continue
@@ -228,10 +257,10 @@ def _check_dockerfile(text: str, base_image: str, path: str) -> None:
         if len(operands) < 2:
             _refuse("overlay.dockerfile_destination_denied", "COPY/ADD without a destination", path)
         destination = operands[-1]
-        if "$" in destination:
+        if "$" in destination or unresolvable_workdir:
             _refuse(
                 "overlay.dockerfile_destination_denied",
-                "a COPY/ADD destination with a build variable cannot be proved safe",
+                "a COPY/ADD destination that depends on a build variable cannot be proved safe",
                 path,
             )
         resolved = _resolve_destination(workdir, destination)
@@ -240,6 +269,32 @@ def _check_dockerfile(text: str, base_image: str, path: str) -> None:
             _refuse(
                 "overlay.dockerfile_destination_denied",
                 f"COPY/ADD resolves to {resolved}, which would write under {denied}",
+                path,
+            )
+    # Rule 12: exactly the single FROM above, then package-manager RUNs only.
+    for index, instruction in enumerate(instructions):
+        head = instruction.split(None, 1)
+        keyword = head[0].upper()
+        rest = head[1].strip() if len(head) > 1 else ""
+        if index == 0 and keyword == "FROM":
+            continue
+        if keyword == "FROM":
+            _refuse(
+                "overlay.dockerfile_instruction_denied",
+                "an overlay carries exactly one FROM (rule 10)",
+                path,
+            )
+        if keyword != "RUN":
+            _refuse(
+                "overlay.dockerfile_instruction_denied",
+                f"{keyword} is outside the package-manager allowlist",
+                path,
+            )
+        if not _run_is_allowed(rest):
+            _refuse(
+                "overlay.dockerfile_instruction_denied",
+                "RUN must start with an allowlisted package manager "
+                "(pip, pip3, python -m pip, npm, npx, apt-get, apk, uv, go, cargo, bundle)",
                 path,
             )
 
@@ -322,10 +377,12 @@ def overlay_artifact_bytes(root: str | os.PathLike[str]) -> bytes:
     return buffer.getvalue()
 
 
-def overlay_metadata(
-    root: str | os.PathLike[str], *, base_image: str, rule_ids: Iterable[str] = ()
-) -> dict[str, Any]:
-    """The §1.3 ``metadata.overlay`` block, derived from the tree at call time."""
+def overlay_metadata(root: str | os.PathLike[str], *, base_image: str) -> dict[str, Any]:
+    """The §1.3 ``metadata.overlay`` block, derived from the tree at call time.
+
+    Deliberately no ``rule_ids``: identity is a function of the overlay bytes and
+    the base image, never of the repair history (§1.3).
+    """
     root_path = Path(root)
     codes = validate_overlay(root_path, base_image)
     if codes:
@@ -338,7 +395,6 @@ def overlay_metadata(
         "base_image": base_image,
         "file_count": len(files),
         "bytes": sum(item.stat().st_size for item in files),
-        "rule_ids": sorted({str(rule) for rule in rule_ids if rule}),
     }
 
 
