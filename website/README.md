@@ -41,6 +41,15 @@ on 2026-11-13. It is the built-in fixture benchmark
 (`terminal-bench-lite 2.0.0`, deterministic `fixture-model`), not a real model
 leaderboard entry. It contains no secrets.
 
+On 2026-12-04 the reproduce line was updated inside the committed renders
+(`report.md`, `report.html`) and in `reproduce.txt` so it carries the required
+`--model` / `--trials` flags (the generator has emitted them since the
+reproduce-command fix). `report.json`, `events.jsonl` and every non-report
+artifact blob are byte-identical to the previous bundle; the two
+`kind: "report"` blobs were replaced because the reproduce line is rendered into
+them, and the manifest was re-sealed. The bundle digest moved from
+`ce56a532…` to `562463ff…`.
+
 The copied bundle verifies with:
 
 ```bash
