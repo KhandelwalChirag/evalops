@@ -167,7 +167,9 @@ def test_up_parser_and_open_wiring(tmp_path, monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
     monkeypatch.setattr(
         "benchy.api.create_app",
-        lambda settings, start_worker=False: FakeApp(),
+        # `up` hands its pre-claimed context to create_app so the one-worker
+        # guard and the app share a worker (t_84f3c7ef).
+        lambda settings, start_worker=False, context=None: FakeApp(),
     )
     monkeypatch.setattr(
         "benchy.cli.webbrowser.open",
@@ -193,6 +195,48 @@ def test_up_parser_and_open_wiring(tmp_path, monkeypatch, capsys):
     assert calls["uvicorn"]["host"] == "0.0.0.0"
     assert calls["uvicorn"]["port"] == 8899
     assert "Dashboard: http://127.0.0.1:8899/" in capsys.readouterr().out
+
+
+def test_up_refuses_a_home_owned_by_another_worker(tmp_path, monkeypatch, capsys):
+    """A second `benchy up` on one home is refused before the port is bound.
+
+    Two workers on one queue revoke each other's live leases as "worker
+    restarted" (LEASE_LOST) and finalise each other's runs with unknown code
+    (t_84f3c7ef). The refusal is one named line naming the process to stop.
+    """
+    from benchy.cli import EXIT_INFRA
+    from benchy.context import AppContext
+
+    home = tmp_path / "home"
+    owner = AppContext.create(Settings.load(home))
+    try:
+        owner.store.register_worker(
+            worker_key="elsewhere:1:1",
+            host="elsewhere",
+            pid=1,
+            holder_id="worker_local_1",
+            build={
+                "commit": "f" * 40,
+                "dirty": False,
+                "checkout": "shared-checkout",
+                "version": "0.0.0-old",
+                "source": "git",
+            },
+            ttl_s=600,
+        )
+    finally:
+        owner.close()
+
+    def _must_not_start(*_args, **_kwargs):  # pragma: no cover - the refusal is the test
+        raise AssertionError("create_app ran for a home another worker owns")
+
+    monkeypatch.setattr("benchy.api.create_app", _must_not_start)
+    args = build_parser().parse_args(["up", "--home", str(home)])
+
+    assert cmd_up(args) == EXIT_INFRA
+    err = capsys.readouterr().err
+    assert "another benchy worker is executing this home" in err
+    assert "shared-checkout@ffffffffffff" in err
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +501,25 @@ def test_doctor_fixture_models_are_an_honest_warning(tmp_path, monkeypatch):
     assert payload["ok"] is True
     assert payload["checks"]["models"]["status"] == "warn"
     assert "fixture models only" in payload["checks"]["models"]["detail"]
+
+
+def test_install_tail_points_at_the_dashboard_once(tmp_path, monkeypatch, capsys):
+    """`install.sh` ends with `benchy doctor` then `benchy dashboard` (105-107).
+
+    Both printed the identical ``Dashboard: <url>`` line, so a fresh install
+    ended with the same pointer twice and read as two separate findings
+    (t_2b683b36). The human pointer belongs to the dedicated ``dashboard``
+    command; doctor keeps the URL in ``--json`` as ``dashboard_url``.
+    """
+    monkeypatch.setenv("BENCHY_RUNTIME", "auto")
+    _patch_doctor_probes(monkeypatch)
+    home = str(tmp_path / "home")
+
+    assert main(["doctor", "--home", home]) == 0
+    assert main(["dashboard", "--home", home]) == 0
+
+    output = capsys.readouterr().out
+    assert output.count("Dashboard: http://127.0.0.1:8787/") == 1, output
 
 
 def test_doctor_uninitialized_state_is_a_warning_not_a_failure(tmp_path, monkeypatch):

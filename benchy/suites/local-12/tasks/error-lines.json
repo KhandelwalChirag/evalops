@@ -1,0 +1,32 @@
+{
+  "task_id": "error-lines",
+  "instruction": "Read app.log in the workspace. The second whitespace-separated field of each line is its level. Write to errors.txt only the lines whose level is exactly ERROR, unchanged and in input order, each followed by exactly one newline.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "network": false,
+    "files": {
+      "app.log": "2026-01-01T00:00:01 INFO starting\n2026-01-01T00:00:02 ERROR disk full\n2026-01-01T00:00:03 WARN slow response\n2026-01-01T00:00:04 ERROR connection reset\n"
+    }
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["errors.txt"],
+    "command": "python verify.py errors.txt",
+    "timeout_s": 120
+  },
+  "resources": { "cpus": 1.0, "memory_mb": 512, "disk_mb": 1024 },
+  "metadata": {
+    "category": "fixture",
+    "tags": ["local-12"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\nartifact = pathlib.Path(sys.argv[1])\nexpected = pathlib.Path('expected.txt').read_bytes()\nactual = artifact.read_bytes() if artifact.is_file() else b''\nif actual == expected:\n    print('PASS')\n    sys.exit(0)\nprint('FAIL')\nsys.exit(1)\n",
+      "expected.txt": "2026-01-01T00:00:02 ERROR disk full\n2026-01-01T00:00:04 ERROR connection reset\n"
+    },
+    "gold_files": {
+      "errors.txt": "2026-01-01T00:00:02 ERROR disk full\n2026-01-01T00:00:04 ERROR connection reset\n"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "task_id": "top-word",
+  "instruction": "Read words.txt in the workspace, one lowercase word per line. Write the most frequent word to top.txt followed by exactly one newline; if words tie for most frequent, pick the alphabetically first one (lower word first).",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "network": false,
+    "files": { "words.txt": "red\nblue\nred\ngreen\nblue\namber\n" }
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["top.txt"],
+    "command": "python verify.py top.txt",
+    "timeout_s": 120
+  },
+  "resources": { "cpus": 1.0, "memory_mb": 512, "disk_mb": 1024 },
+  "metadata": {
+    "category": "fixture",
+    "tags": ["local-12"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\nartifact = pathlib.Path(sys.argv[1])\nexpected = pathlib.Path('expected.txt').read_bytes()\nactual = artifact.read_bytes() if artifact.is_file() else b''\nif actual == expected:\n    print('PASS')\n    sys.exit(0)\nprint('FAIL')\nsys.exit(1)\n",
+      "expected.txt": "blue\n"
+    },
+    "gold_files": { "top.txt": "blue\n" }
+  }
+}
