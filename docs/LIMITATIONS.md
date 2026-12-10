@@ -155,10 +155,12 @@ This is the most important limitation for launch claims.
   bucket; enforce a global limit at the proxy.
 - OpenTelemetry export is a no-op without a collector. There is no telemetry,
   analytics, or phone-home by default.
-- Browser E2E is a CI gate. It is skipped locally in this workspace because
-  Playwright’s Linux driver needs `libatomic.so.1`; the launch screenshots in
-  this repository were captured with real Chromium through Playwright on the
-  Windows host against the WSL server. The skip is a recorded gap, not a pass.
+- Browser E2E is a CI gate and it also runs natively on this workspace's WSL2
+  host since 2026-12-10, when `libatomic1` and Chromium’s system dependencies
+  (`playwright install --with-deps chromium`) were installed; when that stack is
+  unavailable the arm skips with an install hint and is a recorded gap, never a
+  pass. The launch screenshots in this repository were captured with real
+  Chromium through Playwright on the Windows host against the WSL server.
 
 ## 10. What would change these statements
 
