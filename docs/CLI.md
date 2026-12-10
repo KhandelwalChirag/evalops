@@ -8,8 +8,26 @@
   `http://127.0.0.1:8787` by default (`--url` to override).
 
 Every command that returns data also accepts `--json`. `--home` overrides
-`BENCHY_HOME` for local state. Exit codes are stable: `0` success, `1` failed
-measurement or failed verification, `2` usage/API error, `3` infrastructure
+`BENCHY_HOME` and means the same thing everywhere: the state directory this
+invocation is about. On the local commands it selects that directory; on the
+API-backed commands it is a claim about which server must answer, so it is
+never silently dropped. The serving process reports the home and database it
+answers for in `GET /api/v1/health` (local-open mode only — with
+`BENCHY_AUTH_TOKEN` set the identity stays on the authenticated `GET /settings`),
+and a command whose named home is not the one being served exits `2` with a
+`HOME_MISMATCH` message naming both homes instead of printing another
+instance's runs. Point `--url` at that home's server, or drop `--home`/unset
+`BENCHY_HOME` to accept the server on the URL as it is. A server that answers
+`/health` without reporting its home (too old to know) cannot be checked; that is
+a warning on stderr, not a silent pass — while a server that does not answer at
+all is reported by the command's own error (`3`/`4`), with no claim about what it
+would have reported. `benchy run list`, `benchy settings`, and `benchy health` all
+name the server that answered (`url`); `run list`/`settings` add the home and
+database, and `health` carries them in local-open mode. Where the identity could
+not be read — no answer at all, or an answer that names no home — the home is
+reported as `unknown`, never as an empty string. Exit codes are
+stable: `0` success, `1` failed measurement or failed verification, `2`
+usage/API error (including `HOME_MISMATCH`), `3` infrastructure
 error, `4` reachable but not healthy (`benchy health` got an answer that was not
 `status: "ok"`) or a refused handoff (`benchy handoff evaluate` printed a
 `BLOCKED`/`UNSUPPORTED` verdict). `benchy ci` returns nonzero if any scored trial
@@ -26,7 +44,7 @@ benchy dashboard [--open] [--json]    # print/open the live dashboard URL
 benchy worker                         # run a durable worker process separately
 benchy init                           # create local state and built-in fixtures
 benchy doctor [--json]                # first-run prerequisite checks (exit 1 on a failed requirement)
-benchy health [--json]                # API health: 0 ok, 3 unreachable, 4 degraded
+benchy health [--json]                # API health: 0 ok, 2 home mismatch, 3 unreachable, 4 degraded
 benchy settings [--json]              # runtime settings
 ```
 

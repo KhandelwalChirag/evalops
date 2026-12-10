@@ -57,9 +57,48 @@ class ApiError(RuntimeError):
         super().__init__(str(payload))
 
 
+class HomeMismatch(BenchyError):
+    """``--home``/``BENCHY_HOME`` named a home the answering API is not serving."""
+
+    code = "HOME_MISMATCH"
+    title = "Home mismatch"
+
+    def __init__(
+        self, requested_home: str, served_home: str, url: str, db: str = ""
+    ) -> None:
+        detail = (
+            f"--home names {requested_home} but the API at {url} serves {served_home}"
+            + (f" (db {db})" if db else "")
+            + f". Pass --url for the server of {requested_home}, or drop --home / "
+            f"unset BENCHY_HOME to talk to {url} as it is."
+        )
+        super().__init__(detail)
+        self.requested_home = requested_home
+        self.served_home = served_home
+        self.url = url
+        self.db = db
+
+
+def _home_key(path: object) -> str:
+    """Compare homes by what they resolve to, not by how they were typed."""
+    try:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return str(path)
+
+
 class ApiClient:
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, *, requested_home: Optional[str] = None):
         self.base_url = base_url.rstrip("/")
+        # A home named by the user (`--home` or BENCHY_HOME) is a claim about
+        # which server must answer. It is verified against the server's own
+        # identity before the first request -- never silently dropped.
+        self.requested_home = (requested_home or "").strip() or None
+        # None until `/health` answers: "not known yet" and "known to be
+        # unavailable" are different from "the server says it serves nothing".
+        self.identity: Optional[dict[str, Any]] = None
+        self._home_checked = self.requested_home is None
+        self._identity_loaded = False
 
     def request(
         self,
@@ -71,6 +110,7 @@ class ApiClient:
         accept: str = "application/json",
         text: bool = False,
     ) -> Any:
+        self._check_home()
         url = self.base_url + "/api/v1" + path
         data = canonical_json(body).encode("utf-8") if body is not None else None
         headers = {"Content-Type": "application/json", "Accept": accept}
@@ -108,9 +148,80 @@ class ApiClient:
     def post(self, path: str, body: Any = None, *, key: str = "") -> Any:
         return self.request("POST", path, body if body is not None else {}, idempotency_key=key)
 
+    # -- server identity ---------------------------------------------------
+    def _load_identity(self) -> Optional[dict[str, Any]]:
+        """Ask the serving process which home it answers for (cached).
+
+        ``None`` means `/health` did not answer (unreachable, error status, or
+        a non-object body). That is not evidence that the server omits its
+        identity, so callers must not claim it "does not report its home".
+        """
+        if self._identity_loaded:
+            return self.identity
+        # Flag before the call: the nested `/health` request must not recurse.
+        self._identity_loaded = True
+        try:
+            payload = self.request("GET", "/health")
+        except ApiError:
+            # Unreachable or unhealthy: the command's own request reports that
+            # with its own exit code. There is nothing measured to compare, so
+            # stay silent instead of asserting a fact about a silent server.
+            return None
+        self.identity = payload if isinstance(payload, dict) else {}
+        return self.identity
+
+    def _check_home(self) -> None:
+        """Refuse to answer for a home the API is not serving.
+
+        Runs once, before the command's own request, so a refused command never
+        prints another instance's data. A server that *answers* without
+        reporting its home (too old to know) cannot be verified: that is a
+        warning, not a silent pass. A server that did not answer at all makes
+        no claim either way and is left to the command's own error.
+        """
+        if self._home_checked:
+            return
+        self._home_checked = True
+        identity = self._load_identity()
+        if identity is None:
+            return
+        served = str(identity.get("home") or "")
+        if not served:
+            print(
+                f"benchy: warning: the API at {self.base_url} does not report its "
+                f"home; cannot confirm --home {self.requested_home}",
+                file=sys.stderr,
+            )
+            return
+        if _home_key(served) != _home_key(self.requested_home):
+            raise HomeMismatch(
+                str(self.requested_home), served, self.base_url,
+                str(identity.get("db") or ""),
+            )
+
+    def describe(self) -> dict[str, str]:
+        """The server and home an answer came from, for output that says so."""
+        identity = self._load_identity()
+        if identity is None:
+            # Nothing readable about the process: name the server we asked and
+            # say the home is unknown, rather than printing "" beside the
+            # payload's own answer as if it were a home.
+            return {"url": self.base_url, "home": "unknown", "db": "unknown"}
+        return {
+            "url": self.base_url,
+            # An answer that names no home (auth-enforced, or too old to know)
+            # is unmeasured just like the not-answered case: say "unknown" in
+            # text and JSON alike, never "" beside the payload's own answer.
+            "home": str(identity.get("home") or "") or "unknown",
+            "db": str(identity.get("db") or "") or "unknown",
+        }
+
 
 def _client(args: argparse.Namespace) -> ApiClient:
-    return ApiClient(args.url or os.environ.get("BENCHY_URL", "http://127.0.0.1:8787"))
+    return ApiClient(
+        args.url or os.environ.get("BENCHY_URL", "http://127.0.0.1:8787"),
+        requested_home=getattr(args, "home", None) or os.environ.get("BENCHY_HOME", ""),
+    )
 
 
 def _local_context(args: argparse.Namespace, *, worker: bool = False) -> AppContext:
@@ -600,8 +711,14 @@ def cmd_run_list(args: argparse.Namespace) -> int:
     )
     data = client.get(f"/runs?{query}")
     if args.json:
-        _print(data, True)
+        payload = dict(data) if isinstance(data, dict) else {"items": data}
+        # Say which server and home answered, so a listing can never be
+        # mistaken for another instance's.
+        payload["server"] = client.describe()
+        _print(payload, True)
     else:
+        server = client.describe()
+        print(f"# server {server['url']}  home {server['home'] or 'unknown'}")
         for run in data["items"]:
             totals = run.get("totals", {})
             display = totals.get("cost_display") or display_cost(
@@ -1090,7 +1207,12 @@ def cmd_agents_list(args: argparse.Namespace) -> int:
 
 def cmd_settings(args: argparse.Namespace) -> int:
     client = _client(args)
-    _print(client.get("/settings"), args.json)
+    payload = client.get("/settings")
+    if isinstance(payload, dict):
+        # Name the process that answered: a stale server must not be able to
+        # pass for the home the user asked about.
+        payload["server"] = client.describe()
+    _print(payload, args.json)
     return EXIT_OK
 
 
@@ -1099,13 +1221,30 @@ def cmd_health(args: argparse.Namespace) -> int:
 
     ``0`` only when the API answered and reported ``status=ok``; ``3`` when it
     is unreachable; ``4`` when it answers but is unhealthy (an HTTP error or a
-    non-ok status). The watchdog gates restarts on this code, so a failure must
-    never look healthy. With ``--json`` exactly one parseable object is printed,
-    including the failure case.
+    non-ok status); ``2`` when a named home is not the home the API serves, so
+    the answer is about a different instance. The watchdog gates restarts on
+    this code, so a failure must never look healthy. With ``--json`` exactly one
+    parseable object is printed, including every failure case.
     """
     client = _client(args)
     try:
         data = client.get("/health")
+    except HomeMismatch as exc:
+        payload = {
+            "ok": False,
+            "status": "home_mismatch",
+            "http_status": None,
+            "url": client.base_url,
+            "requested_home": exc.requested_home,
+            "served_home": exc.served_home,
+            "db": exc.db,
+            "detail": exc.detail,
+        }
+        if args.json:
+            _print(payload, True)
+        else:
+            print(f"{exc.code}: {exc.detail}", file=sys.stderr)
+        return EXIT_USAGE
     except ApiError as exc:
         detail = str(exc.payload.get("detail", exc.payload))
         payload = {
@@ -1123,6 +1262,9 @@ def cmd_health(args: argparse.Namespace) -> int:
         return EXIT_INFRA if exc.status == 0 else EXIT_DEGRADED
     payload = dict(data) if isinstance(data, dict) else {"data": data}
     payload["ok"] = payload.get("status") == "ok"
+    # Every health answer -- success, degraded, unreachable, mismatch -- names
+    # the server it is about, so two instances can never be confused.
+    payload["url"] = client.base_url
     _print(payload, args.json)
     return EXIT_OK if payload["ok"] else EXIT_DEGRADED
 
@@ -1375,7 +1517,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     def common(p: argparse.ArgumentParser, *, needs_api: bool = True) -> None:
         p.add_argument("--json", action="store_true", help="machine-readable JSON output")
-        p.add_argument("--home", default=None, help="BENCHY_HOME override (local commands)")
+        p.add_argument(
+            "--home",
+            default=None,
+            help=(
+                "BENCHY_HOME override (local commands); API commands verify the "
+                "server serves this home and refuse a mismatch"
+            ),
+        )
         if needs_api:
             p.add_argument("--url", default=None, help="API base URL (default http://127.0.0.1:8787)")
 

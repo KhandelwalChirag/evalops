@@ -51,6 +51,28 @@ the process is serving; `benchy health` turns that into exit `0`.
   stale-but-healthy server would be restart-looped; `benchy doctor` reports a
   non-required `stale checkout` warning instead.
 
+### State identity (`home`, `db`)
+
+In the local-open default (`BENCHY_AUTH_TOKEN` unset) the payload also carries
+`home` and `db`: the state directory and SQLite file this process answers for.
+
+```json
+"home": "/home/alice/.benchy",
+"db": "/home/alice/.benchy/benchy.db"
+```
+
+The CLI uses them to make `--home`/`BENCHY_HOME` mean something on the
+API-backed commands: a command whose named home is not the served one exits `2`
+with `HOME_MISMATCH` instead of printing another instance's runs (see
+[../CLI.md](../CLI.md)).
+
+When a token or OAuth is enforced the two keys are **omitted**: `/health` is
+unauthenticated, and a home is an absolute path. In that mode the identity is
+served by `GET /settings`, which requires the configured credential; a CLI that
+asked `/health` and got an answer without a home says so on stderr rather than
+passing silently, while one whose `/health` did not answer makes no claim about
+the server at all (its own exit code reports the failure).
+
 ---
 
 ## `GET /system/health`

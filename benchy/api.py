@@ -785,7 +785,9 @@ def create_app(
     @app.get(f"{API}/health")
     def health():
         backend = dict(ctx.storage_backend or {})
-        return {
+        from benchy.auth import AuthConfig
+
+        payload = {
             "status": "ok",
             "product": "benchy",
             "version": __version__,
@@ -807,6 +809,16 @@ def create_app(
             "build": dict(build),
             "time": time.time(),
         }
+        # State identity: which home this process answers for, so a client told
+        # to use a particular home can refuse a server serving a different one.
+        # Only in the local-open default -- `/health` is unauthenticated and a
+        # home is an absolute path (docs/benchy/system-health-api.md). With a
+        # token or OAuth enforced the identity stays on `GET /settings`, which
+        # requires that credential.
+        if not AuthConfig.from_env().enforcement_on:
+            payload["home"] = str(ctx.settings.home)
+            payload["db"] = str(ctx.settings.db_path)
+        return payload
 
     @app.get(f"{API}/stats")
     def stats():
