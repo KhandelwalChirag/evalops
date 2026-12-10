@@ -97,6 +97,16 @@ run_api() {  # run_api <state dir> <mode> [healthy-from]
     bash "$WD" --api-only 2>&1)
   RC=$?
 }
+
+# run_ci <state dir> [env assignments...]: the CI probe reads gh/git in the
+# shell the watchdog itself runs in (no wsl bridge), so the stub on PATH is
+# enough on either side.
+run_ci() {
+  local st="$1"; shift
+  mkdir -p "$st"
+  OUT=$(env "$@" STUB_STATE="$st" PATH="$BIN:$PATH" bash "$WD" --ci-only 2>&1)
+  RC=$?
+}
 up_calls() { cat "$1/up_calls" 2>/dev/null | wc -l | tr -d ' '; }
 
 # ---------------------------------------------------------------------------
@@ -202,13 +212,6 @@ esac
 exit 0
 STUB
 chmod +x "$BIN/git"
-
-run_ci() {  # run_ci <state dir> [env assignments...]
-  local st="$1"; shift
-  mkdir -p "$st"
-  OUT=$(env "$@" STUB_STATE="$st" PATH="$BIN:$PATH" bash "$WD" --ci-only 2>&1)
-  RC=$?
-}
 
 run_ci "$T/ci-down" STUB_CI_OK_FROM=99
 check_first "3a a failed read is unreadable, not red" \

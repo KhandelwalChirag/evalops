@@ -97,18 +97,29 @@ verdict() {
   return 0
 }
 
-# probe_run <command-as-shown> <snippet>
+# probe_run <command-as-shown> <snippet> [local]
 # Runs the snippet on the Linux side (linux_sh), and retries ONCE after
 # PROBE_RETRY_SLEEP when the first look fails -- gates and cards rebuild the
-# shared venv under it. Sets PROBE_CMD/PROBE_OUT/PROBE_RC/PROBE_TRIES/PROBE_VIA
-# for the caller's verdict().
+# shared venv under it. `local` runs it in this shell instead, for probes whose
+# tool (gh, git) lives on whichever side the watchdog itself runs on: pushing
+# them through `wsl` made `gh run list` inherit a MSYS-spelled worktree and fail
+# with "not a git repository" (caught by running the probe from this worktree).
+# Sets PROBE_CMD/PROBE_OUT/PROBE_RC/PROBE_TRIES/PROBE_VIA for verdict().
 probe_run() {
-  local shown="$1" snippet="$2" n=0
+  local shown="$1" snippet="$2" where="${3:-}" n=0
   PROBE_CMD="$shown"
-  PROBE_VIA=$(probe_via)
+  if [ "$where" = "local" ]; then
+    PROBE_VIA="bash -c in this shell ($WATCHDOG_HOST)"
+  else
+    PROBE_VIA=$(probe_via)
+  fi
   while :; do
     n=$((n + 1))
-    PROBE_OUT=$(linux_sh "$snippet" 2>&1)
+    if [ "$where" = "local" ]; then
+      PROBE_OUT=$(bash -c "$snippet" 2>&1)
+    else
+      PROBE_OUT=$(linux_sh "$snippet" 2>&1)
+    fi
     PROBE_RC=$?
     [ "$PROBE_RC" -eq 0 ] && break
     [ "$n" -ge 2 ] && break
@@ -747,7 +758,7 @@ ci_check() {
 
   local jq_prog='.[0] | "\(.databaseId)|\(.status)|\(.conclusion // "-")|\(.headSha[0:7])|\(.displayTitle)"'
   local list_cmd="gh run list --branch master --limit 1 --json databaseId,status,conclusion,displayTitle,headSha --jq '$jq_prog'"
-  if ! probe_run "$list_cmd" "$list_cmd"; then
+  if ! probe_run "$list_cmd" "$list_cmd" local; then
     verdict "Could not determine master CI: 'gh run list --branch master' failed - state unreadable, not red."
     return 0
   fi
