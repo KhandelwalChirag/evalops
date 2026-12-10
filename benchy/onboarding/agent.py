@@ -176,6 +176,12 @@ MAX_REPAIR_ITERATIONS = 2
 # and bounds what it stores, so the audit trail quotes a shorter excerpt.
 _REPAIR_DETAIL_LIMIT = 600
 
+# §3.1 bounds on one assistant-authored overlay response. The hard per-file and
+# per-tree limits stay in ``overlay.py``; these bound what one completion may
+# carry so the bytes fit the 8000-token completion budget.
+MAX_OVERLAY_FILES_PER_RESPONSE = 8
+MAX_OVERLAY_BYTES_PER_RESPONSE = 12 * 1024
+
 # High-signal manifest fields compared between the assistant proposal and the
 # deterministic baseline. Identity/status/source are intentionally excluded
 # because the agent assigns or overwrites them.
@@ -548,6 +554,13 @@ class OnboardingAgent:
         self._repair_log: list[dict[str, Any]] = []
         self._last_failures: list[dict[str, Any]] = []
         self._setup_started = now()
+        # E2-writer: path -> sha256 of the bytes last written for it, so a
+        # repeated repair round never burns a second write or trips the
+        # repeated-call stop.
+        self._overlay_written: dict[str, str] = {}
+        # Content-free form of the last overlay refusal set, for the fallback
+        # reason: the detailed messages stay in the prompt, never in the trace.
+        self._overlay_trace_errors: list[str] = []
 
     # -- trace ------------------------------------------------------------
 
@@ -644,20 +657,42 @@ class OnboardingAgent:
         except Exception as exc:
             result = {"error": str(exc)}
             status = "error"
+            # Trust invariant 5: a refusal on a content-bearing call comes back at
+            # us as an exception that may echo the authored bytes (rule 10 names
+            # the first instruction it read). The trace keeps the code, the length
+            # and a hash — never the text.
+            failure: dict[str, Any] = {"error": str(exc)[:400]}
+            if "content" in kwargs:
+                failure = {
+                    "error_code": str(getattr(exc, "code", "") or type(exc).__name__),
+                    "error_chars": len(str(exc)),
+                    "error_sha256": sha256_text(str(exc)),
+                }
             self._record(
                 "tool",
                 tool,
-                input={k: v for k, v in kwargs.items() if k != "command"},
-                output={"error": str(exc)[:400]},
+                input={k: v for k, v in kwargs.items() if k not in {"command", "content"}},
+                output=failure,
                 status=bounded_status(status),
                 duration_s=time.time() - started,
             )
             raise
+        # Trust invariant 5: caller-supplied bytes never land in the trace. Only
+        # their hash and length are evidence, whether they are a shell command or
+        # an assistant-authored overlay file.
+        output: dict[str, Any] = {"bytes": len(canonical_json(result)), "status": status}
+        if "content" in kwargs:
+            content = str(kwargs.get("content") or "")
+            output["content_sha256"] = sha256_text(content)
+            output["content_bytes"] = len(content.encode("utf-8"))
         self._record(
             "tool",
             tool,
-            input={k: (v if k != "command" else "<command>") for k, v in kwargs.items()},
-            output={"bytes": len(canonical_json(result)), "status": status},
+            input={
+                k: ("<command>" if k == "command" else "<content>" if k == "content" else v)
+                for k, v in kwargs.items()
+            },
+            output=output,
             status="ok",
             duration_s=time.time() - started,
         )
@@ -880,6 +915,30 @@ class OnboardingAgent:
                 )
                 continue
 
+            # Assistant-authored overlay files are applied *before* the manifest
+            # is normalized, so ``_bind_overlay`` sees them and derives the digest
+            # in the same round as the gate run.
+            overlay_errors = self._apply_assistant_overlay(parsed, repair=repairs > 0)
+            if overlay_errors:
+                if repairs >= MAX_REPAIR_ITERATIONS:
+                    # The fallback reason is traced and lands in the report, so it
+                    # names the refusal codes, never the refused bytes.
+                    return self._fallback(
+                        baseline,
+                        "overlay channel refused: "
+                        + "; ".join(self._overlay_trace_errors[:5] or ["see the repair log"]),
+                    )
+                repairs += 1
+                prompt = self._assistant_prompt(
+                    baseline=baseline,
+                    attempt=repairs,
+                    prior_manifest=None,
+                    failures=[],
+                    validation_errors=overlay_errors,
+                    observations=observations,
+                )
+                continue
+
             manifest, errors = self._normalize_manifest(parsed.get("manifest"), baseline)
             if errors:
                 self._record(
@@ -1020,6 +1079,21 @@ class OnboardingAgent:
             raise BudgetExhausted("assistant token budget reached")
         if self._assistant_cost > self.spec.budgets.max_cost_usd:
             raise BudgetExhausted("assistant cost budget reached")
+        # Trust invariant 5: assistant-authored overlay bytes never land in the
+        # trace. The excerpt drops them and keeps their hashes as the evidence.
+        excerpt_text = response.text[:4000]
+        overlay_entries = (response.parsed or {}).get("overlay")
+        if isinstance(overlay_entries, list):
+            masked = {k: v for k, v in (response.parsed or {}).items() if k != "overlay"}
+            masked["overlay"] = [
+                {
+                    "path": str(item.get("path")),
+                    "content_sha256": sha256_text(str(item.get("content") or "")),
+                }
+                for item in overlay_entries
+                if isinstance(item, dict)
+            ]
+            excerpt_text = canonical_json(masked)[:4000]
         output = {
             "status": response.status,
             "error": redact_secrets(response.error)[:600],
@@ -1027,7 +1101,7 @@ class OnboardingAgent:
             "completion_tokens": response.completion_tokens,
             "cost_usd": response.cost_usd,
             "response_sha": sha256_text(response.text) if response.text else "",
-            "response_excerpt": redact_secrets(response.text[:4000]),
+            "response_excerpt": redact_secrets(excerpt_text),
             "manifest_name": ((response.parsed or {}).get("manifest") or {}).get("name", ""),
             "unsupported": bool((response.parsed or {}).get("unsupported")),
         }
@@ -1115,21 +1189,47 @@ class OnboardingAgent:
             "  {workdir}, {task_dir} in entrypoint.command_template.",
             "- Pin installs to an exact version or the checked-in source commit; never latest/main.",
             "",
-            "BENCHMARK RULES",
-            context["benchmark_prompt"],
-            "",
-            "HARNESS FAMILY RULES",
-            context["harness_prompt"],
-            "",
-            "REPOSITORY CONTEXT (trusted source identity; never invent or change it)",
-            json.dumps(context_payload, indent=2, sort_keys=True, default=str)[:60000],
-            "",
-            'Return exactly one JSON object of the form {"manifest": {...}, "confidence": 0-1,',
-            '"unresolved": [...], "rationale": "..."} or {"unsupported": true, "reason": "..."}.',
-            'You may return {"commands": ["safe read-only command", ...]} once before the manifest.',
-            "Do not include markdown fences, commentary, or a manifest id/content hash/status;",
-            "Benchy assigns identity and only gates/freeze can set status.",
         ]
+        if self.spec.overlay_root is not None:
+            lines.extend(
+                [
+                    "OVERLAY WRITE (repair rounds only)",
+                    '- "overlay" is accepted only on a repair round, after a gate run has failed; on the',
+                    "  first attempt the manifest is evaluated alone and any overlay is ignored.",
+                    "- Three zones only: \"Dockerfile\", \"context/**\" (recorded in the overlay digest,",
+                    "  no image effect in v1) and \"runtime/**\" (mounted read-only at",
+                    "  /opt/benchy-overlay and exported as BENCHY_OVERLAY_DIR).",
+                    "- \"Dockerfile\" must be exactly 'FROM <manifest.metadata.probe.base_image>' followed by",
+                    "  at most one package-manager RUN (pip, pip3, python -m pip, npm, npx, apt-get, apk,",
+                    "  uv, go, cargo, bundle). No shell metacharacters, chaining, redirection or",
+                    "  substitution inside that RUN.",
+                    "- At most 8 files and 12 KiB of content per response; no secret-bearing file names.",
+                    "- Never send metadata.overlay or a digest: the runtime computes it from the files.",
+                    "- When gate_failures name a setup defect (missing module/binary, unusable entrypoint,",
+                    "  non-reproducible build), repair it with overlay files.",
+                    "",
+                ]
+            )
+        lines.extend(
+            [
+                "BENCHMARK RULES",
+                context["benchmark_prompt"],
+                "",
+                "HARNESS FAMILY RULES",
+                context["harness_prompt"],
+                "",
+                "REPOSITORY CONTEXT (trusted source identity; never invent or change it)",
+                json.dumps(context_payload, indent=2, sort_keys=True, default=str)[:60000],
+                "",
+                'Return exactly one JSON object of the form {"manifest": {...}, "confidence": 0-1,',
+                '"unresolved": [...], "rationale": "..."} or {"unsupported": true, "reason": "..."}.',
+                'You may return {"commands": ["safe read-only command", ...]} once before the manifest.',
+                'On a repair round you may also return "overlay": [{"path": "...", "content": "..."}]',
+                "to repair a setup defect.",
+                "Do not include markdown fences, commentary, or a manifest id/content hash/status;",
+                "Benchy assigns identity and only gates/freeze can set status.",
+            ]
+        )
         if attempt:
             lines.extend(
                 [
@@ -1279,6 +1379,115 @@ class OnboardingAgent:
         return outcome
 
     # -- proposal construction -------------------------------------------
+
+    def _apply_assistant_overlay(self, parsed: dict[str, Any], *, repair: bool) -> list[str]:
+        """Write one bounded assistant-authored overlay through ``fs.write``.
+
+        ``repair`` is ``repairs > 0`` at the call site: attempt 0 stays
+        manifest-only (§3.1). A shape or size violation is returned as prompt
+        text, never raised as a policy breach; a ``ToolPolicyError`` from one file
+        is collected and the remaining files are still attempted. Only
+        ``BudgetExhausted`` keeps its hard-stop semantics.
+        """
+        raw = parsed.get("overlay")
+        self._overlay_trace_errors = []
+        if raw is None or raw == []:
+            return []
+        if not repair:
+            entries = raw if isinstance(raw, list) else []
+            self._record(
+                "decision",
+                "overlay.ignored",
+                output={
+                    "reason": "an overlay is accepted only on a repair round; attempt 0 is manifest-only",
+                    "files": [
+                        {"path": str(item.get("path")), "sha256": sha256_text(str(item.get("content") or ""))}
+                        for item in entries[:MAX_OVERLAY_FILES_PER_RESPONSE]
+                        if isinstance(item, dict)
+                    ],
+                },
+            )
+            return []
+
+        entries, errors = self._overlay_entries(raw)
+        # ``errors`` is prompt feedback: the assistant must see why its bytes were
+        # refused so the repair round can fix them, and a prompt is never traced.
+        # ``trace_errors`` is what lands in the step: the code and the path only.
+        trace_errors: list[str] = list(errors)
+        self._overlay_trace_errors = trace_errors
+        files: list[dict[str, Any]] = []
+        if not errors:
+            for entry in entries:
+                path, content = entry["path"], entry["content"]
+                digest = sha256_text(content)
+                if self._overlay_written.get(path) == digest:
+                    files.append(
+                        {"path": path, "sha256": digest, "bytes": len(content.encode("utf-8")), "status": "unchanged"}
+                    )
+                    continue
+                try:
+                    record = self.call("fs.write", path=path, content=content)
+                except BudgetExhausted:
+                    raise  # a hard stop keeps its semantics
+                except ToolPolicyError as exc:
+                    # The exception message may quote the authored bytes (rule 10
+                    # names the first instruction it read), so it goes to the
+                    # prompt and never to the trace.
+                    code = str(getattr(exc, "code", "") or "overlay.refused")
+                    errors.append(f"{path}: {code}: {exc}")
+                    trace_errors.append(f"{path}: {code}")
+                    files.append(
+                        {
+                            "path": path,
+                            "sha256": digest,
+                            "bytes": len(content.encode("utf-8")),
+                            "status": "refused",
+                            "error_code": code,
+                        }
+                    )
+                    continue
+                written = str(record.get("path") or path)
+                written_digest = str(record.get("sha256") or digest)
+                self._overlay_written[path] = written_digest
+                files.append(
+                    {
+                        "path": written,
+                        "sha256": written_digest,
+                        "bytes": int(record.get("bytes") or len(content.encode("utf-8"))),
+                        "status": "written",
+                    }
+                )
+        self._record(
+            "decision",
+            "overlay.apply",
+            output={"files": files, "writes": self.tools.overlay_writes, "errors": trace_errors[:10]},
+            status="ok" if not errors else "error",
+        )
+        return errors
+
+    def _overlay_entries(self, raw: Any) -> tuple[list[dict[str, str]], list[str]]:
+        """Shape-check ``overlay`` without trusting it (§3.1 response bound)."""
+        if not isinstance(raw, list):
+            return [], ["overlay must be a list of {path, content} objects"]
+        if len(raw) > MAX_OVERLAY_FILES_PER_RESPONSE:
+            return [], [
+                f"overlay refused: at most {MAX_OVERLAY_FILES_PER_RESPONSE} files per response, got {len(raw)}"
+            ]
+        entries: list[dict[str, str]] = []
+        for index, item in enumerate(raw):
+            if not isinstance(item, dict):
+                return [], [f"overlay[{index}] must be an object with a path and a content string"]
+            path, content = item.get("path"), item.get("content")
+            if not isinstance(path, str) or not path.strip() or not isinstance(content, str):
+                return [], [f"overlay[{index}] needs a non-empty path string and a string content"]
+            entries.append({"path": path, "content": content})
+        total = sum(len(entry["content"].encode("utf-8")) for entry in entries)
+        if total > MAX_OVERLAY_BYTES_PER_RESPONSE:
+            return [], [
+                "overlay refused: at most "
+                f"{MAX_OVERLAY_BYTES_PER_RESPONSE} bytes of content per response, got {total}"
+            ]
+        return entries, []
 
     def _normalize_manifest(
         self, draft: Any, baseline: dict[str, Any]
