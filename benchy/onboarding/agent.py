@@ -537,6 +537,9 @@ class OnboardingAgent:
         # path -> sha256 of the bytes last written for it, so a repeated repair
         # round never burns a second write or trips the repeated-call stop.
         self._overlay_written: dict[str, str] = {}
+        # Content-free form of the last overlay refusal set, for the fallback
+        # reason: the detailed messages stay in the prompt, never in the trace.
+        self._overlay_trace_errors: list[str] = []
 
     # -- trace ------------------------------------------------------------
 
@@ -633,11 +636,22 @@ class OnboardingAgent:
         except Exception as exc:
             result = {"error": str(exc)}
             status = "error"
+            # Trust invariant 5: a refusal on a content-bearing call comes back at
+            # us as an exception that may echo the authored bytes (rule 10 names
+            # the first instruction it read). The trace keeps the code, the length
+            # and a hash — never the text.
+            failure: dict[str, Any] = {"error": str(exc)[:400]}
+            if "content" in kwargs:
+                failure = {
+                    "error_code": str(getattr(exc, "code", "") or type(exc).__name__),
+                    "error_chars": len(str(exc)),
+                    "error_sha256": sha256_text(str(exc)),
+                }
             self._record(
                 "tool",
                 tool,
                 input={k: v for k, v in kwargs.items() if k not in {"command", "content"}},
-                output={"error": str(exc)[:400]},
+                output=failure,
                 status=bounded_status(status),
                 duration_s=time.time() - started,
             )
@@ -886,8 +900,12 @@ class OnboardingAgent:
             overlay_errors = self._apply_assistant_overlay(parsed, repair=repairs > 0)
             if overlay_errors:
                 if repairs >= MAX_REPAIR_ITERATIONS:
+                    # The fallback reason is traced and lands in the report, so it
+                    # names the refusal codes, never the refused bytes.
                     return self._fallback(
-                        baseline, "overlay channel refused: " + "; ".join(overlay_errors[:5])
+                        baseline,
+                        "overlay channel refused: "
+                        + "; ".join(self._overlay_trace_errors[:5] or ["see the repair log"]),
                     )
                 repairs += 1
                 prompt = self._assistant_prompt(
@@ -1257,6 +1275,7 @@ class OnboardingAgent:
         ``BudgetExhausted`` keeps its hard-stop semantics.
         """
         raw = parsed.get("overlay")
+        self._overlay_trace_errors = []
         if raw is None or raw == []:
             return []
         if not repair:
@@ -1276,6 +1295,11 @@ class OnboardingAgent:
             return []
 
         entries, errors = self._overlay_entries(raw)
+        # ``errors`` is prompt feedback: the assistant must see why its bytes were
+        # refused so the repair round can fix them, and a prompt is never traced.
+        # ``trace_errors`` is what lands in the step: the code and the path only.
+        trace_errors: list[str] = list(errors)
+        self._overlay_trace_errors = trace_errors
         files: list[dict[str, Any]] = []
         if not errors:
             for entry in entries:
@@ -1291,9 +1315,20 @@ class OnboardingAgent:
                 except BudgetExhausted:
                     raise  # a hard stop keeps its semantics
                 except ToolPolicyError as exc:
-                    errors.append(f"{path}: {exc.code}: {exc}")
+                    # The exception message may quote the authored bytes (rule 10
+                    # names the first instruction it read), so it goes to the
+                    # prompt and never to the trace.
+                    code = str(getattr(exc, "code", "") or "overlay.refused")
+                    errors.append(f"{path}: {code}: {exc}")
+                    trace_errors.append(f"{path}: {code}")
                     files.append(
-                        {"path": path, "sha256": digest, "bytes": len(content.encode("utf-8")), "status": "refused"}
+                        {
+                            "path": path,
+                            "sha256": digest,
+                            "bytes": len(content.encode("utf-8")),
+                            "status": "refused",
+                            "error_code": code,
+                        }
                     )
                     continue
                 written = str(record.get("path") or path)
@@ -1310,7 +1345,7 @@ class OnboardingAgent:
         self._record(
             "decision",
             "overlay.apply",
-            output={"files": files, "writes": self.tools.overlay_writes, "errors": errors[:10]},
+            output={"files": files, "writes": self.tools.overlay_writes, "errors": trace_errors[:10]},
             status="ok" if not errors else "error",
         )
         return errors

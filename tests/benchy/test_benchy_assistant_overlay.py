@@ -19,7 +19,12 @@ import pytest
 from benchy.artifacts import ArtifactStore
 from benchy.domain import GateCheck
 from benchy.hashing import hash_tree, sha256_text
-from benchy.onboarding.agent import AgentBudgets, AgentSpec, OnboardingAgent
+from benchy.onboarding.agent import (
+    MAX_REPAIR_ITERATIONS,
+    AgentBudgets,
+    AgentSpec,
+    OnboardingAgent,
+)
 from benchy.onboarding.assistant import (
     AssistantLimits,
     AssistantRequest,
@@ -295,3 +300,46 @@ def test_assistant_overlay_content_never_enters_the_step_trace(tmp_path):
     assert secret_shaped not in trace
     assert content not in trace
     assert sha256_text(content) in trace
+
+
+def test_assistant_overlay_refusal_never_puts_authored_bytes_in_the_trace(tmp_path):
+    """A refusal is the arm where authored bytes come back to us in a message.
+
+    Rule 10 names the first instruction it read, so the refused ``FROM`` line is
+    in the exception text. It may reach the next prompt (the assistant has to see
+    why it was refused) but it may not reach ``agent_run.steps``, the trace or
+    the report.
+    """
+    inventory, source, baseline = _repo(tmp_path)
+    manifest = deepcopy(baseline["manifest"])
+    marker = "uniquely-authored-overlay-bytes-9c2e"
+    refused = {
+        "manifest": deepcopy(manifest),
+        "overlay": [
+            {"path": "Dockerfile", "content": f"FROM {marker}-image\nRUN pip install x==1\n"}
+        ],
+    }
+    replies = [{"manifest": deepcopy(manifest)}] + [deepcopy(refused) for _ in range(MAX_REPAIR_ITERATIONS)]
+    gate_runner, gate_calls = _fails_then_passes()
+    agent, fake, overlay_root = _agent(
+        inventory, source, replies, tmp_path / "probe", gate_runner=gate_runner
+    )
+    outcome = agent.run()
+
+    # The refusal is real and kept the loop honest: nothing was written, the
+    # overlay round never re-ran the gates, and the run fell back to the
+    # deterministic path rather than guessing a manifest.
+    assert _written(overlay_root) == []
+    assert len(gate_calls) == 1
+    assert outcome.report["comparison"]["fallback_used"] is True
+    assert "overlay channel refused" in outcome.report["assistant"]["fallback"]
+
+    trace = _steps(outcome)
+    report = json.dumps(outcome.report, sort_keys=True, default=str)
+    assert marker not in trace
+    assert marker not in report
+    # The refusal is still evidence: its code and the digest of the refused bytes.
+    assert "overlay.base_image_mismatch" in trace
+    assert sha256_text(f"FROM {marker}-image\nRUN pip install x==1\n") in trace
+    # ... and the assistant still sees the detail, or it cannot repair the round.
+    assert marker in fake.requests[-1].prompt
