@@ -1792,6 +1792,32 @@ GATE30
   run30 >/dev/null; rc=$?
   check order-fallback-exit 0 "$rc"
   check order-fallback-picked 410 "$(head -1 "$S/gate.calls")"
+
+  echo "  e) unreadable head AND empty createdAt -> key ~, sorts last"
+  # Review round 1, defect 1: fields were joined with a tab, which is IFS
+  # whitespace, so `read` collapsed the empty createdAt and the head SHA became
+  # the sort key. A SHA is arbitrary -- one starting 0/1 sorts BEFORE every real
+  # date -- so the "unreadable PR waits at the back" property was false. Head
+  # 0000... makes that promotion visible: with the collapse this row picks 430,
+  # with 0x1f-joined fields the key is `~` and 410 is picked.
+  # Defect 2: `~` sorts LAST only under C collation (en_US.UTF-8 puts it first),
+  # so the sweep pins LC_ALL=C on the sort; the pin itself is asserted below
+  # because WSL has no en_US.UTF-8 locale to exercise it end-to-end.
+  local H_C=0000000000000000000000000000000000000000
+  heads; view 410 "$H_A"; view 420 "$H_B"; view 430 "$H_C"
+  printf '[{"number":410,"createdAt":"2026-12-07T09:00:00Z","updatedAt":"2026-12-09T22:30:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":420,"createdAt":"2026-12-07T10:00:00Z","updatedAt":"2026-12-08T01:00:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":430,"createdAt":"","updatedAt":"2026-12-09T22:40:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' \
+    "$H_A" "$H_B" "$H_C" > "$ST/prs.json"
+  rm -f "$ST/dates.$H_C"
+  run30 >/dev/null; rc=$?
+  check order-nocreated-exit 0 "$rc"
+  check order-nocreated-picked 410 "$(head -1 "$S/gate.calls")"
+  check order-nocreated-c-untouched 0 "$(grep -c ' 430' "$S/gh.calls")"
+  check_has order-nocreated-key "PR #430 key=~" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has order-nocreated-order \
+    "PR #410 key=2026-12-07T09:05:00Z, PR #420 key=2026-12-08T10:00:00Z, PR #430 key=~" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  # The locale pin is the only way to state the "~ sorts last" property here.
+  check_has order-sort-locale "LC_ALL=C sort" "$(strip_comments < "$SWEEP")"
 }
 
 test-review-comment-does-not-demote

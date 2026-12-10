@@ -309,6 +309,11 @@ CANDIDATES=$(gh pr list --state open --limit 100 \
 # The filters are deliberately unchanged -- t_0735cf2c is an ordering bug, not a
 # selection bug. `createdAt` and `headRefOid` ride along in the same call because
 # the queue key below is derived from them.
+# Fields are joined with 0x1f (unit separator), NOT a tab: tab is IFS
+# *whitespace*, so `read` collapses an empty field and every later field shifts
+# left -- an empty `createdAt` would silently turn the head SHA into the sort
+# key (t_0735cf2c review, defect 1). 0x1f is not whitespace, so an empty field
+# stays empty.
 ELIGIBLE=$(printf '%s' "$CANDIDATES" | python3 -c '
 import json, sys
 rows = json.load(sys.stdin) or []
@@ -319,9 +324,13 @@ rows = [r for r in rows
         and (r.get("mergeStateStatus") or "") != "DIRTY"
         and not named(r, "needs-human")]
 for r in rows:
-    print("\t".join([str(r.get("number")),
-                     r.get("createdAt") or "",
-                     r.get("headRefOid") or ""]))' 2>/dev/null) || exit 0
+    print("\x1f".join([str(r.get("number")),
+                       r.get("createdAt") or "",
+                       r.get("headRefOid") or ""]))' 2>/dev/null) || exit 0
+# A Windows python under MSYS writes CRLF; a trailing \r in the head SHA makes
+# every commit read 404 and the queue would silently degrade to `createdAt`
+# ordering (still comment-immune, but a push would no longer re-queue).
+ELIGIBLE=${ELIGIBLE//$'\r'/}
 
 # head_key <createdAt> <head sha>: when this head landed, which is the only
 # ordering input a bot cannot move. Keying the queue on `updatedAt` inverted the
@@ -331,12 +340,15 @@ for r in rows:
 # and requesting changes on #127 demoted all four). A comment must not reorder
 # the queue; a push must -- a new head is new work and goes behind older heads.
 # A failed commit read falls back to `createdAt` (immutable, never comment-bumped)
-# and never to `updatedAt`; "~" sorts last, so an unreadable PR waits at the back
-# instead of jumping the queue on every pass whose read failed.
+# and never to `updatedAt`; an unreadable PR with no `createdAt` either gets the
+# sentinel "~", which sorts last under the `LC_ALL=C` pin on the sort below, so
+# it waits at the back instead of jumping the queue on a failed read.
 head_key() {
   local created="$1" sha="$2" key=""
   if [ -n "$sha" ]; then
-    key=$(gh api "repos/$REPO/commits/$sha" --jq '.commit.committer.date' 2>/dev/null)
+    # `tr -d '\r'`: a native gh on Windows writes CRLF, and a trailing \r fails
+    # the shape check below, silently degrading the queue to `createdAt`.
+    key=$(gh api "repos/$REPO/commits/$sha" --jq '.commit.committer.date' 2>/dev/null | tr -d '\r')
     case "$key" in
       [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z) ;;
       *) key="" ;;
@@ -347,14 +359,18 @@ head_key() {
 
 # "<key>\t<pr>" per eligible PR, then one stable ascending sort: oldest head
 # first, PR number breaking ties so two identical keys still order predictably.
+# 0x1f is the field separator upstream, so it must not be IFS whitespace here.
 KEYED=$(
-  while IFS=$'\t' read -r NUM CREATED SHA; do
+  while IFS=$'\x1f' read -r NUM CREATED SHA; do
     [ -n "${NUM:-}" ] || continue
     printf '%s\t%s\n' "$(head_key "$CREATED" "$SHA")" "$NUM"
   done <<< "$ELIGIBLE"
 )
 ORDERED=""
-[ -n "$KEYED" ] && ORDERED=$(printf '%s' "$KEYED" | sort -s -k1,1 -k2,2n)
+# LC_ALL=C pins the collation: under en_US.UTF-8 `~` sorts FIRST, which would
+# put an unreadable PR at the front of the queue. The property this ordering
+# claims ("~" last) has to hold in the caller's shell too, not just in mine.
+[ -n "$KEYED" ] && ORDERED=$(printf '%s' "$KEYED" | LC_ALL=C sort -s -k1,1 -k2,2n)
 PICKS=$(printf '%s\n' "$ORDERED" | cut -f2)
 # Logged so the next "why did the queue reorder" question is answered from
 # sweep.log rather than inferred from whoever's PR moved.
