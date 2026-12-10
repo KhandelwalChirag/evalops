@@ -13,7 +13,9 @@ stop and file an infra card — a green from the shared checkout is not a gate.
    `<ISO ts> fire start` — to `ops/reports/qa/raw/$(date +%F)/progress.log`.
    That file is the only trace a hung or capped fire leaves: `ops/bin/cron-fire-guard.sh`
    stops any fire that outlives its wall-clock cap and quotes this file in the cron
-   output record, so it must be written as the gates run, never at the end.
+   output record, so it must be written as the gates run, never at the end. Both paths
+   are in the **shared checkout** `/mnt/c/Users/hkhan/evalops`, because that is where the
+   guard reads them from: write the file there, never commit it.
 1. If `ops/STOP` exists, stop. If `ops/reports/qa/raw/$(date +%F)/guard.log` exists, the
    previous fire was capped — start the report with that line.
 2. Read `AGENTS.md`, `ops/POLICY.md`, and recent merges. Then pin the tree — everything
@@ -94,7 +96,8 @@ stop and file an infra card — a green from the shared checkout is not a gate.
    | Master during the fire | `<sha>` → `<sha>` (moved N times) |
 
    Commit it in a worktree based on current `origin/master`, never in the shared
-   checkout (POLICY, Measurements), and push.
+   checkout (POLICY, Measurements), and push. The raw logs stay where the guard reads
+   them; the report is the only file that gets committed, and never from that tree.
 7. Reply with: gate results, the pinned SHA, new cards, and whether the release is blocked.
 
 Never fix the bug you found. A skipped test is not a pass. If Docker or WSL is
