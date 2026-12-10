@@ -367,14 +367,24 @@ def test_long_run_snapshot_line_reports_the_run_finish(long_run_server, browser)
     page = context.new_page()
     page_errors: list[str] = []
     page.on("pageerror", lambda error: page_errors.append(str(error)))
+    stream_blocked: list[str] = []
+
+    def block_stream(route):
+        stream_blocked.append(route.request.url)
+        route.abort()
+
     try:
-        page.route("**/api/v1/runs/*/stream?**", lambda route: route.abort())
+        page.route(
+            lambda url: url.split("?")[0].endswith("/stream") and "/api/v1/runs/" in url,
+            block_stream,
+        )
         page.goto(
             f"{long_run_server['base_url']}/#/runs/{long_run_server['run_id']}",
             wait_until="domcontentloaded",
         )
         activity = page.locator(".snapshot-activity")
         activity.wait_for(state="visible", timeout=30_000)
+        assert stream_blocked, "the live stream was not blocked; the check would not isolate the first paint"
         headline = activity.inner_text().strip()
         assert "run.finished" in headline, headline
         assert "COMPLETED" in headline, headline
