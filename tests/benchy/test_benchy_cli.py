@@ -355,6 +355,19 @@ def test_cli_run_show_default_is_a_human_summary_and_json_is_the_payload(
     assert payload["bundle"]["digest"] == bundle["digest"]
 
 
+def test_cli_run_show_unsealed_run_says_so_instead_of_scoring(api_server, run_factory, capsys):
+    """A run with no sealed report has no denominator; the summary must not imply one."""
+    run = run_factory(tasks=["write-greeting"], start=False)
+
+    assert main(["run", "show", "--url", api_server, run.run_id]) == 0
+    out = capsys.readouterr().out
+    assert not out.lstrip().startswith("{"), out
+    assert f"run        {run.run_id}" in out
+    assert "score      not sealed yet" in out
+    assert "bundle     not sealed yet" in out
+    assert "0/0 scored" in out
+
+
 def test_cli_models_preflight_pass_and_unknown_model(api_server, capsys):
     assert main(
         [
