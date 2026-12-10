@@ -26,7 +26,18 @@ from benchy import build_info, build_stamp, doctor
 from benchy.api import create_app
 from benchy.config import Settings
 
-BUILD_KEYS = {"commit", "dirty", "behind_origin_master", "checkout", "source"}
+BUILD_KEYS = {
+    "commit",
+    "dirty",
+    "behind_origin_master",
+    "checkout",
+    "source",
+    # The process, not just the checkout: two servers can import one commit,
+    # and only these fields tell them apart (t_84f3c7ef).
+    "version",
+    "pid",
+    "imported_at",
+}
 ROOT = Path(__file__).resolve().parents[2]
 
 _GIT_ENV = {
@@ -351,3 +362,65 @@ def test_version_line_says_unstamped_when_it_cannot_know(tmp_path, monkeypatch):
 
     assert build_info.short_identity() == "unstamped build"
 
+
+def test_executing_identity_names_the_process_not_only_the_checkout(
+    tmp_path, monkeypatch
+):
+    checkout = tmp_path / "checkout-fixture"
+    _repo_with_one_commit(checkout)
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", checkout)
+
+    identity = build_info.executing_identity()
+
+    assert identity["commit"] == build_info.build_identity()["commit"]
+    assert identity["pid"] == os.getpid()
+    assert isinstance(identity["imported_at"], float)
+    assert identity["version"]
+
+
+def test_same_build_refuses_a_dirty_tree_and_accepts_one_process():
+    dirty = {"commit": "a" * 40, "dirty": True, "pid": 1, "imported_at": 1.0}
+    clean = {"commit": "a" * 40, "dirty": False, "pid": 2, "imported_at": 2.0}
+    other = {"commit": "b" * 40, "dirty": False, "pid": 3, "imported_at": 3.0}
+
+    assert build_info.same_build(clean, {"commit": "a" * 40, "dirty": False}) is True
+    assert build_info.same_build(clean, other) is False
+    # A dirty tree is never provably the same code, even at the same commit.
+    assert build_info.same_build(dirty, clean) is False
+    # ...but the same process is trivially itself, dirty or not.
+    assert build_info.same_build(dirty, dict(dirty)) is True
+    # Unprovable is not "same".
+    assert build_info.same_build(None, clean) is None
+    assert build_info.same_build({}, {}) is None
+
+
+def test_same_build_falls_back_to_the_version_when_git_is_unavailable():
+    left = {"commit": None, "version": "0.4.0", "dirty": None, "source": "unknown"}
+    right = {"commit": None, "version": "0.4.0", "dirty": None, "source": "unknown"}
+
+    assert build_info.same_build(left, right) is True
+    assert build_info.same_build(left, {**right, "version": "0.3.9"}) is False
+    # A git side that names a commit is not comparable with a side that cannot.
+    assert build_info.same_build(left, {**right, "source": "git", "commit": "a" * 40}) is None
+
+
+def test_same_build_treats_an_unstamped_build_as_not_git():
+    """The build stamp renamed the non-git source; the comparison must follow.
+
+    ``_unknown()`` reported ``source: "unknown"``; ``_unstamped()`` reports
+    ``"unstamped"``. Identities outlive the rename (bundles and run records kept
+    on disk), so a wheel install must still compare by version instead of
+    degrading to "unprovable". Master's test above spells "unknown" literally,
+    so it cannot catch this on its own.
+    """
+    left = {"commit": None, "version": "2.1.0", "dirty": None, "source": "unstamped"}
+    right = dict(left)
+
+    assert build_info.same_build(left, right) is True
+    assert build_info.same_build(left, {**right, "version": "2.0.9"}) is False
+    # An identity recorded before the rename still means the same thing.
+    assert build_info.same_build(left, {**right, "source": "unknown"}) is True
+    # The real shape of an un-stamped install round-trips through the module.
+    assert build_info.same_build(
+        {**left, "source": build_info.SOURCE_UNSTAMPED}, right
+    ) is True

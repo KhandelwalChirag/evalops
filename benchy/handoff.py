@@ -87,6 +87,10 @@ class HandoffService:
     ) -> dict[str, Any]:
         store = self.context.store
         project = self.context.project
+        # Refuse before cloning or creating a single run: if a worker of another
+        # build owns this home, every run created here would be executed (or
+        # finalised) by code that is not the code that submitted it (t_84f3c7ef).
+        self.context.runs.ensure_single_build()
         source = self.context.onboarding.resolve_source(
             project_id=project.project_id,
             repo_url=repo_url,

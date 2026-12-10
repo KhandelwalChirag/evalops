@@ -12,8 +12,13 @@
 3. Run each gate in WSL and capture exact output:
    - `.venv/bin/python -m pytest -q`
    - `.venv/bin/python -m pytest tests/test_docker_integration.py -q`
-   - `.venv/bin/benchy demo`
-   - `.venv/bin/benchy verify <the demo bundle>`
+   - `DEMO_HOME=$(mktemp -d /tmp/benchy-gate-demo.XXXXXX); .venv/bin/benchy demo --home "$DEMO_HOME"`
+     — the demo gets **its own home on purpose**. The default `~/.benchy` is owned by
+     the live service's worker, and one home admits exactly one worker (`t_84f3c7ef`),
+     so a demo on the default home is refused (`CONFLICT`) by design. Keep
+     `$DEMO_HOME` for the next step; never point the gate at the default home.
+   - `.venv/bin/benchy verify "$DEMO_HOME"/runs/run_*/bundle` — or the bundle path
+     `benchy demo` printed, which is under `$DEMO_HOME/runs/<run_id>/bundle`
    - `.venv/bin/benchy doctor`
    - `make launch-gate` — run verbatim as
      `wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && make launch-gate'`
