@@ -640,6 +640,163 @@ def test_health_json_degraded_uses_distinct_exit_code(monkeypatch, capsys):
     assert payload["http_status"] == 500
 
 
+# ---------------------------------------------------------------------------
+# `--json` used to be a no-op wherever a command handed `_print` a dict: both
+# branches dumped JSON, so the default output was the API document and the help
+# text's "machine-readable JSON output" promised a human default that was not
+# there. Each command below renders a short summary by default and keeps the
+# exact payload behind `--json` (same contract as `benchy run show`).
+# ---------------------------------------------------------------------------
+
+
+def test_cli_health_default_is_one_status_line(api_server, monkeypatch, capsys):
+    """`benchy health` default is the verdict; the document is `--json`'s job."""
+    from benchy import cli
+
+    assert main(["health", "--url", api_server]) == 0
+    assert capsys.readouterr().out.splitlines() == [f"{'status':<10} ok · {api_server}"]
+    assert main(["health", "--url", api_server, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok" and payload["ok"] is True  # the whole document
+    assert payload["product"] == "benchy"
+
+    # A reachable API that answers non-ok stays one honest line and exit 4.
+    monkeypatch.setattr(cli.ApiClient, "get", lambda self, path: {"status": "degraded"})
+    assert main(["health", "--url", api_server]) == cli.EXIT_DEGRADED
+    assert capsys.readouterr().out.splitlines() == [f"{'status':<10} degraded · {api_server}"]
+
+
+def test_cli_harness_show_and_freeze_default_to_a_summary(api_server, frozen_harness, capsys):
+    """`harness show`/`freeze`: identity + gate verdict, not the raw record."""
+    # `freeze` on an already-frozen harness is the idempotent replay of the same
+    # record, so both commands render the same summary.
+    for command in (["harness", "show"], ["harness", "freeze"]):
+        assert main([*command, frozen_harness.manifest_id, "--url", api_server]) == 0
+        out = capsys.readouterr().out
+        assert not out.lstrip().startswith("{"), out
+        assert f"{'harness':<10} {frozen_harness.manifest_id} frozen" in out
+        assert frozen_harness.content_hash in out and f"{'gates':<10} " in out
+        assert len(out.splitlines()) <= 12, out
+
+    assert main(
+        ["harness", "show", frozen_harness.manifest_id, "--url", api_server, "--json"]
+    ) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["manifest_id"] == frozen_harness.manifest_id
+    assert payload["gates"] and payload["report_md"]  # the whole record, unchanged
+
+
+def test_cli_settings_default_is_a_summary(api_server, context, capsys):
+    """`benchy settings` default names the state locations; `--json` carries it all."""
+    assert main(["settings", "--url", api_server]) == 0
+    out = capsys.readouterr().out
+    assert f"{'home':<10} {context.settings.home}" in out
+    assert f"{'db':<10} {context.settings.db_path}" in out
+    assert len(out.splitlines()) <= 12, out  # a summary, not the document
+    assert main(["settings", "--url", api_server, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["home"] == str(context.settings.home)
+    assert payload["key_store"]["package"] == "keyring"
+
+
+def test_cli_models_endpoint_and_probe_default_to_a_summary(api_server, capsys):
+    """`models endpoint`/`probe` render where the endpoint points, not the record."""
+    create = [
+        "models", "endpoint", "--url", api_server,
+        "--provider", "benchy-fake", "--base-url", "fake://benchy",
+        "--label", "cli-summary-endpoint", "--model", "fixture-model",
+    ]
+    assert main([*create, "--json"]) == 0
+    endpoint_id = json.loads(capsys.readouterr().out)["endpoint_id"]
+    assert main(create) == 0  # the same idempotency key replays the record
+    out = capsys.readouterr().out
+    assert not out.lstrip().startswith("{"), out
+    assert f"{'endpoint':<10} {endpoint_id}" in out
+    assert f"{'provider':<10} benchy-fake" in out and f"{'models':<10} fixture-model" in out
+
+    assert main(["models", "probe", "--url", api_server, "--endpoint-id", endpoint_id]) == 0
+    out = capsys.readouterr().out
+    assert f"{'probe':<10} ok" in out and "fixture-model" in out
+    assert main(
+        ["models", "probe", "--url", api_server, "--endpoint-id", endpoint_id, "--json"]
+    ) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "endpoint_id": endpoint_id, "ok": True, "models": ["fixture-model"]
+    }
+
+
+def test_cli_handoff_checkpoints_and_repair_default_to_a_summary(
+    context, run_factory, monkeypatch, capsys
+):
+    """`handoff checkpoints`/`repair` print the lines the docs show, not the payload."""
+    from benchy import cli
+
+    class _NoCloseContext:
+        def handoff(self):
+            return context.handoff()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "_local_context", lambda args, **kwargs: _NoCloseContext())
+    run = run_factory(tasks=["write-greeting"])
+    wait_for_run(context, run.run_id, timeout_s=60)
+
+    assert main(["handoff", "checkpoints", run.run_id]) == 0
+    out = capsys.readouterr().out
+    assert not out.lstrip().startswith("{"), out
+    inventory = context.handoff().checkpoints.inventory(run.run_id)
+    assert f"{'run':<10} {run.run_id}" in out
+    assert f"{'captures':<10} {len(inventory)}" in out
+    for item in inventory:  # the line docs/RECOVERY.md records for this command
+        assert f"{item['checkpoint_id']}  trial={item['trial_id']}  kind={item['kind']}" in out
+
+    assert main(["handoff", "checkpoints", run.run_id, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["run_id"] == run.run_id and payload["trial_count"] == 1
+
+    assert main(["handoff", "repair", run.run_id]) == 0
+    out = capsys.readouterr().out
+    assert not out.lstrip().startswith("{"), out
+    assert f"{'executed':<10} 0" in out and f"{'escalated':<10} 0" in out
+    assert main(["handoff", "repair", run.run_id, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["executed"] == [] and payload["escalated"] == []
+
+
+def test_cli_handoff_run_default_prints_only_human_lines(monkeypatch, capsys):
+    """`handoff evaluate` printed the payload *and* the lines, so `--json` was noise."""
+    payload = {
+        "harness": {"manifest_id": "harn_x", "status": "frozen"},
+        "run": {"run_id": "run_x", "status": "COMPLETED",
+                "totals": {"passed": 1, "failed": 0, "excluded": 0, "scored": 1,
+                           "calls": 2, "cost_usd": 0.0, "cost_status": "UNKNOWN"}},
+        "verify": "OK", "bundle_digest": "a" * 64,
+        "verification": {"ok": True, "errors": []},
+    }
+
+    class FakeContext:
+        def handoff(self):
+            return type("H", (), {"evaluate": lambda self, **kwargs: payload})()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("benchy.cli._local_context", lambda args: FakeContext())
+    base = ["handoff", "evaluate", "--repo", "fixture://demo-harness", "--model", "fixture-model"]
+
+    assert cmd_handoff_evaluate(build_parser().parse_args(base)) == 0
+    out = capsys.readouterr().out
+    assert not out.lstrip().startswith("{"), out
+    assert f"{'run':<10} run_x status=COMPLETED" in out and "1/1 scored" in out
+    # No cost_display in the payload: the fallback says "unknown", never "$0.00".
+    assert f"{'cost':<10} unknown · 2 calls" in out and "$0.00" not in out
+    assert "{" not in out and "}" not in out  # no dict dump anywhere in the summary
+
+    assert cmd_handoff_evaluate(build_parser().parse_args([*base, "--json"])) == 0
+    assert json.loads(capsys.readouterr().out) == payload
+
+
 def test_handoff_evaluate_blocked_exits_4(context, git_repo, monkeypatch, capsys):
     from benchy import cli
 
