@@ -1743,9 +1743,10 @@ def create_app(
         limit: int = Query(500, ge=1, le=2000),
         kind: Optional[str] = None,
         trial_id: Optional[str] = None,
+        tail: bool = False,
     ):
         events = ctx.store.list_events(
-            run_id, after_seq=after_seq, limit=limit, kind=kind, trial_id=trial_id
+            run_id, after_seq=after_seq, limit=limit, kind=kind, trial_id=trial_id, tail=tail
         )
         return {
             "items": [event.to_dict() for event in events],

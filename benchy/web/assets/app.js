@@ -43,6 +43,7 @@ const state = {
   run: null,
   trials: [],
   events: [],
+  headlineEvents: [],
   artifacts: [],
   checkpoints: [],
   stream: null,
@@ -516,12 +517,19 @@ async function loadSystemSnapshot(force = false) {
 /* overview command center                                            */
 /* ------------------------------------------------------------------ */
 const RUN_ACTIVE = new Set(["RUNNING", "QUEUED", "PAUSED"]);
+const RUN_ENDED = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 
-function latestEventText(events) {
+function latestEventText(events, status = "") {
   const quiet = new Set(["sandbox.log", "budget.update", "lease.acquired", "lease.released", "lease.expired", "checkpoint.created", "checkpoint.accepted", "evidence.manifest"]);
   const list = events || [];
-  const event = [...list].reverse().find((item) => !quiet.has(item.kind))
+  const newest = [...list].reverse().find((item) => !quiet.has(item.kind))
     || [...list].reverse().find((item) => item.kind !== "sandbox.log");
+  // A run that already ended reports the ending, not the teardown that trails
+  // it: sandbox.destroyed / lease.released / checkpoint.accepted are appended
+  // after run.finished, so the headline would otherwise read as in-flight on a
+  // COMPLETED run.
+  const ended = RUN_ENDED.has(status) ? [...list].reverse().find((item) => item.kind === "run.finished") : null;
+  const event = ended || newest;
   if (!event) return "No events recorded yet.";
   const parts = [];
   if (event.trial_id) parts.push(short(event.trial_id, 12));
@@ -552,7 +560,10 @@ async function renderHome() {
   let focusEvents = [];
   if (focus) {
     try {
-      const events = await api(`/runs/${encodeURIComponent(focus.run_id)}/events?limit=40`);
+      // The "now" line needs the newest events. `limit` alone pages forward
+      // from seq 0, so a run longer than the window would freeze the headline
+      // near its start; `tail=1` asks the API for the last N instead.
+      const events = await api(`/runs/${encodeURIComponent(focus.run_id)}/events?limit=40&tail=1`);
       focusEvents = events.items || [];
     } catch { /* the run panel still works without a timeline */ }
   }
@@ -610,7 +621,7 @@ async function renderHome() {
           ${focus ? badge(focus.status) : '<span class="badge plain">idle</span>'}
         </div>
         ${focus ? `
-          <div class="now-line mt-12"><span class="pulse ${RUN_ACTIVE.has(focus.status) ? "live" : ""}"></span>${esc(latestEventText(focusEvents))}</div>
+          <div class="now-line mt-12"><span class="pulse ${RUN_ACTIVE.has(focus.status) ? "live" : ""}"></span>${esc(latestEventText(focusEvents, focus.status))}</div>
           <div class="muted small mt-8">${esc(focus.harness?.name || "harness")} on ${esc(focus.benchmark ? `${focus.benchmark.benchmark_id.replace("bmk_", "")} @${focus.benchmark.version}` : "—")} · ${focus.totals?.passed ?? 0}/${focus.totals?.scored ?? 0} scored · ${fmtCost(focus.totals?.cost_usd, focus.totals?.cost_status, !(focus.totals?.unknown_price_calls))}</div>
           <div class="flex gap-8 mt-12 wrap"><a class="btn btn-small btn-primary" href="#/runs/${encodeURIComponent(focus.run_id)}">${RUN_ACTIVE.has(focus.status) ? "Watch live run" : "Open run"}</a><a class="btn btn-small" href="#/runs">All runs</a></div>
         ` : `
@@ -876,17 +887,26 @@ async function renderRuns() {
 /* ------------------------------------------------------------------ */
 /* run console                                                        */
 /* ------------------------------------------------------------------ */
+// The run-detail tabs reconstruct from a *forward* window (`?limit=` pages
+// from seq 0), so a long run keeps its head. The snapshot headline needs the
+// other end: with a single forward window, a run longer than the window has no
+// `run.finished` in it and renders a mid-flight state as current on a finished
+// run (card t_183a89c1). It gets its own small tail window instead.
+const HEADLINE_EVENT_WINDOW = 40;
+
 async function renderRun(runId, openTrialId = null) {
   const gen = state.generation;
-  const [run, trialsData, eventsData, artifacts] = await Promise.all([
+  const [run, trialsData, eventsData, artifacts, headlineData] = await Promise.all([
     api(`/runs/${encodeURIComponent(runId)}`),
     api(`/runs/${encodeURIComponent(runId)}/trials?limit=2000`),
     api(`/runs/${encodeURIComponent(runId)}/events?limit=2000`),
     api(`/runs/${encodeURIComponent(runId)}/evidence`).catch(() => ({ artifacts: [] })),
+    api(`/runs/${encodeURIComponent(runId)}/events?limit=${HEADLINE_EVENT_WINDOW}&tail=1`).catch(() => ({ items: [] })),
     loadSystemSnapshot().catch(() => state.system),
   ]);
   if (!pageHost(gen)) return;
   state.run = run; state.trials = trialsData.items; state.events = eventsData.items;
+  state.headlineEvents = (headlineData.items || []).slice(-HEADLINE_EVENT_WINDOW);
   state.finalizePolls = 0;
   state.lastSeq = eventsData.items.length ? eventsData.items[eventsData.items.length - 1].seq : 0;
   state.artifacts = artifacts.artifacts || [];
@@ -1002,7 +1022,9 @@ function renderRunShell(gen = state.generation) {
   const issueSummary = runIssueSummary(run);
   const systemObs = runSystemObservations(run);
   const issueCount = issueSummary.issues.length + issueSummary.guardianMessages.filter((item) => item.level === "warn" || item.level === "critical").length;
-  const latest = latestEventText(state.events);
+  // The headline reads the newest events, not the tabs' forward window, so a
+  // run longer than one window still reports its own ending.
+  const latest = latestEventText(state.headlineEvents.length ? state.headlineEvents : state.events, run.status);
   app.innerHTML = `
     <div class="run-head">
       <div>
@@ -1410,6 +1432,8 @@ function connectStream(runId) {
     state.lastSeq = Math.max(state.lastSeq, event.seq);
     state.events.push(event);
     if (state.events.length > 4000) state.events = state.events.slice(-3000);
+    state.headlineEvents.push(event);
+    if (state.headlineEvents.length > HEADLINE_EVENT_WINDOW) state.headlineEvents = state.headlineEvents.slice(-HEADLINE_EVENT_WINDOW);
     if (event.kind === "sandbox.log" && (!state.selectedTrial || event.trial_id === state.selectedTrial)) {
       state.liveLog += event.data?.chunk || "";
       const body = $("#term-body");
