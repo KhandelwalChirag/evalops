@@ -270,32 +270,67 @@ def _models_check(setup: dict[str, Any]) -> dict[str, Any]:
 
 
 def _stale_checkout_check(identity: dict[str, Any]) -> dict[str, Any]:
-    """Name checkout drift without making doctor red.
+    """Name what is known about the running build, and nothing more.
 
-    A wheel install has no git metadata, which is legitimate; only a checkout
-    that is provably behind its local ``origin/master`` is a warning.
+    Three states reach here, and each gets its own sentence:
+
+    - a checkout (``source: git``) is compared with its local ``origin/master``;
+    - a stamped install (``source: stamped``) names the commit it was built from
+      but has no checkout, so staleness is *not checked* — saying "current"
+      there would be a claim the install cannot make;
+    - anything else (``source: unstamped``) cannot name its commit at all. That
+      used to be a ``pass`` reading "not a git checkout", which was false
+      whenever the install *came from* a git checkout (2026-12-10).
     """
+    source = identity.get("source")
     behind = identity.get("behind_origin_master")
     commit = identity.get("commit") or ""
     short = commit[:12] or "unknown"
-    if isinstance(behind, int) and behind > 0:
-        return _check(
-            "stale checkout",
-            WARN,
-            f"checkout is {behind} commit(s) behind origin/master ({short})",
-            required=False,
-        )
-    if isinstance(behind, int):
+
+    if source == build_info.SOURCE_STAMPED:
+        if identity.get("dirty") is True:
+            return _check(
+                "stale checkout",
+                WARN,
+                f"installed build was stamped from a modified checkout ({short}); "
+                "it does not match that commit",
+                required=False,
+            )
         return _check(
             "stale checkout",
             PASS,
-            f"checkout is current with origin/master ({short})",
+            f"installed build is stamped {short}; staleness is not checked "
+            "without a checkout",
             required=False,
         )
+
+    if source == build_info.SOURCE_GIT:
+        if isinstance(behind, int) and behind > 0:
+            return _check(
+                "stale checkout",
+                WARN,
+                f"checkout is {behind} commit(s) behind origin/master ({short})",
+                required=False,
+            )
+        if isinstance(behind, int):
+            return _check(
+                "stale checkout",
+                PASS,
+                f"checkout is current with origin/master ({short})",
+                required=False,
+            )
+        # A checkout with no local origin/master ref: known commit, unknown drift.
+        return _check(
+            "stale checkout",
+            PASS,
+            f"checkout is {short}; no local origin/master ref, staleness not checked",
+            required=False,
+        )
+
     return _check(
         "stale checkout",
-        PASS,
-        "build identity unavailable (not a git checkout)",
+        WARN,
+        "build cannot name the commit it runs: not a git checkout and no build stamp",
         required=False,
     )
 
