@@ -266,6 +266,21 @@ def test_an_edited_manifest_still_replaces_the_gated_row(context):
     assert stored.content_hash == OTHER_HASH
 
 
+def test_the_infra_signatures_stay_narrow():
+    """Pins what INFRA_SIGNATURES must *not* match.
+
+    An install that dies with ``exit 1`` and an npm error is a broken manifest,
+    not a dead box: widening the OOM signature (``exit 137``) to ``exit 1``
+    would excuse a real rejection as infrastructure, so this case has to stay
+    ``manifest`` even though it is the *only* failing check.
+    """
+    report = _report(
+        created_at=1.0,
+        failing={"install": "install failed: exit 1: npm ERR! Missing script: bootstrap"},
+    )
+    assert classify_gate_report(report) == MANIFEST
+
+
 def test_gate_classification_needs_every_independent_check_to_be_infra():
     assert classify_gate_report(_report(created_at=1.0, failing=INFRA_FAILURE)) == INFRA
     # One manifest-shaped failure is enough to call the manifest bad.
