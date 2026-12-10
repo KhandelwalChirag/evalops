@@ -86,13 +86,15 @@ def _dashboard_json(host: str, port: int, path: str, limit: int) -> Any:
 
     Cheap (one loopback request, bounded by ``DASHBOARD_IDENTITY_TIMEOUT_S``) and
     offline-safe: any error, non-200, or non-JSON body is simply "no answer", and
-    the body is never printed. ``BENCHY_AUTH_TOKEN`` is sent when set so a
-    token-guarded local dashboard can still be identified.
+    the body is never printed.
+
+    No credential is ever sent: the listener on the configured port is whatever
+    got there first, and a peer that merely echoes ``{"product": "benchy"}`` is
+    not authenticated, so ``BENCHY_AUTH_TOKEN`` must never leave this process for
+    it (POLICY §3, auth path). A token-guarded dashboard therefore lands on the
+    "cannot confirm" warn below instead of a pass.
     """
     headers = {"Accept": "application/json"}
-    token = (os.environ.get("BENCHY_AUTH_TOKEN") or "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         request = urllib.request.Request(_dashboard_url(host, port, path), headers=headers)

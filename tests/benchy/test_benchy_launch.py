@@ -240,8 +240,13 @@ def _settings_body(home: Path) -> bytes:
 def _health_stub(*, status: int = 200, body: bytes, settings_body: bytes | None = None):
     """Serve canned answers on ``/api/v1/health`` (and optionally ``/api/v1/settings``)."""
 
+    # ``seen_requests`` records (path, Authorization header) per request so a
+    # test can prove what the probe sent to an unauthenticated listener.
+    seen_requests: list[tuple[str, str | None]] = []
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
+            seen_requests.append((self.path, self.headers.get("Authorization")))
             if self.path == "/api/v1/health":
                 payload, code = body, status
             elif self.path == "/api/v1/settings" and settings_body is not None:
@@ -258,7 +263,11 @@ def _health_stub(*, status: int = 200, body: bytes, settings_body: bytes | None 
         def log_message(self, format, *args) -> None:  # noqa: A002 - stdlib name
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class StubServer(http.server.ThreadingHTTPServer):
+        seen_requests: list[tuple[str, str | None]]
+
+    server = StubServer(("127.0.0.1", 0), Handler)
+    server.seen_requests = seen_requests
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -420,6 +429,40 @@ def test_doctor_warns_when_another_home_holds_the_port(tmp_path, monkeypatch, ca
     assert cli_payload["checks"]["dashboard_port"]["status"] == "warn"
     assert str(other) in cli_payload["checks"]["dashboard_port"]["detail"]
     assert str(home) in cli_payload["checks"]["dashboard_port"]["detail"]
+
+
+def test_doctor_never_sends_credentials_to_a_self_declared_listener(
+    tmp_path, monkeypatch
+):
+    """A listener that only echoes ``product: benchy`` is not authenticated.
+
+    ``BENCHY_AUTH_TOKEN`` is the operator's shared secret. The port probe runs
+    against whatever owns the configured port *before* the real dashboard, so
+    it must never transmit the token: the answer ``{"product": "benchy"}`` is a
+    self-declaration, not proof of identity (POLICY §3, auth path).
+    """
+    home = tmp_path / "home"
+    with _health_stub(
+        body=b'{"status": "ok", "product": "benchy"}',
+        settings_body=_settings_body(tmp_path / "other-home"),
+    ) as server:
+        port = server.server_port
+        settings = _settings(home, monkeypatch, BENCHY_PORT=str(port))
+        monkeypatch.setenv("BENCHY_AUTH_TOKEN", "doctor-must-not-transmit-this")
+        _patch_non_port_doctor_probes(monkeypatch)
+
+        payload = doctor.run_doctor(
+            settings,
+            port_probe=doctor.port_available,
+            identity_probe=doctor.dashboard_identity,
+        )
+        seen = list(server.seen_requests)
+
+    # The home discriminator is still asked: this is the same warn path.
+    assert payload["checks"]["dashboard_port"]["status"] == "warn"
+    assert ("/api/v1/health", None) in seen
+    assert any(path == "/api/v1/settings" for path, _ in seen)
+    assert all(auth is None for _, auth in seen), seen
 
 
 def test_doctor_warns_when_the_dashboard_cannot_name_its_home(tmp_path, monkeypatch):
