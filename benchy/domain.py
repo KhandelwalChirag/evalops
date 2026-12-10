@@ -836,6 +836,58 @@ class Run:
         }
 
 
+# -- measurement provenance --------------------------------------------------
+#
+# A fixture arm exercises the whole pipeline (gateway, sandbox, verifier,
+# evidence) with a deterministic local model. It is not a model measurement and
+# `ops/NORTH_STAR.md` excludes it from every count, so the report has to say so
+# — otherwise one unlabelled count roughly doubles when half the store is
+# fixture runs. The marker is derived from the *recorded arm*, never from a task
+# label, a card, or a run id: a renamed task cannot turn a fixture into a
+# measurement, and a measurement-looking id cannot hide one.
+FIXTURE_PROVIDER = "benchy-fake"
+FIXTURE_ENDPOINT_ID = "mep_benchy_fake"
+FIXTURE_BASE_URL_PREFIX = "fake://"
+
+# Run-metadata stamps that outrank the arm provider: a planted self-test probe
+# and a demo are not measurements even when their arms are real model ids.
+NON_MEASUREMENT_KINDS = frozenset({"fixture", "planted", "demo", "mixed"})
+
+
+def is_fixture_model(model: ModelRef) -> bool:
+    """True when this arm's model is the deterministic fixture."""
+
+    return bool(
+        str(model.provider or "") == FIXTURE_PROVIDER
+        or str(model.endpoint_id or "") == FIXTURE_ENDPOINT_ID
+        or str(model.base_url or "").startswith(FIXTURE_BASE_URL_PREFIX)
+    )
+
+
+def run_provenance(run: "Run") -> dict[str, Any]:
+    """What produced this run's numbers: a model, a fixture, a probe, or a demo.
+
+    ``measurement`` is true only for a run whose every arm is a real model and
+    whose spec carries no non-measurement stamp, so the flag cannot drift from
+    the reason printed next to it.
+    """
+
+    metadata = dict(run.spec.metadata or {})
+    declared = str(metadata.get("kind") or "").strip().lower()
+    if declared in NON_MEASUREMENT_KINDS:
+        return {"kind": declared, "measurement": False, "basis": "run-metadata"}
+    if metadata.get("demo") is True:
+        # Runs created before ``metadata.kind`` was stamped.
+        return {"kind": "demo", "measurement": False, "basis": "run-metadata"}
+    arms = list(run.spec.arms)
+    fixture_arms = [arm for arm in arms if is_fixture_model(arm.model)]
+    if fixture_arms and len(fixture_arms) == len(arms):
+        return {"kind": "fixture", "measurement": False, "basis": "arm-provider"}
+    if fixture_arms:
+        return {"kind": "mixed", "measurement": False, "basis": "arm-provider"}
+    return {"kind": "model", "measurement": True, "basis": "arm-provider"}
+
+
 @dataclass
 class Trial:
     trial_id: str

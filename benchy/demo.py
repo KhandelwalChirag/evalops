@@ -60,6 +60,10 @@ def start_demo_run(
     bmv = builtins["terminal_bench"]
     tasks = bmv.task_ids[: max(1, task_count)]
     metadata: dict[str, Any] = {
+        # The demo is a fixture demo: it exercises the pipeline with the
+        # deterministic local model, so it is labelled as a demo, never counted
+        # as a model measurement.
+        "kind": "demo",
         "demo": True,
         "inject": (
             {"oom": {"task_id": tasks[min(1, len(tasks) - 1)], "attempt": 1}}

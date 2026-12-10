@@ -33,7 +33,7 @@ from benchy.costing import (
     resolve_pricing,
 )
 from benchy.demo import ensure_demo_harness, start_demo_run
-from benchy.domain import Action, Budget, ModelRef, Run
+from benchy.domain import Action, Budget, ModelRef, Run, run_provenance
 from benchy.errors import BenchyError, Conflict, NotFound, ValidationError
 from benchy.hashing import canonical_json, sha256_json
 from benchy.http_security import (
@@ -378,6 +378,11 @@ def _recommended_action(
 
 def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
     data = run.to_dict()
+    # The console badges a run as a fixture/demo/planted probe from this one
+    # derived flag, so the badge cannot drift from the report header.
+    provenance = run_provenance(run)
+    data["measurement"] = provenance["measurement"]
+    data["provenance"] = provenance
     trials = context.store.list_trials(run.run_id)
     counts: dict[str, int] = {}
     for trial in trials:

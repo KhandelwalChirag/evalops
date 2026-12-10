@@ -211,6 +211,10 @@ def _create_and_drain(
     harness, builtins = _ensure_harness_and_builtins(context)
     bmv = builtins["terminal_bench"]
     selected = [t for t in tasks if t in bmv.task_ids] or bmv.task_ids[:1]
+    # A planted probe is a self-test, not a measurement, even when a caller
+    # passes real model ids: stamp the kind so the report can say so from the
+    # frozen spec instead of from a test name.
+    run_metadata = {"kind": "planted", **dict(metadata or {})}
     run = context.runs.create(
         project_id=context.project.project_id,
         harness_manifest_id=harness.manifest_id,
@@ -222,7 +226,7 @@ def _create_and_drain(
         concurrency={"max_trials": 2, "max_per_node": 2},
         retries={"max_infra": 2, "max_verifier": 1},
         verification={"repeats": 2},
-        metadata=metadata or {},
+        metadata=run_metadata,
     )
     context.runs.plan(run.run_id)
     context.runs.start(run.run_id)
