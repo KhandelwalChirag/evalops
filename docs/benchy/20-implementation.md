@@ -79,6 +79,7 @@ benchy/
   domain.py          versioned entities and round-trips
   states.py          run/trial/attempt/group/lease/action transitions
   store.py           SQLite WAL schema, repos, event store, queue, leases, fencing
+  filelock.py        cross-process locks for single-flight work on the home
   planner.py         per-arm/benchmark resolution, deterministic subset, capacity
   run_service.py     lifecycle, cancellation, deadline, exclusions, finalize
   worker.py          claim/heartbeat/expiry/recovery/GC/finalization
