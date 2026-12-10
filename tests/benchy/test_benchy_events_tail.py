@@ -122,4 +122,72 @@ def test_console_now_line_reads_the_event_tail():
     # ...renders them through `latestEventText`, and tells it whether the run
     # already ended so a finished run reports its finish, not its teardown.
     assert "latestEventText(focusEvents, focus.status)" in APP
-    assert "latestEventText(state.events, run.status)" in APP
+
+
+# The run-detail tabs reconstruct from a forward window (`app.js` asks for
+# `events?limit=2000`, which pages from seq 0), so a run longer than that window
+# carries no `run.finished` in the list the console holds. The snapshot headline
+# therefore reads its own tail window; these tests pin both halves on a run
+# whose finish really is past seq 2000.
+LONG_RUN_PADDING = 2100  # above the run-detail forward window (limit=2000)
+
+
+def _long_completed_run(context, run_factory) -> tuple[str, int]:
+    """A COMPLETED run whose own `run.finished` sits past seq 2000.
+
+    The padding is appended while the run is still queued, so the run finishes
+    itself afterwards: `run.finished` is the run's own event, not a synthetic
+    one bolted on after the fact. That is the shape of a long run (many trials,
+    retries, logs) the console has to render.
+    """
+    run = run_factory(tasks=["write-greeting", "add-two-numbers"], start=False)
+    for _ in range(LONG_RUN_PADDING):
+        context.store.append_event(
+            run.run_id, "trial.state", {"from": "READY", "to": "RUNNING"}, mirror=False
+        )
+    context.runs.start(run.run_id)
+    context.worker.drain(timeout_s=120)
+    finished = context.store.list_events(run.run_id, kind="run.finished", limit=1)[-1]
+    return run.run_id, finished.seq
+
+
+def test_run_detail_headline_survives_a_run_longer_than_the_forward_window(
+    api_client, context, run_factory
+):
+    run_id, finished_seq = _long_completed_run(context, run_factory)
+    assert finished_seq > LONG_RUN_PADDING > 2000
+    assert api_client.get(f"/api/v1/runs/{run_id}").json()["status"] == "COMPLETED"
+
+    head = api_client.get(f"/api/v1/runs/{run_id}/events?limit=2000").json()
+    seqs = [event["seq"] for event in head["items"]]
+    assert seqs == list(range(1, 2001)), "forward paging is unchanged"
+    assert head["last_seq"] >= finished_seq
+    # The defect this card reports: bound to that window, a COMPLETED run has no
+    # `run.finished` to report and renders mid-flight activity as current.
+    assert _now_line(head["items"], "COMPLETED")["kind"] != "run.finished"
+
+    # The window the run-detail headline asks for sees the run's own ending.
+    tail = api_client.get(f"/api/v1/runs/{run_id}/events?limit=40&tail=1").json()
+    current = _now_line(tail["items"], "COMPLETED")
+    assert current["kind"] == "run.finished"
+    assert current["data"]["status"] == "COMPLETED"
+    assert current["seq"] == finished_seq
+
+
+def _function_body(name: str) -> str:
+    match = re.search(rf"(?:async )?function {name}\(.*?\n\}}", APP, re.S)
+    assert match, f"app.js no longer declares {name}()"
+    return match.group(0)
+
+
+def test_run_detail_asks_for_the_event_tail():
+    render_run = _function_body("renderRun")
+    # The tabs keep the forward window (cursor paging from seq 0)...
+    assert "/events?limit=2000" in render_run
+    # ...while the snapshot headline gets its own tail window.
+    assert "&tail=1" in render_run
+    # The shell renders the headline from that tail list, not the tabs' window.
+    shell = _function_body("renderRunShell")
+    assert "latestEventText(state.headlineEvents" in shell
+    # The live stream keeps both lists current, so an in-flight run still ticks.
+    assert "state.headlineEvents.push(event)" in APP

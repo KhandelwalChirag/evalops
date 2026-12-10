@@ -14,6 +14,7 @@ Run locally:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import signal
@@ -61,12 +62,11 @@ def _wait_for_health(base_url: str, timeout_s: float = 60.0) -> None:
     raise AssertionError(f"benchy up did not become healthy in {timeout_s}s: {last}")
 
 
-@pytest.fixture(scope="module")
-def live_server(tmp_path_factory):
-    home = tmp_path_factory.mktemp("browser-e2e-home")
+@contextlib.contextmanager
+def _benchy_up(home: Path, label: str = "benchy-up"):
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
-    log_path = home.parent / "benchy-up.log"
+    log_path = home.parent / f"{label}-{port}.log"
     env = dict(os.environ)
     env.update(
         {
@@ -125,6 +125,13 @@ def live_server(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
+def live_server(tmp_path_factory):
+    home = tmp_path_factory.mktemp("browser-e2e-home")
+    with _benchy_up(home) as served:
+        yield served
+
+
+@pytest.fixture(scope="module")
 def browser():
     with sync_playwright() as playwright:
         try:
@@ -148,6 +155,55 @@ def page(browser):
         yield page
     finally:
         context.close()
+
+
+# The run-detail page reconstructs its tabs from a forward window
+# (`events?limit=2000` pages from seq 0). A run longer than that window used to
+# leave the snapshot headline without its own `run.finished`, so a COMPLETED run
+# painted mid-flight activity as current until live events caught up.
+LONG_RUN_EVENTS = 2100
+
+
+def _seed_long_completed_run(home: Path) -> str:
+    """Build a COMPLETED run whose own `run.finished` sits past seq 2000.
+
+    The padding is appended while the run is still queued, so the run genuinely
+    finishes afterwards: `run.finished` is the run's own event, not one appended
+    after the fact. Seeding happens before `benchy up` starts, so the served
+    home has no worker racing the padding.
+    """
+    from benchy.config import Settings
+    from benchy.context import AppContext
+    from benchy.demo import start_demo_run
+
+    settings = Settings.load(home)
+    settings.runtime = "simulated"
+    settings.sim_delay = 0.0
+    settings.worker_poll_s = 0.02
+    settings.auto_worker = False
+    context = AppContext.create(settings, runtime="simulated", start_worker=False)
+    try:
+        run = start_demo_run(context, inject_oom=False)
+        for _ in range(LONG_RUN_EVENTS):
+            context.store.append_event(
+                run.run_id, "trial.state", {"from": "READY", "to": "RUNNING"}, mirror=False
+            )
+        context.worker.drain(timeout_s=180)
+        assert context.store.get_run(run.run_id).status.value == "COMPLETED"
+        finished = context.store.list_events(run.run_id, kind="run.finished", limit=1)[-1]
+        assert finished.seq > 2000, f"fixture finish at seq {finished.seq}, not past 2000"
+    finally:
+        context.close()
+    return run.run_id
+
+
+@pytest.fixture(scope="module")
+def long_run_server(tmp_path_factory):
+    home = tmp_path_factory.mktemp("browser-long-run-home")
+    run_id = _seed_long_completed_run(home)
+    with _benchy_up(home, label="benchy-up-long-run") as served:
+        served["run_id"] = run_id
+        yield served
 
 
 def _advance(page, title: str) -> None:
@@ -295,5 +351,34 @@ def test_reduced_motion_in_a_real_browser(live_server, browser):
         )
         seconds = float(duration.rstrip("s")) if duration.endswith("s") else float(duration)
         assert seconds <= 0.001, f"reduced motion left animation at {duration}"
+    finally:
+        context.close()
+
+
+def test_long_run_snapshot_line_reports_the_run_finish(long_run_server, browser):
+    """A run long enough to overflow the tabs' window still names its own finish.
+
+    The snapshot headline must be right from the page's own fetch. The live
+    stream is blocked here on purpose: the SSE catch-up replays the tail within
+    a second, and letting it through would let a stale first paint pass by being
+    papered over instead of fixed (card t_183a89c1).
+    """
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page_errors: list[str] = []
+    page.on("pageerror", lambda error: page_errors.append(str(error)))
+    try:
+        page.route("**/api/v1/runs/*/stream?**", lambda route: route.abort())
+        page.goto(
+            f"{long_run_server['base_url']}/#/runs/{long_run_server['run_id']}",
+            wait_until="domcontentloaded",
+        )
+        activity = page.locator(".snapshot-activity")
+        activity.wait_for(state="visible", timeout=30_000)
+        headline = activity.inner_text().strip()
+        assert "run.finished" in headline, headline
+        assert "COMPLETED" in headline, headline
+        assert "trial.state" not in headline, headline
+        assert page_errors == [], page_errors
     finally:
         context.close()
