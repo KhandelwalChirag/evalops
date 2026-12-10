@@ -138,3 +138,19 @@ def test_ci_does_not_hide_browser_or_docker_skips():
     assert "playwright install --with-deps chromium" in browser_job
     docker_job = WORKFLOW.split("  docker:", 1)[1].split("\n  # ", 1)[0]
     assert "docker version" in docker_job
+
+
+def test_local_ci_gate_installs_the_browser_extra():
+    # The merge-authorising gate installed only ".[dev]" while pyproject.toml
+    # declares the browser driver as the separate `e2e` extra, so every
+    # local-ci run skipped tests/launch/test_browser_e2e.py as one
+    # `importorskip` entry: a green `local-ci` said nothing about the browser
+    # arm (t_d190e2d2). Pin the extra the gate installs, the same way the CI
+    # tests above pin the hosted jobs.
+    script = (
+        Path(__file__).resolve().parents[2] / "ops" / "bin" / "local-ci.sh"
+    ).read_text(encoding="utf-8")
+    install_lines = [line for line in script.splitlines() if "pip install" in line]
+    assert install_lines, "no `pip install` line in ops/bin/local-ci.sh"
+    assert any('".[dev,e2e]"' in line for line in install_lines), install_lines
+    assert not any('".[dev]"' in line for line in install_lines), install_lines
