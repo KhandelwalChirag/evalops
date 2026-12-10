@@ -58,8 +58,10 @@ class AppContext:
     ) -> "AppContext":
         settings = settings or Settings.load()
         # Env-selected adapters: SQLite/FS by default. BENCHY_DATABASE_URL /
-        # BENCHY_ARTIFACT_S3 (or the explicit *_BACKEND overrides) select the
-        # cloud adapters, which raise honestly when their driver is absent.
+        # BENCHY_ARTIFACT_S3 (or the explicit *_BACKEND overrides) select a
+        # cloud adapter seam, which fails closed with a named error: the
+        # driver's absence names the driver, and its presence names the
+        # not-implemented backend. SQLite + filesystem is the shipped backend.
         store = storage.get_store(settings)
         backend = storage.backend_description()
         project = store.default_project()
