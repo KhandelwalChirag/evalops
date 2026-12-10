@@ -34,13 +34,18 @@ def test_health_and_catalog(api_client):
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
     assert health.json()["product"] == "benchy"
-    # Build identity is additive: /health names the code this process imported.
+    # Build identity is additive: /health names the code this process imported,
+    # plus the process itself (pid/imported_at/version), so two servers on one
+    # home are distinguishable (t_84f3c7ef).
     assert set(health.json()["build"]) == {
         "commit",
         "dirty",
         "behind_origin_master",
         "checkout",
         "source",
+        "version",
+        "pid",
+        "imported_at",
     }
     models = api_client.get("/api/v1/models").json()["items"]
     assert any(m["model_id"] == "fixture-model" and m["price_known"] for m in models)

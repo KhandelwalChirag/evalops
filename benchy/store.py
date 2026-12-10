@@ -12,6 +12,7 @@ only place SQL lives.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -503,6 +504,23 @@ CREATE TABLE IF NOT EXISTS node_placements (
 CREATE INDEX IF NOT EXISTS idx_node_placements_node ON node_placements(node_id, status);
 CREATE INDEX IF NOT EXISTS idx_node_placements_run ON node_placements(run_id);
 
+-- One home (one SQLite database) may be executed by ONE worker process.
+-- A second `benchy up` used to start happily against the same ~/.benchy and,
+-- on its own startup, revoke the first worker's live leases as
+-- "worker restarted" — a measurement corruption that reads as LEASE_LOST
+-- (t_84f3c7ef). The row carries the worker's build identity so a caller can
+-- also refuse to submit work that a different build would execute.
+CREATE TABLE IF NOT EXISTS workers (
+  worker_key TEXT PRIMARY KEY,
+  host TEXT NOT NULL,
+  pid INTEGER NOT NULL,
+  holder_id TEXT NOT NULL,
+  build_json TEXT NOT NULL DEFAULT '{}',
+  started_at REAL NOT NULL,
+  heartbeat_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workers_heartbeat ON workers(heartbeat_at);
+
 -- Cross-process checkpoint handshake for node preemption (issue #24).
 -- A CLI process cannot reach the worker's live sandbox, so it asks the worker
 -- that owns the lease to capture the checkpoint and waits for an outcome.
@@ -530,6 +548,27 @@ class Claim:
     trial: Trial
     lease: Lease
     attempt: Attempt
+
+
+def _pid_alive(pid: int) -> bool:
+    """Best-effort liveness for a worker row's pid (POSIX only).
+
+    On Windows this returns True: the check exists to free a home promptly after
+    SIGKILL, and the heartbeat TTL is the fallback everywhere else.
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
 
 
 class Store:
@@ -1762,6 +1801,95 @@ class Store:
             (run_id,),
         )
         return int(row["n"] or 0) == 0
+
+    # -- worker registry --------------------------------------------------
+    #
+    # One home is executed by one worker process. The row is a heartbeat, not
+    # a lock: a crashed worker's row is pruned when its pid is gone on this
+    # host or when its heartbeat is older than the TTL, so a restart is never
+    # blocked by a corpse.
+
+    @staticmethod
+    def _worker_row(row: Any) -> dict[str, Any]:
+        try:
+            build = json.loads(row["build_json"] or "{}")
+        except (TypeError, ValueError):
+            build = {}
+        return {
+            "worker_key": row["worker_key"],
+            "host": row["host"],
+            "pid": int(row["pid"]),
+            "holder_id": row["holder_id"],
+            "build": build if isinstance(build, dict) else {},
+            "started_at": float(row["started_at"]),
+            "heartbeat_at": float(row["heartbeat_at"]),
+        }
+
+    def _prune_workers(self, c: sqlite3.Connection, *, cutoff: float, host: str) -> None:
+        c.execute("DELETE FROM workers WHERE heartbeat_at < ?", (cutoff,))
+        for row in c.execute("SELECT worker_key, host, pid FROM workers").fetchall():
+            if row["host"] == host and not _pid_alive(int(row["pid"])):
+                c.execute("DELETE FROM workers WHERE worker_key=?", (row["worker_key"],))
+
+    def live_workers(self, *, ttl_s: float, host: str = "") -> list[dict[str, Any]]:
+        """Workers whose heartbeat is fresh, stale rows pruned in the same pass."""
+        cutoff = now() - max(1.0, float(ttl_s))
+        with self._tx() as c:
+            self._prune_workers(c, cutoff=cutoff, host=host)
+            rows = c.execute(
+                "SELECT * FROM workers WHERE heartbeat_at >= ? ORDER BY started_at",
+                (cutoff,),
+            ).fetchall()
+        return [self._worker_row(row) for row in rows]
+
+    def register_worker(
+        self,
+        *,
+        worker_key: str,
+        host: str,
+        pid: int,
+        holder_id: str,
+        build: dict[str, Any],
+        ttl_s: float,
+    ) -> list[dict[str, Any]]:
+        """Claim the home for this process, or return the workers already there.
+
+        An empty list means registered. A non-empty list is the refusal: another
+        live process is executing this database, and two workers on one queue is
+        how a live lease gets revoked as "worker restarted" (LEASE_LOST).
+        """
+        ts = now()
+        cutoff = ts - max(1.0, float(ttl_s))
+        with self._tx() as c:
+            self._prune_workers(c, cutoff=cutoff, host=host)
+            others = [
+                self._worker_row(row)
+                for row in c.execute(
+                    "SELECT * FROM workers WHERE worker_key<>? ORDER BY started_at",
+                    (worker_key,),
+                ).fetchall()
+            ]
+            if others:
+                return others
+            c.execute(
+                "INSERT INTO workers(worker_key,host,pid,holder_id,build_json,started_at,heartbeat_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_key) DO UPDATE SET "
+                "heartbeat_at=excluded.heartbeat_at, build_json=excluded.build_json, "
+                "pid=excluded.pid, host=excluded.host",
+                (worker_key, host, pid, holder_id, canonical_json(build), ts, ts),
+            )
+        return []
+
+    def heartbeat_worker(self, worker_key: str) -> bool:
+        with self._tx() as c:
+            row = c.execute(
+                "UPDATE workers SET heartbeat_at=? WHERE worker_key=?", (now(), worker_key)
+            )
+            return row.rowcount > 0
+
+    def unregister_worker(self, worker_key: str) -> None:
+        with self._tx() as c:
+            c.execute("DELETE FROM workers WHERE worker_key=?", (worker_key,))
 
     # -- queue / leases ---------------------------------------------------
 
