@@ -42,6 +42,28 @@ check_lacks() {
   if grep -qF -- "$2" "$3" 2>/dev/null; then bad "$1: still contains [$2]"; else ok "$1 lacks [$2]"; fi
 }
 
+# ------------------------------------------- the documented invocation works
+# POLICY and both lead prompts invoke `ops/bin/close-superseded.sh <n>` with no
+# `bash` prefix, so the exec bit must be *committed* (100755) — a Windows
+# checkout has core.filemode=false and shows every file executable whatever the
+# index says. On WSL a 100644 blob answers "Permission denied" (RC=126) without
+# evaluating the PR; that friction is what sends the next agent back to a bare
+# `gh pr close`. Both `[ -x ]` and the index mode are asserted because only the
+# second one can see a regression on git-bash.
+echo "== the documented invocation works (committed exec bit)"
+if [ -x "$CS" ]; then ok "close-superseded.sh is executable"; else
+  bad "close-superseded.sh is not executable (mode 100644 breaks the documented invocation)"
+fi
+REPO=$(cd -- "$HERE/../.." && pwd)
+MODE=$( cd "$REPO" 2>/dev/null && git ls-files -s ops/bin/close-superseded.sh 2>/dev/null | awk '{print $1}' )
+if [ -n "$MODE" ]; then
+  check "committed mode" 100755 "$MODE"
+else
+  echo "  skip committed-mode check (not a tracked checkout)"
+fi
+"$CS" --help >/dev/null 2>&1
+check "bare invocation (no bash prefix)" 0 "$?"
+
 T=$(mktemp -d "${TMPDIR:-/tmp}/close-superseded-test.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT INT TERM
 
@@ -228,6 +250,37 @@ run_cs "$R" "$T/merged.json" "$T/merged.log" 108; rc=$?
 check "exit" 0 "$rc"
 check_lacks "no comment" "pr comment" "$T/merged.log"
 check_lacks "no close" "pr close" "$T/merged.log"
+
+# --------------------------------------------------------------- case 9
+# The proof that matters for a squash/cherry-pick/hand-resolved batch: the
+# target carries the PR's change *plus* an unrelated edit in the same file, so
+# the identical-blob fast path cannot fire and only containment can pass it.
+# Without this case a regression that broke `git apply --cached --reverse
+# --check` (always fail) would keep the gate green while refusing every batch
+# that containment exists for.
+echo "== containment proves a change the target carries plus an unrelated edit"
+R="$T/contain"; make_repo "$R" || exit 1
+H=$(pr_branch "$R" wt/x) || exit 1
+( cd "$R" || exit 1
+  git checkout -q master || exit 1
+  git checkout wt/x -- ops/thing.sh || exit 1
+  printf '\n# unrelated later edit on master\n' >>ops/thing.sh || exit 1
+  git commit -qam "train: carries the change, plus an unrelated edit" || exit 1 ) || exit 1
+C=$(cd "$R" && git rev-parse --short HEAD)
+HEAD_BLOB=$(cd "$R" && git rev-parse "wt/x:ops/thing.sh")
+TARGET_BLOB=$(cd "$R" && git rev-parse "master:ops/thing.sh")
+if [ "$HEAD_BLOB" = "$TARGET_BLOB" ]; then
+  bad "target is byte-identical to the head: the identical-blob fast path would fire, not containment"
+else
+  ok "target differs from the head (identical-blob fast path out of reach)"
+fi
+M="$T/contain.json"; meta "$M" 109 "$H" ops/thing.sh
+run_cs "$R" "$M" "$T/contain.log" 109; rc=$?
+check "exit" 0 "$rc"
+check_has "close" "pr close 109" "$T/contain.log"
+check_has "containment is the proof" 'each file below was checked for containment' "$T/contain.log"
+check_has "carrier is the target commit that took it in" "carried by \`$C" "$T/contain.log"
+check_lacks "no refusal" 'Refusing to close' "$T/contain.log"
 
 echo
 echo "close-superseded: pass=$PASS fail=$FAIL"
