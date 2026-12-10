@@ -74,7 +74,7 @@
 
 ```bash
 benchy verify <bundle-dir>
-benchy run start --harness harn_a676d0b8f506 --benchmark bmkv_3043d0c8c483 --tasks add-two-numbers,write-greeting
+benchy run start --harness harn_a676d0b8f506 --benchmark bmkv_3043d0c8c483 --tasks add-two-numbers,write-greeting --model mep_benchy_fake::fixture-model --trials 1
 ```
 
 _Reproduction uses the same frozen manifest, benchmark digest, model id, and verifier contract. Model output is not expected to be byte-identical._
