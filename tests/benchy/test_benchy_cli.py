@@ -312,6 +312,65 @@ def test_cli_run_report_formats_and_out(api_server, context, run_factory, tmp_pa
     assert capsys.readouterr().out.strip() == str(json_path)
 
 
+def test_cli_run_show_default_is_a_human_summary_and_json_is_the_payload(
+    api_server, context, run_factory, capsys
+):
+    """`run show` is the evidence step: readable by default, `--json` for machines.
+
+    The card this guards: the flag used to be a no-op because ``_print`` dumps
+    JSON for any dict in both branches, so a user inspecting a finished run got
+    ~150 lines of JSON where the docs promised a summary.
+    """
+    run = run_factory(tasks=["write-greeting"])
+    wait_for_run(context, run.run_id, timeout_s=60)
+    sealed = context.store.get_run(run.run_id)
+    bundle = (sealed.recovery or {}).get("bundle") or {}
+    assert bundle.get("verified") is True and bundle.get("digest")
+
+    assert (
+        main(
+            [
+                "run", "show", "--url", api_server, run.run_id,
+                "--home", str(context.settings.home),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    # A summary, not the API document.
+    assert not out.lstrip().startswith("{"), out
+    assert f"run        {run.run_id}" in out
+    assert "status     COMPLETED" in out
+    assert "1/1 scored" in out and "100.0%" in out
+    assert bundle["path"] in out
+    assert bundle["digest"] in out
+    # Where to read the evidence from here.
+    assert f"benchy run report {run.run_id}" in out
+    assert "events.jsonl" in out
+    assert len(out.splitlines()) <= 15, out
+
+    # `--json` still carries the whole run projection, unchanged.
+    assert main(["run", "show", "--url", api_server, run.run_id, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["run_id"] == run.run_id
+    assert payload["status"] == "COMPLETED"
+    assert payload["summary"]["denominator"]["scored"] == 1
+    assert payload["bundle"]["digest"] == bundle["digest"]
+
+
+def test_cli_run_show_unsealed_run_says_so_instead_of_scoring(api_server, run_factory, capsys):
+    """A run with no sealed report has no denominator; the summary must not imply one."""
+    run = run_factory(tasks=["write-greeting"], start=False)
+
+    assert main(["run", "show", "--url", api_server, run.run_id]) == 0
+    out = capsys.readouterr().out
+    assert not out.lstrip().startswith("{"), out
+    assert f"run        {run.run_id}" in out
+    assert "score      not sealed yet" in out
+    assert "bundle     not sealed yet" in out
+    assert "0/0 scored" in out
+
+
 def test_cli_models_preflight_pass_and_unknown_model(api_server, capsys):
     assert main(
         [
