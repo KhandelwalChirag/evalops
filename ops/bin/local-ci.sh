@@ -4,7 +4,9 @@
 # independent second opinion (see ops/POLICY.md rule 1).
 #
 # Usage: ops/bin/local-ci.sh <pr-number>
-# Exit: 0 success, 1 failed, 2 usage/lock/infra, 3 head moved during the run.
+# Exit: 0 success, 1 failed, 2 usage/lock/infra (a worktree that is not the
+# reported head, or a missing suite file, is infra -- the diff was not measured),
+# 3 head moved during the run.
 #
 # Single-flight contract (t_9a1c2d36): the lock directory is the mutual
 # exclusion and `$LOCK/owner` carries a per-run identity plus a heartbeat. This
@@ -42,6 +44,19 @@ PYTEST_TIMEOUT="${LOCAL_CI_PYTEST_TIMEOUT:-2700}"
 # job's own kill an hour later -- the PR sat on `pending` all day (t_ae7736eb).
 # -k SIGKILLs the tree 30 s after the bound so the pass always ends itself.
 PYTEST_KILL_AFTER=30
+
+# The suite self-tests this gate runs, one per line, in run order. The worktree
+# precondition below checks exactly this list before the first suite runs, so a
+# suite added to a `run_gate` arm belongs here too -- case 30 of
+# ops/bin/test-local-ci-sweep pins the list against the arms.
+GATE_SUITES="
+ops/bin/test-local-ci-sweep
+ops/bin/test-hosted-ci-gate
+ops/bin/test-lead-sweep
+ops/bin/test-watchdog-worktrees
+ops/bin/test-shared-checkout-guard
+ops/bin/test-cron-fire-guard
+"
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
@@ -174,6 +189,15 @@ cd "$WT" || exit 2
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$ROOT/.uv-cache}"
 export UV_PROJECT_ENVIRONMENT="$WT/.venv"
 
+# The suites are about to run in this directory, so this directory has to be the
+# head this run reports on (t_28faf2d8). `worktree add` can hand back a leftover
+# path, or a silently stale origin/pr/$PR ref, and a red from such a tree is not
+# a measurement of the diff -- yet `failure` is terminal for the sweep, so #119's
+# head was pinned by 28 FAILs from a worktree that never contained the suite it
+# ran (`bash ops/bin/test-cron-fire-guard` -> 127). Read HEAD before anything
+# runs in it.
+WT_HEAD=$(git rev-parse HEAD 2>/dev/null || true)
+
 # Private scratch for the lead-sweep acceptance suite. Its cases must not see
 # the caller's TMPDIR, and must never fall back to the real
 # <state>/lead-sweep.lock that a live sweep may be holding. Inside $WT so the
@@ -200,8 +224,29 @@ TIMED_OUT=""
 {
   echo "PR #$PR  $URL"
   echo "head $SHA  base $BASE  branch $BRANCH"
+  echo "worktree HEAD=${WT_HEAD:-unknown}"
   echo "started $(date -Is)"
 } >"$LOG"
+
+# Refuse the run, never the diff: what the suites would measure is not $SHA, so
+# nothing here is a verdict on the diff. `error` means "this run did not finish"
+# (t_33fbea74) and the sweep re-gates the head on the next pass -- `failure`
+# would call the diff red and pin the head for good, which is how #119 died.
+refuse_worktree() {  # refuse_worktree <status line>
+  echo "$1" >>"$LOG"
+  post_status error "$1"
+  echo "$1" >&2
+  exit 2
+}
+if [ "$WT_HEAD" != "$SHA" ]; then
+  refuse_worktree "worktree HEAD ${WT_HEAD:-unknown} is not head $SHA"
+fi
+# A suite this gate is about to run but the worktree does not carry is the same
+# class of fact: `bash ops/bin/<suite>` on a tree without it answers 127, which
+# reads exactly like a red suite (#119). Name the missing file and the tree.
+for _suite in $GATE_SUITES; do
+  [ -f "$_suite" ] || refuse_worktree "missing suite $_suite in worktree $WT_HEAD"
+done
 
 if ! run_gate "venv" uv venv --python 3.12; then
   FAILED="venv"
