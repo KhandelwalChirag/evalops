@@ -217,6 +217,7 @@ def _patch_doctor_probes(
     monkeypatch.setattr(
         doctor, "dashboard_identity", lambda host, port: identity_match
     )
+    monkeypatch.setattr(doctor, "dashboard_served_home", lambda host, port: None)
     monkeypatch.setattr(doctor, "home_writable", lambda path: home_ok)
     monkeypatch.setattr(doctor, "model_setup", lambda settings: models or _passing_model_setup())
 
@@ -230,20 +231,29 @@ def _patch_non_port_doctor_probes(monkeypatch) -> None:
     )
 
 
+def _settings_body(home: Path) -> bytes:
+    """The ``/api/v1/settings`` answer that names the home a server serves."""
+    return json.dumps({"home": str(home), "db": str(home / "state.db")}).encode()
+
+
 @contextlib.contextmanager
-def _health_stub(*, status: int = 200, body: bytes):
-    """Serve a canned answer on ``/api/v1/health`` from a real HTTP server."""
+def _health_stub(*, status: int = 200, body: bytes, settings_body: bytes | None = None):
+    """Serve canned answers on ``/api/v1/health`` (and optionally ``/api/v1/settings``)."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
-            if self.path != "/api/v1/health":
+            if self.path == "/api/v1/health":
+                payload, code = body, status
+            elif self.path == "/api/v1/settings" and settings_body is not None:
+                payload, code = settings_body, 200
+            else:
                 self.send_error(404)
                 return
-            self.send_response(status)
+            self.send_response(code)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(payload)
 
         def log_message(self, format, *args) -> None:  # noqa: A002 - stdlib name
             pass
@@ -339,7 +349,12 @@ def test_doctor_passes_when_benchy_dashboard_holds_the_port(
     tmp_path, monkeypatch, capsys
 ):
     home = tmp_path / "home"
-    with _health_stub(body=b'{"status": "ok", "product": "benchy"}') as server:
+    with _health_stub(
+        body=b'{"status": "ok", "product": "benchy"}',
+        # The answering dashboard says it serves *this* home (trailing separator
+        # included: the comparison normalizes both sides).
+        settings_body=_settings_body(Path(f"{home}/")),
+    ) as server:
         port = server.server_port
         settings = _settings(home, monkeypatch, BENCHY_PORT=str(port))
         _patch_non_port_doctor_probes(monkeypatch)
@@ -355,6 +370,7 @@ def test_doctor_passes_when_benchy_dashboard_holds_the_port(
         assert check["required"] is True
         assert "already running" in check["detail"]
         assert f"127.0.0.1:{port}" in check["detail"]
+        assert str(home) in check["detail"]
 
         # The CLI acceptance path must agree and exit 0.
         code = main(["doctor", "--json", "--home", str(home)])
@@ -364,6 +380,71 @@ def test_doctor_passes_when_benchy_dashboard_holds_the_port(
     assert cli_payload["ok"] is True
     assert cli_payload["checks"]["dashboard_port"]["status"] == "pass"
     assert "already running" in cli_payload["checks"]["dashboard_port"]["detail"]
+
+
+def test_doctor_warns_when_another_home_holds_the_port(tmp_path, monkeypatch, capsys):
+    """A different Benchy home on the port is not this home's dashboard.
+
+    The dogfood finding: a fresh empty ``BENCHY_HOME`` was reported healthy
+    because *any* Benchy answered on 127.0.0.1:8787.
+    """
+    home = tmp_path / "home"
+    other = tmp_path / "other-home"
+    with _health_stub(
+        body=b'{"status": "ok", "product": "benchy"}',
+        settings_body=_settings_body(other),
+    ) as server:
+        port = server.server_port
+        settings = _settings(home, monkeypatch, BENCHY_PORT=str(port))
+        _patch_non_port_doctor_probes(monkeypatch)
+
+        payload = doctor.run_doctor(
+            settings,
+            port_probe=doctor.port_available,
+            identity_probe=doctor.dashboard_identity,
+        )
+        check = payload["checks"]["dashboard_port"]
+        assert payload["ok"] is True
+        assert check["status"] == "warn"
+        assert check["required"] is False
+        assert "already running" not in check["detail"]
+        assert str(other) in check["detail"]
+        assert str(home) in check["detail"]
+
+        # Same port, same foreign home: the CLI must not report a pass either.
+        code = main(["doctor", "--json", "--home", str(home)])
+        cli_payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert cli_payload["ok"] is True
+    assert cli_payload["checks"]["dashboard_port"]["status"] == "warn"
+    assert str(other) in cli_payload["checks"]["dashboard_port"]["detail"]
+    assert str(home) in cli_payload["checks"]["dashboard_port"]["detail"]
+
+
+def test_doctor_warns_when_the_dashboard_cannot_name_its_home(tmp_path, monkeypatch):
+    """A Benchy that does not answer ``/api/v1/settings`` cannot be claimed."""
+    home = tmp_path / "home"
+    with _health_stub(body=b'{"status": "ok", "product": "benchy"}') as server:
+        port = server.server_port
+        settings = _settings(home, monkeypatch, BENCHY_PORT=str(port))
+        _patch_non_port_doctor_probes(monkeypatch)
+        started = time.monotonic()
+        payload = doctor.run_doctor(
+            settings,
+            port_probe=doctor.port_available,
+            identity_probe=doctor.dashboard_identity,
+        )
+        elapsed = time.monotonic() - started
+
+    check = payload["checks"]["dashboard_port"]
+    assert payload["ok"] is True
+    assert check["status"] == "warn"
+    assert check["required"] is False
+    assert "already running" not in check["detail"]
+    assert "cannot confirm" in check["detail"]
+    assert str(home) in check["detail"]
+    assert elapsed < 5, f"doctor took {elapsed:.1f}s against an unidentified dashboard"
 
 
 def test_doctor_fails_when_foreign_server_holds_the_port(

@@ -47,9 +47,11 @@ benchy 2.1.0
 ```
 
 `benchy doctor` exits `1` when a **required** check fails. A busy dashboard
-port fails unless the listener proves it is Benchy: an already-running
-dashboard on the configured port is reported `[pass] ... already running`,
-while a port held by anything else still fails. Pick another port in that case:
+port fails unless the listener proves it is Benchy **and** reports serving the
+home being checked (`GET /api/v1/settings`): an already-running dashboard for
+this home is reported `[pass] ... already running`, a Benchy dashboard serving a
+*different* home is a `[warn]` that names both homes, and a port held by anything
+else still fails. Pick another port in that case:
 
 ```bash
 BENCHY_PORT=8800 benchy doctor
