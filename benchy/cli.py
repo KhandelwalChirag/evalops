@@ -197,9 +197,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print("Benchy doctor\n")
         for check in payload["checks"].values():
             print(f"[{check['status']:<4}] {check['name']:<14} {check['detail']}")
-        print()
-        print(f"Dashboard: {payload['dashboard_url']}")
         if not payload["ok"]:
+            print()
             print("Required checks failed; fix them before starting an isolated scored run.")
     return EXIT_OK if payload["ok"] else EXIT_FAILED_MEASUREMENT
 

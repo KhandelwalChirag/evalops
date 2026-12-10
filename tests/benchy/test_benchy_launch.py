@@ -459,6 +459,25 @@ def test_doctor_fixture_models_are_an_honest_warning(tmp_path, monkeypatch):
     assert "fixture models only" in payload["checks"]["models"]["detail"]
 
 
+def test_install_tail_points_at_the_dashboard_once(tmp_path, monkeypatch, capsys):
+    """`install.sh` ends with `benchy doctor` then `benchy dashboard` (105-107).
+
+    Both printed the identical ``Dashboard: <url>`` line, so a fresh install
+    ended with the same pointer twice and read as two separate findings
+    (t_2b683b36). The human pointer belongs to the dedicated ``dashboard``
+    command; doctor keeps the URL in ``--json`` as ``dashboard_url``.
+    """
+    monkeypatch.setenv("BENCHY_RUNTIME", "auto")
+    _patch_doctor_probes(monkeypatch)
+    home = str(tmp_path / "home")
+
+    assert main(["doctor", "--home", home]) == 0
+    assert main(["dashboard", "--home", home]) == 0
+
+    output = capsys.readouterr().out
+    assert output.count("Dashboard: http://127.0.0.1:8787/") == 1, output
+
+
 def test_doctor_uninitialized_state_is_a_warning_not_a_failure(tmp_path, monkeypatch):
     settings = Settings.load(tmp_path / "home")
     payload = doctor.run_doctor(
