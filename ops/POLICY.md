@@ -225,6 +225,12 @@ here pretends to keep the box up. What the schedule owes instead:
    run that produced that day's brief. So several daily attempts
    (`0 6,9,12`) buy coverage: any attempt the host is awake for runs on time.
    `catch_up: false` means a missed fire is **dropped**, not deferred.
+   `chief-evening` is the second worked example (2026-12-10, `t_b04e16d6`): it
+   moved from `0 18 * * *` with `catch_up: false` to `0 18,21 * * *` with
+   `catch_up: true`, so an evening spent asleep no longer costs the day its
+   evening sync — and its output path is idempotent for the same reason
+   (`ops/bin/evening-section.sh` replaces the single `## Evening sync <HH:MM>`
+   section in place, so two runs leave one section, not two).
 2. **Idempotence on the output path.** A job with more than one daily attempt
    must be cheap and harmless when it runs twice: `chief-morning` stops when
    `ops/reports/daily/<day>.md` exists, and the watchdog's dead-man switch reads
