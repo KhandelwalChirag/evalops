@@ -85,7 +85,9 @@ def _agent(inventory, source, replies, probe_root: Path, *, gate_runner=None, ar
     return agent, fake, probe_root / "overlay"
 
 
-def _gate_outcome(passed: bool, *, fail_gate: str = "install", detail: str = "exit 1") -> GateOutcome:
+def _gate_outcome(
+    passed: bool, *, fail_gate: str = "install", detail: str = "ModuleNotFoundError: No module named 'x'"
+) -> GateOutcome:
     checks = [
         GateCheck(
             gate_id=fail_gate, required=True, status="pass" if passed else "fail",
