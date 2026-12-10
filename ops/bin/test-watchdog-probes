@@ -1,0 +1,426 @@
+#!/usr/bin/env bash
+# Acceptance test for the watchdog probe contract (t_7d947e71).
+#   cd <repo> && bash ops/bin/test-watchdog-probes       # git-bash
+#   cd <repo> && wsl bash ops/bin/test-watchdog-probes   # WSL (python3 ledger backend)
+#
+# Four alarms on 2026-12-10 shared one shape: a probe printed a verdict without
+# the check behind it, so nobody could tell a real fault from a probe that had
+# looked in the wrong place. The four sections below are those four probes, and
+# each one opens with the scenario that produced the false alarm -- the
+# underlying thing healthy, the probe's first look failing. Silence (healthy
+# after the retry) or "Could not determine" is the pass; a fault verdict is the
+# regression this file exists to catch. Section 5 pins the other half: a real
+# fault's verdict is followed by the command, the root it looked at, and what
+# came back.
+#
+# Everything is a mktemp scratch root, a stub `wsl`/`gh`/`git`/`sleep` earlier on
+# PATH, and a scratch Hermes home: no Docker, no network, no live API, no live
+# cron state, no live board. The script under test is resolved from this file's
+# own directory, so a worktree run tests the worktree copy.
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+WD="$HERE/watchdog.sh"
+[ -f "$WD" ] || { echo "FAIL: missing $WD"; exit 1; }
+bash -n "$WD" || { echo "FAIL: syntax error in $WD"; exit 1; }
+
+# Pre-flight: without these the suite would assert nothing, or run the live
+# watchdog body against this host.
+for pat in '^probe_run()' '^verdict()' '^first_line()' '^venv_probe()' \
+           '^api_check()' '^ci_check()' '^delivery_audit()' '^ledger_rows()' \
+           -- '--probe-only' '--api-only' '--ci-only' '--deliveries-only' \
+           'WATCHDOG_PROBE_RETRY_SLEEP'; do
+  grep -q -- "$pat" "$WD" || { echo "FAIL: $WD has no $pat"; exit 1; }
+done
+
+pass=0; fail=0; skip=0
+ok()  { echo "  ok   $1"; pass=$((pass + 1)); }
+bad() { echo "  FAIL $1"; fail=$((fail + 1)); }
+skip_() { echo "  skip $1"; skip=$((skip + 1)); }
+check() { if [ "$2" = "$3" ]; then ok "$1 -> [$3]"; else bad "$1 -> expected [$2] got [$3]"; fi; }
+check_has() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then ok "$1 contains [$2]"; else bad "$1 -> [$3] does not contain [$2]"; fi
+}
+check_lacks() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then bad "$1 -> [$3] still contains [$2]"; else ok "$1 lacks [$2]"; fi
+}
+check_first() {  # check_first <label> <expected first line> <output>
+  check "$1" "$2" "$(printf '%s\n' "$3" | sed -n '1p')"
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/wd-probes.XXXXXX") || exit 1
+if command -v cygpath >/dev/null 2>&1; then T=$(cygpath -m "$T"); fi
+trap 'rm -rf "$T"' EXIT
+
+BIN="$T/bin"; mkdir -p "$BIN"
+# The settle sleeps (4 s after a restart, 3 s between probe attempts) are what
+# makes a cron tick slow, not what makes it correct: stub them out and drive the
+# retry with WATCHDOG_PROBE_RETRY_SLEEP=0.
+printf '#!/bin/sh\nexit 0\n' >"$BIN/sleep"; chmod +x "$BIN/sleep"
+export WATCHDOG_PROBE_RETRY_SLEEP=0
+
+# stub_wsl <state dir>: the WSL bridge. Every call is counted (wsl_calls) so a
+# case can prove the probe went through `wsl` instead of executing the Linux
+# interpreter in place; health calls are counted separately; `benchy up` calls
+# are recorded.
+stub_wsl() {
+  mkdir -p "$1"
+  cat >"$BIN/wsl" <<'STUB'
+#!/bin/sh
+snippet="${3:-}"
+mkdir -p "$STUB_STATE"
+n=$(cat "$STUB_STATE/wsl_calls" 2>/dev/null || echo 0)
+echo $((n + 1)) >"$STUB_STATE/wsl_calls"
+echo "$snippet" >>"$STUB_STATE/snippets"
+case "$snippet" in
+  *"benchy up"*) echo up >>"$STUB_STATE/up_calls"; exit 0 ;;
+  *"benchy health"*)
+    n=$(( $(cat "$STUB_STATE/health_calls" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$STUB_STATE/health_calls"
+    case "${STUB_MODE:-healthy}" in
+      missing) printf 'bash: line 1: %s: No such file or directory\n' "${STUB_BIN:-/root/.venv/bin/benchy}" >&2; exit 127 ;;
+      down)    echo "curl: (7) Failed to connect to 127.0.0.1 port 8787" >&2; exit 1 ;;
+      *)       [ "$n" -ge "${STUB_HEALTHY_FROM:-1}" ] ;;
+    esac ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x "$BIN/wsl"
+}
+
+run_api() {  # run_api <state dir> <mode> [healthy-from]
+  mkdir -p "$1"
+  # MSYSTEM=MSYS pins the production branch: the cron runs this probe from
+  # git-bash, where `benchy` can only be reached through `wsl`.
+  OUT=$(MSYSTEM=MSYS STUB_STATE="$1" STUB_MODE="$2" STUB_HEALTHY_FROM="${3:-1}" \
+    STUB_BIN="${ROOT:-/mnt/c/Users/hkhan/evalops}/.venv/bin/benchy" \
+    PATH="$BIN:$PATH" WATCHDOG_ROOT="${ROOT:-/mnt/c/Users/hkhan/evalops}" \
+    bash "$WD" --api-only 2>&1)
+  RC=$?
+}
+up_calls() { cat "$1/up_calls" 2>/dev/null | wc -l | tr -d ' '; }
+
+# ---------------------------------------------------------------------------
+# 1) The shared .venv (21:33 alarm: "no working .venv/bin/python" on a healthy
+#    venv). A venv being rebuilt by a gate under the probe's feet must produce
+#    silence, not a broken-venv verdict -- and a venv that really is broken must
+#    still say so, with the check that failed.
+# ---------------------------------------------------------------------------
+echo "1) .venv: a first look that fails is retried, never a verdict on its own"
+mkdir -p "$T/venv-flaky/.venv/bin"
+cat >"$T/venv-flaky/.venv/bin/python" <<'STUB'
+#!/bin/sh
+c="$(dirname "$0")/../calls"
+n=$(cat "$c" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$c"
+[ "$n" -ge 2 ]
+STUB
+chmod +x "$T/venv-flaky/.venv/bin/python"
+OUT=$(WATCHDOG_ROOT="$T/venv-flaky" bash "$WD" --probe-only 2>&1); RC=$?
+check "1a a venv that is healthy on the retry is silent" "0|" "$RC|$OUT"
+
+mkdir -p "$T/venv-dead/.venv"
+printf 'home = /nonexistent\n' >"$T/venv-dead/.venv/pyvenv.cfg"
+OUT=$(WATCHDOG_ROOT="$T/venv-dead" bash "$WD" --probe-only 2>&1); RC=$?
+check_first "1b a venv that is really broken still says so" \
+  'Shared .venv is broken (no working .venv/bin/python); rebuild it only from a dedicated ops task (POLICY §Shared toolchain) — cards must not delete or --clear it.' "$OUT"
+check "1b exit code" 1 "$RC"
+check_has "1b names the check it ran" "probe: " "$OUT"
+check_has "1b names the root it looked at" "root:  $T/venv-dead" "$OUT"
+check_has "1b quotes what came back" "saw:   missing: no executable at $T/venv-dead/.venv/bin/python" "$OUT"
+check_has "1b admits the retry" "(attempts: 2)" "$OUT"
+
+# ---------------------------------------------------------------------------
+# 2) The Benchy API (t_0657eb91: "down and did not start" for a missing binary).
+# ---------------------------------------------------------------------------
+echo "2) API: retry before restart, and a missing binary is not a down API"
+stub_wsl "$T/api-healthy"
+run_api "$T/api-healthy" healthy
+check "2a healthy API is silent" "0|" "$RC|$OUT"
+check "2a and is not restarted" 0 "$(up_calls "$T/api-healthy")"
+
+stub_wsl "$T/api-flaky"
+run_api "$T/api-flaky" healthy 2
+check "2b a health call that fails once is not an outage" "0|" "$RC|$OUT"
+check "2b no restart on one failed look" 0 "$(up_calls "$T/api-flaky")"
+
+stub_wsl "$T/api-missing"
+ROOT="$T/cron-worktree"
+run_api "$T/api-missing" missing
+check_first "2c a missing binary is reported as unreadable, not down" \
+  "Could not determine Benchy API state: '$T/cron-worktree/.venv/bin/benchy' is not runnable (probe looked at root $T/cron-worktree) - a missing binary, not a down API; not restarting." "$OUT"
+check "2c exit code" 0 "$RC"
+check_has "2c names the root it looked at" "root:  $T/cron-worktree" "$OUT"
+check_has "2c quotes the missing-binary error" "No such file or directory" "$OUT"
+check "2c nothing was restarted" 0 "$(up_calls "$T/api-missing")"
+check_lacks "2c and the API is never called down" "Benchy API is down" "$OUT"
+
+stub_wsl "$T/api-dead"
+ROOT=""
+run_api "$T/api-dead" down
+check_first "2d a persistent outage is a fault, with the evidence after it" \
+  "Benchy API is down and did not start (see /tmp/benchy-up.log)." "$OUT"
+check_has "2d names the check it ran" "probe: " "$OUT"
+check_has "2d names the root it looked at" "root:  /mnt/c/Users/hkhan/evalops" "$OUT"
+check_has "2d quotes what came back" "saw:   curl: (7) Failed to connect" "$OUT"
+check "2d exactly one restart attempt" 1 "$(up_calls "$T/api-dead")"
+
+stub_wsl "$T/api-recovered"
+run_api "$T/api-recovered" healthy 3
+check_first "2e a real outage that the restart fixes says so" "Benchy API was down; started it." "$OUT"
+check "2e exactly one restart attempt" 1 "$(up_calls "$T/api-recovered")"
+
+# ---------------------------------------------------------------------------
+# 3) master CI (the fourth alarm: "red" on a head with no run yet, and silence
+#    when the read itself failed).
+# ---------------------------------------------------------------------------
+echo "3) master CI: unread is its own answer, red names the jobs"
+cat >"$BIN/gh" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *"actions/workflows"*) echo "${STUB_WF_STATE:-active}"; exit 0 ;;
+  *"run list"*)
+    n=$(( $(cat "$STUB_STATE/ci_calls" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$STUB_STATE/ci_calls"
+    [ "$n" -ge "${STUB_CI_OK_FROM:-1}" ] || { echo "gh: HTTP 502 Bad Gateway" >&2; exit 1; }
+    printf '%s' "${STUB_CI_ROWS:-}"; exit 0 ;;
+  *"run view"*)
+    case "$*" in
+      *steps*) echo "${STUB_JOBS_STEPS:-3}" ;;
+      *"select(.conclusion"*) echo "${STUB_JOBS_FAILED:-}" ;;
+      *) echo "" ;;
+    esac
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$BIN/gh"
+cat >"$BIN/git" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *"rev-parse"*"origin/master"*) echo "${STUB_HEAD:-abc1234}" ;;
+  *) : ;;
+esac
+exit 0
+STUB
+chmod +x "$BIN/git"
+
+run_ci() {  # run_ci <state dir> [env assignments...]
+  local st="$1"; shift
+  mkdir -p "$st"
+  OUT=$(env "$@" STUB_STATE="$st" PATH="$BIN:$PATH" bash "$WD" --ci-only 2>&1)
+  RC=$?
+}
+
+run_ci "$T/ci-down" STUB_CI_OK_FROM=99
+check_first "3a a failed read is unreadable, not red" \
+  "Could not determine master CI: 'gh run list --branch master' failed - state unreadable, not red." "$OUT"
+check_has "3a quotes what came back" "saw:   gh: HTTP 502 Bad Gateway" "$OUT"
+check_has "3a admits the retry" "(attempts: 2)" "$OUT"
+check_lacks "3a never says red" "master CI is red" "$OUT"
+
+run_ci "$T/ci-empty"
+check_first "3b no run at all is unreadable, not green and not red" \
+  "Could not determine master CI: 'gh run list --branch master' returned no run at all (head abc1234) - not red, just unread." "$OUT"
+
+run_ci "$T/ci-red" STUB_CI_ROWS="9999|completed|failure|abc1234|ci" STUB_JOBS_FAILED="pytest, integration"
+check_first "3c a real failure is red" "master CI is red: abc1234 ci (failed: pytest, integration)" "$OUT"
+check_has "3c names the check it ran" "probe: gh run list" "$OUT"
+check_has "3c quotes what came back" "saw:   9999|completed|failure|abc1234|ci" "$OUT"
+
+run_ci "$T/ci-flaky" STUB_CI_OK_FROM=2 STUB_CI_ROWS="9999|completed|success|abc1234|ci"
+check "3d a read that fails once is not an alarm" "0|" "$RC|$OUT"
+
+# ---------------------------------------------------------------------------
+# 4) The delivery queue (t_d64432c8: an accurate alarm that sent the reader to
+#    three wrong places before "0 rows, it went fine").
+# ---------------------------------------------------------------------------
+echo "4) delivery queue: the verdict carries the store and the ledger's own count"
+ISO() { date -d "@$1" -Is; }
+make_deliveries() {  # make_deliveries <db> <exec>|<status>|<epoch> ...
+  local db="$1"; shift
+  mkdir -p "$(dirname "$db")"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 "$db" 'create table deliveries (execution_id text primary key, job_json text not null default "{}", content text not null default "", for_failure integer not null default 0, status text not null, owner_process_id text, owner_pid integer, owner_started_at integer, created_at text not null, finished_at text, error text);'
+    local r id status created
+    for r in "$@"; do
+      IFS='|' read -r id status created <<<"$r"
+      sqlite3 "$db" "insert into deliveries (execution_id,status,created_at) values ('$id','$status','$(ISO "$created")');"
+    done
+  else
+    ROWS="$(printf '%s\n' "$@")" WD_DB="$db" python3 - <<'PY'
+import datetime, os, sqlite3
+con = sqlite3.connect(os.environ["WD_DB"])
+con.execute('create table deliveries (execution_id text primary key, job_json text not null default "{}", content text not null default "", for_failure integer not null default 0, status text not null, owner_process_id text, owner_pid integer, owner_started_at integer, created_at text not null, finished_at text, error text)')
+for line in os.environ["ROWS"].splitlines():
+    if not line.strip():
+        continue
+    i, s, c = line.split("|")
+    con.execute("insert into deliveries (execution_id,status,created_at) values (?,?,?)",
+                (i, s, datetime.datetime.fromtimestamp(int(c)).astimezone().isoformat()))
+con.commit()
+PY
+  fi
+}
+make_jobs() {  # make_jobs <jobs.json> <name>|<marker?>|<last_run_at epoch>
+  local file="$1"; shift
+  JOBS="$*" WD_JOBS_FILE="$file" python3 - <<'PY'
+import datetime, json, os
+jobs = []
+for spec in os.environ["JOBS"].split(" "):
+    if not spec:
+        continue
+    name, marker, run_at = spec.split("|")
+    job = {"id": "id-" + name, "name": name, "last_status": "ok"}
+    if run_at:
+        job["last_run_at"] = datetime.datetime.fromtimestamp(int(run_at)).astimezone().isoformat()
+    if marker:
+        job["last_delivery_queued"] = {"bot-chat:chief": {"status": "queued", "delivery_id": "deadbeef" + name}}
+    jobs.append(job)
+json.dump({"jobs": jobs}, open(os.environ["WD_JOBS_FILE"], "w", encoding="utf-8"), indent=2)
+PY
+}
+run_da() {  # run_da <hermes home> [path-prefix]
+  OUT=$(WATCHDOG_HERMES_HOME="$1" WATCHDOG_DELIVERY_STALE_MIN=120 \
+    PATH="${2:-$BIN}:$PATH" bash "$WD" --deliveries-only 2>&1)
+  RC=$?
+}
+
+NOW=$(date +%s)
+D="$T/hermes-marker"
+make_deliveries "$D/cron/deliveries.db" "d-ok|delivered|$((NOW - 9 * 3600))"
+make_jobs "$D/cron/jobs.json" "chief-evening|1|$((NOW - 5 * 3600))"
+run_da "$D"
+check_first "4a a stale marker is still reported" \
+  "Stuck delivery queue: chief-evening (default) still carries a queued-delivery marker from $(date -d "@$((NOW - 5 * 3600))" '+%Y-%m-%d %H:%M') (5h 0m) - it never cleared, so the send's outcome cannot be read from the job record." "$OUT"
+check_has "4a names the store it read" "store: $D/cron/jobs.json" "$OUT"
+check_has "4a quotes the marker it read" "saw:   chief-evening|" "$OUT"
+check_has "4a and answers the question the reader actually had" \
+  "ledger: $D/cron/deliveries.db -> 0 pending/delivering row(s)" "$OUT"
+
+D2="$T/hermes-broken"
+mkdir -p "$D2/cron"
+printf 'not a database at all\n' >"$D2/cron/deliveries.db"
+run_da "$D2"
+check_has "4a2 an unreadable ledger is its own message" \
+  "Could not determine the delivery queue for default: the ledger exists but could not be read - state unreadable, not a stuck send." "$OUT"
+check_has "4a2 names the store it could not read" "store: $D2/cron/deliveries.db" "$OUT"
+check_lacks "4a2 and never calls it a stuck send" "has a send still" "$OUT"
+
+# A read that fails once and then works is silence, not an alarm. The failing
+# backend is a wrapper around the one db_rows actually prefers on this host.
+# db_rows falls back to a hardcoded sqlite3 path when the CLI is not on PATH and
+# a wrapper cannot intercept that, so the case is skipped rather than faked.
+if command -v sqlite3 >/dev/null 2>&1; then
+  BE=sqlite3
+elif [ -x /c/msys64/mingw64/bin/sqlite3 ] || [ -x /mingw64/bin/sqlite3 ] || [ -x /usr/bin/sqlite3 ]; then
+  BE=""
+elif command -v python3 >/dev/null 2>&1; then
+  BE=python3
+else
+  BE=""
+fi
+if [ -n "$BE" ]; then
+  BIN2="$T/bin-flaky"; mkdir -p "$BIN2"
+  cat >"$BIN2/$BE" <<'STUB'
+#!/bin/sh
+c="${FAILONCE_STATE}/failonce"
+n=$(cat "$c" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" >"$c"
+[ "$n" -ge 2 ] || { echo "Error: database is locked" >&2; exit 1; }
+exec "$FAILONCE_REAL" "$@"
+STUB
+  chmod +x "$BIN2/$BE"
+  D3="$T/hermes-flaky"
+  make_deliveries "$D3/cron/deliveries.db" "d-ok|delivered|$((NOW - 9 * 3600))"
+  make_jobs "$D3/cron/jobs.json" "clean-job||$((NOW - 6 * 3600))"
+  rm -f "$T/failonce"
+  OUT=$(FAILONCE_STATE="$T" FAILONCE_REAL="$(command -v "$BE")" \
+    WATCHDOG_HERMES_HOME="$D3" WATCHDOG_DELIVERY_STALE_MIN=120 \
+    PATH="$BIN2:$PATH" bash "$WD" --deliveries-only 2>&1)
+  RC=$?
+  check "4b a ledger read that fails once is silence, not an alarm" "0|" "$RC|$OUT"
+  if [ -s "$T/failonce" ]; then
+    ok "4b the retry was exercised (one $BE read failed first)"
+  else
+    bad "4b the failing backend was never invoked, so the retry was not exercised"
+  fi
+else
+  skip_ "4b needs a ledger backend the suite can wrap (no sqlite3/python3 on PATH)"
+fi
+
+# ---------------------------------------------------------------------------
+# 5) Every fault verdict, whatever the probe, is followed by the command it ran
+#    and the first line of what came back -- the shape of the log line, not just
+#    the wording of the verdict.
+# ---------------------------------------------------------------------------
+echo "5) every fault verdict is followed by the command it ran and its output"
+evidence_after() {  # evidence_after <output> <verdict prefix>
+  printf '%s\n' "$1" | awk -v p="$2" '
+    index(prev, p) == 1 && $0 ~ /^  probe: / { found = 1 }
+    { prev = $0 }
+    END { exit !found }'
+}
+check_evidence() {  # check_evidence <label> <output> <verdict prefix>
+  if evidence_after "$2" "$3"; then ok "$1 is followed by its probe line";
+  else bad "$1 -> no '  probe:' line follows a verdict starting [$3]"; fi
+}
+
+check_evidence "5a venv fault" \
+  "$(WATCHDOG_ROOT="$T/venv-dead" bash "$WD" --probe-only 2>&1)" "Shared .venv is broken"
+
+stub_wsl "$T/api-dead2"
+ROOT=""
+run_api "$T/api-dead2" down
+check_evidence "5b api fault" "$OUT" "Benchy API is down and did not start"
+
+run_ci "$T/ci-red2" STUB_CI_ROWS="9999|completed|failure|abc1234|ci" STUB_JOBS_FAILED="pytest"
+check_evidence "5c master-CI fault" "$OUT" "master CI is red:"
+
+run_da "$D"
+check_evidence "5d delivery fault" "$OUT" "Stuck delivery queue: chief-evening"
+
+# ---------------------------------------------------------------------------
+# 6) The MSYS context, which is where the 21:33 alarm actually reproduced (and
+#    where the cron runs this script). git-bash maps /mnt/c to a real directory,
+#    so "does /mnt/c exist" cannot decide whether the Linux interpreter may be
+#    executed in place -- it cannot: `.venv/bin/python` is a Linux ELF symlink
+#    there, so `test -x` fails and a healthy venv was reported broken on every
+#    tick. From MSYS the probe must go through `wsl`, hand it the /mnt/c path as
+#    an argument, and name the branch it took.
+# ---------------------------------------------------------------------------
+echo "6) MSYS: the probe goes through wsl instead of executing the Linux venv"
+stub_wsl "$T/msys-healthy"
+rm -f "$T/msys-healthy/wsl_calls"
+OUT=$(MSYSTEM=MSYS STUB_STATE="$T/msys-healthy" PATH="$BIN:$PATH" \
+  WATCHDOG_ROOT=/mnt/c/Users/hkhan/evalops bash "$WD" --probe-only 2>&1); RC=$?
+check "6a a healthy venv seen from MSYS is silent" "0|" "$RC|$OUT"
+check "6a the probe was routed through wsl" 1 \
+  "$([ -s "$T/msys-healthy/wsl_calls" ] && echo 1 || echo 0)"
+check_has "6a and the snippet carried the Linux path into wsl" \
+  "test -x '/mnt/c/Users/hkhan/evalops/.venv/bin/python'" \
+  "$(cat "$T/msys-healthy/snippets" 2>/dev/null)"
+
+mkdir -p "$T/bin-msys"
+cat >"$T/bin-msys/wsl" <<'STUB'
+#!/bin/sh
+echo "$3" >>"$MSYS_LOG"
+echo "missing: no executable at /mnt/c/Users/hkhan/evalops/.venv/bin/python"
+exit 3
+STUB
+chmod +x "$T/bin-msys/wsl"
+rm -f "$T/msys.log"
+OUT=$(MSYSTEM=MSYS MSYS_LOG="$T/msys.log" PATH="$T/bin-msys:$PATH" \
+  WATCHDOG_ROOT=/mnt/c/Users/hkhan/evalops bash "$WD" --probe-only 2>&1); RC=$?
+check_first "6b a venv that is really broken is still a fault from MSYS" \
+  'Shared .venv is broken (no working .venv/bin/python); rebuild it only from a dedicated ops task (POLICY §Shared toolchain) — cards must not delete or --clear it.' "$OUT"
+check "6b exit code" 1 "$RC"
+check_has "6b says which branch resolved it" "via:   wsl bash -lc (MSYS -> WSL bridge)" "$OUT"
+check_has "6b names the interpreter path it used" \
+  "probe: /mnt/c/Users/hkhan/evalops/.venv/bin/python" "$OUT"
+check_has "6b quotes what came back" "saw:   missing: no executable" "$OUT"
+check_has "6b wsl received the Linux path as an argument" \
+  "test -x '/mnt/c/Users/hkhan/evalops/.venv/bin/python'" "$(cat "$T/msys.log" 2>/dev/null)"
+
+echo
+echo "== pass=$pass fail=$fail skip=$skip"
+[ "$fail" -eq 0 ]
