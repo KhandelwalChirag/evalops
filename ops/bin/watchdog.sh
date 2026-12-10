@@ -97,6 +97,14 @@ verdict() {
   return 0
 }
 
+# local_evidence <command-shown> <output> [attempts]: evidence for a probe that
+# runs in this shell (a ledger read, a file test, df) rather than through a
+# bridge, so verdict() does not claim a shell branch it never used.
+local_evidence() {
+  PROBE_CMD="$1"; PROBE_OUT="$2"; PROBE_TRIES="${3:-1}"
+  PROBE_VIA="in this shell ($WATCHDOG_HOST)"
+}
+
 # probe_run <command-as-shown> <snippet> [local]
 # Runs the snippet on the Linux side (linux_sh), and retries ONCE after
 # PROBE_RETRY_SLEEP when the first look fails -- gates and cards rebuild the
@@ -628,16 +636,12 @@ delivery_audit() {
         rows="$LEDGER_ROWS"
         while IFS='|' read -r status created; do
           [ -n "${status:-}" ] || continue
-          PROBE_CMD="read $db (deliveries: pending/delivering older than ${DELIVERY_STALE_MIN}m)"
-          PROBE_OUT="$status|$created"
-          PROBE_TRIES=$LEDGER_TRIES
+          local_evidence "read $db (deliveries: pending/delivering older than ${DELIVERY_STALE_MIN}m)" "$status|$created" "$LEDGER_TRIES"
           verdict "Stuck delivery queue: $label has a send still '${status}' since $(humantime "$created") (over ${DELIVERY_STALE_MIN}m) - an unsettled send is never replayed, so this one is lost." "$home/cron" "$db"
           ledger_note "$home/cron"
         done <<<"${rows:-}"
       else
-        PROBE_CMD="read $db (deliveries: pending/delivering older than ${DELIVERY_STALE_MIN}m)"
-        PROBE_OUT="$LEDGER_ERR"
-        PROBE_TRIES=$LEDGER_TRIES
+        local_evidence "read $db (deliveries: pending/delivering older than ${DELIVERY_STALE_MIN}m)" "$LEDGER_ERR" "$LEDGER_TRIES"
         verdict "Could not determine the delivery queue for $label: the ledger exists but could not be read - state unreadable, not a stuck send." "$home/cron" "$db"
       fi
     fi
@@ -653,16 +657,12 @@ delivery_audit() {
           age=$(( $(date +%s) - $(date -d "$since" +%s 2>/dev/null || date +%s) ))
           [ "$age" -gt $((DELIVERY_STALE_MIN * 60)) ] || continue
           age_h=$((age / 3600)); age_m=$((age % 3600 / 60))
-          PROBE_CMD="python3 read $db (jobs.json: last_delivery_queued)"
-          PROBE_OUT="$name|$since|$_jid"
-          PROBE_TRIES=$JOBS_TRIES
+          local_evidence "python3 read $db (jobs.json: last_delivery_queued)" "$name|$since|$_jid" "$JOBS_TRIES"
           verdict "Stuck delivery queue: $name ($label) still carries a queued-delivery marker from $(humantime "$since") (${age_h}h ${age_m}m) - it never cleared, so the send's outcome cannot be read from the job record." "$home/cron" "$db"
           ledger_note "$home/cron"
         done <<<"${JOBS_ROWS:-}"
       else
-        PROBE_CMD="python3 read $db (jobs.json: last_delivery_queued)"
-        PROBE_OUT="$JOBS_ERR"
-        PROBE_TRIES=$JOBS_TRIES
+        local_evidence "python3 read $db (jobs.json: last_delivery_queued)" "$JOBS_ERR" "$JOBS_TRIES"
         verdict "Could not determine the delivery markers for $label: jobs.json exists but could not be parsed - state unreadable, not a stuck queue." "$home/cron" "$db"
       fi
     fi
@@ -749,9 +749,7 @@ ci_check() {
   wf_state=$(gh api "repos/$CI_REPO/actions/workflows" \
     --jq '[.workflows[] | select(.path == ".github/workflows/ci.yml") | .state][0] // "unknown"' 2>/dev/null)
   if [ -n "${wf_state:-}" ] && [ "$wf_state" != "active" ]; then
-    PROBE_CMD="gh api repos/$CI_REPO/actions/workflows (ci.yml state)"
-    PROBE_OUT="$wf_state"
-    PROBE_TRIES=1
+    local_evidence "gh api repos/$CI_REPO/actions/workflows (ci.yml state)" "$wf_state" 1
     verdict "master CI workflow is ${wf_state} - no run can start ('gh workflow enable ci.yml')"
     return 0
   fi
@@ -860,9 +858,7 @@ fi
 hour=$(date +%H)
 day=$(date +%F)
 if [ "$((10#$hour))" -ge 7 ] && [ ! -f "ops/reports/daily/${day}.md" ]; then
-  PROBE_CMD="test -f ops/reports/daily/${day}.md"
-  PROBE_OUT="absent: no file at $PWD/ops/reports/daily/${day}.md"
-  PROBE_TRIES=1
+  local_evidence "test -f ops/reports/daily/${day}.md" "absent: no file at $PWD/ops/reports/daily/${day}.md" 1
   verdict "Daily digest missing for ${day}."
 fi
 
@@ -879,9 +875,7 @@ delivery_audit
 # Disk headroom
 avail_kb=$(df -Pk /c 2>/dev/null | awk 'NR==2 {print $4}')
 if [ -n "${avail_kb:-}" ] && [ "$avail_kb" -lt 5242880 ]; then
-  PROBE_CMD="df -Pk /c"
-  PROBE_OUT="$(df -Pk /c 2>/dev/null | sed -n 2p)"
-  PROBE_TRIES=1
+  local_evidence "df -Pk /c" "$(df -Pk /c 2>/dev/null | sed -n 2p)" 1
   verdict "Low disk: $((avail_kb / 1024 / 1024)) GB free on C:."
 fi
 
