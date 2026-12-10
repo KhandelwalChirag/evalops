@@ -807,9 +807,9 @@ def reproduce_command(run: Run) -> str:
 
 
 _MEASUREMENT_LABELS = {
-    "fixture": "fixture arms — the deterministic local model, not a model measurement",
-    "planted": "planted self-test probe",
-    "demo": "fixture demo",
+    "fixture": "fixture arms, the deterministic local model",
+    "planted": "a planted self-test probe",
+    "demo": "the fixture demo",
     "mixed": "mixed fixture and real-model arms",
 }
 

@@ -269,6 +269,20 @@ def test_run_rows_and_the_home_focus_mark_fixture_runs():
     assert "no measurement yet" in home.lower()
 
 
+def test_the_wizard_prefers_a_real_model_and_labels_a_fixture_choice():
+    defaults = _js_function("ensureSetupDefaults")
+    # A provider/model that offers a real arm wins; the fixture is only the
+    # fallback a fresh install has, and a real one is never passed over.
+    assert "isFixtureModel(" in defaults
+    assert "real[0] || configured[0]" in defaults
+
+    # When the fallback is the fixture, the wizard says so instead of hiding it.
+    panel = _js_function("setupModelView")
+    assert "isFixtureModel(model)" in panel
+    assert "Fixture model." in panel
+    assert "fixture (not a measurement)" in panel
+
+
 def test_run_provenance_js_treats_the_fixture_provider_as_non_measurement():
     provenance = _js_function("runProvenance")
     fixture = _js_function("isFixtureModel")
