@@ -624,6 +624,11 @@ GITSTUB3
     # fireselftest (t_4d1721bc). Same 127 trap: without this line every case
     # below reds at hostselftest instead of at its own subject.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    # ... and the evening-section suite, which the gate runs last before pytest
+    # (t_b04e16d6). Same trap a third time: a missing stand-in is a 127 at
+    # eveningselftest and every case below reports "local gates failed" for a
+    # reason that has nothing to do with what it measures.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -842,6 +847,7 @@ UVSWEEP
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
     # ... and the host-availability suite the gate runs after it (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
     cat > "$wt/ops/bin/test-lead-sweep" <<SWEEPSUITE
@@ -1021,9 +1027,10 @@ UVSTUB6
     "$SHA_TERM" "$pr" > "$G/pr.json"
   local wt="$G/root/.worktrees/ci-pr-$pr"
   mkdir -p "$wt/ops/bin"
-  # The gate runs seven suite self-tests from the worktree before pytest (lock,
-  # hosted, sweep, watchdog, guard, cron-fire, host-availability); stand-ins keep
-  # this case about the TERM verdict and off the real suites.
+  # The gate runs eight suite self-tests from the worktree before pytest (lock,
+  # hosted, sweep, watchdog, guard, cron-fire, host-availability,
+  # evening-section); stand-ins keep this case about the TERM verdict and off the
+  # real suites.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
@@ -1035,6 +1042,8 @@ UVSTUB6
   # ... and the host-availability suite that now runs after it (t_4d1721bc),
   # which would otherwise be the 127 that ends the run.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+  # ... and the evening-section suite, the last step before pytest (t_b04e16d6).
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
   : > "$G/gh.calls"
   HOME="$G/home" FAKE_GH_LOG="$G/gh.calls" FAKE_PR_JSON="$G/pr.json" \
     FAKE_UV_PID="$G/uv.pid" \
@@ -1246,6 +1255,7 @@ GITGUARD
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
     # ... and the host-availability suite it now hands over to (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     # The guard suite under test is the real one from this worktree.
     cp "$HERE/test-shared-checkout-guard" "$wt/ops/bin/test-shared-checkout-guard"
     if [ "$hookset" = real ]; then
@@ -1349,6 +1359,7 @@ UVWD
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
     # ... and the host-availability suite after it (t_4d1721bc), same reason.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     # The worktree-sweep suite stand-in records that it ran and returns the
     # verdict the case wants.
     cat > "$wt/ops/bin/test-watchdog-worktrees" <<WDSUITE
@@ -1531,6 +1542,7 @@ FIRESUITE
     # about, so it only needs a passing stand-in (t_4d1721bc); without one the
     # green arm below would die at hostselftest 127 instead of reaching pytest.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     chmod +x "$wt/ops/bin/test-local-ci-sweep" \
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
@@ -1710,6 +1722,27 @@ else
   HOST_ORDER=no
 fi
 check gate-hostselftest-between-fire-and-pytest yes "$HOST_ORDER"
+
+# ---------------------------------------------------------------------------
+# 32) test_gate_wires_the_evening_section_suite_before_pytest
+# ---------------------------------------------------------------------------
+# The same cheap pin a third time, for the evening-section suite (t_b04e16d6):
+# `chief-evening` gets a second daily attempt, so its output path may not append
+# a second "## Evening sync" section, and the suite that pins that must be a step
+# of the gate rather than a file nobody runs. Arm-anchored like case 31, and
+# ordered after hostselftest so a red here names this suite and not its
+# neighbour.
+echo "32) the gate script runs the evening-section suite between hostselftest and pytest"
+check_has gate-runs-eveningselftest 'run_gate "eveningselftest"' "$GATE_CODE"
+check_has gate-eveningselftest-suite 'bash ops/bin/test-evening-section' "$GATE_CODE"
+EVEN_LINE=$(arm_line eveningselftest)
+if [ -n "$EVEN_LINE" ] && [ -n "$HOST_LINE" ] && [ -n "$PY_LINE2" ] &&
+   [ "$EVEN_LINE" -gt "$HOST_LINE" ] && [ "$EVEN_LINE" -lt "$PY_LINE2" ]; then
+  EVEN_ORDER=yes
+else
+  EVEN_ORDER=no
+fi
+check gate-eveningselftest-between-host-and-pytest yes "$EVEN_ORDER"
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
