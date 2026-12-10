@@ -1,5 +1,16 @@
 # Marketeer post slot — 10:30 / 14:30 / 18:30 / 21:30
 
+## Positioning — check this before writing a single word
+
+- The product is **Benchy: a complete hands-off benchmarking suite** for coding
+  agents. Repo URL in, verified evidence out, no human step in between.
+- **evalops is the measurement kernel inside the suite.** It is one component.
+  Never lead with it, never describe a launch as "evalops going public", never
+  explain the kernel as if it were the offer. The repository name is an
+  implementation detail.
+- Lead with what the user gets. Name the parts afterwards, if at all.
+- If a draft's first line contains "evalops", rewrite it.
+
 1. If `ops/STOP` exists, stop.
 2. Read `ops/marketing/queue.json`, `BRAND.md`, and `PLAYBOOK.md`.
 3. Pick the next `ready` post whose `scheduled_for` is due (or the oldest ready

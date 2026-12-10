@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from benchy.hashing import sha256_json, sha256_text
+from benchy.onboarding.overlay import overlay_files, overlay_metadata
 
 TEXT_SUFFIXES = {
     ".md", ".txt", ".rst", ".toml", ".yaml", ".yml", ".json", ".cfg", ".ini",
@@ -29,6 +30,70 @@ KEY_FILES = [
 ]
 IGNORE_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build", ".tox"}
 
+# -- harness identity ---------------------------------------------------------
+#
+# The onboarding recipe (install command, entrypoint, base image, smoke
+# protocol) is selected by *what the repository declares itself to be*: a
+# console script / npm bin, a package or module name, or the exact repository
+# slug.  Prose is not an identity — OpenHands' README names OpenCode among the
+# agents it can drive and moatless-tools depends on mini-swe-agent, and both
+# were onboarded as that other product (installing ``opencode-ai`` and running
+# ``mini``).  README mentions are recorded as hints for the audit trail and
+# never select a recipe.
+#
+# Only metadata from the ecosystems a recipe can install is read.  A Cargo
+# ``[[bin]]`` or a go module says nothing a pip/npm recipe can build, so a
+# Rust crate with a binary called ``mini`` stays generic instead of getting a
+# source install it cannot satisfy — same failure class, one ecosystem over.
+
+FAMILY_IDENTITY: dict[str, dict[str, tuple[str, ...]]] = {
+    "mini-swe-agent": {
+        "executable": ("mini",),
+        "package": ("mini-swe-agent", "minisweagent"),
+    },
+    "aider": {"executable": ("aider",), "package": ("aider-chat", "aider")},
+    "opencode": {
+        "executable": ("opencode",),
+        "package": ("opencode", "opencode-ai", "@opencode/cli", "@sst/opencode"),
+    },
+    "cline": {"executable": ("cline",), "package": ("cline", "claude-dev")},
+}
+FAMILY_PRIORITY = ("mini-swe-agent", "aider", "opencode", "cline")
+# A declared executable is the strongest signal, a declared package name next,
+# the repository slug last: a bin says what will be run, the slug only says what
+# the project is called.
+_IDENTITY_RANK = {"executable": 2, "package": 1, "slug": 0}
+_FAMILY_PROSE = {
+    "mini-swe-agent": (r"mini-swe-agent", r"\bmini\b[\s\-_]*swe\b"),
+    "aider": (r"\baider\b",),
+    "opencode": (r"\bopencode\b",),
+    "cline": (r"\bcline\b",),
+}
+
+
+@dataclass(frozen=True)
+class FamilyEvidence:
+    """Which harness family the repository declares, and from which signal."""
+
+    family: str = "generic"
+    # "<file>:<field>", "repo:slug", "repo:fixture-url", "none" or "conflict".
+    signal: str = "none"
+    identifier: str = ""
+    # Families the README merely mentions. Audit trail only: never a recipe.
+    prose_hints: tuple[str, ...] = ()
+    # Families tied at the winning signal strength, when detection fails closed.
+    conflict: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VersionEvidence:
+    """The resolved version and the checked-in file that declared it."""
+
+    version: str = "0.0.0"
+    source: str = ""
+    declared_by: str = ""
+
+
 
 @dataclass
 class Inventory:
@@ -38,6 +103,13 @@ class Inventory:
     language: str = "unknown"
     ecosystems: list[str] = field(default_factory=list)
     harness_family: str = "generic"
+    # Why that family won, so an onboarding verdict can be audited.
+    family_signal: str = "none"
+    family_identifier: str = ""
+    family_prose_hints: list[str] = field(default_factory=list)
+    family_conflict: list[str] = field(default_factory=list)
+    version_source: str = ""
+    version_declared_by: str = ""
     entrypoints: list[str] = field(default_factory=list)
     scripts: dict[str, str] = field(default_factory=dict)
     headless_flags: list[str] = field(default_factory=list)
@@ -58,6 +130,12 @@ class Inventory:
             "language": self.language,
             "ecosystems": list(self.ecosystems),
             "harness_family": self.harness_family,
+            "family_signal": self.family_signal,
+            "family_identifier": self.family_identifier,
+            "family_prose_hints": list(self.family_prose_hints),
+            "family_conflict": list(self.family_conflict),
+            "version_source": self.version_source,
+            "version_declared_by": self.version_declared_by,
             "entrypoints": list(self.entrypoints),
             "scripts": dict(self.scripts),
             "headless_flags": list(self.headless_flags),
@@ -134,18 +212,35 @@ def _package_json_version(path: Path) -> str:
     return ""
 
 
-def detect_version(root: Path) -> str:
+def _package_json_name(path: Path) -> str:
+    try:
+        data = json.loads(_read(path))
+    except (json.JSONDecodeError, OSError):
+        return ""
+    if isinstance(data, dict):
+        return str(data.get("name") or "").strip()
+    return ""
+
+
+def detect_version(root: Path) -> VersionEvidence:
     """Resolve the harness version from checked-in metadata, never PyPI/npm.
 
     Aider uses setuptools-scm (dynamic version), mini-swe-agent uses an
     ``attr`` version, and OpenCode keeps its publishable version in a nested
     workspace package (``packages/opencode``).  Returning ``0.0.0`` is an
     explicit "unresolved" signal that callers must fail closed on.
+
+    The evidence names the file and the package that declared the version, so a
+    pin can be checked against what the repository actually declares instead of
+    being attached to a third-party package by name alone.
     """
     pyproject = _read(root / "pyproject.toml")
+    declared_by = _toml_name(_toml_section(pyproject, "[project]")) or _toml_name(
+        _toml_section(pyproject, "[tool.poetry]")
+    )
     match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
     if match:
-        return match.group(1).strip()
+        return VersionEvidence(match.group(1).strip(), "pyproject.toml:version", declared_by)
     dynamic = re.search(
         r'(?ms)^\[tool\.setuptools\.dynamic\].*?^version\s*=\s*\{\s*attr\s*=\s*"([^"]+)"',
         pyproject,
@@ -153,7 +248,11 @@ def detect_version(root: Path) -> str:
     if dynamic:
         version = _version_attr(root, dynamic.group(1))
         if version:
-            return version
+            return VersionEvidence(
+                version,
+                "pyproject.toml:[tool.setuptools.dynamic].version",
+                declared_by,
+            )
     # Package ``__init__`` versions (Aider keeps a safe fallback there even
     # when setuptools-scm writes aider/_version.py at build time).
     init_candidates = sorted(root.glob("*/__init__.py")) + sorted(root.glob("src/*/__init__.py"))
@@ -163,10 +262,16 @@ def detect_version(root: Path) -> str:
         text = _read(candidate, 8000)
         match = re.search(r'(?m)^\s*__version__\s*=\s*["\']([^"\']+)["\']', text)
         if match:
-            return match.group(1).strip()
+            return VersionEvidence(
+                match.group(1).strip(),
+                f"{candidate.relative_to(root).as_posix()}:__version__",
+                candidate.parent.name,
+            )
     version = _package_json_version(root / "package.json")
     if version:
-        return version
+        return VersionEvidence(
+            version, "package.json:version", _package_json_name(root / "package.json")
+        )
     # OpenCode publishes from a workspace package while the repository root
     # package is private/versionless.  Prefer the package that owns the
     # ``opencode`` binary.
@@ -187,23 +292,163 @@ def detect_version(root: Path) -> str:
             or (isinstance(bins, dict) and "opencode" in bins)
         )
         if owns_bin:
-            return str(data["version"]).strip()
-    return "0.0.0"
+            return VersionEvidence(
+                str(data["version"]).strip(),
+                f"{candidate.relative_to(root).as_posix()}:version",
+                str(data.get("name") or "").strip(),
+            )
+    return VersionEvidence()
 
 
-def detect_family(repo_url: str, root: Path, readme: str) -> str:
-    haystack = f"{repo_url} {root.name} {readme[:4000]}".lower()
-    if "mini-swe-agent" in haystack or re.search(r"\bmini\b", haystack) and "swe" in haystack:
-        return "mini-swe-agent"
-    if "aider" in haystack:
-        return "aider"
-    if "opencode" in haystack:
-        return "opencode"
-    if "cline" in haystack:
-        return "cline"
-    if "demo-harness" in haystack or "fixture://" in haystack:
-        return "demo-harness"
-    return "generic"
+def _toml_section(text: str, header: str) -> str:
+    match = re.search(rf"(?ms)^{re.escape(header)}\s*$\n(.*?)(?=^\[|\Z)", text)
+    return match.group(1) if match else ""
+
+
+def _toml_name(section: str) -> str:
+    match = re.search(r'(?m)^\s*name\s*=\s*[\'"]([^\'"]+)[\'"]', section)
+    return match.group(1).strip() if match else ""
+
+
+def _ini_name(section: str) -> str:
+    """A ``setup.cfg`` value: INI quotes nothing, so ``name = aider-chat`` counts.
+
+    ``setup.cfg`` is configparser, not TOML: real files write the name bare, so
+    requiring quotes (``_toml_name``) made the ``setup.cfg`` identity signal
+    dead for every real checkout — a repo that declares ``aider-chat`` in
+    ``[metadata]`` scanned as ``generic`` and was refused as "no headless
+    entrypoint".  Quotes are accepted as well, and a trailing ``#``/``;`` is
+    dropped: configparser's default would keep that text inside the value, and
+    the name it starts with is still the declared one (the version guard, not
+    this parser, decides whether the recipe can be pinned).
+    """
+    match = re.search(r"(?m)^\s*name\s*=\s*(\"[^\"]*\"|'[^']*'|[^#;\n]+)", section)
+    if not match:
+        return ""
+    return match.group(1).strip().strip("\"'").strip()
+
+
+def _repo_slug(repo_url: str) -> str:
+    text = (repo_url or "").strip().replace("\\", "/").rstrip("/")
+    if not text or text.lower().startswith("fixture://"):
+        return ""
+    if text.endswith(".git"):
+        text = text[: -4]
+    return text.rsplit("/", 1)[-1].strip().lower()
+
+
+def _declared_identities(root: Path) -> list[tuple[str, str, str]]:
+    """Identifiers the checked-in metadata declares: (kind, signal, identifier).
+
+    Only declarations from the python and node metadata a recipe can install
+    count.  A README line such as "OpenHands can drive OpenCode" is not an
+    identity, and neither is a dependency list entry.
+    """
+    found: list[tuple[str, str, str]] = []
+    pyproject = _read(root / "pyproject.toml")
+    if pyproject:
+        for header in ("[project]", "[tool.poetry]"):
+            name = _toml_name(_toml_section(pyproject, header))
+            if name:
+                found.append(("package", "pyproject:name", name))
+                break
+        for header, signal in (
+            ("[project.scripts]", "pyproject:project.scripts"),
+            ("[tool.poetry.scripts]", "pyproject:poetry.scripts"),
+        ):
+            for line in _toml_section(pyproject, header).splitlines():
+                match = re.match(r'\s*([A-Za-z0-9_.-]+)\s*=\s*[\'"]', line)
+                if match:
+                    found.append(("executable", signal, match.group(1)))
+    setup_cfg = _read(root / "setup.cfg")
+    if setup_cfg:
+        name = _ini_name(_toml_section(setup_cfg, "[metadata]"))
+        if name:
+            found.append(("package", "setup.cfg:name", name))
+    for candidate in [root / "package.json", *sorted(root.glob("packages/*/package.json"))]:
+        if not candidate.is_file():
+            continue
+        name = _package_json_name(candidate)
+        if name:
+            found.append(("package", "package.json:name", name))
+        try:
+            data = json.loads(_read(candidate))
+        except json.JSONDecodeError:
+            continue
+        bins = data.get("bin") if isinstance(data, dict) else None
+        if isinstance(bins, str) and name:
+            found.append(("executable", "package.json:bin", name))
+        elif isinstance(bins, dict):
+            for key in bins:
+                found.append(("executable", "package.json:bin", str(key)))
+    return found
+
+
+def _family_for(kind: str, identifier: str) -> str:
+    ident = identifier.strip().lower()
+    if not ident:
+        return ""
+    for family in FAMILY_PRIORITY:
+        table = FAMILY_IDENTITY[family]
+        if kind == "slug":
+            if ident in {family, *table["package"]}:
+                return family
+        elif ident in table[kind]:
+            return family
+    return ""
+
+
+def _prose_family_hints(text: str) -> tuple[str, ...]:
+    """Families a README merely mentions. Recorded, never used as a recipe."""
+    lowered = (text or "").lower()
+    return tuple(
+        family
+        for family in (*FAMILY_PRIORITY, "demo-harness")
+        if any(re.search(pattern, lowered) for pattern in _FAMILY_PROSE.get(family, ()))
+        or (family == "demo-harness" and ("fixture://" in lowered or "demo-harness" in lowered))
+    )
+
+
+def detect_family(repo_url: str, root: Path, readme: str = "") -> FamilyEvidence:
+    """Detect the harness family from declared identity, never from prose."""
+    mentions = _prose_family_hints(readme)
+
+    def hints(selected: str) -> tuple[str, ...]:
+        # A family that selected the recipe is not a "hint"; only the ones the
+        # README mentions and the recipe ignores are worth recording.
+        return tuple(family for family in mentions if family != selected)
+
+    if (repo_url or "").strip().lower().startswith("fixture://"):
+        return FamilyEvidence(
+            "demo-harness", "repo:fixture-url", repo_url.strip(), hints("demo-harness")
+        )
+    identities = _declared_identities(root)
+    # The slug is the repo's own published name, and only that: a directory
+    # name is not evidence of what the checkout is (that was half of the old
+    # haystack). No repo_url means no slug signal.
+    slug = _repo_slug(repo_url)
+    if slug:
+        identities.append(("slug", "repo:slug", slug))
+    best = -1
+    winners: list[tuple[str, str, str]] = []
+    for kind, signal, identifier in identities:
+        family = _family_for(kind, identifier)
+        if not family:
+            continue
+        rank = _IDENTITY_RANK[kind]
+        if rank > best:
+            best, winners = rank, [(family, signal, identifier)]
+        elif rank == best:
+            winners.append((family, signal, identifier))
+    distinct = sorted({winner[0] for winner in winners})
+    if not distinct:
+        return FamilyEvidence("generic", "none", "", hints("generic"))
+    if len(distinct) > 1:
+        # Two products declared at the same strength: fail closed rather than
+        # install a third party package on a coin toss.
+        return FamilyEvidence("generic", "conflict", "", hints("generic"), tuple(distinct))
+    family, signal, identifier = winners[0]
+    return FamilyEvidence(family, signal, identifier, hints(family))
 
 
 def _parse_scripts(root: Path) -> dict[str, str]:
@@ -289,20 +534,28 @@ def scan(root: str | Path, *, repo_url: str = "") -> Inventory:
         match = re.search(pattern, readme)
         if match:
             test_commands.append(match.group(0).strip())
+    family = detect_family(repo_url, root_path, readme)
+    version = detect_version(root_path)
     return Inventory(
         root=str(root_path),
         files=files,
         key_files=key_files,
         language=language,
         ecosystems=ecosystems,
-        harness_family=detect_family(repo_url, root_path, readme),
+        harness_family=family.family,
+        family_signal=family.signal,
+        family_identifier=family.identifier,
+        family_prose_hints=list(family.prose_hints),
+        family_conflict=list(family.conflict),
+        version_source=version.source,
+        version_declared_by=version.declared_by,
         entrypoints=entrypoints,
         scripts=scripts,
         headless_flags=headless_flags,
         env_names=env_names,
         test_commands=test_commands,
         license=detect_license(root_path),
-        version=detect_version(root_path),
+        version=version.version,
         dockerized="Dockerfile" in key_files,
         ci_workflows=[name for name in key_files if name.startswith(".github/workflows/")],
         readme_excerpt=readme[:6000],
@@ -335,7 +588,17 @@ def _probe_image(family: str, ecosystems: list[str]) -> str:
     return "python:3.12-slim"
 
 
-def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, Any]:
+def probe_base_image(inventory: Inventory) -> str:
+    """The probe image the manifest declares; §1.2 rule 10 compares against it."""
+    return _probe_image(inventory.harness_family, inventory.ecosystems)
+
+
+def propose_manifest(
+    inventory: Inventory,
+    source: dict[str, str],
+    *,
+    overlay_root: str | Path | None = None,
+) -> dict[str, Any]:
     family = inventory.harness_family
     name = {
         "aider": "aider",
@@ -345,6 +608,18 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
         "demo-harness": "demo-harness",
     }.get(family, Path(inventory.root).name or "harness")
     version = (inventory.version or "0.0.0").strip()
+    if inventory.family_conflict:
+        return {
+            "unsupported": True,
+            "reason": (
+                "conflicting harness identity: this repository declares "
+                f"{' and '.join(inventory.family_conflict)} at the same signal strength; "
+                "refusing to guess which third-party recipe to install — provide a "
+                "manifest, or a checkout that declares a single harness"
+            ),
+            "confidence": 0.0,
+            "inventory": inventory.to_dict(),
+        }
     if family in {"aider", "opencode", "mini-swe-agent"} and not _usable_version(version):
         return {
             "unsupported": True,
@@ -358,7 +633,7 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
         }
     unresolved: list[str] = []
     confidence = 0.6
-    base_image = _probe_image(family, inventory.ecosystems)
+    base_image = probe_base_image(inventory)
     install_pin: dict[str, Any] = {
         "kind": "source-commit",
         "version": version,
@@ -476,6 +751,23 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
             "source_commit": source.get("commit", ""),
         }
     elif family == "opencode":
+        # An exact-package pin names a *third party* package, so the version
+        # has to be one this repository declares for opencode itself.  A repo
+        # whose only opencode signal is its slug (or worse, its README) would
+        # otherwise be forced to install opencode-ai@<someone else's version>.
+        declared_by = (inventory.version_declared_by or "").strip().lower()
+        if declared_by not in {"opencode", *FAMILY_IDENTITY["opencode"]["package"]}:
+            return {
+                "unsupported": True,
+                "reason": (
+                    f"opencode: refusing to pin opencode-ai@{version} — this repository "
+                    f"declares version {version} for {declared_by or 'no package'}, not for "
+                    "opencode-ai. The recipe would install a third-party package the "
+                    "repository does not declare."
+                ),
+                "confidence": 0.0,
+                "inventory": inventory.to_dict(),
+            }
         install.update(
             {
                 "kind": "npm",
@@ -620,6 +912,10 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
             "timeout_s": 900,
             "multi_container": False,
             "gpu": False,
+            # Resolved values, not implied defaults: the frozen manifest is the
+            # object that says what the harness was allowed to do.
+            "temperature": 0.0,
+            "tool_allowlist": [],
         },
         "resources": {"cpus": 2, "memory_mb": 4096, "disk_mb": 10240, "gpus": 0},
         "health": health,
@@ -627,6 +923,16 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
             "language": inventory.language,
             "ecosystems": inventory.ecosystems,
             "harness_family": family,
+            # Why this recipe won. ``prose_hints`` lists families the README
+            # mentions and is audit trail only — prose never selects a recipe.
+            "detection": {
+                "family": family,
+                "signal": inventory.family_signal,
+                "identifier": inventory.family_identifier,
+                "prose_hints": inventory.family_prose_hints,
+                "version_source": inventory.version_source,
+                "version_declared_by": inventory.version_declared_by,
+            },
             "dockerized": inventory.dockerized,
             "ci_workflows": inventory.ci_workflows,
             "inventory_hash": inventory.to_dict()["inventory_hash"],
@@ -643,16 +949,20 @@ def propose_manifest(inventory: Inventory, source: dict[str, str]) -> dict[str, 
                 "artifact": "response.txt",
                 "content": "ok",
                 "instruction": "Create response.txt containing exactly: ok",
-                "max_steps": 4,
             },
             "install_pin": install_pin,
         },
     }
+    # E2a §1.3: the overlay digest is runtime-derived and rides metadata, so it
+    # changes manifest_id. There is deliberately no top-level "overlay" key.
+    if overlay_root is not None and overlay_files(overlay_root):
+        manifest["metadata"]["overlay"] = overlay_metadata(overlay_root, base_image=base_image)
     # Canonicalise through the kernel manifest contract so ids and hashes are
     # the same objects the planner consumes.
+    from benchy.harness_budget import stamp_budget
     from evalops.contracts.harness import HarnessManifest
 
-    canonical = HarnessManifest.from_dict(manifest)
+    canonical = HarnessManifest.from_dict(stamp_budget(manifest))
     return {
         "manifest": canonical.to_dict(),
         "confidence": confidence,

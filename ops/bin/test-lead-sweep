@@ -696,6 +696,152 @@ PY
   ok "$name"
 }
 
+# Named acceptance test from t_0b51b6fb: `gh pr list` returns newest first, so
+# the old `--limit 20` dropped the 21st-most-recent open PR and everything older
+# without a log line (#120 sat green and unreviewed for hours). The default must
+# enumerate every open head, and a bounded list must be loud: the warning names
+# the count it stopped at instead of letting `deferred=0` imply full coverage.
+test_plan_enumerates_every_open_pr() {
+  local name=test_plan_enumerates_every_open_pr
+  local dir="$TMPROOT/enumerate"
+  local state="$dir/state"
+  mkdir -p "$dir/bin" "$dir/statuses" "$dir/nostatus" "$state"
+
+  # A `gh` that honours --limit exactly like the real one (newest first), so the
+  # stub truncates where production truncates.
+  cat >"$dir/bin/gh" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+prs = json.load(open(os.environ["FAKE_GH_PRS"]))
+if args[:2] == ["pr", "list"]:
+    limit = None
+    if "--limit" in args:
+        limit = int(args[args.index("--limit") + 1])
+    print(json.dumps(prs[:limit] if limit else prs))
+elif args[:2] == ["pr", "view"]:
+    print(json.dumps([p for p in prs if p["number"] == int(args[2])][0]))
+elif args[:2] == ["pr", "merge"]:
+    with open(os.environ["FAKE_GH_LOG"], "a") as fh:
+        fh.write(" ".join(args) + "\n")
+    print("ok")
+elif args[:1] == ["api"]:
+    sha = args[1].split("/commits/")[1].split("/")[0]
+    path = os.path.join(os.environ["FAKE_GH_STATUS_DIR"], sha + ".json")
+    print(open(path).read() if os.path.exists(path) else "[]")
+else:
+    sys.stderr.write("fake gh: unhandled %s\n" % " ".join(args))
+    sys.exit(9)
+PY
+  chmod +x "$dir/bin/gh"
+
+  # $1 = file, $2 = count, $3 = lowest PR number. Written newest first (#125
+  # down to #101), the order `gh pr list` returns.
+  make_prs() {
+    local file="$1" count="$2" lowest="$3" i num sep=""
+    {
+      printf '['
+      for i in $(seq 1 "$count"); do
+        num=$((lowest + count - i))
+        printf '%s{"number": %s, "headRefOid": "%040d", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"}' \
+          "$sep" "$num" "$num"
+        sep=","
+      done
+      printf ']'
+    } >"$file"
+  }
+
+  local file28="$dir/28.json" file25="$dir/25.json" n sha
+  make_prs "$file28" 28 101
+  make_prs "$file25" 25 101
+  for n in $(seq 101 125); do
+    sha=$(printf '%040d' "$n")
+    printf '[{"context": "local-ci", "state": "success", "created_at": "2026-12-04T18:00:00Z"}]' \
+      >"$dir/statuses/$sha.json"
+  done
+
+  # 1. The live regression: 28 open PRs (GitHub's actual queue at 16:55) must
+  #    be reported as 28, not 20, and the oldest one must be named. No head has
+  #    a status here, so every one of them is a waiter.
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$file28" FAKE_GH_STATUS_DIR="$dir/nostatus" \
+    FAKE_GH_LOG="$dir/gh-28.log" \
+    LEAD_SWEEP_STATE="$state" "$SWEEP" --plan >"$dir/28.out" 2>&1
+  local rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "28-PR plan exited $rc: $(cat "$dir/28.out")"; return; }
+  local listed
+  listed=$(grep -c '^PR #' "$dir/28.out" || true)
+  [ "$listed" = 28 ] \
+    || { bad "$name" "plan listed $listed of 28 open PRs: $(cat "$dir/28.out")"; return; }
+  grep -q '^PR #101 ' "$dir/28.out" \
+    || { bad "$name" "oldest open PR #101 never appeared: $(cat "$dir/28.out")"; return; }
+  grep -qE '^pass: waiting=28 failed=0 eligible=0 deferred=0 draft=0 budget=3$' "$dir/28.out" \
+    || { bad "$name" "28-PR tally wrong: $(grep '^pass:' "$dir/28.out")"; return; }
+  if grep -q 'WARNING: open-PR list hit the limit' "$dir/28.out"; then
+    bad "$name" "warned about truncation with 28 PRs under the default limit"; return
+  fi
+
+  # 2. 25 merge-eligible PRs: the pass reviews BUDGET=3 and counts the other 22
+  #    as deferred, so the tally sums to the true total and no PR vanishes.
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$file25" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    FAKE_GH_LOG="$dir/gh-25.log" \
+    LEAD_SWEEP_STATE="$state" LEAD_SWEEP_BUDGET=3 "$SWEEP" --plan >"$dir/25.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "25-PR plan exited $rc: $(cat "$dir/25.out")"; return; }
+  local eligible deferred sum lines25
+  eligible=$(grep -c 'merge-eligible' "$dir/25.out" || true)
+  [ "$eligible" = 3 ] \
+    || { bad "$name" "expected 3 merge-eligible, got $eligible: $(cat "$dir/25.out")"; return; }
+  deferred=$(grep -c '^deferred: PR #' "$dir/25.out" || true)
+  [ "$deferred" = 22 ] \
+    || { bad "$name" "expected 22 deferred, got $deferred: $(cat "$dir/25.out")"; return; }
+  grep -q '^deferred: PR #101 (budget of 3 reviewed PRs)$' "$dir/25.out" \
+    || { bad "$name" "oldest PR #101 not counted as deferred: $(cat "$dir/25.out")"; return; }
+  lines25=$(grep -cE '^(PR #|deferred: PR #)' "$dir/25.out" || true)
+  [ "$lines25" = 25 ] \
+    || { bad "$name" "expected 25 named heads, got $lines25: $(cat "$dir/25.out")"; return; }
+  sum=$(grep '^pass:' "$dir/25.out" | grep -oE '[a-z]+=[0-9]+' \
+    | awk -F= '$1 != "budget" {s += $2} END {print s + 0}')
+  [ "$sum" = 25 ] \
+    || { bad "$name" "counters sum to $sum, not 25: $(grep '^pass:' "$dir/25.out")"; return; }
+
+  # 3. Truncation must be loud and name the count. A list that stops exactly at
+  #    the limit could be hiding older heads, so it warns.
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$file25" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    FAKE_GH_LOG="$dir/gh-limit25.log" \
+    LEAD_SWEEP_STATE="$state" LEAD_SWEEP_PR_LIMIT=25 "$SWEEP" --plan >"$dir/limit25.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "limit=25 plan exited $rc: $(cat "$dir/limit25.out")"; return; }
+  grep -q 'WARNING: open-PR list hit the limit (25); older heads are invisible' "$dir/limit25.out" \
+    || { bad "$name" "no warning at the limit: $(cat "$dir/limit25.out")"; return; }
+
+  # 3b. One below the limit cannot be truncated, so it must not warn.
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$file25" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    FAKE_GH_LOG="$dir/gh-limit26.log" \
+    LEAD_SWEEP_STATE="$state" LEAD_SWEEP_PR_LIMIT=26 "$SWEEP" --plan >"$dir/limit26.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "limit=26 plan exited $rc: $(cat "$dir/limit26.out")"; return; }
+  if grep -q 'WARNING: open-PR list hit the limit' "$dir/limit26.out"; then
+    bad "$name" "warned with 25 PRs under a limit of 26: $(cat "$dir/limit26.out")"; return
+  fi
+
+  # 3c. More open PRs than the limit: the page is short by the stub's own cut,
+  #     so the warning names the count it stopped at, not a bare "truncated".
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$file28" FAKE_GH_STATUS_DIR="$dir/statuses" \
+    FAKE_GH_LOG="$dir/gh-limit20.log" \
+    LEAD_SWEEP_STATE="$state" LEAD_SWEEP_PR_LIMIT=20 "$SWEEP" --plan >"$dir/limit20.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "limit=20 plan exited $rc: $(cat "$dir/limit20.out")"; return; }
+  grep -q 'WARNING: open-PR list hit the limit (20); older heads are invisible' "$dir/limit20.out" \
+    || { bad "$name" "no count-bearing warning under a short limit: $(cat "$dir/limit20.out")"; return; }
+
+  ok "$name"
+}
+
 # ------------------------------------------------------------------------ run
 
 echo "== lead-sweep acceptance =="
@@ -709,6 +855,7 @@ test_dead_owner_pid_breaks_immediately
 test_prompt_does_not_gate
 test_plan_reports_unmergeable_heads_not_waiting
 test_plan_reports_drafts_as_drafts
+test_plan_enumerates_every_open_pr
 
 # A shell-level error (renamed function, typo'd command) usually surfaces on
 # stderr of a run whose assertions still happen to pass. Fail the suite on it.
