@@ -421,7 +421,11 @@ Five steps with Back/Next and a durable session:
    model id, base URL when needed, and an API key **password** field or an
    environment-variable name. The UI shows only `key_present` / provider key
    state. The key is cleared from client state after the session is created and
-   is never rendered back.
+   is never rendered back. No arm is pre-selected: a real endpoint model may be
+   offered, but on a fixture-only install the select starts empty and Continue
+   asks for an explicit choice (`A model id is required.`), exactly like the CLI.
+   The fixture option is labelled `fixture (not a measurement)` and explains that
+   the run it starts is not a benchmark measurement.
 4. **Assistant harness** — Claude Code / Codex / OpenCode / built-in, with
    honest `installed` status and `selection_hint` from the API. The step
    explains that the assistant explores the repository and helps with the

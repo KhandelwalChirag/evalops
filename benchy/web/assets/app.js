@@ -2283,10 +2283,9 @@ function ensureSetupDefaults() {
   const providers = opts.providers || [];
   if (!form.provider || !providers.some((p) => p.id === form.provider)) {
     const configured = providers.filter((p) => p.model_count > 0);
-    // Prefer a provider that offers a real model; a fresh install only has the
-    // fixture, which stays the fallback so the guided demo still runs (the run
-    // it starts is badged a fixture and its report says it is not a
-    // measurement). A real provider is never passed over for the fixture.
+    // Prefer a provider that offers a real model. The fixture provider is only
+    // chosen when nothing else is configured, and its arm is still left empty
+    // below (the fixture is never pre-selected as the model under test).
     const real = configured.filter((p) => (p.models || []).some((m) => !isFixtureModel(m)));
     const chosen = real[0] || configured[0]
       || providers.find((p) => p.id === "openai-compatible") || providers[0];
@@ -2295,15 +2294,16 @@ function ensureSetupDefaults() {
   const provider = providers.find((p) => p.id === form.provider);
   const models = provider?.models || [];
   if (!form.modelRef) {
-    // Same rule for the arm: a real endpoint model first. On a fresh install
-    // the fixture is the only model, and it is labelled as such below.
-    const preferred = models.find((m) => !isFixtureModel(m)) || models[0] || (opts.models || [])[0];
-    if (preferred) {
-      form.modelRef = preferred.ref || preferred.model_id;
-      form.modelMode = "configured";
-    } else {
-      form.modelMode = "custom";
-    }
+    // Never pre-select the fixture arm: on a fresh install it is the only
+    // model, and defaulting to it would let Continue start a fixture run
+    // without the operator choosing an arm. A real endpoint model may be
+    // offered; with none the arm stays empty and step 3 refuses with
+    // "A model id is required." until one is chosen explicitly (CLI parity).
+    const preferred = models.find((m) => !isFixtureModel(m));
+    if (preferred) form.modelRef = preferred.ref || preferred.model_id;
+    // Keep the configured-model branch when the provider has models, so the
+    // panel cannot silently flip to the free-text "Other model id" input.
+    form.modelMode = models.length ? "configured" : "custom";
   }
   if (!form.baseUrl) form.baseUrl = provider?.base_url || "";
   if (!form.apiKeyEnv) form.apiKeyEnv = provider?.api_key_env || "";
@@ -2497,6 +2497,7 @@ function setupWarnings() {
     if (version.health && version.health !== "healthy") warnings.push(`${version.benchmark_name} @${version.version} is marked ${version.health}; the planner may exclude tasks with evidence.`);
   });
   if (form.modelMode === "custom" || (model && model.provider !== form.provider)) warnings.push("A custom model endpoint is created for this session. If its price is not registered, cost is reported as unknown — never $0.00.");
+  if (model && isFixtureModel(model)) warnings.push("The selected fixture model is not a measurement: the run is badged a fixture, and its report says it is not a benchmark measurement.");
   return warnings;
 }
 
@@ -2705,7 +2706,7 @@ function setupModelView() {
       ${provider ? `<div class="hint">${esc(provider.selection_hint)}${provider.base_url ? ` · ${esc(provider.base_url)}` : ""}</div>` : ""}
     </div>
     ${models.length ? `<div class="flex between center wrap gap-8 mt-4"><div class="kicker">Model source</div><div class="seg" role="group" aria-label="Model source"><button type="button" data-setup-model-mode="configured" class="${f.modelMode === "configured" ? "active" : ""}">Configured model</button><button type="button" data-setup-model-mode="custom" class="${f.modelMode === "custom" ? "active" : ""}">Other model id</button></div></div>` : ""}
-    ${usesCustom ? `<div class="field mt-12"><label for="setup-model-input">Model id</label><input id="setup-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="vendor/model or fixture-model" value="${esc(f.modelRef)}" /><div class="hint">Sent as <code class="code">model_ref</code>. The provider and base URL are stored with this session.</div></div>` : `<div class="field mt-12"><label for="setup-model-select">Model</label><select id="setup-model-select">${models.map((m) => `<option value="${esc(m.ref)}" ${f.modelRef === m.ref ? "selected" : ""}>${esc(m.model_label || m.model_id)} · ${esc(m.model_id)} · ${costStatusLabel(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}${isFixtureModel(m) ? " · fixture (not a measurement)" : ""}</option>`).join("")}</select><div class="hint">${model ? `${esc(model.label || "")} · ${esc(model.base_url || "base URL from endpoint")} · ${costStatusLabel(model.cost_status ?? (model.price_known ? "KNOWN" : "UNKNOWN"))}` : "Configured endpoint model."}</div></div>`}
+    ${usesCustom ? `<div class="field mt-12"><label for="setup-model-input">Model id</label><input id="setup-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="vendor/model or fixture-model" value="${esc(f.modelRef)}" /><div class="hint">Sent as <code class="code">model_ref</code>. The provider and base URL are stored with this session.</div></div>` : `<div class="field mt-12"><label for="setup-model-select">Model</label><select id="setup-model-select"><option value="" ${f.modelRef ? "" : "selected"}>Choose a model — the fixture is not a measurement</option>${models.map((m) => `<option value="${esc(m.ref)}" ${f.modelRef === m.ref ? "selected" : ""}>${esc(m.model_label || m.model_id)} · ${esc(m.model_id)} · ${costStatusLabel(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}${isFixtureModel(m) ? " · fixture (not a measurement)" : ""}</option>`).join("")}</select><div class="hint">${model ? `${esc(model.label || "")} · ${esc(model.base_url || "base URL from endpoint")} · ${costStatusLabel(model.cost_status ?? (model.price_known ? "KNOWN" : "UNKNOWN"))}` : "Configured endpoint model."}</div></div>`}
     ${usesCustom || f.provider === "openai-compatible" || !provider?.base_url ? `<div class="field"><label for="setup-base-url">Base URL ${f.provider === "openai-compatible" || usesCustom ? "" : "(optional)"}</label><input id="setup-base-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1" value="${esc(f.baseUrl || provider?.base_url || "")}" /><div class="hint">Required for a new endpoint. Presets can fill this in when left empty.</div></div>` : ""}
     <div class="notice ${fake || configuredKey ? "ok" : "warn"} mt-8"><div><strong>${fake ? "No API key required." : configuredKey ? "A key is already configured for this provider." : "No API key detected for this provider."}</strong> ${fake ? "The fixture provider is deterministic and local." : configuredKey ? "Leave the key field blank to reuse it. Supplying a new key replaces the session-scoped reference." : "Enter a key for this session, or name an environment variable that the API host can read."}</div></div>
     ${isFixtureModel(model) ? `<div class="notice warn mt-8"><div><strong>Fixture model.</strong> The deterministic local model is not a measurement: the run is badged a fixture, and its report header says it is not a benchmark measurement.</div></div>` : ""}
@@ -3001,7 +3002,7 @@ function bindSetupStep(step) {
     const models = provider?.models || [];
     s.form.baseUrl = provider?.base_url || "";
     s.form.apiKeyEnv = provider?.api_key_env || "";
-    s.form.modelRef = models[0]?.ref || "";
+    s.form.modelRef = models.find((m) => !isFixtureModel(m))?.ref || "";
     s.form.modelMode = models.length ? "configured" : "custom";
     renderSetup(s.sessionId);
   });
@@ -3010,7 +3011,14 @@ function bindSetupStep(step) {
     s.formError = "";
     resetSetupTest();
     s.form.modelMode = button.dataset.setupModelMode;
-    if (s.form.modelMode === "configured") s.form.modelRef = setupProvider()?.models?.[0]?.ref || s.form.modelRef;
+    if (s.form.modelMode === "configured") {
+      // Keep an explicit arm choice; never let the mode toggle auto-pick the
+      // fixture just because it is first in the provider's model list.
+      const configured = setupProvider()?.models || [];
+      if (!configured.some((m) => m.ref === s.form.modelRef)) {
+        s.form.modelRef = configured.find((m) => !isFixtureModel(m))?.ref || "";
+      }
+    }
     renderSetup(s.sessionId);
   }));
   $("#setup-use-env")?.addEventListener("change", (event) => {

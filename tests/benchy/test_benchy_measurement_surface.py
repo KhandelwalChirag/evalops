@@ -269,18 +269,49 @@ def test_run_rows_and_the_home_focus_mark_fixture_runs():
     assert "no measurement yet" in home.lower()
 
 
-def test_the_wizard_prefers_a_real_model_and_labels_a_fixture_choice():
+def test_the_wizard_never_defaults_to_the_fixture_arm():
     defaults = _js_function("ensureSetupDefaults")
-    # A provider/model that offers a real arm wins; the fixture is only the
-    # fallback a fresh install has, and a real one is never passed over.
+    # A provider that offers a real model still wins, but the arm itself is only
+    # ever a real endpoint model: on a fixture-only host the arm stays empty and
+    # Continue refuses with "A model id is required." (validateSetupStep). The
+    # old `|| models[0] || (opts.models || [])[0]` fallback selected the fixture
+    # on a fresh install, which is the pre-selection this card forbids.
     assert "isFixtureModel(" in defaults
-    assert "real[0] || configured[0]" in defaults
+    assert "|| models[0]" not in defaults
+    assert "(opts.models || [])[0]" not in defaults
+    # A provider that does have models keeps the configured-model branch, so the
+    # panel cannot silently flip to the free-text "Other model id" input.
+    assert 'models.length ? "configured" : "custom"' in defaults
 
-    # When the fallback is the fixture, the wizard says so instead of hiding it.
+
+def test_the_wizard_requires_an_explicit_model_choice_and_labels_the_fixture():
     panel = _js_function("setupModelView")
+    # An *enabled* empty option: a `disabled` placeholder would let the browser
+    # auto-select the fixture option again on a fresh install.
+    assert '<option value=""' in panel
+    assert 'value="" disabled' not in panel
+    assert "Choose a model" in panel
+    # The fixture stays labelled and explained wherever it can be chosen.
     assert "isFixtureModel(model)" in panel
     assert "Fixture model." in panel
     assert "fixture (not a measurement)" in panel
+
+
+def test_the_wizard_does_not_pick_a_model_when_the_provider_changes():
+    bind = _js_function("bindSetupStep")
+    # Switching provider, or flipping the model-source toggle, must not auto-pick
+    # the first model: on a fixture-only host that is the fixture arm.
+    assert "isFixtureModel(" in bind
+    assert "models[0]?.ref" not in bind
+
+
+def test_the_review_marks_a_fixture_arm_as_not_a_measurement():
+    warnings = _js_function("setupWarnings")
+    # The planning step that starts the run says the fixture is not a
+    # measurement, so the label does not depend on having scrolled back to the
+    # model panel.
+    assert "isFixtureModel(model)" in warnings
+    assert "not a measurement" in warnings
 
 
 def test_run_provenance_js_treats_the_fixture_provider_as_non_measurement():
