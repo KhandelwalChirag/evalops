@@ -345,3 +345,44 @@ def test_assistant_overlay_refusal_never_puts_authored_bytes_in_the_trace(tmp_pa
     assert sha256_text(f"FROM {marker}-image\nRUN pip install x==1\n") in trace
     # ... and the assistant still sees the detail, or it cannot repair the round.
     assert marker in fake.requests[-1].prompt
+
+
+def test_assistant_overlay_excerpt_masks_a_non_list_overlay(tmp_path):
+    """The excerpt mask keys on the ``overlay`` key, not on the accepted shape.
+
+    Sending one object where the channel wants a one-element array is an
+    ordinary model shape error, and it is refused before anything is written.
+    The reply that carries it is still assistant-authored text, so the
+    ``*.propose`` step must no more quote it than it quotes a legal array.
+    """
+    inventory, source, baseline = _repo(tmp_path)
+    manifest = deepcopy(baseline["manifest"])
+    marker = "uniquely-authored-overlay-bytes-7b41"
+    refused = {
+        "manifest": deepcopy(manifest),
+        "overlay": {"path": "Dockerfile", "content": f"FROM {marker}-image\nRUN pip install x==1\n"},
+    }
+    replies = [{"manifest": deepcopy(manifest)}] + [
+        deepcopy(refused) for _ in range(MAX_REPAIR_ITERATIONS)
+    ]
+    gate_runner, gate_calls = _fails_then_passes()
+    agent, _, overlay_root = _agent(
+        inventory, source, replies, tmp_path / "probe", gate_runner=gate_runner
+    )
+    outcome = agent.run()
+
+    # The shape error is a refusal, not a write: the gates ran once and the run
+    # fell back to the deterministic manifest instead of guessing.
+    assert _written(overlay_root) == []
+    assert len(gate_calls) == 1
+    assert outcome.report["comparison"]["fallback_used"] is True
+    assert "overlay channel refused" in outcome.report["assistant"]["fallback"]
+    assert "overlay must be a list" in outcome.report["assistant"]["fallback"]
+
+    trace = _steps(outcome)
+    report = json.dumps(outcome.report, sort_keys=True, default=str)
+    assert marker not in trace
+    assert marker not in report
+    # The shape refusal is still evidence, and it names no authored byte.
+    assert "overlay must be a list of {path, content} objects" in trace
+

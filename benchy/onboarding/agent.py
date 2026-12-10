@@ -1039,19 +1039,19 @@ class OnboardingAgent:
             raise BudgetExhausted("assistant cost budget reached")
         # Trust invariant 5: assistant-authored overlay bytes never land in the
         # trace. The excerpt drops them and keeps their hashes as the evidence.
+        # The mask keys on the *key*, not on the shape the channel accepts: a
+        # reply that sends one object where the array belongs is refused before
+        # a byte is written, but it is still an assistant-authored reply and an
+        # unmasked excerpt would hand its text to the step.
         excerpt_text = response.text[:4000]
-        overlay_entries = (response.parsed or {}).get("overlay")
-        if isinstance(overlay_entries, list):
-            masked = {k: v for k, v in (response.parsed or {}).items() if k != "overlay"}
-            masked["overlay"] = [
+        parsed = response.parsed or {}
+        if "overlay" in parsed:
+            excerpt_text = canonical_json(
                 {
-                    "path": str(item.get("path")),
-                    "content_sha256": sha256_text(str(item.get("content") or "")),
+                    **{k: v for k, v in parsed.items() if k != "overlay"},
+                    "overlay": _masked_overlay(parsed["overlay"]),
                 }
-                for item in overlay_entries
-                if isinstance(item, dict)
-            ]
-            excerpt_text = canonical_json(masked)[:4000]
+            )[:4000]
         output = {
             "status": response.status,
             "error": redact_secrets(response.error)[:600],
@@ -1779,6 +1779,27 @@ def _deep_merge(base: Any, override: Any) -> Any:
             merged[key] = _deep_merge(merged.get(key), value) if key in merged else value
         return merged
     return override
+
+
+def _masked_overlay(raw: Any) -> Any:
+    """Content-free stand-in for an assistant ``overlay`` value (trust invariant 5).
+
+    A list keeps one ``{path, content_sha256}`` record per entry — the same
+    evidence the overlay channel reports. Any other shape is refused by
+    ``_overlay_entries`` before it is read as files, so it has no per-entry
+    evidence to keep and collapses to a single placeholder: the reply's bytes
+    are the thing being withheld, whatever shape they arrived in.
+    """
+    if not isinstance(raw, list):
+        return "<masked>"
+    return [
+        {
+            "path": str(item.get("path")),
+            "content_sha256": sha256_text(str(item.get("content") or "")),
+        }
+        for item in raw
+        if isinstance(item, dict)
+    ]
 
 
 def _manifest_policy_errors(manifest: dict[str, Any]) -> list[str]:
