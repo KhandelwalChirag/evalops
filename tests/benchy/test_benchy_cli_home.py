@@ -224,7 +224,30 @@ def test_server_without_home_identity_warns_instead_of_passing_silently(
     captured = capsys.readouterr()
     assert code == 0, captured.err
     assert "does not report its home" in captured.err
-    assert json.loads(captured.out)["home"] == "/served/home"
+    payload = json.loads(captured.out)
+    assert payload["home"] == "/served/home"
+    # The server *answered* without naming a home, so its home is unmeasured:
+    # the same word the not-answered case uses, never "" beside a real payload.
+    assert payload["server"] == {"url": url, "home": "unknown", "db": "unknown"}
+
+
+def test_text_and_json_agree_that_a_home_less_server_is_unknown(capsys, tmp_path):
+    """`run list`'s header and its JSON name the same unmeasured home."""
+    with _serve_stub(
+        {
+            "/api/v1/health": {"status": "ok", "product": "benchy", "version": "0.0.0"},
+            "/api/v1/runs?limit=50": {"items": []},
+        }
+    ) as url:
+        assert main(["run", "list", "--url", url]) == 0
+        header = capsys.readouterr().out
+        assert f"# server {url}  home unknown" in header
+
+        assert main(["run", "list", "--url", url, "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+
+    assert payload["server"]["home"] == "unknown"
+    assert payload["server"]["db"] == "unknown"
 
 
 def test_token_enforced_api_withholds_the_home_from_health(context, monkeypatch):

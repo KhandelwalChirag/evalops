@@ -24,7 +24,8 @@ all is reported by the command's own error (`3`/`4`), with no claim about what i
 would have reported. `benchy run list`, `benchy settings`, and `benchy health` all
 name the server that answered (`url`); `run list`/`settings` add the home and
 database, and `health` carries them in local-open mode. Where the identity could
-not be read, the home is reported as `unknown`, never as an empty string. Exit codes are
+not be read — no answer at all, or an answer that names no home — the home is
+reported as `unknown`, never as an empty string. Exit codes are
 stable: `0` success, `1` failed measurement or failed verification, `2`
 usage/API error (including `HOME_MISMATCH`), `3` infrastructure
 error, `4` reachable but not healthy (`benchy health` got an answer that was not

@@ -208,8 +208,11 @@ class ApiClient:
             return {"url": self.base_url, "home": "unknown", "db": "unknown"}
         return {
             "url": self.base_url,
-            "home": str(identity.get("home") or ""),
-            "db": str(identity.get("db") or ""),
+            # An answer that names no home (auth-enforced, or too old to know)
+            # is unmeasured just like the not-answered case: say "unknown" in
+            # text and JSON alike, never "" beside the payload's own answer.
+            "home": str(identity.get("home") or "") or "unknown",
+            "db": str(identity.get("db") or "") or "unknown",
         }
 
 
