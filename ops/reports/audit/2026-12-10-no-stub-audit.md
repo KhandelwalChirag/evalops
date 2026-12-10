@@ -4,9 +4,10 @@
 **Trigger:** human follow-up 2026-12-10 ~19:00 IST, reproduced at the top of card
 `t_ec0985d2`: *"we are doing runs with nvidia nim api in real benchmarks with real
 models and real environments right? i want no stub implementation at all."*
-**Status:** audit complete. Three product-surface gaps carded, one doc claim
-carded, one record inconsistency routed to an existing card. No silent stub was
-found in the **model → sandbox → verifier → evidence** chain.
+**Status:** audit complete. Four gaps carded (three disclosure/labelling, one
+probe that measures wrong), one record inconsistency routed to an existing card.
+No silent stub was found in the **model → sandbox → verifier → evidence** chain;
+one live real-model run was executed during the audit to prove it.
 
 This is not a status digest. Every row below was read out of the code on
 `origin/master` or out of the live store, and the checks are re-runnable from the
@@ -44,6 +45,7 @@ commands quoted.
 | 12 | Run seal / status (`benchy/run_service.py`, PR #167) | **was racy, fixed on master** | `run_29f0d35676127326` rows `FAILED` while its sealed report says `COMPLETED` 3/3 PASS: events `seq 1154 run.finished` with `bundle.verified:false` (missing manifest) → `1155 evidence.manifest` → `1156 evidence.verify ok` → `1157 run.finished verified:true`. Two finalizers, pre-fix. `bf3bd1f` ("Finalize a run once across processes; seal status with the report it seals", PR #167) is on master. The stale row is a record-reconciliation question, already owned by `t_c292b9a9`. | t_c292b9a9 |
 | 13 | Runtime selector (`config.runtime`) | **real** | 53 docker / 2 process / **0 simulated** runs in the store; `simulated` is reachable only by explicit config and is used for fault injection, not by any shipped default. | — |
 | 14 | Planted-failure probes (`benchy/planted.py`) | **self-test, fixture by default** | `_create_and_drain()` defaults the arm to `["fixture-model"]` (`planted.py:217`); the only caller outside the module is `tests/benchy/test_benchy_planted.py:54`. No shipped path runs a probe against a real model, so no probe can leak into a measurement count. Residual: run metadata is not stamped with a `planted` marker, so a future caller that passes real model ids would produce an unlabelled self-test. Card F3 should add the marker while it is in that file's neighbourhood. | F3 |
+| 15 | Model preflight latency probe (`benchy/model_preflight.py`) | **measures wrong on reasoning models** | Live run `run_9803b1c9385b5a3a` emitted `run.preflight` → `"model is below the testable band: 0.00 tok/s < 2.00 tok/s"` and then served 5 × HTTP 200 with 381 completion tokens in 45.2 s. Cause reproduced against NIM directly: the stream carries `delta.reasoning_content` (44 chars) next to `delta.content` (5 chars) and **no `usage` chunk** unless `stream_options.include_usage` is set. `_bounded_payload()` (`model_preflight.py:364-372`) sets `stream: true` without `include_usage`, and `_stream_content_and_usage()` (`309-345`) reads only `delta.content`, so a reasoning model that spends the 128-token cap on reasoning yields `tokens = 0` → `0.00 tok/s`. `benchy/gateway.py:388-398` injects `include_usage` and does not have this defect — which is why the run's own token counts are exact. The preflight verdict is warn-only today, but it will tag **every reasoning arm of DoD-4** as below band. | F4 |
 
 ## Verified-real receipts (the numbers in card `t_ec0985d2` hold)
 
@@ -54,17 +56,50 @@ commands quoted.
   tokens, 31.9 / 40.2 / 38.7 s, bundle digest `9793f342…` verifies. **Its store
   row says `FAILED`; its sealed report says `COMPLETED`.** Read the report, not the
   row — and do not repeat "3/3 PASS" without that sentence.
-- Aggregate, fixture excluded: **31 real-model PASS trials**
-  (nemotron-3-ultra 21, mistral-large 10) of 89 trials; **30 real-provider runs**
-  of 55 (25 are fixture).
+- Aggregate, fixture excluded, **at the 19:12 snapshot**: **31 real-model PASS
+  trials** (nemotron-3-ultra 21, mistral-large 10) of 89 trials; **30
+  real-provider runs** of 55 (25 are fixture). The live check below brings the
+  store to 32 / 90 / 31 / 56 at 19:23.
 
 ## The finding that matters for the directive
 
-**No real-model run has executed since 2026-12-09 18:31 IST — 24.7 h before this
-audit (2026-12-10 19:12 IST).** The real-NIM claims are true about the runs that
-exist; they are not a description of this week's activity. The 5-arm matrix
-(DoD-4) is what converts this from a historical record into a live measurement
-claim, which is exactly why the human's condition attaches to it.
+**At the 19:12 snapshot, no real-model run had executed since 2026-12-09 18:31 IST
+(24.7 h).** The real-NIM claims are true about the runs that exist; they were not
+a description of the preceding day's activity. The live check below ran one
+during the audit (19:22), so the snapshot number and the live number must be
+quoted with their times. The 5-arm matrix (DoD-4) is what converts this from a
+historical record into a live measurement claim, which is exactly why the human's
+condition attaches to it.
+
+## Live check — 2026-12-10 19:22–19:23 IST
+
+Shipped CLI, live API (`:8787`, `worker_running: true`), live home
+`/home/devstop/.benchy`:
+
+```
+benchy run start --harness harn_ladder_mini-swe-agent-2.4.6 \
+  --benchmark bmkv_9ceae0fa1788 --tasks sum-two-files \
+  --model mep_12a5eb9b944e::nvidia/nemotron-3-ultra-550b-a55b --trials 1
+```
+
+Result: `run_9803b1c9385b5a3a` **COMPLETED**, 1/1 trial **PASS**, 6 761 prompt /
+381 completion tokens, 45.2 s, provider `nvidia-nim`, 5 gateway calls all HTTP
+`200`, bundle verifies offline (`OK … artifacts checked: 10`, manifest digest
+`c5b222a674e9bc8c4e9446c393f8bf6bf5c323978c2069798d873452c4709e55`), cost
+`unknown` as designed, egress recorded `agent_egress_kernel_enforced: false`.
+Store after the check: **56 runs** (31 `nvidia-nim`, 25 `benchy-fake`), 90 trials,
+**32 real-model PASS trials** vs 36 fixture, 54 COMPLETED / 2 FAILED.
+
+Two things the live check exposed:
+
+1. **The harness behind the cited 12-09 real runs no longer works.** The reproduce
+   line in `run_29f0…` names `harn_d33e3be0393d`, whose status in the live store is
+   now `rejected` (`POST` answers 422 "harness_manifest_id must reference a frozen
+   manifest"). The live run needed `harn_ladder_mini-swe-agent-2.4.6`. Re-freezing
+   the harness is DoD-4 prep, not a one-line re-run.
+2. **The preflight latency probe reports 0.00 tok/s on a model that then works**
+   (row 15 / F4). It is warn-only today; on DoD-4 it would tag every reasoning arm
+   as below the testable band.
 
 ## Gap list (each carded; nothing fixed by editing a report)
 
@@ -80,17 +115,24 @@ claim, which is exactly why the human's condition attaches to it.
   `runRow()` and the home focus card, and **no pre-selected fixture arm** in the
   console (`app.js:3575-3576`, `app.js:3827`). `benchy demo` may stay a fixture
   demo; it may not look like a measurement.
+- **F4 — the preflight latency probe must not measure 0 tok/s on a working
+  reasoning model**: set `stream_options.include_usage` in `_bounded_payload()`
+  and count `delta.reasoning_content` (or state throughput from usage only, and
+  then never emit a below-band verdict from a zero-token sample). Reference the
+  gateway's correct handling (`gateway.py:388-398`) rather than inventing a second
+  SSE parser.
 
-F2 and F3 are small, testable changes; F1 is copy. None of them is a rewrite of
-the measurement chain, which is real.
+F2 and F3 are small, testable changes, F4 is a contained probe fix, F1 is copy.
+None of them is a rewrite of the measurement chain, which is real.
 
 ## Fold into DoD-4 / DoD-3
 
 - **DoD-4** (`t_cd49d9ba`): every arm must carry a non-`benchy-fake` provider,
   recorded per run id; the matrix report must state per-arm real PASS counts from
   the store with fixture runs excluded, the age of the newest real-model run, and
-  the F1–F3 status. A matrix cell produced by a fixture model or a recorded
-  transcript is a failed DoD-4, not a partial pass.
+  the F1–F4 status. A matrix cell produced by a fixture model or a recorded
+  transcript is a failed DoD-4, not a partial pass. Its harness must be re-frozen
+  first (see the live check).
 - **DoD-3** (`t_b8346527`): `benchy handoff evaluate` with an explicit real model
   ref per repo; assert no run in the batch has provider `benchy-fake`; the
   console handoff default must not point at the fixture (F3).
