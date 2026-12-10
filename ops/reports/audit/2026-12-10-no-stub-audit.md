@@ -31,7 +31,7 @@ commands quoted.
 
 | # | path | verdict | evidence (this audit) | card |
 |---|---|---|---|---|
-| 1 | Provider → model calls (`benchy/gateway.py`) | **real** | 30 of 55 runs carry provider `nvidia-nim` (`https://integrate.api.nvidia.com/v1`, `env://NVIDIA_NIM_API_KEY`). `run_1f649a948db4d698`: 10 distinct `chatcmpl-…` ids, 50 × `"status":200`, 6 455 prompt / 532 completion tokens. | — |
+| 1 | Provider → model calls (`benchy/gateway.py`) | **real** | 30 of 55 runs carry provider `nvidia-nim` (`https://integrate.api.nvidia.com/v1`, `env://NVIDIA_NIM_API_KEY`). `run_1f649a948db4d698`: 10 `gateway.call` events (5 per trial × 2 trials), **every status 200**, 12 696 prompt / 927 completion tokens run-wide — the single trial the card cites is 5 calls, 6 455 / 532 — and 10 distinct `chatcmpl-…` ids in the transcript. | — |
 | 2 | Agent sandbox (`benchy/execution/factory.py`) | **real** | Docker 29.7.2; trial log installs `mini-swe-agent 2.4.6` from PyPI inside `python:3.12-slim`; `sandbox_groups.purpose=agent`, `driver=docker`, `state=DESTROYED`. | — |
 | 3 | Verifier (`--network none`, repeats) | **real** | `network_policy.network_mode()` returns `none` for verifier purposes and `docker_flags()` emits `--network none`; `sandbox_groups` records `purpose=verifier-1/2`, `enforcement=none`; two repeats per trial with `exit_code: 0` and `output: "PASS\n"`; regression `tests/benchy/test_benchy_egress.py` asserts the flag. | — |
 | 4 | Evidence bundle + offline verify | **real** | `verification.json` + `manifest.json` in every run dir; offline verify above returns `ok:true` on 18 artifacts; the 2026-12-09 `run_29f0…` bundle digest `9793f342…` also verifies. | — |
