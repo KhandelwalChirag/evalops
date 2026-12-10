@@ -263,6 +263,13 @@ exclusions). Eight defects that only real containers and a real agent could
 expose were found and fixed.
 
 ### Fixed
+- **`benchy up` announced success before it bound the port.** On a taken port it
+  printed the dashboard banner ("starting at …", "Dashboard: …", "Press Ctrl-C
+  to stop") and uvicorn's "Application startup complete" *before* the bind, then
+  died with a raw `[Errno 98] address already in use` and exit `3` — the same
+  code `benchy health` uses for "API unreachable". `benchy up` now binds first,
+  serves from that same socket, prints one product-level line naming the port as
+  taken with the remedy (`benchy up --port N`), and exits `5`.
 - **Model ids were rejected by litellm.** litellm reads the first path segment
   as a provider name, so `nvidia/nemotron-3-ultra-550b-a55b` failed with
   "LLM Provider NOT provided" on an OpenAI-compatible endpoint. The adapter now

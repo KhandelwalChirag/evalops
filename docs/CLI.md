@@ -12,7 +12,8 @@ Every command that returns data also accepts `--json`. `--home` overrides
 measurement or failed verification, `2` usage/API error, `3` infrastructure
 error, `4` reachable but not healthy (`benchy health` got an answer that was not
 `status: "ok"`) or a refused handoff (`benchy handoff evaluate` printed a
-`BLOCKED`/`UNSUPPORTED` verdict). `benchy ci` returns nonzero if any scored trial
+`BLOCKED`/`UNSUPPORTED` verdict), `5` the port `benchy up` was told to bind is
+already taken by another process. `benchy ci` returns nonzero if any scored trial
 failed, anything was excluded, evidence is missing, or the bundle does not verify.
 
 Run `benchy <command> --help` for the exact flags of any command; a parent
