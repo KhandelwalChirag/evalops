@@ -39,7 +39,7 @@ benchy dashboard [--open] [--json]    # print/open the live dashboard URL
 benchy worker                         # run a durable worker process separately
 benchy init                           # create local state and built-in fixtures
 benchy doctor [--json]                # first-run prerequisite checks (exit 1 on a failed requirement)
-benchy health [--json]                # API health: 0 ok, 3 unreachable, 4 degraded
+benchy health [--json]                # API health: 0 ok, 2 home mismatch, 3 unreachable, 4 degraded
 benchy settings [--json]              # runtime settings
 ```
 

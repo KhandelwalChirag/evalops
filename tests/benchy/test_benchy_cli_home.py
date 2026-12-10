@@ -219,6 +219,23 @@ def test_token_enforced_api_withholds_the_home_from_health(context, monkeypatch)
     assert str(context.settings.home) not in json.dumps(body)
 
 
+def test_health_json_stays_parseable_when_the_home_does_not_match(
+    api_server, capsys, tmp_path
+):
+    elsewhere = tmp_path / "somebody-elses-home"
+    elsewhere.mkdir()
+
+    code = main(["health", "--url", api_server, "--home", str(elsewhere), "--json"])
+
+    captured = capsys.readouterr()
+    assert code == EXIT_USAGE
+    payload = json.loads(captured.out)  # exactly one parseable object
+    assert payload["ok"] is False
+    assert payload["status"] == "home_mismatch"
+    assert payload["requested_home"] == str(elsewhere)
+    assert payload["url"] == api_server
+
+
 def test_unreachable_api_keeps_its_own_error_when_a_home_is_named(capsys, tmp_path):
     import socket
 

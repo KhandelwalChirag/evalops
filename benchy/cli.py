@@ -1110,13 +1110,30 @@ def cmd_health(args: argparse.Namespace) -> int:
 
     ``0`` only when the API answered and reported ``status=ok``; ``3`` when it
     is unreachable; ``4`` when it answers but is unhealthy (an HTTP error or a
-    non-ok status). The watchdog gates restarts on this code, so a failure must
-    never look healthy. With ``--json`` exactly one parseable object is printed,
-    including the failure case.
+    non-ok status); ``2`` when a named home is not the home the API serves, so
+    the answer is about a different instance. The watchdog gates restarts on
+    this code, so a failure must never look healthy. With ``--json`` exactly one
+    parseable object is printed, including every failure case.
     """
     client = _client(args)
     try:
         data = client.get("/health")
+    except HomeMismatch as exc:
+        payload = {
+            "ok": False,
+            "status": "home_mismatch",
+            "http_status": None,
+            "url": client.base_url,
+            "requested_home": exc.requested_home,
+            "served_home": exc.served_home,
+            "db": exc.db,
+            "detail": exc.detail,
+        }
+        if args.json:
+            _print(payload, True)
+        else:
+            print(f"{exc.code}: {exc.detail}", file=sys.stderr)
+        return EXIT_USAGE
     except ApiError as exc:
         detail = str(exc.payload.get("detail", exc.payload))
         payload = {
