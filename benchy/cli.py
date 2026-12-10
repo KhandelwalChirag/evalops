@@ -56,9 +56,46 @@ class ApiError(RuntimeError):
         super().__init__(str(payload))
 
 
+class HomeMismatch(BenchyError):
+    """``--home``/``BENCHY_HOME`` named a home the answering API is not serving."""
+
+    code = "HOME_MISMATCH"
+    title = "Home mismatch"
+
+    def __init__(
+        self, requested_home: str, served_home: str, url: str, db: str = ""
+    ) -> None:
+        detail = (
+            f"--home names {requested_home} but the API at {url} serves {served_home}"
+            + (f" (db {db})" if db else "")
+            + f". Pass --url for the server of {requested_home}, or drop --home / "
+            f"unset BENCHY_HOME to talk to {url} as it is."
+        )
+        super().__init__(detail)
+        self.requested_home = requested_home
+        self.served_home = served_home
+        self.url = url
+        self.db = db
+
+
+def _home_key(path: object) -> str:
+    """Compare homes by what they resolve to, not by how they were typed."""
+    try:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return str(path)
+
+
 class ApiClient:
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, *, requested_home: Optional[str] = None):
         self.base_url = base_url.rstrip("/")
+        # A home named by the user (`--home` or BENCHY_HOME) is a claim about
+        # which server must answer. It is verified against the server's own
+        # identity before the first request -- never silently dropped.
+        self.requested_home = (requested_home or "").strip() or None
+        self.identity: dict[str, Any] = {}
+        self._home_checked = self.requested_home is None
+        self._identity_loaded = False
 
     def request(
         self,
@@ -70,6 +107,7 @@ class ApiClient:
         accept: str = "application/json",
         text: bool = False,
     ) -> Any:
+        self._check_home()
         url = self.base_url + "/api/v1" + path
         data = canonical_json(body).encode("utf-8") if body is not None else None
         headers = {"Content-Type": "application/json", "Accept": accept}
@@ -107,9 +145,61 @@ class ApiClient:
     def post(self, path: str, body: Any = None, *, key: str = "") -> Any:
         return self.request("POST", path, body if body is not None else {}, idempotency_key=key)
 
+    # -- server identity ---------------------------------------------------
+    def _load_identity(self) -> dict[str, Any]:
+        """Ask the serving process which home it answers for (cached)."""
+        if self._identity_loaded:
+            return self.identity
+        # Flag before the call: the nested `/health` request must not recurse.
+        self._identity_loaded = True
+        try:
+            payload = self.request("GET", "/health")
+        except ApiError:
+            # Unreachable or unhealthy: let the command report that itself
+            # rather than disguising it as a home mismatch.
+            return self.identity
+        self.identity = payload if isinstance(payload, dict) else {}
+        return self.identity
+
+    def _check_home(self) -> None:
+        """Refuse to answer for a home the API is not serving.
+
+        Runs once, before the command's own request, so a refused command never
+        prints another instance's data. A server too old to report its home
+        cannot be verified; that is a warning, not a silent pass.
+        """
+        if self._home_checked:
+            return
+        self._home_checked = True
+        served = str(self._load_identity().get("home") or "")
+        if not served:
+            print(
+                f"benchy: warning: the API at {self.base_url} does not report its "
+                f"home; cannot confirm --home {self.requested_home}",
+                file=sys.stderr,
+            )
+            return
+        if _home_key(served) != _home_key(self.requested_home):
+            raise HomeMismatch(
+                str(self.requested_home), served, self.base_url,
+                str(self.identity.get("db") or ""),
+            )
+
+    def describe(self) -> dict[str, str]:
+        """The server and home an answer came from, for output that says so."""
+        identity = self._load_identity()
+        return {
+            "url": self.base_url,
+            "home": str(identity.get("home") or ""),
+            "db": str(identity.get("db") or ""),
+        }
+
 
 def _client(args: argparse.Namespace) -> ApiClient:
-    return ApiClient(args.url or os.environ.get("BENCHY_URL", "http://127.0.0.1:8787"))
+    return ApiClient(
+        args.url or os.environ.get("BENCHY_URL", "http://127.0.0.1:8787"),
+        requested_home=getattr(args, "home", None) or os.environ.get("BENCHY_HOME", ""),
+    )
 
 
 def _local_context(args: argparse.Namespace, *, worker: bool = False) -> AppContext:
@@ -585,8 +675,14 @@ def cmd_run_list(args: argparse.Namespace) -> int:
     )
     data = client.get(f"/runs?{query}")
     if args.json:
-        _print(data, True)
+        payload = dict(data) if isinstance(data, dict) else {"items": data}
+        # Say which server and home answered, so a listing can never be
+        # mistaken for another instance's.
+        payload["server"] = client.describe()
+        _print(payload, True)
     else:
+        server = client.describe()
+        print(f"# server {server['url']}  home {server['home'] or 'unknown'}")
         for run in data["items"]:
             totals = run.get("totals", {})
             display = totals.get("cost_display") or display_cost(
@@ -1000,7 +1096,12 @@ def cmd_agents_list(args: argparse.Namespace) -> int:
 
 def cmd_settings(args: argparse.Namespace) -> int:
     client = _client(args)
-    _print(client.get("/settings"), args.json)
+    payload = client.get("/settings")
+    if isinstance(payload, dict):
+        # Name the process that answered: a stale server must not be able to
+        # pass for the home the user asked about.
+        payload["server"] = client.describe()
+    _print(payload, args.json)
     return EXIT_OK
 
 
@@ -1225,7 +1326,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     def common(p: argparse.ArgumentParser, *, needs_api: bool = True) -> None:
         p.add_argument("--json", action="store_true", help="machine-readable JSON output")
-        p.add_argument("--home", default=None, help="BENCHY_HOME override (local commands)")
+        p.add_argument(
+            "--home",
+            default=None,
+            help=(
+                "BENCHY_HOME override (local commands); API commands verify the "
+                "server serves this home and refuse a mismatch"
+            ),
+        )
         if needs_api:
             p.add_argument("--url", default=None, help="API base URL (default http://127.0.0.1:8787)")
 
