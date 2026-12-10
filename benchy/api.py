@@ -507,6 +507,9 @@ def _harness_public(context: AppContext, harness: Any) -> dict[str, Any]:
     except BenchyError:
         data["source"] = None
     data["gates"] = (harness.gate_report or {}).get("checks", [])
+    # The gate attempt log: the row above is the record of record, this is every
+    # probe that ever ran against the same manifest content, re-probes included.
+    data["gate_attempts"] = context.store.list_harness_gate_attempts(harness.manifest_id)
     return data
 
 
@@ -1040,6 +1043,7 @@ def create_app(
             "status": harness.status.value,
             "verdict": (harness.gate_report or {}).get("verdict"),
             "checks": (harness.gate_report or {}).get("checks", []),
+            "attempts": ctx.store.list_harness_gate_attempts(harness_id),
             "report_md": harness.report_md,
         }
 

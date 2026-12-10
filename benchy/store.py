@@ -48,8 +48,9 @@ from benchy.domain import (
     Trial,
 )
 from benchy.errors import Conflict, NotFound
-from benchy.hashing import canonical_json, now
-from benchy.states import LeaseStatus, RunStatus, TrialState
+from benchy.gate_diagnostics import classify_gate_report
+from benchy.hashing import canonical_json, now, sha256_json
+from benchy.states import LeaseStatus, ManifestStatus, RunStatus, TrialState
 
 _SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -94,6 +95,22 @@ CREATE TABLE IF NOT EXISTS harnesses (
   frozen_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_harnesses_project ON harnesses(project_id, status);
+
+-- Every gate run ever recorded for a manifest, including re-probes. The
+-- `harnesses` row is the record of record (and is what a run reads), so a
+-- re-gate appends here instead of rewriting that row.
+CREATE TABLE IF NOT EXISTS harness_gate_attempts (
+  attempt_id TEXT PRIMARY KEY,
+  manifest_id TEXT NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  verdict TEXT NOT NULL DEFAULT '',
+  failure_class TEXT NOT NULL DEFAULT '',
+  report_json TEXT,
+  attempted_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_harness_gate_attempts_manifest
+  ON harness_gate_attempts(manifest_id, attempted_at);
 
 CREATE TABLE IF NOT EXISTS benchmarks (
   benchmark_id TEXT PRIMARY KEY,
@@ -756,7 +773,23 @@ class Store:
     # -- harnesses --------------------------------------------------------
 
     def save_harness(self, harness: HarnessRecord) -> HarnessRecord:
+        """Persist a harness record, appending the gate attempt it carries.
+
+        A gate re-run on the same manifest content is a new *attempt*, not a new
+        record. ``manifest_id`` is derived from the content hash, so a same-id
+        write is the same manifest by construction, and a failed re-probe must
+        not downgrade a ``GATED``/``FROZEN`` row or rewrite the ``created_at``
+        and ``gate_report_json`` that a run bound to that hash was measured
+        under. An edited manifest has a different content hash and still
+        replaces the row.
+        """
         with self._tx() as c:
+            stored = c.execute(
+                "SELECT * FROM harnesses WHERE manifest_id=?", (harness.manifest_id,)
+            ).fetchone()
+            self._record_harness_gate_attempt(c, harness)
+            if stored is not None and self._harness_is_sealed(stored, harness):
+                return self._harness_row(stored)
             c.execute(
                 "INSERT OR REPLACE INTO harnesses(manifest_id,project_id,source_id,status,name,version,"
                 "content_hash,manifest_json,gate_report_json,confidence,unresolved_json,report_md,"
@@ -781,6 +814,86 @@ class Store:
                 ),
             )
         return harness
+
+    # A row in one of these states is the record a past run was measured under.
+    _HARNESS_SEALED: tuple[ManifestStatus, ...] = (
+        ManifestStatus.GATED,
+        ManifestStatus.FROZEN,
+    )
+
+    @classmethod
+    def _harness_is_sealed(cls, stored: sqlite3.Row, incoming: HarnessRecord) -> bool:
+        """True when the stored row must survive this write untouched."""
+        if not stored["content_hash"] or incoming.content_hash != stored["content_hash"]:
+            return False  # edited content under the same id may replace the row
+        status = ManifestStatus(stored["status"])
+        if status is ManifestStatus.FROZEN:
+            return True  # frozen is immutable
+        if status is ManifestStatus.GATED:
+            # GATED -> FROZEN is the one legitimate forward transition.
+            return incoming.status is not ManifestStatus.FROZEN
+        # An infra-only attempt is not evidence about the manifest, so it must
+        # not turn a rejected manifest into a merely proposed one either.
+        return (
+            status is ManifestStatus.REJECTED
+            and incoming.status is ManifestStatus.PROPOSED
+        )
+
+    @staticmethod
+    def _record_harness_gate_attempt(
+        c: sqlite3.Connection, harness: HarnessRecord
+    ) -> None:
+        """Append the gate attempt this record carries; idempotent per gate run.
+
+        The key is the gate run's own timestamp, so a save that merely
+        re-persists an existing report (a freeze, a retried write) does not
+        invent a second attempt, while a re-probe always gets its own row. The
+        first row wins: it is the one that records what that run concluded.
+        """
+        report = harness.gate_report or {}
+        attempted_at = float(report.get("created_at") or 0.0)
+        if not attempted_at:
+            return
+        verdict = str(report.get("verdict") or "")
+        failure_class = "" if verdict == "pass" else classify_gate_report(report)
+        attempt_id = "gatt_" + sha256_json(
+            {"manifest_id": harness.manifest_id, "attempted_at": attempted_at}
+        )[:16]
+        c.execute(
+            "INSERT OR IGNORE INTO harness_gate_attempts(attempt_id,manifest_id,content_hash,"
+            "status,verdict,failure_class,report_json,attempted_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                attempt_id,
+                harness.manifest_id,
+                harness.content_hash,
+                harness.status.value,
+                verdict,
+                failure_class,
+                canonical_json(report),
+                attempted_at,
+            ),
+        )
+
+    def list_harness_gate_attempts(self, manifest_id: str) -> list[dict[str, Any]]:
+        """Every gate attempt recorded for a manifest, oldest first."""
+        rows = self._all(
+            "SELECT * FROM harness_gate_attempts WHERE manifest_id=? "
+            "ORDER BY attempted_at, attempt_id",
+            (manifest_id,),
+        )
+        return [
+            {
+                "attempt_id": row["attempt_id"],
+                "manifest_id": row["manifest_id"],
+                "content_hash": row["content_hash"],
+                "status": row["status"],
+                "verdict": row["verdict"],
+                "failure_class": row["failure_class"],
+                "report": json.loads(row["report_json"]) if row["report_json"] else None,
+                "attempted_at": row["attempted_at"],
+            }
+            for row in rows
+        ]
 
     def get_harness(self, manifest_id: str) -> HarnessRecord:
         row = self._one("SELECT * FROM harnesses WHERE manifest_id=?", (manifest_id,))
