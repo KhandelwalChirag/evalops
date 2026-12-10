@@ -1045,7 +1045,19 @@ class OnboardingAgent:
         # unmasked excerpt would hand its text to the step.
         excerpt_text = response.text[:4000]
         parsed = response.parsed or {}
-        if "overlay" in parsed:
+        if not parsed and response.text:
+            # An unparsable reply has no key to mask and no shape to check, and
+            # its raw text is exactly what the mask exists to withhold: the
+            # model chose every byte of it. Keep a content-free record instead.
+            # The step already carries ``response_sha`` and ``error``; a hash
+            # and a length are all an excerpt of unread text can honestly add.
+            excerpt_text = canonical_json(
+                {
+                    "unparsed_reply_chars": len(response.text),
+                    "unparsed_reply_sha256": sha256_text(response.text),
+                }
+            )
+        elif "overlay" in parsed:
             excerpt_text = canonical_json(
                 {
                     **{k: v for k, v in parsed.items() if k != "overlay"},
