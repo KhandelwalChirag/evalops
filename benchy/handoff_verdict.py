@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from benchy.onboarding.classify import verdict_status as classification_status
 from benchy.onboarding.gates import REQUIRED_GATES
 from benchy.states import ManifestStatus
 
@@ -40,6 +41,34 @@ UNSUPPORTED_NEXT_STEP = (
     "the scanner found no runnable agent entrypoint; this repo is not onboardable "
     "without an overlay (see epic E2)"
 )
+# §2.3: the reason code decides the next step; the wording never implies the
+# scanner failed when the classifier stopped a repair.
+NEXT_STEP_BY_REASON: dict[str, str] = {
+    "REPAIR_EXHAUSTED": (
+        "the bounded repair budget is exhausted; the last failing gates are listed "
+        "and the attempt trail is in overlay-repair-log.json"
+    ),
+    "SETUP_BUDGET": (
+        "the applied ceiling is below the harness's own floor; excluded as "
+        "SETUP_BUDGET, not scored and never MODEL_FAIL"
+    ),
+    "MEASUREMENT_NOT_SETUP": (
+        "the harness ran; this is a measurement outcome, not a setup defect the "
+        "agent may repair"
+    ),
+    "STRUCTURAL": (
+        "the fix would edit the harness's own prompt, agent loop or tool design; "
+        "that is structurally unsupported"
+    ),
+    "UNCLASSIFIED_SIGNATURE": (
+        "no rule matches this gate signature; it is a recorded classifier gap, "
+        "not a guessed bucket"
+    ),
+    "INFRA": (
+        "the product did not get a fair attempt (infra failure); not folded into "
+        "the onboarding rate"
+    ),
+}
 
 
 def gate_order(name: str) -> int:
@@ -100,6 +129,9 @@ class HandoffVerdict:
     checks_passed: int
     at: float
     artifact: dict[str, str] = field(default_factory=dict)
+    # E2c: additive; {bucket, rule_id, reason_code, evidence} or {} when the
+    # classifier did not decide (the scanner's own UNSUPPORTED path).
+    classification: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,6 +146,7 @@ class HandoffVerdict:
             "checks_passed": self.checks_passed,
             "at": self.at,
             "artifact": dict(self.artifact),
+            "classification": dict(self.classification),
         }
 
     def body(self) -> dict[str, Any]:
@@ -129,14 +162,34 @@ def build_handoff_verdict(*, record: Any, at: float) -> HandoffVerdict:
     status = verdict_status(record)
     gates = failing_gate_entries(record)
     checks = list((record.gate_report or {}).get("checks", []))
+    classification: dict[str, Any] = {}
+    raw = (record.gate_report or {}).get("classification")
+    if isinstance(raw, dict) and raw.get("bucket"):
+        classification = {
+            "bucket": str(raw.get("bucket") or ""),
+            "rule_id": str(raw.get("rule_id") or ""),
+            "reason_code": str(raw.get("reason_code") or ""),
+            "evidence": dict(raw.get("evidence") or {}),
+        }
+        # §2.3: an exhausted setup repair and a structural/unknown defect are
+        # UNSUPPORTED; budget, measurement and infra are BLOCKED. Never swapped.
+        status = classification_status(
+            classification["bucket"], classification["reason_code"]
+        )
+    next_step = next_step_for(status, gates)
+    if classification:
+        next_step = NEXT_STEP_BY_REASON.get(
+            classification["reason_code"], next_step
+        )
     return HandoffVerdict(
         status=status,
         manifest_id=str(record.manifest_id),
         harness_status=str(getattr(record.status, "value", record.status)),
         failing_gates=tuple(gates),
         diagnosis=diagnosis_for(status, gates),
-        next_step=next_step_for(status, gates),
+        next_step=next_step,
         checks=len(checks),
         checks_passed=sum(1 for check in checks if check.get("status") == "pass"),
         at=float(at),
+        classification=classification,
     )
