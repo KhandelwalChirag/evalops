@@ -181,6 +181,21 @@ def test_benchy_home_env_is_honoured_by_api_commands(
     assert payload["server"]["url"] == api_server
 
 
+def test_the_same_home_spelled_differently_is_not_a_mismatch(api_server, context, capsys):
+    """`~`, a trailing slash, or a symlink must not read as a different home."""
+    spelled = str(context.settings.home) + "/"
+    assert main(["settings", "--url", api_server, "--home", spelled, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["home"] == str(context.settings.home)
+
+    link = context.settings.home.parent / "home-by-another-name"
+    try:
+        link.symlink_to(context.settings.home, target_is_directory=True)
+    except (OSError, NotImplementedError):  # Windows without the privilege
+        pytest.skip("symlinks unavailable on this platform")
+    assert main(["settings", "--url", api_server, "--home", str(link), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["home"] == str(context.settings.home)
+
+
 # ---------------------------------------------------------------------------
 # Compatibility: a server that cannot report its home is a warning, not a pass
 # and not a hard failure.
