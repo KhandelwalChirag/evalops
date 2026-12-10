@@ -257,7 +257,8 @@ command supports `--json`;
 exit codes are stable (`0` success, `1` failed measurement/verification, `2`
 usage/API error, `3` infrastructure error, `4` reachable but not healthy —
 `benchy health` got an answer that was not `status: "ok"` — or a refused handoff,
-where `benchy handoff evaluate` printed a `BLOCKED`/`UNSUPPORTED` verdict).
+where `benchy handoff evaluate` printed a `BLOCKED`/`UNSUPPORTED` verdict, and
+`5` the port `benchy up` was told to bind is already taken by another process).
 
 ## 8. Housekeeping
 

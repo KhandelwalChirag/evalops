@@ -8,8 +8,10 @@ output is available on every command that returns data; exit codes are stable.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -38,6 +40,7 @@ EXIT_USAGE = 2
 EXIT_INFRA = 3
 EXIT_DEGRADED = 4  # API reachable but not reporting status=ok
 EXIT_BLOCKED = 4  # handoff refused: the printed verdict is BLOCKED/UNSUPPORTED
+EXIT_PORT_IN_USE = 5  # `benchy up` could not bind: another process owns the port
 
 
 def _print(value: Any, as_json: bool = False) -> None:
@@ -214,6 +217,34 @@ def _open_dashboard(url: str) -> bool:
     return bool(opened)
 
 
+def _bind_listener(host: str, port: int) -> socket.socket:
+    """Bind the listening socket before the CLI announces success.
+
+    The socket returned here is handed to uvicorn, so this bind *is* the bind
+    the server serves from: a port another process owns fails now, with the
+    product's own message, instead of after "Application startup complete".
+    ``SO_REUSEADDR`` matches uvicorn's own ``bind_socket`` (it still refuses a
+    port that a listener holds; it only tolerates a socket in TIME_WAIT).
+    """
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+def _port_taken_message(host: str, port: int) -> str:
+    hint = port + 1 if port < 65535 else 8787
+    return (
+        f"Port {port} on {host} is already taken (another `benchy up`, or another process, "
+        f"is serving it); stop that process, or start this one with `benchy up --port {hint}`."
+    )
+
+
 def cmd_up(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -222,15 +253,30 @@ def cmd_up(args: argparse.Namespace) -> int:
     settings = Settings.load(args.home)
     host = args.host or settings.host
     port = args.port or settings.port
-    app = create_app(settings, start_worker=True)
-    url = dashboard_url(settings, host=host, port=port)
-    print(f"Benchy {__version__} starting at {url}", flush=True)
-    print(f"Dashboard: {url}", flush=True)
-    print(f"Runtime: {app.state.context.groups.driver} · database: {settings.db_path}", flush=True)
-    print("Press Ctrl-C to stop.", flush=True)
-    if args.open:
-        _open_dashboard(url)
-    uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    # Bind before anything announces success. The socket bound here is the one
+    # the server serves from, so "already in use" is a product error reported
+    # before the banner instead of a uvicorn errno after it.
+    try:
+        listener = _bind_listener(host, port)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        print(_port_taken_message(host, port), file=sys.stderr, flush=True)
+        return EXIT_PORT_IN_USE
+    try:
+        app = create_app(settings, start_worker=True)
+        url = dashboard_url(settings, host=host, port=port)
+        print(f"Benchy {__version__} starting at {url}", flush=True)
+        print(f"Dashboard: {url}", flush=True)
+        print(f"Runtime: {app.state.context.groups.driver} · database: {settings.db_path}", flush=True)
+        print("Press Ctrl-C to stop.", flush=True)
+        if args.open:
+            _open_dashboard(url)
+        uvicorn.Server(
+            uvicorn.Config(app, host=host, port=port, log_level=args.log_level)
+        ).run(sockets=[listener])
+    finally:
+        listener.close()
     return EXIT_OK
 
 

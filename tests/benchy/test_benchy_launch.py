@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from benchy import doctor
+from benchy import cli, doctor
 from benchy.cli import build_parser, cmd_up, main
 from benchy.config import Settings
 from benchy.launch import dashboard_source, dashboard_url
@@ -143,32 +143,59 @@ def test_dashboard_open_uses_the_stdlib_webbrowser(tmp_path, monkeypatch, capsys
 # ---------------------------------------------------------------------------
 
 
+def _free_port() -> int:
+    """A port nothing is listening on right now (the test then really binds it)."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+    finally:
+        probe.close()
+
+
+class _FakeUpApp:
+    class groups:  # noqa: N801 - mirrors AppContext.groups
+        driver = "process"
+
+
+def _fake_create_app(recorded: list) -> object:
+    app = types.SimpleNamespace(state=types.SimpleNamespace(context=_FakeUpApp()))
+
+    def create_app(settings, start_worker=False):
+        recorded.append(settings)
+        return app
+
+    return create_app
+
+
 def test_up_parser_and_open_wiring(tmp_path, monkeypatch, capsys):
     parsed = build_parser().parse_args(["up"])
     assert parsed.open is False
 
     calls: dict = {}
+    port = _free_port()
+    created: list = []
 
-    class FakeGroups:
-        driver = "process"
+    class FakeConfig:
+        def __init__(self, app, host, port, log_level):
+            calls["config"] = {"app": app, "host": host, "port": port, "log_level": log_level}
 
-    class FakeContext:
-        groups = FakeGroups()
+    class FakeServer:
+        def __init__(self, config):
+            calls["server"] = config
 
-    class FakeApp:
-        state = types.SimpleNamespace(context=FakeContext())
+        def run(self, sockets=None):
+            calls["uvicorn"] = {
+                "host": calls["config"]["host"],
+                "port": calls["config"]["port"],
+                "sockets": [sock.getsockname() for sock in sockets or []],
+            }
 
     fake_uvicorn = types.ModuleType("uvicorn")
-
-    def fake_run(app, host, port, log_level):
-        calls["uvicorn"] = {"app": app, "host": host, "port": port, "log_level": log_level}
-
-    fake_uvicorn.run = fake_run
+    fake_uvicorn.Config = FakeConfig
+    fake_uvicorn.Server = FakeServer
     monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
-    monkeypatch.setattr(
-        "benchy.api.create_app",
-        lambda settings, start_worker=False: FakeApp(),
-    )
+    monkeypatch.setattr("benchy.api.create_app", _fake_create_app(created))
     monkeypatch.setattr(
         "benchy.cli.webbrowser.open",
         lambda url: calls.setdefault("opened", url) or True,
@@ -180,19 +207,85 @@ def test_up_parser_and_open_wiring(tmp_path, monkeypatch, capsys):
             "--home",
             str(tmp_path / "home"),
             "--host",
-            "0.0.0.0",
+            "127.0.0.1",
             "--port",
-            "8899",
+            str(port),
             "--open",
         ]
     )
     assert args.open is True
     assert cmd_up(args) == 0
 
-    assert calls["opened"] == "http://127.0.0.1:8899/"
-    assert calls["uvicorn"]["host"] == "0.0.0.0"
-    assert calls["uvicorn"]["port"] == 8899
-    assert "Dashboard: http://127.0.0.1:8899/" in capsys.readouterr().out
+    # The socket the server serves from is already bound to the requested port
+    # before uvicorn is handed it, so the banner cannot precede the bind.
+    assert len(created) == 1
+    assert calls["opened"] == f"http://127.0.0.1:{port}/"
+    assert calls["uvicorn"]["host"] == "127.0.0.1"
+    assert calls["uvicorn"]["port"] == port
+    assert calls["uvicorn"]["sockets"] == [("127.0.0.1", port)]
+    assert f"Dashboard: http://127.0.0.1:{port}/" in capsys.readouterr().out
+
+
+def test_up_on_a_taken_port_fails_before_announcing_success(
+    tmp_path, monkeypatch, capsys
+):
+    """A busy port is a product error: no banner, no errno, its own exit code."""
+    occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    occupied.bind(("127.0.0.1", 0))
+    occupied.listen(1)
+    port = occupied.getsockname()[1]
+
+    served: list = []
+    created: list = []
+
+    fake_uvicorn = types.ModuleType("uvicorn")
+
+    class FakeConfig:
+        def __init__(self, app, host, port, log_level):
+            served.append((host, port))
+
+    class FakeServer:
+        def __init__(self, config):
+            self.config = config
+
+        def run(self, sockets=None):
+            served.append(("run", sockets))
+
+    fake_uvicorn.Config = FakeConfig
+    fake_uvicorn.Server = FakeServer
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setattr("benchy.api.create_app", _fake_create_app(created))
+
+    try:
+        args = build_parser().parse_args(
+            [
+                "up",
+                "--home",
+                str(tmp_path / "home"),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ]
+        )
+        code = cmd_up(args)
+    finally:
+        occupied.close()
+
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_PORT_IN_USE
+    # Distinguishable from "server down" (3) and "usage" (2): a supervisor can
+    # tell a port collision from an unreachable API.
+    assert code not in {cli.EXIT_OK, cli.EXIT_INFRA, cli.EXIT_USAGE, cli.EXIT_DEGRADED}
+    assert "Dashboard" not in captured.out
+    assert "starting at" not in captured.out
+    assert "Press Ctrl-C" not in captured.out
+    assert created == []
+    assert served == []
+    assert f"Port {port}" in captured.err
+    assert "already taken" in captured.err
+    assert "benchy up --port" in captured.err
 
 
 # ---------------------------------------------------------------------------
