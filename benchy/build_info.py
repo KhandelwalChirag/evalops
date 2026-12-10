@@ -14,7 +14,9 @@ cached; no request shells out and nothing here touches the network.
 from __future__ import annotations
 
 import functools
+import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,12 @@ PACKAGE_ROOT = Path(benchy.__file__).resolve().parent.parent
 
 _GIT_TIMEOUT_S = 2
 _SHA_LEN = 40
+
+# The process that imported this module. ``build_identity`` names a *checkout*;
+# a measurement needs the *process* that executed it, which is what these add:
+# two servers can import the same commit, but only one of them ran the trial.
+_IMPORTED_AT = time.time()
+_PID = os.getpid()
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str] | None:
@@ -92,3 +100,69 @@ def build_identity() -> dict[str, Any]:
     missing git binary, a non-git tree, or a hung filesystem.
     """
     return _derive()
+
+
+def executing_identity() -> dict[str, Any]:
+    """The checkout identity plus the process that is executing right now.
+
+    A bundle records *this*, not ``build_identity``: the sealed report must name
+    the code that executed the trials and finalised the run. ``pid`` and
+    ``imported_at`` make two processes running the same commit distinguishable,
+    which is what turns "some worker finalized this run" into a fact.
+
+    Not cached itself — ``build_identity`` already caches the expensive part,
+    and tests replace ``PACKAGE_ROOT`` between cases.
+    """
+    return {
+        **build_identity(),
+        "version": str(getattr(benchy, "__version__", "") or ""),
+        "pid": _PID,
+        "imported_at": _IMPORTED_AT,
+    }
+
+
+def same_build(left: dict[str, Any] | None, right: dict[str, Any] | None) -> bool | None:
+    """True/False whether two identities are the same executable code.
+
+    ``None`` means it cannot be proved either way (one side reports no build at
+    all). A dirty tree is never "the same build" as anything: its commit does
+    not describe the code it is running, so no hash or commit identifies it.
+    """
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return None
+    # The same process is trivially the same build, even from a dirty tree: the
+    # identity was computed once at import, so nothing can have drifted.
+    if (
+        left.get("pid") is not None
+        and left.get("pid") == right.get("pid")
+        and left.get("imported_at") == right.get("imported_at")
+    ):
+        return True
+    if left.get("dirty") is True or right.get("dirty") is True:
+        return False
+    left_commit = str(left.get("commit") or "")
+    right_commit = str(right.get("commit") or "")
+    if left_commit and right_commit:
+        return left_commit == right_commit
+    # Only two non-git installs may be compared by version: a checkout that
+    # reports no commit while the other side names one cannot be shown to be the
+    # same code, and "same version number" is not evidence when both are git.
+    left_version = str(left.get("version") or "")
+    right_version = str(right.get("version") or "")
+    non_git = left.get("source") == "unknown" and right.get("source") == "unknown"
+    if non_git and left_version and right_version:
+        return left_version == right_version
+    return None
+
+
+def describe(identity: dict[str, Any] | None) -> str:
+    """One line an operator can act on: checkout@commit (pid, version)."""
+    if not isinstance(identity, dict):
+        return "unknown build"
+    checkout = identity.get("checkout") or "unknown-checkout"
+    commit = str(identity.get("commit") or "")[:12] or "no-commit"
+    dirty = " (dirty tree)" if identity.get("dirty") is True else ""
+    pid = identity.get("pid")
+    version = identity.get("version") or "unknown-version"
+    where = f", pid {pid}" if pid is not None else ""
+    return f"{checkout}@{commit}{dirty} (benchy {version}{where})"

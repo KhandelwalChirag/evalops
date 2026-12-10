@@ -588,7 +588,13 @@ def create_app(
     )
     # Pinned once when the app is built: /health must never shell out per
     # request, and a stale checkout is a fact about this process, not the caller.
-    build = build_identity if build_identity is not None else build_info.build_identity()
+    # `executing_identity` adds the pid, version and import time: an operator
+    # must be able to tell two servers on one home apart (t_84f3c7ef).
+    build = (
+        build_identity
+        if build_identity is not None
+        else build_info.executing_identity()
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
