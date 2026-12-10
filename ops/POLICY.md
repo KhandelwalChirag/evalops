@@ -242,12 +242,20 @@ here pretends to keep the box up. What the schedule owes instead:
    every tick and `chief-morning` runs it before writing. A blackout is therefore
    named by the next thing that runs, on a day-scale event log, instead of
    depending on somebody reading `wevtutil` by hand.
-4. **An unsettled delivery is reported, not cleared.** A `last_delivery_queued`
-   marker older than 2 h (or a `pending`/`delivering` row that old) is named by
-   the watchdog as a stuck queue. Measured 2026-12-10, such a marker blocks
-   nothing — the evening fire ran on time with one set for 23 h — but the job's
-   record then no longer says whether its send landed, which is the thing that
-   must stay true.
+4. **An unsettled delivery is reported; a settled one is cleared.** A
+   `pending`/`delivering`/`failed` row older than 2 h, or a
+   `last_delivery_queued` marker older than 2 h whose delivery id is still
+   unsettled in the store that owns it (`cron/deliveries.db` and its
+   `delivery_tombstones` for the canonical lane; the
+   `runtime/bot_live_delivery` receipt or `cron/bot_chat_pending` record for
+   bot-chat), is named by the watchdog as a stuck queue — with the store
+   consulted and the status it gave, so the reader does not have to re-derive
+   which record is stale. A marker whose id has been consumed is bookkeeping
+   left behind by a send that already landed (2026-12-10: five job records
+   carried one while their briefs had arrived); the watchdog clears that single
+   field — the edit the scheduler's own bookkeeping makes — and stays silent,
+   because alarming on a marker whose delivery succeeded is how one stale field
+   cost three restart attempts to learn "0 rows, it went fine".
 
 If the human wants the box to stay awake instead, that is a human decision and it
 is written here *before* any job starts relying on it. Until then, a schedule

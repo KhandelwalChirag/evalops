@@ -391,17 +391,26 @@ host_availability() {
 #   * a row still `pending`/`delivering` in <home>/cron/deliveries.db more than
 #     DELIVERY_STALE_MIN old - the live queue is stuck, the send goes nowhere;
 #   * a `last_delivery_queued` marker in <home>/cron/jobs.json whose run ended
-#     more than DELIVERY_STALE_MIN ago - the marker never cleared.
-# The second is the shape this host actually had on 2026-12-10: chief-evening
-# carried a marker from 2026-12-09 18:26 for 23 h 34 m, lead-shift and qa-nightly
-# from 22:45/22:52 the same night (the fires the 18 h blackout suspended). Their
-# ledger rows were `delivered` within a second of the fire, so the marker is a
-# bookkeeping leak, NOT a lost send: the field is cleared only when a later run's
-# bookkeeping sees it, and a job whose next fire never came keeps it forever. Nor
-# does it block anything - the 18:00 fire of 2026-12-10 ran on time with its
-# marker still set. What it costs is that the job record no longer says whether
-# its last send landed, so it is reported and not "repaired": the scheduler owns
-# that field, and a watchdog that cleared it would erase the only trace there is.
+#     more than DELIVERY_STALE_MIN ago - a marker that never cleared.
+# The marker alone is not evidence of a lost send, which is what 2026-12-10
+# taught: chief-morning, chief-evening, lead-shift, marketeer-scan and qa-nightly
+# all carried one while their briefs had already arrived, because the marker is
+# cleared only by a LATER run's bookkeeping and a job whose next fire is far away
+# keeps it. Reporting it as a stuck send sent a human to the job record, then the
+# gateway, then a restart to learn "0 rows, it went fine". So the marker is
+# cross-checked against the store that owns its send before anything is reported:
+#   * canonical lane (`execution_id`) -> <home>/cron/deliveries.db, then a
+#     <home>/cron/deliveries.db `delivery_tombstones` row, which is what a
+#     consumed delivery leaves behind;
+#   * bot-chat lane (`delivery_id`) -> <target home>/runtime/bot_live_delivery/
+#     <id>.json receipt (target home = profiles/<name> for `bot-chat:<name>`),
+#     then <home>/cron/bot_chat_pending/<id>.json for a send a stopped owner has
+#     not admitted yet.
+# Still pending/delivering/failed there: a real stuck delivery, and the alarm
+# names the store consulted plus the status it gave. In none of them: the send
+# was consumed and only the marker is stale, so it is cleared in place - the same
+# edit the scheduler's own bookkeeping makes - and nothing is reported, because
+# there is nothing wrong with the delivery to report.
 DELIVERY_STALE_MIN="${WATCHDOG_DELIVERY_STALE_MIN:-120}"
 WATCHDOG_HERMES="${WATCHDOG_HERMES_HOME:-C:/Users/hkhan/AppData/Local/hermes}"
 
@@ -417,7 +426,7 @@ home_label() {
 # One statement per database; the two-backend reader (sqlite3 CLI on git-bash,
 # python3 on WSL) is db_rows above, shared with the board query.
 delivery_audit() {
-  local home label db rows status created name since age age_h age_m
+  local home label db rows status created name since age age_h age_m channel key store
   [ -d "$WATCHDOG_HERMES" ] || return 0
   for home in "$WATCHDOG_HERMES" "$WATCHDOG_HERMES"/profiles/*/; do
     home="${home%/}"
@@ -437,31 +446,191 @@ delivery_audit() {
 
     # The jobs.json half needs a JSON reader; without python3 the deliveries.db
     # half above still reports a live stuck queue, so this degrades rather than
-    # lying. Rows are "name|last_run_at|job_id".
+    # lying. Output rows are "name|last_run_at|channel|id|store|status", one per
+    # STUCK send only: a marker whose id resolves in no store is cleared in place
+    # and prints nothing.
     db="$home/cron/jobs.json"
     if [ -f "$db" ] && command -v python3 >/dev/null 2>&1; then
-      rows=$(python3 - "$db" <<'PY' 2>/dev/null
-import json, sys
-try:
-    doc = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
+      rows=$(WD_JOBS="$db" WD_HOME="$home" WD_HERMES="$WATCHDOG_HERMES" \
+             WD_STALE_MIN="$DELIVERY_STALE_MIN" python3 - <<'PY' 2>/dev/null
+import datetime, json, os, sqlite3, sys
+
+jobs_file = os.environ["WD_JOBS"]
+home = os.environ["WD_HOME"]
+hermes = os.environ["WD_HERMES"]
+stale_min = float(os.environ["WD_STALE_MIN"])
+
+# A row or tombstone that says the send landed; anything else in these stores is
+# an unsettled send. Receipts say `settled` once the target admitted the turn.
+RESOLVED_DB = {"delivered", "suppressed"}
+RESOLVED_SEND = {"settled", "suppressed"}
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def stamp(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def db_cell(db, sql, key):
+    """(status, readable). `readable` is False when the file exists but cannot be read."""
+    if not os.path.isfile(db):
+        return (None, True)
+    try:
+        con = sqlite3.connect("file:" + db.replace("?", "%3f") + "?mode=ro", uri=True)
+    except sqlite3.Error:
+        return (None, False)
+    try:
+        row = con.execute(sql, (key,)).fetchone()
+    except sqlite3.Error as exc:
+        # An older ledger with no tombstones table is empty, not unreadable.
+        return (None, "no such table" in str(exc).lower())
+    finally:
+        con.close()
+    return (None if row is None or row[0] is None else str(row[0]), True)
+
+
+def verdict(key, channel):
+    """(state, store consulted, status it reported) for one delivery id.
+
+    state is `resolved` (the send landed or was consumed), `stuck` (a store says
+    it never settled) or `unknown` (a store exists but cannot be read). Unknown
+    keeps the marker: a watchdog that writes must never read a broken ledger as
+    "it went fine".
+    """
+    db = os.path.join(home, "cron", "deliveries.db")
+    status, readable = db_cell(db, "select status from deliveries where execution_id = ?", key)
+    if not readable:
+        return ("unknown", "cron/deliveries.db", "unreadable")
+    if status is not None:
+        return ("resolved" if status in RESOLVED_DB else "stuck", "cron/deliveries.db", status)
+    status, readable = db_cell(db, "select terminal_status from delivery_tombstones where execution_id = ?", key)
+    if not readable:
+        return ("unknown", "cron/deliveries.db", "unreadable")
+    if status is not None:
+        return ("resolved" if status in RESOLVED_DB else "stuck", "cron/deliveries.db tombstone", status)
+    target = home
+    if channel.startswith("bot-chat:"):
+        name = channel.split(":", 1)[1].strip()
+        if name:
+            candidate = os.path.join(hermes, "profiles", name)
+            if os.path.isdir(candidate):
+                target = candidate
+        path = os.path.join(target, "runtime", "bot_live_delivery", key + ".json")
+        receipt = read_json(path)
+        if receipt is not None and receipt.get("status"):
+            status = str(receipt["status"])
+            return ("resolved" if status in RESOLVED_SEND else "stuck",
+                    "runtime/bot_live_delivery receipt", status)
+        if os.path.isfile(path):
+            return ("unknown", "runtime/bot_live_delivery receipt", "unreadable")
+    path = os.path.join(home, "cron", "bot_chat_pending", key + ".json")
+    pending = read_json(path)
+    if pending is not None and pending.get("status"):
+        status = str(pending["status"])
+        if status == "transferred":
+            status = str(pending.get("receipt_status") or "transferred")
+        return ("resolved" if status in RESOLVED_SEND else "stuck", "cron/bot_chat_pending record", status)
+    if os.path.isfile(path):
+        return ("unknown", "cron/bot_chat_pending record", "unreadable")
+    # No store has it: the send was consumed and only the marker is stale.
+    return ("resolved", "no record", "consumed")
+
+
+before = stamp(jobs_file)
+doc = read_json(jobs_file)
+if doc is None:
     sys.exit(0)
-jobs = doc if isinstance(doc, list) else doc.get("jobs", doc)
+jobs = doc.get("jobs")
 if isinstance(jobs, dict):
     jobs = list(jobs.values())
-for j in jobs:
-    if not isinstance(j, dict) or not j.get("last_delivery_queued"):
+if not isinstance(jobs, list):
+    sys.exit(0)
+
+now = datetime.datetime.now(datetime.timezone.utc)
+stale = datetime.timedelta(minutes=stale_min)
+changed = False
+for job in jobs:
+    if not isinstance(job, dict):
         continue
-    print("%s|%s|%s" % (j.get("name") or j.get("id") or "?", j.get("last_run_at") or "",
-                        j.get("id") or "?"))
+    marker = job.get("last_delivery_queued")
+    if not isinstance(marker, dict) or not marker:
+        continue
+    since = None
+    try:
+        since = datetime.datetime.fromisoformat(str(job.get("last_run_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    if since is None:
+        continue
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=datetime.timezone.utc)
+    if now - since <= stale:
+        continue  # fresh: this send's own bookkeeping has not landed yet
+    name = job.get("name") or job.get("id") or "?"
+    keep = {}
+    for channel, entry in marker.items():
+        key = None
+        if isinstance(entry, dict):
+            for field in ("execution_id", "delivery_id"):
+                value = entry.get(field)
+                if (isinstance(value, str) and value
+                        and value == os.path.basename(value) and value not in (".", "..")):
+                    key = value
+                    break
+        if key is None:
+            keep[channel] = entry  # unknown shape: never guess, never clear
+            continue
+        state, store, status = verdict(key, str(channel))
+        if state == "stuck":
+            keep[channel] = entry
+            print("%s|%s|%s|%s|%s|%s" % (name, since.isoformat(), channel, key, store, status))
+        elif state == "unknown":
+            keep[channel] = entry  # a store nobody can read proves nothing either way
+    if keep == marker:
+        continue
+    job["last_delivery_queued"] = keep or None
+    changed = True
+
+# Lone-writer guard: only replace a jobs.json nothing touched since we read it,
+# so a scheduler save that landed in between keeps its own copy and the next tick
+# retries. The payload matches cron/jobs.py's own save shape byte for byte.
+if not changed or not isinstance(doc.get("jobs"), list) or stamp(jobs_file) != before:
+    sys.exit(0)
+tmp = jobs_file + ".watchdog.tmp"
+payload = {"jobs": jobs, "updated_at": datetime.datetime.now().astimezone().isoformat()}
+try:
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, jobs_file)
+except OSError:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
 PY
 )
-      while IFS='|' read -r name since _jid; do
+      # The Windows python ends its rows with CRLF; a trailing CR would ride into
+      # the last field and make the status read 'pending\r'.
+      rows="${rows//$'\r'/}"
+      while IFS='|' read -r name since channel key store status; do
         [ -n "${name:-}" ] && [ -n "${since:-}" ] || continue
         age=$(( $(date +%s) - $(date -d "$since" +%s 2>/dev/null || date +%s) ))
-        [ "$age" -gt $((DELIVERY_STALE_MIN * 60)) ] || continue
         age_h=$((age / 3600)); age_m=$((age % 3600 / 60))
-        add "Stuck delivery queue: $name ($label) still carries a queued-delivery marker from $(humantime "$since") (${age_h}h ${age_m}m) - it never cleared, so the send's outcome cannot be read from the job record."
+        add "Stuck delivery queue: $name ($label) carries a queued-delivery marker from $(humantime "$since") (${age_h}h ${age_m}m) for $channel: $store reports '${status}' for delivery ${key:0:12} - the send never settled."
       done <<<"${rows:-}"
     fi
   done
