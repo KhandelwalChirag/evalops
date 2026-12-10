@@ -428,6 +428,9 @@ GITSTUB2
 printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
 if [ -d "$LOCAL_CI_LOCK" ]; then echo lock-present >> "$FAKE_LOCK_LOG"; else echo no-lock >> "$FAKE_LOCK_LOG"; fi
 sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "$FAKE_STATE/view.json" 2>/dev/null | head -1 >> "$FAKE_GATE_SHA_LOG"
+# A gate whose step was killed (t_5974efed): exit 1 like a red, but its last
+# line says KILLED and the status it posted is `error`, not `failure`.
+[ -f "$FAKE_STATE/gate.killed" ] && { echo "KILLED PR #$1 $(sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "$FAKE_STATE/view.json" | head -1) at pytest SIGTERM after 903s"; exit 1; }
 [ -f "$FAKE_STATE/gate.red" ] && exit 1
 if [ -f "$FAKE_STATE/view.after.json" ]; then cp "$FAKE_STATE/view.after.json" "$FAKE_STATE/view.json"; fi
 exit 0
@@ -528,6 +531,24 @@ GATESTUB
   check red-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
   [ -d "$S/lock" ] && rlk=present || rlk=gone
   check red-lock-released gone "$rlk"
+
+  echo "  f) a KILLED gate is not a result: logged as killed, exit 0 (t_5974efed)"
+  # The gate exits 1 for a step killed by a signal exactly like a red suite, but
+  # it posted `error` (re-gateable) instead of `failure` (terminal). The pass
+  # must say KILLED, and must never claim "result recorded" for a run in which
+  # nothing was measured.
+  reset2
+  : > "$ST/gate.killed"
+  printf '[{"number":107,"updatedAt":"2026-12-03T01:10:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_RED" > "$ST/view.json"
+  out=$(sweep2); rc=$?
+  check killed-gate-exit 0 "$rc"
+  check_has killed-gate-log "KILLED on ${H_RED:0:12}" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check killed-gate-not-a-result 0 "$(grep -c 'result recorded' "$S/sweep.log" 2>/dev/null || true)"
+  check killed-gate-no-red 0 "$(printf '%s' "$out" | grep -cF "RED on ${H_RED:0:12}")"
+  check killed-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  [ -d "$S/lock" ] && klk=present || klk=gone
+  check killed-lock-released gone "$klk"
 }
 
 test_behind_head_is_updated_before_gating
