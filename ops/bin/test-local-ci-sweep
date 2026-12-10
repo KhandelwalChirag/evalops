@@ -1449,7 +1449,6 @@ else
 fi
 check gate-fireselftest-between-guard-and-pytest yes "$FIRE_ORDER"
 
-# ---------------------------------------------------------------------------
 # 29) test_gate_reds_on_a_cron_fire_failure
 # ---------------------------------------------------------------------------
 # The symmetric case to 26, for the step t_7fa29503 added after it. Cases 27/28
@@ -1555,6 +1554,7 @@ FIRESUITE
 }
 
 test_gate_reds_on_a_cron_fire_failure
+
 
 # 30) a hosted-red refusal carries its own remedy (t_828f7c3c)
 # ---------------------------------------------------------------------------
@@ -1662,6 +1662,75 @@ run29 >/dev/null; rc=$?
 check remedy-green-exit 0 "$rc"
 check_has remedy-green-merge "pr merge 401" "$(cat "$S29/gh.calls")"
 check_has remedy-green-authorised "authorised by local-ci + hosted ci" "$(cat "$S29/sweep.log")"
+
+
+# 31) test_gate_pins_a_distinct_test_port_and_home
+# ---------------------------------------------------------------------------
+# t_64ffb812: the suite runs on a host where the product may be serving
+# 127.0.0.1:8787 (the console a stranger opens after the launch post). A gate
+# that lets a test inherit the product default port, or the operator's live
+# home, is one bad test away from stopping the product. This is functional, not
+# a grep: the uv stub records the BENCHY_* the pytest step actually received,
+# and the gate log must name the same port, so a run can be audited for "the
+# suite never got the default port".
+test_gate_pins_a_distinct_test_port_and_home() {
+  local S="$T/testport" GH_LOG UV_LOG ENV_LOG
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci"
+  GH_LOG="$S/gh.calls"; UV_LOG="$S/uv.calls"; ENV_LOG="$S/pytest.env"
+  cat > "$S/home/.local/bin/uv" <<'UVSTUB30'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest")
+    { printf 'BENCHY_PORT=%s\n' "${BENCHY_PORT-<unset>}"
+      printf 'BENCHY_HOME=%s\n' "${BENCHY_HOME-<unset>}"; } > "${FAKE_ENV_LOG:?}"
+    echo "3 passed in 0.10s"; exit 0 ;;
+esac
+exit 0
+UVSTUB30
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB30'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+esac
+exit 0
+GHSTUB30
+  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  local pr=905 SHA=eeee0000aaaa1111bbbb2222cccc3333dddd4444
+  printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+    "$SHA" "$pr" > "$S/pr.json"
+  local wt="$S/root/.worktrees/ci-pr-$pr"
+  mkdir -p "$wt/ops/bin"
+  for suite in test-local-ci-sweep test-lead-sweep test-hosted-ci-gate \
+      test-watchdog-worktrees test-shared-checkout-guard test-cron-fire-guard; do
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/$suite"
+  done
+
+  HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_ENV_LOG="$ENV_LOG" \
+    FAKE_PR_JSON="$S/pr.json" LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+    LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+    bash "$LOCALCI" "$pr" >"$S/out" 2>&1
+  local rc=$?
+  check testport-gate-exit 0 "$rc"
+
+  local port home
+  port=$(sed -n 's/^BENCHY_PORT=//p' "$ENV_LOG" 2>/dev/null)
+  home=$(sed -n 's/^BENCHY_HOME=//p' "$ENV_LOG" 2>/dev/null)
+  local distinct=no
+  case "$port" in ''|*[!0-9]*) ;; *) [ "$port" != "8787" ] && distinct=yes ;; esac
+  check testport-pytest-gets-a-port yes "$distinct"
+  local under_wt=no
+  case "$home" in "$wt"/*) under_wt=yes ;; esac
+  check testport-pytest-gets-a-scratch-home yes "$under_wt"
+  check_has testport-log-names-the-port "test env: BENCHY_PORT=$port" \
+    "$(cat "$S/root/ops/reports/ci/pr-$pr-${SHA:0:12}.log" 2>/dev/null)"
+}
+test_gate_pins_a_distinct_test_port_and_home
+
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
