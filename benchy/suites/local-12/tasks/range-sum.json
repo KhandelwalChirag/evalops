@@ -1,0 +1,28 @@
+{
+  "task_id": "range-sum",
+  "instruction": "Read numbers.txt in the workspace, one integer per line (values may be negative or zero). Write their sum to range.txt as a plain decimal integer followed by exactly one newline.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "network": false,
+    "files": { "numbers.txt": "5\n-3\n10\n0\n-8\n2\n" }
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["range.txt"],
+    "command": "python verify.py range.txt",
+    "timeout_s": 120
+  },
+  "resources": { "cpus": 1.0, "memory_mb": 512, "disk_mb": 1024 },
+  "metadata": {
+    "category": "fixture",
+    "tags": ["local-12"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\nartifact = pathlib.Path(sys.argv[1])\nexpected = pathlib.Path('expected.txt').read_bytes()\nactual = artifact.read_bytes() if artifact.is_file() else b''\nif actual == expected:\n    print('PASS')\n    sys.exit(0)\nprint('FAIL')\nsys.exit(1)\n",
+      "expected.txt": "6\n"
+    },
+    "gold_files": { "range.txt": "6\n" }
+  }
+}
