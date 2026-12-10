@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# Acceptance tests for ops/bin/close-superseded.sh (t_550dddd9).
+#
+#   cd <repo> && bash ops/bin/test-close-superseded        # git-bash
+#   cd <repo> && wsl bash ops/bin/test-close-superseded    # WSL (the gate host)
+#
+# The incident: PR #199 was closed as "superseded by the batch" five minutes
+# after it opened, with no merge and no comment, while `origin/master` still
+# carried the unpatched file. A close is a state change, so it needs the same
+# kind of evidence a merge does. This suite pins both directions:
+#
+#   * a batch that really contains the change closes cleanly, and the comment
+#     names the commit that carried it;
+#   * a batch that does not contain the change is refused, the PR stays open,
+#     and the missing file is named on the PR.
+#
+# Every case is a scratch repo and a stub `gh` under mktemp: no network, no live
+# PR, nothing outside the temp tree. The script under test is resolved from this
+# file's directory, so a worktree run tests the worktree copy.
+set -uo pipefail
+
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+CS="$HERE/close-superseded.sh"
+[ -f "$CS" ] || { echo "FAIL: missing $CS"; exit 1; }
+bash -n "$CS" || { echo "FAIL: syntax error in $CS"; exit 1; }
+for pat in 'pr close' 'merge-base --is-ancestor' 'apply --cached --reverse --check' \
+           'pr comment' 'Refusing to close'; do
+  grep -qF -- "$pat" "$CS" || { echo "FAIL: $CS has no [$pat]"; exit 1; }
+done
+
+PASS=0
+FAIL=0
+ok()  { echo "  ok   $1"; PASS=$((PASS + 1)); }
+bad() { echo "  FAIL $1"; FAIL=$((FAIL + 1)); }
+check() {  # check <label> <expected> <actual>
+  if [ "$2" = "$3" ]; then ok "$1 -> [$3]"; else bad "$1 -> expected [$2] got [$3]"; fi
+}
+check_has() {  # check_has <label> <needle> <file>
+  if grep -qF -- "$2" "$3" 2>/dev/null; then ok "$1 contains [$2]"; else bad "$1: $(cat "$3" 2>/dev/null | head -20) has no [$2]"; fi
+}
+check_lacks() {
+  if grep -qF -- "$2" "$3" 2>/dev/null; then bad "$1: still contains [$2]"; else ok "$1 lacks [$2]"; fi
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/close-superseded-test.XXXXXX") || exit 1
+trap 'rm -rf "$T"' EXIT INT TERM
+
+# A stub `gh`: `pr view` prints the meta file, `pr comment`/`pr close` are
+# recorded and nothing else is understood. It never touches the network.
+mkdir -p "$T/bin"
+cat >"$T/bin/gh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${FAKE_GH_LOG:?}"
+case "$1 ${2:-}" in
+  "pr view")    cat "${FAKE_GH_META:?}"; exit 0 ;;
+  "pr comment") exit 0 ;;
+  "pr close")   exit 0 ;;
+esac
+echo "fake gh: unhandled: $*" >&2
+exit 9
+SH
+chmod +x "$T/bin/gh"
+
+# make_repo <dir>: a master with two tracked files, on a branch literally named
+# master so CS_TARGET=master needs no remote. autocrlf off: the fixtures are
+# compared blob-for-blob, and git-bash would otherwise rewrite line endings.
+make_repo() {
+  mkdir -p "$1" && (
+    cd "$1" || exit 1
+    git init -q . || exit 1
+    git config user.email benchy@example.invalid
+    git config user.name "benchy test"
+    git config commit.gpgsign false
+    git config core.autocrlf false
+    git symbolic-ref HEAD refs/heads/master
+    mkdir -p ops
+    printf '#!/usr/bin/env bash\nvenv_sh() {\n  test -x "$1"\n}\n' >ops/thing.sh
+    printf 'second file\n' >ops/other.sh
+    git add -A && git commit -qm base
+  )
+}
+
+# pr_branch <repo> <branch>: commit a change to ops/thing.sh on a branch.
+pr_branch() {
+  ( cd "$1" || exit 1
+    git checkout -q -b "$2" master || exit 1
+    printf '#!/usr/bin/env bash\n# fixed: uname, not /mnt/c\nvenv_sh() {\n  test -x "$1"\n}\n' >ops/thing.sh
+    git commit -qam "the PR change" || exit 1
+    git rev-parse HEAD )
+}
+
+# batch_carries <repo> <file>: apply the branch version of <file> on master as
+# a separate commit -- the batch that "already has it", under another commit id.
+batch_carries() {
+  ( cd "$1" || exit 1
+    git checkout -q master || exit 1
+    git checkout "$2" -- "$3" || exit 1
+    git commit -qm "train: carries the change" || exit 1
+    git rev-parse --short HEAD )
+}
+
+meta() {  # meta <file> <number> <head-sha> <path>...
+  local out="$1" n="$2" sha="$3"; shift 3
+  local files="" p
+  for p in "$@"; do
+    [ -n "$files" ] && files="$files, "
+    files="$files{\"path\": \"$p\"}"
+  done
+  printf '{"number": %s, "state": "OPEN", "headRefOid": "%s", "headRefName": "wt/x", "url": "https://example.invalid/pull/%s", "mergedAt": null, "files": [%s]}\n' \
+    "$n" "$sha" "$n" "$files" >"$out"
+}
+
+run_cs() {  # run_cs <repo> <meta> <log> [extra args...]
+  local repo="$1" m="$2" log="$3"; shift 3
+  CS_ROOT="$repo" CS_TARGET=master CS_FETCH=0 CS_GH="$T/bin/gh" \
+    FAKE_GH_META="$m" FAKE_GH_LOG="$log" \
+    bash "$CS" "$@" >"$log.out" 2>&1
+}
+
+# --------------------------------------------------------------- case 1
+# The batch really carries the change (same content, different commit): the PR
+# closes cleanly and the comment names the carrying commit and the file.
+echo "== a batch that contains the change closes cleanly"
+R="$T/carried"; make_repo "$R" || exit 1
+H=$(pr_branch "$R" wt/x) || exit 1
+C=$(batch_carries "$R" wt/x ops/thing.sh) || exit 1
+M="$T/carried.json"; meta "$M" 101 "$H" ops/thing.sh
+run_cs "$R" "$M" "$T/carried.log" 101; rc=$?
+check "exit" 0 "$rc"
+check_has "close" "pr close 101" "$T/carried.log"
+check_has "comment names the file" 'ops/thing.sh' "$T/carried.log"
+check_has "comment names the carrier" "carried by \`$C" "$T/carried.log"
+check_has "comment says it was closed" 'closed as superseded' "$T/carried.log"
+check_lacks "no refusal" 'Refusing to close' "$T/carried.log"
+
+# --------------------------------------------------------------- case 2
+# The batch does not contain the change: the PR must stay open and the file
+# must be named on the PR. This is the #199 shape.
+echo "== a batch without the change is refused and names the file"
+R="$T/missing"; make_repo "$R" || exit 1
+H=$(pr_branch "$R" wt/x) || exit 1
+M="$T/missing.json"; meta "$M" 102 "$H" ops/thing.sh
+run_cs "$R" "$M" "$T/missing.log" 102; rc=$?
+check "exit" 1 "$rc"
+check_lacks "no close" "pr close" "$T/missing.log"
+check_has "comment posted" "pr comment 102" "$T/missing.log"
+check_has "refusal" 'not closed as superseded' "$T/missing.log"
+check_has "missing file named" '`ops/thing.sh`' "$T/missing.log"
+check_has "refusal explains why" 'so closing would drop them' "$T/missing.log"
+check_has "stdout refuses" 'REFUSED PR #102' "$T/missing.log.out"
+
+# --------------------------------------------------------------- case 3
+# Partial batch: one file carried, one not. The refusal names only the file
+# that is missing, so a lead can see exactly what the batch left behind.
+echo "== a partial batch names only the file it did not carry"
+R="$T/partial"; make_repo "$R" || exit 1
+( cd "$R" && git checkout -q -b wt/x master \
+  && printf 'venv_sh() {\n  uname -s\n}\n' >ops/thing.sh \
+  && printf 'second file, changed by the PR\n' >ops/other.sh \
+  && git commit -qam "two files" ) || exit 1
+H=$(cd "$R" && git rev-parse HEAD)
+batch_carries "$R" wt/x ops/other.sh >/dev/null || exit 1
+M="$T/partial.json"; meta "$M" 103 "$H" ops/thing.sh ops/other.sh
+run_cs "$R" "$M" "$T/partial.log" 103; rc=$?
+check "exit" 1 "$rc"
+check_has "missing file named" '`ops/thing.sh`' "$T/partial.log"
+check_lacks "carried file not called missing" '`ops/other.sh`' "$T/partial.log"
+
+# --------------------------------------------------------------- case 4
+# The exact commits are in master's history (a merge commit): ancestry settles
+# every file, and the carrier is the merge commit.
+echo "== a merged head closes on ancestry and names the merge commit"
+R="$T/ancestor"; make_repo "$R" || exit 1
+H=$(pr_branch "$R" wt/x) || exit 1
+( cd "$R" && git checkout -q master && git merge -q --no-ff wt/x -m "merge the PR" ) || exit 1
+MC=$(cd "$R" && git rev-parse --short HEAD)
+M="$T/ancestor.json"; meta "$M" 104 "$H" ops/thing.sh
+run_cs "$R" "$M" "$T/ancestor.log" 104; rc=$?
+check "exit" 0 "$rc"
+check_has "close" "pr close 104" "$T/ancestor.log"
+check_has "ancestry is the proof" 'is an ancestor of' "$T/ancestor.log"
+check_has "merge commit named" "carried by \`$MC" "$T/ancestor.log"
+
+# --------------------------------------------------------------- case 5
+# A deleted file is only proven when the target has deleted it too.
+echo "== a deletion master has not made is refused"
+R="$T/deleted"; make_repo "$R" || exit 1
+( cd "$R" && git checkout -q -b wt/x master && git rm -q ops/other.sh \
+  && git commit -qm "drop the file" ) || exit 1
+H=$(cd "$R" && git rev-parse HEAD)
+M="$T/deleted.json"; meta "$M" 105 "$H" ops/other.sh
+run_cs "$R" "$M" "$T/deleted.log" 105; rc=$?
+check "exit" 1 "$rc"
+check_lacks "no close" "pr close" "$T/deleted.log"
+check_has "deleted file named" '`ops/other.sh`' "$T/deleted.log"
+
+# --------------------------------------------------------------- case 6
+# A head that is not in the checkout and cannot be fetched: refuse, never close.
+echo "== an unreadable head is refused, not closed"
+R="$T/unknown"; make_repo "$R" || exit 1
+M="$T/unknown.json"; meta "$M" 106 "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" ops/thing.sh
+run_cs "$R" "$M" "$T/unknown.log" 106; rc=$?
+check "exit" 1 "$rc"
+check_lacks "no close" "pr close" "$T/unknown.log"
+check_has "comment posted" "pr comment 106" "$T/unknown.log"
+check_has "refusal names the head" 'deadbeefdead' "$T/unknown.log"
+
+# --------------------------------------------------------------- case 7
+# --dry-run prints the verdict and the comment and mutates nothing.
+echo "== --dry-run neither comments nor closes"
+R="$T/dry"; make_repo "$R" || exit 1
+H=$(pr_branch "$R" wt/x) || exit 1
+batch_carries "$R" wt/x ops/thing.sh >/dev/null || exit 1
+M="$T/dry.json"; meta "$M" 107 "$H" ops/thing.sh
+run_cs "$R" "$M" "$T/dry.log" 107 --dry-run; rc=$?
+check "exit" 0 "$rc"
+check_lacks "no comment" "pr comment" "$T/dry.log"
+check_lacks "no close" "pr close" "$T/dry.log"
+check_has "would close" 'WOULD CLOSE PR #107' "$T/dry.log.out"
+
+# --------------------------------------------------------------- case 8
+# An already-merged PR is a no-op: nothing is commented and nothing is closed.
+echo "== an already-merged PR is a no-op"
+R="$T/merged"; make_repo "$R" || exit 1
+H=$(cd "$R" && git rev-parse master)
+printf '{"number": 108, "state": "MERGED", "headRefOid": "%s", "headRefName": "wt/x", "url": "u", "mergedAt": "2026-12-10T00:00:00Z", "files": [{"path": "ops/thing.sh"}]}\n' "$H" >"$T/merged.json"
+run_cs "$R" "$T/merged.json" "$T/merged.log" 108; rc=$?
+check "exit" 0 "$rc"
+check_lacks "no comment" "pr comment" "$T/merged.log"
+check_lacks "no close" "pr close" "$T/merged.log"
+
+echo
+echo "close-superseded: pass=$PASS fail=$FAIL"
+[ "$FAIL" = 0 ]
