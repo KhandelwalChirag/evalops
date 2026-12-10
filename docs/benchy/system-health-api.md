@@ -60,10 +60,12 @@ recorded:
   - `stamped` — the package was installed into `site-packages` (`install.sh` →
     `uv tool` / `pipx` / `pip`) and carries the commit its **build** recorded
     (`benchy/_build_stamp.json`, written by `setup.py`'s `build_py`). `commit`
-    is the SHA of the tree the wheel was built from and `dirty` says whether
-    that tree had uncommitted changes. The stamp is what the build *knew*, not
-    a signature: anyone can rebuild a wheel with any stamp, so read it as
-    attribution — "this is the code that was built" — not as attestation.
+    is the SHA of the tree the wheel was built from and `dirty` says whether a
+    **tracked** file in that tree differed from `HEAD` — untracked files are
+    ignored, matching `git describe --dirty`, because the stamp names a commit
+    rather than fingerprinting the build directory. The stamp is what the build
+    *knew*, not a signature: anyone can rebuild a wheel with any stamp, so read
+    it as attribution — "this is the code that was built" — not as attestation.
   - `unstamped` — neither applies: no checkout and no build stamp. `commit`,
     `dirty` and `behind_origin_master` are `null`, and that is a statement that
     the build cannot name itself, not a claim that it is current.

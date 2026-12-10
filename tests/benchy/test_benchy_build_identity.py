@@ -16,6 +16,7 @@ the install path is covered without a network build.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -76,6 +77,15 @@ def _repo_with_one_commit(root: Path) -> str:
     _git(root, "add", "a.txt")
     _git(root, "commit", "-qm", "one")
     return _git(root, "rev-parse", "HEAD")
+
+
+def _copied_clean_checkout(tmp_path: Path, name: str) -> tuple[Path, str]:
+    """``cp -a``-shaped copy: same content and mtimes, new inode and ctime."""
+    original = tmp_path / f"{name}-original"
+    sha = _repo_with_one_commit(original)
+    copy = tmp_path / name
+    shutil.copytree(original, copy, symlinks=True)
+    return copy, sha
 
 
 def _passing_doctor_probes() -> dict:
@@ -236,6 +246,46 @@ def test_install_without_git_metadata_is_stamped_unstamped(tmp_path):
     assert stamp["commit"] is None
     assert stamp["dirty"] is None
     assert stamp["version"]
+
+
+def test_a_copied_clean_checkout_is_not_dirty(tmp_path, monkeypatch):
+    """``cp -a``/``rsync``/Docker ``COPY`` only invalidate the index stat cache.
+
+    The index still describes the original inodes and ctimes, so ``diff-index``
+    called every tracked file modified without comparing a single byte — and
+    PR #186 now writes that verdict into the wheel (t_a7990b58). Each assertion
+    gets its own fresh copy and runs before any refreshing git command, because
+    the defect only shows on the *first* comparison.
+    """
+    copy, sha = _copied_clean_checkout(tmp_path, "identity-copy")
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", copy)
+    identity = build_info.build_identity()
+    assert identity["commit"] == sha
+    assert identity["dirty"] is False
+
+    stamp_copy, _ = _copied_clean_checkout(tmp_path, "stamp-copy")
+    assert build_stamp.stamp_for(stamp_copy)["dirty"] is False
+
+    # A refreshing command agrees with the fix: the copies are clean and only
+    # the index was stale.
+    assert _git(copy, "status", "--porcelain", "--untracked-files=no") == ""
+
+
+def test_an_untracked_file_does_not_make_the_build_dirty(tmp_path):
+    """"Dirty" means a tracked file differs from HEAD — stated, not implied.
+
+    Untracked files are not part of the commit the stamp names, and this keeps
+    the same default as ``git describe --dirty``: the stamp identifies a commit,
+    it does not fingerprint the build directory.
+    """
+    checkout = tmp_path / "checkout-fixture"
+    sha = _repo_with_one_commit(checkout)
+    (checkout / "stray-script.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    stamp = build_stamp.stamp_for(checkout)
+
+    assert stamp["commit"] == sha
+    assert stamp["dirty"] is False
 
 
 def test_stamp_is_written_by_the_wheel_build_hook():
