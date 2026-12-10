@@ -204,8 +204,10 @@ uv run pytest tests/test_docker_integration.py -q
 uv run pytest tests/benchy -q
 
 # demo + offline verification, without the API
-uv run benchy demo
-uv run benchy verify ~/.benchy/runs/<run_id>/bundle
+# (its own home: the default ~/.benchy may be owned by a live `benchy up` worker,
+#  and one home admits one worker — t_84f3c7ef)
+uv run benchy demo --home /tmp/benchy-demo
+uv run benchy verify /tmp/benchy-demo/runs/<run_id>/bundle
 
 # API/OpenAPI
 uv run benchy up &

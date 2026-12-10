@@ -222,7 +222,18 @@ def cmd_up(args: argparse.Namespace) -> int:
     settings = Settings.load(args.home)
     host = args.host or settings.host
     port = args.port or settings.port
-    app = create_app(settings, start_worker=True)
+    # One home is executed by one worker: a second `benchy up` used to start
+    # against the same ~/.benchy and revoke the first one's live leases as
+    # "worker restarted" (LEASE_LOST, t_84f3c7ef). Claim the home before the
+    # port is bound so the refusal is one named line, not a lifespan traceback.
+    context = AppContext.create(settings)
+    try:
+        context.worker.claim_home()
+    except BenchyError as exc:
+        print(f"error: {exc.detail}", file=sys.stderr)
+        context.close()
+        return EXIT_INFRA
+    app = create_app(settings, context=context, start_worker=True)
     url = dashboard_url(settings, host=host, port=port)
     print(f"Benchy {__version__} starting at {url}", flush=True)
     print(f"Dashboard: {url}", flush=True)
@@ -230,7 +241,10 @@ def cmd_up(args: argparse.Namespace) -> int:
     print("Press Ctrl-C to stop.", flush=True)
     if args.open:
         _open_dashboard(url)
-    uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    try:
+        uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    finally:
+        context.close()
     return EXIT_OK
 
 
