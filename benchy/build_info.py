@@ -40,7 +40,7 @@ from typing import Any
 
 import benchy
 
-from benchy.build_stamp import PACKAGE_DIR_NAME, STAMP_FILE
+from benchy.build_stamp import PACKAGE_DIR_NAME, STAMP_FILE, working_tree_dirty
 
 PACKAGE_ROOT = Path(benchy.__file__).resolve().parent.parent
 
@@ -93,14 +93,9 @@ def _git_identity() -> dict[str, Any] | None:
     if not commit or len(commit) != _SHA_LEN:
         return None
 
-    # ``diff-index --quiet`` is O(tree metadata), not the whole-tree stat that
-    # ``git status --porcelain`` performs; exit 1 means "dirty".
-    dirty_result = _git("diff-index", "--quiet", "HEAD", "--")
-    dirty = (
-        None
-        if dirty_result is None or dirty_result.returncode not in (0, 1)
-        else dirty_result.returncode == 1
-    )
+    # One definition of "dirty" for both the live answer and the build stamp:
+    # ``working_tree_dirty`` refreshes the index before comparing.
+    dirty = working_tree_dirty(PACKAGE_ROOT)
 
     # Local ref only: never fetch in a request path.
     behind_raw = _git_stdout("rev-list", "--count", "HEAD..origin/master")

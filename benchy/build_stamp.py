@@ -50,6 +50,31 @@ def _git_stdout(root: Path, *args: str) -> str | None:
     return result.stdout.strip()
 
 
+def working_tree_dirty(root: Path) -> bool | None:
+    """True when a tracked file differs from ``HEAD``; ``None`` if unknowable.
+
+    ``diff-index`` trusts the index's stat cache: a ``cp -a`` / ``rsync`` / a
+    Docker ``COPY`` build context keeps every file's content and mtime but
+    changes its inode and ctime, so every tracked path looks modified and git
+    answers without comparing a single byte (t_a7990b58: a pristine install
+    from a copied checkout was stamped ``dirty: true`` forever). Refreshing the
+    index first makes the comparison content-based; ``update-index --refresh``
+    is a no-op on an already-current tree and its exit code only says whether
+    it rewrote stat data, so the verdict comes from ``diff-index``.
+
+    "Dirty" means a *tracked* file differs from ``HEAD`` — untracked files are
+    ignored, matching ``git describe --dirty``: the answer names the commit's
+    content, it does not fingerprint the build directory.
+    """
+    refresh = _git(root, "update-index", "-q", "--refresh")
+    if refresh is None or refresh.returncode not in (0, 1):
+        return None
+    result = _git(root, "diff-index", "--quiet", "HEAD", "--")
+    if result is None or result.returncode not in (0, 1):
+        return None
+    return result.returncode == 1
+
+
 def stamp_for(root: Path) -> dict[str, Any]:
     """Return what this checkout can say about itself; never raises.
 
@@ -64,10 +89,7 @@ def stamp_for(root: Path) -> dict[str, Any]:
 
     dirty: bool | None = None
     if commit is not None:
-        # ``diff-index --quiet`` is O(tree metadata); exit 1 means "modified".
-        result = _git(root, "diff-index", "--quiet", "HEAD", "--")
-        if result is not None and result.returncode in (0, 1):
-            dirty = result.returncode == 1
+        dirty = working_tree_dirty(root)
 
     from benchy import __version__  # imported here: no import cycle at build time
 
