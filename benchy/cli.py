@@ -93,7 +93,9 @@ class ApiClient:
         # which server must answer. It is verified against the server's own
         # identity before the first request -- never silently dropped.
         self.requested_home = (requested_home or "").strip() or None
-        self.identity: dict[str, Any] = {}
+        # None until `/health` answers: "not known yet" and "known to be
+        # unavailable" are different from "the server says it serves nothing".
+        self.identity: Optional[dict[str, Any]] = None
         self._home_checked = self.requested_home is None
         self._identity_loaded = False
 
@@ -146,8 +148,13 @@ class ApiClient:
         return self.request("POST", path, body if body is not None else {}, idempotency_key=key)
 
     # -- server identity ---------------------------------------------------
-    def _load_identity(self) -> dict[str, Any]:
-        """Ask the serving process which home it answers for (cached)."""
+    def _load_identity(self) -> Optional[dict[str, Any]]:
+        """Ask the serving process which home it answers for (cached).
+
+        ``None`` means `/health` did not answer (unreachable, error status, or
+        a non-object body). That is not evidence that the server omits its
+        identity, so callers must not claim it "does not report its home".
+        """
         if self._identity_loaded:
             return self.identity
         # Flag before the call: the nested `/health` request must not recurse.
@@ -155,9 +162,10 @@ class ApiClient:
         try:
             payload = self.request("GET", "/health")
         except ApiError:
-            # Unreachable or unhealthy: let the command report that itself
-            # rather than disguising it as a home mismatch.
-            return self.identity
+            # Unreachable or unhealthy: the command's own request reports that
+            # with its own exit code. There is nothing measured to compare, so
+            # stay silent instead of asserting a fact about a silent server.
+            return None
         self.identity = payload if isinstance(payload, dict) else {}
         return self.identity
 
@@ -165,13 +173,18 @@ class ApiClient:
         """Refuse to answer for a home the API is not serving.
 
         Runs once, before the command's own request, so a refused command never
-        prints another instance's data. A server too old to report its home
-        cannot be verified; that is a warning, not a silent pass.
+        prints another instance's data. A server that *answers* without
+        reporting its home (too old to know) cannot be verified: that is a
+        warning, not a silent pass. A server that did not answer at all makes
+        no claim either way and is left to the command's own error.
         """
         if self._home_checked:
             return
         self._home_checked = True
-        served = str(self._load_identity().get("home") or "")
+        identity = self._load_identity()
+        if identity is None:
+            return
+        served = str(identity.get("home") or "")
         if not served:
             print(
                 f"benchy: warning: the API at {self.base_url} does not report its "
@@ -182,12 +195,17 @@ class ApiClient:
         if _home_key(served) != _home_key(self.requested_home):
             raise HomeMismatch(
                 str(self.requested_home), served, self.base_url,
-                str(self.identity.get("db") or ""),
+                str(identity.get("db") or ""),
             )
 
     def describe(self) -> dict[str, str]:
         """The server and home an answer came from, for output that says so."""
         identity = self._load_identity()
+        if identity is None:
+            # Nothing readable about the process: name the server we asked and
+            # say the home is unknown, rather than printing "" beside the
+            # payload's own answer as if it were a home.
+            return {"url": self.base_url, "home": "unknown", "db": "unknown"}
         return {
             "url": self.base_url,
             "home": str(identity.get("home") or ""),
@@ -1151,6 +1169,9 @@ def cmd_health(args: argparse.Namespace) -> int:
         return EXIT_INFRA if exc.status == 0 else EXIT_DEGRADED
     payload = dict(data) if isinstance(data, dict) else {"data": data}
     payload["ok"] = payload.get("status") == "ok"
+    # Every health answer -- success, degraded, unreachable, mismatch -- names
+    # the server it is about, so two instances can never be confused.
+    payload["url"] = client.base_url
     _print(payload, args.json)
     return EXIT_OK if payload["ok"] else EXIT_DEGRADED
 

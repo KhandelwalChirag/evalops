@@ -69,7 +69,9 @@ with `HOME_MISMATCH` instead of printing another instance's runs (see
 When a token or OAuth is enforced the two keys are **omitted**: `/health` is
 unauthenticated, and a home is an absolute path. In that mode the identity is
 served by `GET /settings`, which requires the configured credential; a CLI that
-cannot compare homes says so on stderr rather than passing silently.
+asked `/health` and got an answer without a home says so on stderr rather than
+passing silently, while one whose `/health` did not answer makes no claim about
+the server at all (its own exit code reports the failure).
 
 ---
 

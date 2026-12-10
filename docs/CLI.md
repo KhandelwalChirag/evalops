@@ -17,10 +17,14 @@ answers for in `GET /api/v1/health` (local-open mode only — with
 and a command whose named home is not the one being served exits `2` with a
 `HOME_MISMATCH` message naming both homes instead of printing another
 instance's runs. Point `--url` at that home's server, or drop `--home`/unset
-`BENCHY_HOME` to accept the server on the URL as it is. A server too old to
-report its home cannot be checked; that is a warning on stderr, not a silent
-pass. `benchy run list`, `benchy settings`, and `benchy health` all name the
-server (and, in `run list`/`settings`, the home) that answered. Exit codes are
+`BENCHY_HOME` to accept the server on the URL as it is. A server that answers
+`/health` without reporting its home (too old to know) cannot be checked; that is
+a warning on stderr, not a silent pass — while a server that does not answer at
+all is reported by the command's own error (`3`/`4`), with no claim about what it
+would have reported. `benchy run list`, `benchy settings`, and `benchy health` all
+name the server that answered (`url`); `run list`/`settings` add the home and
+database, and `health` carries them in local-open mode. Where the identity could
+not be read, the home is reported as `unknown`, never as an empty string. Exit codes are
 stable: `0` success, `1` failed measurement or failed verification, `2`
 usage/API error (including `HOME_MISMATCH`), `3` infrastructure
 error, `4` reachable but not healthy (`benchy health` got an answer that was not
