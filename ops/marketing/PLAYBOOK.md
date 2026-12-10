@@ -1,8 +1,28 @@
 # Marketing playbook
 
+## Publishing channel — decided 2026-12-09/10
+
+The human publishes by copy-paste. The bot drafts, verifies and hands over; it
+does not post. This supersedes "publishing is browser-only" below.
+
+- Do not run `node x_browser.mjs check` or `login` as a step of the daily scan.
+  x.com answers 403 with an empty body to the persistent browser profile. That
+  state is known and accepted; it lives on card `t_f8677b02`. Do not open a
+  second card and do not re-report it every run.
+- Do not present "one headed login" as the unblock. It is not one: the human
+  posts by hand. A login only matters if they ask the bot to publish again.
+- If a session is ever needed: Chrome holds an exclusive lock on its cookie DB,
+  so `import_chrome_cookies.py` fails with `WinError 32` even through a fully
+  shared `CreateFileW` handle while Chrome runs. The workable path is relaunching
+  Chrome with `--remote-debugging-port=9222` and attaching over CDP.
+- Measurable with no X session: stars/forks/open issues from the public GitHub
+  API, recorded in `metrics-repo.csv`. Per-post impressions and profile clicks
+  must come from the human; never estimate them.
+
 ## Operating facts
 
-- Publishing is browser-only through the dedicated X profile. No paid API.
+- (Historical) Publishing was browser-only through the dedicated X profile; that
+  path is blocked and superseded above. No paid API either way.
 - The account is new. Volume before trust gets it limited. Warm up first.
 - Times are IST. The audience is global; the strongest windows are
   09:00–11:00 (Europe/India) and 18:30–22:30 (US morning).
