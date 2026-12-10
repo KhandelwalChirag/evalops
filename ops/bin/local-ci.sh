@@ -338,6 +338,22 @@ elif ! run_gate "fireselftest" env -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAU
   # it goes before the 12-minute pytest gate. An unavailable suite is a red gate,
   # never a skip.
   FAILED="fireselftest"
+elif ! run_gate "hostselftest" env -u HOSTAVAIL_OPS_ROOT -u HOSTAVAIL_WEVTUTIL \
+    -u HOSTAVAIL_MIN_GAP -u HOSTAVAIL_MAX_EVENTS -u WATCHDOG_HOSTAVAIL \
+    -u WATCHDOG_HERMES_HOME -u WATCHDOG_DELIVERY_STALE_MIN \
+    bash ops/bin/test-watchdog-host; then
+  # ops/bin/test-watchdog-host is the acceptance suite for the host-availability
+  # and delivery-queue hooks (t_4d1721bc: an 18 h sleep took three briefs, every
+  # lead-sweep tick and one qa-nightly, and nothing said so). Both hooks edit
+  # things outside the repo - one writes a section into the day's report, the
+  # other reads every profile's cron store - and both run from cron unattended,
+  # so a regression writes to the record of record or reports a healthy queue as
+  # stuck. Every case is a mktemp repo, a mktemp Hermes home and a stub event
+  # log: no network, no live event log, no live report, and it takes seconds, so
+  # it comes before the 12-minute pytest gate. An unavailable suite is a red
+  # gate, never a skip. The env scrub keeps a caller's own HOSTAVAIL_*/WATCHDOG_*
+  # out of the suite, which sets every one of them per case.
+  FAILED="hostselftest"
 else
   # The gate host must be able to build the harness image, so a missing Docker
   # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
