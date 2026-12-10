@@ -34,12 +34,13 @@ IGNORE_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "
 #
 # The onboarding recipe (install command, entrypoint, base image, smoke
 # protocol) is selected by *what the repository declares itself to be*: a
-# console script / npm bin, a package or module name, or the exact repository
-# slug.  Prose is not an identity — OpenHands' README names OpenCode among the
-# agents it can drive and moatless-tools depends on mini-swe-agent, and both
-# were onboarded as that other product (installing ``opencode-ai`` and running
-# ``mini``).  README mentions are recorded as hints for the audit trail and
-# never select a recipe.
+# console script / npm bin, a distribution / package name from the python or
+# node metadata a recipe can install, or the exact repository slug.  Prose is
+# not an identity — OpenHands' README names OpenCode among the agents it can
+# drive and moatless-tools depends on mini-swe-agent, and both were onboarded
+# as that other product (installing ``opencode-ai`` and running ``mini``).
+# README mentions are recorded as hints for the audit trail and never select a
+# recipe.
 #
 # Only metadata from the ecosystems a recipe can install is read.  A Cargo
 # ``[[bin]]`` or a go module says nothing a pip/npm recipe can build, so a

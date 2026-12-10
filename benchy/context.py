@@ -125,7 +125,15 @@ class AppContext:
         # indirection avoids a context ↔ setup import cycle.
         context.worker.setup_runner = lambda job_id: context.setup().run_job(job_id)
         if start_worker:
-            context.worker.start()
+            try:
+                context.worker.start()
+            except BaseException:
+                # A refused home must not leak the half-built context (an
+                # in-process fake-model server) on its way out. `benchy demo`
+                # and `benchy up` both reach this when another worker owns the
+                # home (t_84f3c7ef).
+                context.close()
+                raise
         return context
 
     def handoff(self):

@@ -254,10 +254,20 @@ bundle/
 - run id, spec hash, config
 - harness manifest hash
 - benchmark digest
+- **build identity**: the submitting build and the executing build (git sha,
+  version, pid, import time) and whether they are the same build
 - artifact list with names, sizes, hashes
 - summary, audit, recovery
 - created_at
 - digest over the manifest payload
+
+`report.json` carries the same block twice, where its readers already look:
+`run.build` in the sealed run and `config.build` (the executing build) with
+`config.build_consistent`. `verify` proves the bytes are intact; it says nothing
+about *which* code produced them, so the bundle must name that code itself. A
+bundle whose `build_consistent` is `false` was submitted by one build and
+finalised by another — `compare` refuses it, because a mixed-code measurement is
+not one number.
 
 `verification.json` includes:
 
