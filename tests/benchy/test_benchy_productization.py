@@ -280,6 +280,118 @@ def test_storage_s3_requires_bucket_and_driver():
         assert "boto3" in str(exc) or "driver" in str(exc).lower()
 
 
+def _present_driver(monkeypatch, name: str) -> None:
+    """Make ``import <name>`` succeed without installing the real driver."""
+    import sys
+    import types
+
+    monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+
+
+def _absent_driver(monkeypatch, name: str) -> None:
+    """Make ``import <name>`` raise ImportError (a ``None`` entry does that)."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, name, None)
+
+
+def test_storage_postgres_fails_closed_without_driver(monkeypatch):
+    """No psycopg → the existing clear RuntimeError naming the driver."""
+    import benchy.storage as storage
+
+    _absent_driver(monkeypatch, "psycopg")
+    with pytest.raises(RuntimeError, match="psycopg"):
+        storage.PostgresStore("postgres://localhost/db")
+    with pytest.raises(RuntimeError, match="psycopg"):
+        storage.get_store(env={"BENCHY_DATABASE_URL": "postgres://x"})
+
+
+def test_storage_postgres_seam_fails_closed_with_named_error(monkeypatch):
+    """psycopg present → a named NotImplementedError, never a half-working store."""
+    import benchy.storage as storage
+
+    _present_driver(monkeypatch, "psycopg")
+    with pytest.raises(NotImplementedError) as excinfo:
+        storage.get_store(env={"BENCHY_DATABASE_URL": "postgres://x"})
+    message = str(excinfo.value)
+    assert "Postgres" in message
+    assert "seam" in message
+    assert "not implemented" in message
+    assert "sqlite" in message.lower()
+
+
+def test_storage_postgres_seam_never_attribute_error(monkeypatch):
+    """A constructed stub may only fail with NotImplementedError (if lazy)."""
+    import benchy.storage as storage
+
+    _present_driver(monkeypatch, "psycopg")
+    try:
+        store = storage.get_store(env={"BENCHY_DATABASE_URL": "postgres://x"})
+    except NotImplementedError:
+        return
+    with pytest.raises(NotImplementedError):
+        store.get_run("run_does_not_exist")
+
+
+def test_storage_s3_fails_closed_without_driver(monkeypatch):
+    import benchy.storage as storage
+
+    _absent_driver(monkeypatch, "boto3")
+    with pytest.raises(RuntimeError, match="boto3"):
+        storage.S3ArtifactStore("s3://bucket/prefix")
+    with pytest.raises(RuntimeError, match="boto3"):
+        storage.get_artifact_store(env={"BENCHY_ARTIFACT_S3": "s3://bucket/prefix"})
+
+
+def test_storage_s3_seam_fails_closed_with_named_error(monkeypatch):
+    import benchy.storage as storage
+
+    _present_driver(monkeypatch, "boto3")
+    with pytest.raises(NotImplementedError) as excinfo:
+        storage.get_artifact_store(env={"BENCHY_ARTIFACT_S3": "s3://bucket/prefix"})
+    message = str(excinfo.value)
+    assert "S3" in message
+    assert "seam" in message
+    assert "not implemented" in message
+    assert "filesystem" in message.lower()
+
+
+def test_storage_s3_seam_never_attribute_error(monkeypatch):
+    import benchy.storage as storage
+
+    _present_driver(monkeypatch, "boto3")
+    try:
+        artifacts = storage.get_artifact_store(env={"BENCHY_ARTIFACT_S3": "s3://b/p"})
+    except NotImplementedError:
+        return
+    with pytest.raises(NotImplementedError):
+        artifacts.get_bytes("0" * 64)
+
+
+def test_storage_backend_description_unchanged_by_seam(monkeypatch):
+    """The description reports the requested backend honestly, without opening it."""
+    from benchy.storage import backend_description
+
+    assert backend_description({})["database"] == "sqlite"
+    assert backend_description({})["artifacts"] == "fs"
+    assert backend_description({"BENCHY_DATABASE_URL": "postgres://x"})["database"] == "postgres"
+    assert backend_description({"BENCHY_DATABASE_URL": "postgres://x"})["database_url_set"] == "yes"
+    assert backend_description({"BENCHY_ARTIFACT_S3": "s3://b/p"})["artifacts"] == "s3"
+
+
+def test_storage_factories_only_used_by_context():
+    """Grep-level: only benchy/context.py wires the storage factories."""
+    repo_root = Path(__file__).resolve().parents[2]
+    offenders = []
+    for path in sorted((repo_root / "benchy").rglob("*.py")):
+        if path.name == "storage.py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "storage.get_store" in text or "storage.get_artifact_store" in text:
+            offenders.append(str(path.relative_to(repo_root)))
+    assert offenders == [str(Path("benchy") / "context.py")]
+
+
 def test_storage_factory_respects_env_flags():
     from benchy.storage import backend_description
 
