@@ -75,6 +75,11 @@ BRIDGE="$T"    # for the WSL side of the bridge
 MSYS_HERE=0
 if command -v cygpath >/dev/null 2>&1; then
   MSYS_HERE=1
+  # PATH is only searched for executables in POSIX spelling on this bash, so the
+  # root is normalized BEFORE anything goes on PATH: a caller with TMPDIR set to
+  # `C:/Users/.../Temp` would otherwise hand every stub a drive-letter entry --
+  # exactly the round-1 bypass, reached by a different door.
+  T=$(cygpath -u "$T")
   NATIVE=$(cygpath -m "$T")                        # /tmp/x -> C:/Users/.../Temp/x
   _drive=$(printf '%s' "${NATIVE%%:*}" | tr '[:upper:]' '[:lower:]')
   BRIDGE="/mnt/$_drive/${NATIVE#?:/}"              # ...     -> /mnt/c/Users/.../Temp/x
