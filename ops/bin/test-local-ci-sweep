@@ -28,6 +28,37 @@ check_has() {
   if printf '%s' "$3" | grep -qF -- "$2"; then echo "  ok   $1 contains [$2]"; pass=$((pass+1));
   else echo "  FAIL $1 -> [$3] does not contain [$2]"; fail=$((fail+1)); fi
 }
+# The gate proves the worktree is the head it reports on before it measures
+# anything in it (t_28faf2d8): after `cd "$WT"` it runs `git rev-parse HEAD` and
+# refuses the run when that is not $SHA. A fixture whose run gets past
+# `worktree add` must therefore answer that call, or the new precondition -- not
+# the step under test -- decides the case. FAKE_GIT_HEAD is the tree the case
+# pretends $WT holds; a case that sets nothing gets an empty answer and the gate
+# refuses that worktree, which is exactly what the refusal case below wants.
+git_stub() {  # git_stub <path>
+  printf '%s\n' \
+    '#!/bin/sh' \
+    'case " $* " in' \
+    '  *" rev-parse "*) printf "%s\n" "${FAKE_GIT_HEAD:-}"; exit 0 ;;' \
+    'esac' \
+    'exit 0' > "$1"
+  chmod +x "$1"
+}
+# A gate worktree carrying every suite self-test the gate runs, as passing
+# stand-ins. A fixture that lets a run reach the suites needs all six: a missing
+# one is the tree being wrong (t_28faf2d8) and, before that check existed, a 127
+# at that step that reddened the gate for the wrong reason (t_3e220b56).
+gate_suites() {  # gate_suites <worktree>
+  local wt="$1" s
+  mkdir -p "$wt/ops/bin"
+  for s in test-local-ci-sweep test-hosted-ci-gate test-lead-sweep \
+           test-watchdog-worktrees test-shared-checkout-guard \
+           test-cron-fire-guard test-watchdog-host \
+           test-evening-section; do
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/$s"
+    chmod +x "$wt/ops/bin/$s"
+  done
+}
 # The gate script's CODE: whole-line comments blanked, everything else verbatim.
 # A wiring pin that greps the raw file is satisfied by a comment that merely
 # quotes the arm it guards, so commenting the arm out (the text still exists as
@@ -93,7 +124,15 @@ cp "$T/home/.local/bin/gh" "$T/bin/gh"
 cat > "$T/home/.local/bin/git" <<'GITSTUB'
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GIT_LOG"
-if [ "${FAKE_GIT_OK:-0}" = "1" ]; then exit 0; fi
+if [ "${FAKE_GIT_OK:-0}" = "1" ]; then
+  # The gate's worktree precondition (t_28faf2d8): the tree this case pretends
+  # $WT holds, so a run that reaches the check is not refused for the wrong
+  # reason. Only under FAKE_GIT_OK, i.e. only for runs that got past `fetch`.
+  case " $* " in
+    *" rev-parse "*) printf '%s\n' "${FAKE_GIT_HEAD:-}"; exit 0 ;;
+  esac
+  exit 0
+fi
 exit 1
 GITSTUB
 chmod +x "$T/home/.local/bin/gh" "$T/bin/gh" "$T/home/.local/bin/git"
@@ -306,7 +345,7 @@ SHA_B=bbbbbbbbccccddddeeeeffff0000111122223333
 printf '{"headRefOid":"%s","headRefName":"wt/stale","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/999998"}\n' "$SHA_A" > "$T/stale-a.json"
 printf '{"headRefOid":"%s"}\n' "$SHA_B" > "$T/stale-b.json"
 echo 0 > "$T/stale.seq"
-mkdir -p "$T/root/.worktrees/ci-pr-999998"
+gate_suites "$T/root/.worktrees/ci-pr-999998"
 cat > "$T/home/.local/bin/uv" <<'UVSTUB'
 #!/bin/sh
 echo "stub uv: $*" >&2
@@ -314,7 +353,8 @@ exit 1
 UVSTUB
 chmod +x "$T/home/.local/bin/uv"
 : > "$FAKE_GH_LOG"
-FAKE_GIT_OK=1 FAKE_GH_SEQ="$T/stale.seq" FAKE_GH_FIRST="$T/stale-a.json" FAKE_GH_REST="$T/stale-b.json" \
+FAKE_GIT_OK=1 FAKE_GIT_HEAD="$SHA_A" \
+  FAKE_GH_SEQ="$T/stale.seq" FAKE_GH_FIRST="$T/stale-a.json" FAKE_GH_REST="$T/stale-b.json" \
   HOME="$T/home" LOCAL_CI_ROOT="$T/root" LOCAL_CI_LOCK="$T/stale.lock" \
   LOCAL_CI_GH="$T/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
   bash "$LOCALCI" 999998 >"$T/stale.out" 2>"$T/stale.err"
@@ -338,9 +378,9 @@ check_has stale-log-line "head moved during run" \
 check stale-lock-released "gone" "$stale_lock"
 # Negative control: the SAME head on both reads is not stale — the run posts its
 # normal verdict. Without this, a guard that fires on every run would pass above.
-mkdir -p "$T/root/.worktrees/ci-pr-999998"
+gate_suites "$T/root/.worktrees/ci-pr-999998"
 : > "$FAKE_GH_LOG"
-FAKE_GIT_OK=1 FAKE_GH_JSON="$T/stale-a.json" \
+FAKE_GIT_OK=1 FAKE_GIT_HEAD="$SHA_A" FAKE_GH_JSON="$T/stale-a.json" \
   HOME="$T/home" LOCAL_CI_ROOT="$T/root" LOCAL_CI_LOCK="$T/stale.lock2" \
   LOCAL_CI_GH="$T/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
   bash "$LOCALCI" 999998 >"$T/stale2.out" 2>"$T/stale2.err"
@@ -573,10 +613,7 @@ case "${1:-} ${2:-}" in
 esac
 exit 0
 UVSTUB3
-  cat > "$S/home/.local/bin/git" <<'GITSTUB3'
-#!/bin/sh
-exit 0
-GITSTUB3
+  git_stub "$S/home/.local/bin/git"
   chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
 
   # run_gate_case <pr> <mode> <timeout-s> <sha> <outfile>
@@ -584,7 +621,7 @@ GITSTUB3
     printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
       "$4" "$1" > "$S/pr-$1.json"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
-      FAKE_PR_JSON="$S/pr-$1.json" FAKE_UV_MODE="$2" \
+      FAKE_PR_JSON="$S/pr-$1.json" FAKE_UV_MODE="$2" FAKE_GIT_HEAD="$4" \
       LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
       LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
       LOCAL_CI_PYTEST_TIMEOUT="$3" bash "$LOCALCI" "$1" >"$5" 2>&1
@@ -655,7 +692,7 @@ GITSTUB3
   printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/502"}\n' \
     "$SHA_S" > "$S/pr-502.json"
   HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_PR_JSON="$S/pr-502.json" \
-    FAKE_UV_MODE=hang LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+    FAKE_UV_MODE=hang FAKE_GIT_HEAD="$SHA_S" LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
     LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
     LOCAL_CI_PYTEST_TIMEOUT=60 bash "$LOCALCI" 502 >"$S/t502.out" 2>&1 &
   local gp=$!
@@ -748,7 +785,7 @@ SLOWGATE
   # wrapper turns that RED into a recorded failure instead of a hanging suite.
   timeout 45 env HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
     FAKE_PR_JSON="$S/pr-505.json" FAKE_UV_MODE=ignore-term \
-    FAKE_UV_PID_FILE="$S/uv505.pid" \
+    FAKE_UV_PID_FILE="$S/uv505.pid" FAKE_GIT_HEAD="$SHA_IGN" \
     LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
     LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
     LOCAL_CI_PYTEST_TIMEOUT=2 bash "$LOCALCI" 505 >"$S/t505.out" 2>&1
@@ -819,7 +856,7 @@ case "${1:-} ${2:-}" in
 esac
 exit 0
 UVSWEEP
-  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  git_stub "$S/home/.local/bin/git"
   chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
 
   # run_case <pr> <sweep-suite-exit> <sha>
@@ -860,7 +897,7 @@ SWEEPSUITE
       "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_SWEEP_LOG="$SWEEP_LOG" \
-      FAKE_PR_JSON="$S/pr-$pr.json" \
+      FAKE_PR_JSON="$S/pr-$pr.json" FAKE_GIT_HEAD="$sha" \
       LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
       LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
       TMPDIR="$S/caller-tmp" bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
@@ -1020,7 +1057,7 @@ case "${1:-} ${2:-}" in
   *) exit 0 ;;
 esac
 UVSTUB6
-  printf '#!/bin/sh\nexit 0\n' > "$G/home/.local/bin/git"
+  git_stub "$G/home/.local/bin/git"
   chmod +x "$G/home/.local/bin/gh" "$G/home/.local/bin/uv" "$G/home/.local/bin/git"
   local pr=804
   printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
@@ -1046,7 +1083,7 @@ UVSTUB6
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
   : > "$G/gh.calls"
   HOME="$G/home" FAKE_GH_LOG="$G/gh.calls" FAKE_PR_JSON="$G/pr.json" \
-    FAKE_UV_PID="$G/uv.pid" \
+    FAKE_UV_PID="$G/uv.pid" FAKE_GIT_HEAD="$SHA_TERM" \
     LOCAL_CI_ROOT="$G/root" LOCAL_CI_LOCK="$G/lock" \
     LOCAL_CI_GH="$G/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
     LOCAL_CI_PYTEST_TIMEOUT=60 bash "$LOCALCI" "$pr" >"$G/out" 2>&1 &
@@ -1224,6 +1261,11 @@ UVGUARD
 #!/bin/sh
 case " \$* " in
   " fetch "*|*" worktree "*) exit 0 ;;
+  # The gate's worktree precondition (t_28faf2d8) runs exactly `git rev-parse
+  # HEAD` from inside the fixture worktree, which is not a repo. Answer only
+  # that exact call: the guard suite under test reads its own HEADs with real
+  # git (`git -C <repo> rev-parse ...`), and must fall through to it.
+  " rev-parse HEAD ") printf '%s\n' "\${FAKE_GIT_HEAD:-}"; exit 0 ;;
 esac
 exec "$REAL_GIT" "\$@"
 GITGUARD
@@ -1266,7 +1308,7 @@ GITGUARD
     fi
     : > "$S/gh.calls"; : > "$S/uv.calls"
     HOME="$S/home" FAKE_GH_LOG="$S/gh.calls" FAKE_UV_LOG="$S/uv.calls" \
-      FAKE_PR_JSON="$S/pr-$pr.json" \
+      FAKE_PR_JSON="$S/pr-$pr.json" FAKE_GIT_HEAD="$sha" \
       LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
       LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
       bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
@@ -1335,7 +1377,7 @@ case "${1:-} ${2:-}" in
 esac
 exit 0
 UVWD
-  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  git_stub "$S/home/.local/bin/git"
   chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
 
   # run_case <pr> <worktree-suite-exit> <sha>
@@ -1374,7 +1416,7 @@ WDSUITE
       "$wt/ops/bin/test-watchdog-worktrees"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$WD_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
-      FAKE_WD_LOG="$WD_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
+      FAKE_WD_LOG="$WD_LOG" FAKE_PR_JSON="$S/pr-$pr.json" FAKE_GIT_HEAD="$sha" \
       LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
       LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
       bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
@@ -1512,7 +1554,7 @@ case "${1:-} ${2:-}" in
 esac
 exit 0
 UVFIRE
-  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  git_stub "$S/home/.local/bin/git"
   chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
 
   # run_case <pr> <cron-fire-suite-exit> <sha>
@@ -1550,7 +1592,7 @@ FIRESUITE
       "$wt/ops/bin/test-watchdog-host"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$FIRE_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
-      FAKE_FIRE_LOG="$FIRE_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
+      FAKE_FIRE_LOG="$FIRE_LOG" FAKE_PR_JSON="$S/pr-$pr.json" FAKE_GIT_HEAD="$sha" \
       LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
       LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
       bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
@@ -1587,7 +1629,167 @@ FIRESUITE
 
 test_gate_reds_on_a_cron_fire_failure
 
-# 30) a hosted-red refusal carries its own remedy (t_828f7c3c)
+# ---------------------------------------------------------------------------
+# 30) test_gate_refuses_a_worktree_that_is_not_the_head (t_28faf2d8)
+# ---------------------------------------------------------------------------
+# #119's gate posted `local-ci: failure` for a head whose tree it never tested:
+# `bash ops/bin/test-cron-fire-guard` answered 127 from a directory that did not
+# contain the file, and a `failure` is terminal for the sweep -- 28 downstream
+# FAILs and a dead head for a diff that was fine. So the gate proves the
+# directory before it measures anything in it: the worktree's HEAD must be the
+# SHA the status is posted for, and every suite it is about to run must be
+# there. Both refusals are `error`, never `failure` (t_33fbea74): nothing about
+# the diff was measured, so nothing may claim the diff is red.
+#
+# The worktree here is a REAL two-commit repo -- the base tree has no gate
+# suites, the head tree has them -- and the git stub lets `rev-parse` through to
+# the real git. So "the tree at $WT is not $SHA" is a fact of the fixture, not a
+# pretense the assertion could agree with by construction.
+test_gate_refuses_a_worktree_that_is_not_the_head() {
+  local S="$T/wtmatch"
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci"
+  local GH_LOG="$S/gh.calls" UV_LOG="$S/uv.calls" FIRE_LOG="$S/fire.calls"
+
+  cat > "$S/home/.local/bin/gh" <<'GHWT'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHWT
+  # uv stub: the setup gates pass and pytest passes, so a run that is NOT
+  # refused reaches every suite and a green verdict. Nothing here can stand in
+  # for the precondition under test.
+  cat > "$S/home/.local/bin/uv" <<'UVWT'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest") echo "3 passed in 0.10s"; exit 0 ;;
+  "run python") exit 0 ;;
+esac
+exit 0
+UVWT
+  # git: `fetch`/`worktree add` pretend (the case pre-creates the tree), but
+  # `rev-parse` is the REAL git, so the tree's HEAD is whatever the repo holds.
+  cat > "$S/home/.local/bin/git" <<GITWT
+#!/bin/sh
+case " \$* " in
+  *" rev-parse "*) exec "$(command -v git)" "\$@" ;;
+esac
+exit 0
+GITWT
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  # mkrepo <dir>: two commits; sets REPO_BASE and REPO_HEAD. The base tree is a
+  # repo with no gate suites in it (the shape #119 gated by mistake); the head
+  # tree adds every suite the gate runs, with the cron-fire one recording that
+  # it ran.
+  mkrepo() {
+    local d="$1" s out
+    rm -rf "$d"; mkdir -p "$d/ops/bin"
+    out=$(
+      cd "$d" || exit 1
+      git -c init.defaultBranch=main init -q || exit 1
+      printf 'not a suite\n' > ops/bin/README.md
+      git add -A >/dev/null || exit 1
+      git -c user.name=fixture -c user.email=fixture@invalid commit -qm base || exit 1
+      printf '%s\n' "$(git rev-parse HEAD)"
+      for s in test-local-ci-sweep test-hosted-ci-gate test-lead-sweep \
+               test-watchdog-worktrees test-shared-checkout-guard \
+               test-watchdog-host test-evening-section; do
+        printf '#!/bin/sh\nexit 0\n' > "ops/bin/$s"
+        chmod +x "ops/bin/$s"
+      done
+      printf '#!/bin/sh\nprintf ran >> "%s"\nexit 0\n' "$FIRE_LOG" > ops/bin/test-cron-fire-guard
+      chmod +x ops/bin/test-cron-fire-guard
+      git add -A >/dev/null || exit 1
+      git -c user.name=fixture -c user.email=fixture@invalid commit -qm head || exit 1
+      printf '%s\n' "$(git rev-parse HEAD)"
+    ) || return 1
+    REPO_BASE=$(printf '%s\n' "$out" | sed -n 1p)
+    REPO_HEAD=$(printf '%s\n' "$out" | sed -n 2p)
+    [ -n "$REPO_BASE" ] && [ -n "$REPO_HEAD" ] || return 1
+  }
+  mkrepo "$S/repo" || { echo "  FAIL wtmatch -> cannot build the fixture repo"; fail=$((fail+1)); return; }
+  local SHA_BASE="$REPO_BASE" SHA_HEAD="$REPO_HEAD"
+
+  # run_case <pr> <reported-sha> <tree: base|head> [suite-to-drop]
+  run_case() {
+    local pr="$1" sha="$2" tree="$3" drop="${4:-}"
+    local wt="$S/root/.worktrees/ci-pr-$pr"
+    printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+      "$sha" "$pr" > "$S/pr-$pr.json"
+    rm -rf "$S/lock" "$wt"
+    mkdir -p "$S/root/.worktrees"
+    cp -a "$S/repo" "$wt"
+    if [ "$tree" = base ]; then
+      git -C "$wt" -c advice.detachedHead=false checkout -q --detach "$SHA_BASE" || return 1
+    fi
+    [ -n "$drop" ] && rm -f "$wt/$drop"
+    : > "$GH_LOG"; : > "$UV_LOG"; : > "$FIRE_LOG"
+    HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
+      FAKE_FIRE_LOG="$FIRE_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+      LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+      bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
+  }
+  status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
+
+  echo "  a) acceptance: a worktree that is not the head is refused, and nothing runs"
+  run_case 1101 "$SHA_HEAD" base; local rc=$?
+  check wtmismatch-exit 2 "$rc"
+  local line; line=$(status_line "$SHA_HEAD")
+  check_has wtmismatch-status "state=error" "$line"
+  check_has wtmismatch-description-worktree "$SHA_BASE" "$line"
+  check_has wtmismatch-description-head "$SHA_HEAD" "$line"
+  check wtmismatch-no-verdict 0 \
+    "$(grep -F "statuses/$SHA_HEAD" "$GH_LOG" 2>/dev/null | grep -c 'state=failure\|state=success' || true)"
+  local LOGF="$S/root/ops/reports/ci/pr-1101-${SHA_HEAD:0:12}.log"
+  check_has wtmismatch-log "worktree HEAD $SHA_BASE is not head $SHA_HEAD" "$(cat "$LOGF" 2>/dev/null)"
+  check wtmismatch-no-suite 0 "$(grep -c . "$FIRE_LOG" 2>/dev/null || true)"
+  check wtmismatch-no-step 0 "$(grep -c '^=== ' "$LOGF" 2>/dev/null || true)"
+
+  echo "  b) the same run at the head itself proceeds and posts its normal verdict"
+  run_case 1102 "$SHA_HEAD" head; local rc2=$?
+  check wtmatch-exit 0 "$rc2"
+  check_has wtmatch-status "state=success" "$(status_line "$SHA_HEAD")"
+  local LOGOK="$S/root/ops/reports/ci/pr-1102-${SHA_HEAD:0:12}.log"
+  check_has wtmatch-log-worktree "worktree HEAD=$SHA_HEAD" "$(cat "$LOGOK" 2>/dev/null)"
+  check_has wtmatch-log-head "head $SHA_HEAD" "$(cat "$LOGOK" 2>/dev/null)"
+  check wtmatch-ran-suite 1 "$(grep -c . "$FIRE_LOG" 2>/dev/null || true)"
+
+  echo "  c) acceptance: a suite missing at the correct head is 'missing suite', not 127"
+  run_case 1103 "$SHA_HEAD" head "ops/bin/test-cron-fire-guard"; local rc3=$?
+  check wtmissing-exit 2 "$rc3"
+  local line3; line3=$(status_line "$SHA_HEAD")
+  check_has wtmissing-status "state=error" "$line3"
+  check_has wtmissing-description \
+    "missing suite ops/bin/test-cron-fire-guard in worktree $SHA_HEAD" "$line3"
+  local LOGM="$S/root/ops/reports/ci/pr-1103-${SHA_HEAD:0:12}.log"
+  check_has wtmissing-log "missing suite ops/bin/test-cron-fire-guard" "$(cat "$LOGM" 2>/dev/null)"
+  check wtmissing-never-ran 0 "$(grep -c '=== fireselftest' "$LOGM" 2>/dev/null || true)"
+  check wtmissing-no-127 0 "$(grep -c 'exit=127' "$LOGM" 2>/dev/null || true)"
+
+  # The precondition can only check the suites the gate DECLARES, so the
+  # declaration must be the suites a `run_gate` arm really runs: one added to an
+  # arm and not to the list would be measured with no existence check at all --
+  # the 127 this case is about, one step over. Comments are blanked, so a
+  # commented-out entry cannot satisfy this.
+  echo "  d) the declared suite list is the suite arms the gate runs"
+  local decl arms
+  decl=$(printf '%s\n' "$GATE_CODE" |
+    sed -n 's/^[[:space:]]*\(ops\/bin\/test-[[:alnum:]._-]*\)[[:space:]]*$/\1/p' |
+    sort | tr '\n' ' ')
+  arms=$(printf '%s\n' "$GATE_CODE" |
+    sed -n 's/.*bash \(ops\/bin\/test-[[:alnum:]._-]*\).*/\1/p' | sort -u | tr '\n' ' ')
+  check gate-suite-list-matches-arms "$arms" "$decl"
+}
+
+test_gate_refuses_a_worktree_that_is_not_the_head
+
+# 31) a hosted-red refusal carries its own remedy (t_828f7c3c)
 # ---------------------------------------------------------------------------
 # PR #132 carried a `docker` red that its base carried before the fix merged, so
 # the sweep refused it on every pass and nothing moved its head -- the refusal
