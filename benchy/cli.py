@@ -1208,9 +1208,10 @@ def cmd_health(args: argparse.Namespace) -> int:
     never look healthy. With ``--json`` exactly one parseable object is printed,
     including the failure case.
 
-    The default is one line naming the status and the URL that answered; health
-    is not machine-only. The watchdog reads the exit code and always passes
-    ``--json``, so a human gets the verdict instead of a dumped document.
+    The default is one line naming the status and the URL that answered (a
+    failure keeps its one `API error (<http status>): <detail>` line on stderr).
+    Health is not machine-only: the watchdog reads the exit code and always
+    passes ``--json``, so a human gets the verdict instead of a dumped document.
     """
     client = _client(args)
     try:
