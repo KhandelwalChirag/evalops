@@ -19,7 +19,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Optional
 
-from benchy import __version__
+from benchy import __version__, build_info
 from benchy.benchmarks import ensure_builtins, register_local_suite, register_terminal_bench
 from benchy.config import Settings
 from benchy.context import AppContext
@@ -1218,9 +1218,41 @@ def cmd_handoff_repair(args: argparse.Namespace) -> int:
         context.close()
 
 
+class _VersionAction(argparse.Action):
+    """``--version`` that resolves the build identity only when it is asked for.
+
+    Eagerly formatting the string would run git on every CLI start — ``benchy
+    up`` included — to print a flag nobody passed.
+    """
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, **kwargs):
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            **kwargs,
+        )
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        # argparse's own version action prints to stdout and exits 0; keep that
+        # contract (`--version` is piped and grepped). `parser.exit(message=…)`
+        # would go to stderr instead.
+        parser._print_message(
+            f"benchy {__version__} ({build_info.short_identity()})\n", sys.stdout
+        )
+        parser.exit(0)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="benchy", description=__doc__)
-    parser.add_argument("--version", action="version", version=f"benchy {__version__}")
+    parser.add_argument(
+        "--version",
+        action=_VersionAction,
+        # Name the code, not just the release: an install that cannot say which
+        # commit it runs is the gap this surfaced from (t_de977a4d).
+        help="print the version and the commit this build was made from",
+    )
     sub = parser.add_subparsers(dest="command")
 
     def common(p: argparse.ArgumentParser, *, needs_api: bool = True) -> None:

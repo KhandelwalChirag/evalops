@@ -47,7 +47,10 @@ def test_cli_version_and_init(tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    capsys.readouterr()
+    printed = capsys.readouterr().out
+    assert printed.startswith("benchy ")
+    # The release alone cannot answer "which code is this" (t_de977a4d).
+    assert "commit " in printed or "unstamped build" in printed
     code = main(["init", "--home", str(tmp_path / "home"), "--json"])
     assert code == 0
     payload = json.loads(capsys.readouterr().out)

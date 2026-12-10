@@ -4,6 +4,13 @@ A stale checkout used to answer ``status: ok`` with nothing naming the code it
 loaded, so the drift only surfaced as a mid-run ``INFRA_ENV`` exclusion
 (2026-12-05). ``build`` must come from ``benchy.__file__`` (the package the
 process imported), never from the CLI caller's cwd.
+
+A checkout can answer from live git metadata. An installed wheel cannot: git is
+gone once the package sits in ``site-packages``, so the build records the commit
+it was built from and ships that record with the code (2026-12-10). The
+"installed" tests below drive the same ``build_stamp.install_into`` call that
+``setup.py``'s ``build_py`` makes, pointed at a real temporary git checkout, so
+the install path is covered without a network build.
 """
 
 from __future__ import annotations
@@ -15,11 +22,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from benchy import build_info, doctor
+from benchy import build_info, build_stamp, doctor
 from benchy.api import create_app
 from benchy.config import Settings
 
 BUILD_KEYS = {"commit", "dirty", "behind_origin_master", "checkout", "source"}
+ROOT = Path(__file__).resolve().parents[2]
 
 _GIT_ENV = {
     "GIT_AUTHOR_NAME": "benchy-test",
@@ -127,13 +135,21 @@ def test_doctor_warns_on_stale_checkout_behind_origin_master(tmp_path):
 
 
 def test_build_identity_degrades_without_git(tmp_path, monkeypatch):
+    """No git and no stamp: say so, and never claim the build is current.
+
+    This is the shape a 2026-12-10 dogfood run hit — ``uv tool install`` from a
+    clean checkout — except that install now carries a stamp and takes the
+    ``stamped`` path below. What is left here is a package that genuinely
+    cannot name its commit, and doctor must not call that a pass with a false
+    reason ("not a git checkout" was wrong: the source was one).
+    """
     plain = tmp_path / "wheel-install"
     plain.mkdir()
     monkeypatch.setattr(build_info, "PACKAGE_ROOT", plain)
 
     identity = build_info.build_identity()  # must not raise
 
-    assert identity["source"] == "unknown"
+    assert identity["source"] == "unstamped"
     assert identity["commit"] is None
     assert identity["dirty"] is None
     assert identity["behind_origin_master"] is None
@@ -144,9 +160,129 @@ def test_build_identity_degrades_without_git(tmp_path, monkeypatch):
         settings, build_probe=build_info.build_identity, **_passing_doctor_probes()
     )
     check = payload["checks"]["stale checkout"]
-    assert check["status"] == "pass"
+    assert check["status"] == "warn"
     assert check["required"] is False
-    assert "unavailable" in check["detail"]
+    assert "no build stamp" in check["detail"]
+    # An identity nobody has must not read as freshness.
+    assert "current with" not in check["detail"]
+    assert payload["ok"] is True
+
+
+def test_installed_build_names_the_commit_it_was_built_from(tmp_path, monkeypatch):
+    """The shipped install answers its own SHA from the build-time stamp.
+
+    ``setup.py``'s ``build_py`` calls ``build_stamp.install_into`` with the
+    wheel's build tree; this test makes the same call against a real clean git
+    checkout and then asks ``build_info`` about the result. That is the exact
+    pair of steps ``bash install.sh`` (uv tool → wheel → site-packages) takes,
+    and the invariant it proves is the one that makes a bundle attributable.
+    """
+    checkout = tmp_path / "checkout-fixture"
+    sha = _repo_with_one_commit(checkout)
+
+    site_packages = tmp_path / "site-packages"
+    package_dir = site_packages / "benchy"
+    package_dir.mkdir(parents=True)
+    written = build_stamp.install_into(site_packages, checkout)
+
+    assert written["commit"] == sha
+    assert written["dirty"] is False
+    assert (package_dir / build_stamp.STAMP_FILE).exists()
+
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", site_packages)
+    identity = build_info.build_identity()
+
+    assert identity["commit"] == sha
+    assert identity["dirty"] is False
+    assert identity["source"] == "stamped"
+    # No checkout to compare against: the stamp carries no freshness claim.
+    assert identity["behind_origin_master"] is None
+
+
+def test_install_from_a_modified_checkout_is_stamped_dirty(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout-fixture"
+    sha = _repo_with_one_commit(checkout)
+    (checkout / "a.txt").write_text("changed\n", encoding="utf-8")
+
+    site_packages = tmp_path / "site-packages"
+    (site_packages / "benchy").mkdir(parents=True)
+    written = build_stamp.install_into(site_packages, checkout)
+
+    assert written["commit"] == sha
+    assert written["dirty"] is True
+
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", site_packages)
+    assert build_info.build_identity()["dirty"] is True
+
+
+def test_install_without_git_metadata_is_stamped_unstamped(tmp_path):
+    plain = tmp_path / "not-a-checkout"
+    plain.mkdir()
+    (plain / "a.txt").write_text("a\n", encoding="utf-8")
+
+    stamp = build_stamp.stamp_for(plain)
+
+    assert stamp["commit"] is None
+    assert stamp["dirty"] is None
+    assert stamp["version"]
+
+
+def test_stamp_is_written_by_the_wheel_build_hook():
+    """``pyproject.toml`` cannot express a build hook, so ``setup.py`` holds it.
+
+    A text check is the only offline proof: setuptools is not installed in the
+    test venv (the wheel build runs in an isolated environment), so the hook
+    cannot be imported here.
+    """
+    hook = (ROOT / "setup.py").read_text(encoding="utf-8")
+    assert "build_stamp.install_into" in hook
+    assert "cmdclass" in hook
+    assert "build_py" in hook
+
+
+def test_doctor_names_a_stamped_build(tmp_path):
+    settings = Settings.load(tmp_path / "home")
+    payload = doctor.run_doctor(
+        settings,
+        build_probe=lambda: {
+            "commit": "c" * 40,
+            "dirty": False,
+            "behind_origin_master": None,
+            "checkout": "site-packages",
+            "source": "stamped",
+        },
+        **_passing_doctor_probes(),
+    )
+
+    check = payload["checks"]["stale checkout"]
+    assert check["status"] == "pass"
+    assert "cccccccccccc" in check["detail"]
+    assert "stamped" in check["detail"]
+    # Staleness cannot be judged without a checkout, and must not be implied.
+    assert "current with" not in check["detail"]
+
+
+def test_doctor_does_not_blame_git_when_a_checkout_has_no_origin_ref(
+    tmp_path, monkeypatch
+):
+    checkout = tmp_path / "bench-only"
+    sha = _repo_with_one_commit(checkout)
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", checkout)
+
+    identity = build_info.build_identity()
+    assert identity["source"] == "git"
+    assert identity["behind_origin_master"] is None
+
+    payload = doctor.run_doctor(
+        Settings.load(tmp_path / "home"),
+        build_probe=build_info.build_identity,
+        **_passing_doctor_probes(),
+    )
+    check = payload["checks"]["stale checkout"]
+    assert check["status"] == "pass"
+    assert sha[:12] in check["detail"]
+    assert "not checked" in check["detail"]
+    assert "not a git checkout" not in check["detail"]
 
 
 def test_health_status_stays_ok_when_behind(context):
@@ -192,3 +328,26 @@ def test_build_identity_counts_a_local_origin_master_ref(tmp_path, monkeypatch):
     assert identity["behind_origin_master"] == 1
     assert identity["dirty"] is True
     assert identity["source"] == "git"
+
+
+def test_version_line_names_the_stamp_of_an_installed_build(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout-fixture"
+    sha = _repo_with_one_commit(checkout)
+    site_packages = tmp_path / "site-packages"
+    (site_packages / "benchy").mkdir(parents=True)
+    build_stamp.install_into(site_packages, checkout)
+
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", site_packages)
+
+    # `benchy --version` is the first thing a user runs; it must not be the one
+    # surface that answers "2.1.0" to "which code am I running".
+    assert build_info.short_identity() == f"commit {sha[:12]}"
+
+
+def test_version_line_says_unstamped_when_it_cannot_know(tmp_path, monkeypatch):
+    plain = tmp_path / "wheel-install"
+    plain.mkdir()
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", plain)
+
+    assert build_info.short_identity() == "unstamped build"
+

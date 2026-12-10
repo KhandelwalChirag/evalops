@@ -36,17 +36,41 @@ the process is serving; `benchy health` turns that into exit `0`.
 }
 ```
 
+An installed copy has no checkout, so it answers from the commit its build
+recorded:
+
+```json
+"build": {
+  "commit": "9723f81b6188b71e0201a53aff141a8fe1e49954",
+  "dirty": false,
+  "behind_origin_master": null,
+  "checkout": "site-packages",
+  "source": "stamped"
+}
+```
+
 - `checkout` is the directory *name* only. The endpoint is unauthenticated and
   rate-limit exempt, so no absolute path (and never a home directory) is
   exposed. The absolute path of the running service's checkout is printed on
   the service host by `ops/bin/benchy-service status` (its `server … cwd <dir>`
   / `inspected   : <dir> …` lines), which reads `/proc/<pid>/cwd` — `/health`
   never carries it.
-- `source` is `git` or `unknown`. A wheel install, a non-git tree, or a missing
-  `git` binary yields `commit: null` and `source: "unknown"` without failing
-  the response.
+- `source` says where the identity came from, and each value means one thing:
+  - `git` — the package sits inside a checkout and live git metadata answered.
+  - `stamped` — the package was installed into `site-packages` (`install.sh` →
+    `uv tool` / `pipx` / `pip`) and carries the commit its **build** recorded
+    (`benchy/_build_stamp.json`, written by `setup.py`'s `build_py`). `commit`
+    is the SHA of the tree the wheel was built from and `dirty` says whether
+    that tree had uncommitted changes. The stamp is what the build *knew*, not
+    a signature: anyone can rebuild a wheel with any stamp, so read it as
+    attribution — "this is the code that was built" — not as attestation.
+  - `unstamped` — neither applies: no checkout and no build stamp. `commit`,
+    `dirty` and `behind_origin_master` are `null`, and that is a statement that
+    the build cannot name itself, not a claim that it is current.
 - `behind_origin_master` counts against the **local** `origin/master` ref only;
-  no request path runs `git fetch`. `null` when that ref does not exist.
+  no request path runs `git fetch`. `null` when that ref does not exist, and
+  always `null` for a `stamped` install — a wheel has no checkout to compare
+  against, so it never claims freshness.
 - Drift never changes `status`. The watchdog restarts on a non-ok health, so a
   stale-but-healthy server would be restart-looped; `benchy doctor` reports a
   non-required `stale checkout` warning instead.
