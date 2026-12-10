@@ -118,6 +118,23 @@ def test_delete_run_cascades_and_artifacts_are_reference_counted(context, run_fa
     assert not any(row["sha256"] == artifact.sha256 for row in context.store.artifact_rows())
 
 
+def test_delete_harness_cascades_its_gate_attempts(context, frozen_harness):
+    """A deleted harness must not strand rows in the append-only attempt log.
+
+    `retry_gates` renames a manifest id and deletes the old row; if the delete
+    left the attempts behind, they would be orphaned under an id no harness
+    owns any more.
+    """
+    manifest_id = frozen_harness.manifest_id
+    assert context.store.list_harness_gate_attempts(manifest_id), "scan recorded no attempt"
+
+    context.store.delete_harness(manifest_id)
+
+    with pytest.raises(NotFound):
+        context.store.get_harness(manifest_id)
+    assert context.store.list_harness_gate_attempts(manifest_id) == []
+
+
 def test_run_id_is_stable_with_idempotency_key(context, run_factory, frozen_harness, builtins):
     bmv = builtins["terminal_bench"]
     kwargs = dict(
