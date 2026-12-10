@@ -1,0 +1,8 @@
+Benchy doctor
+
+[pass] python         Python 3.12.15 (requires >= 3.11)
+[pass] docker         Docker is reachable; isolated scored runs are available
+[pass] dashboard_port Benchy dashboard already running on 127.0.0.1:8787
+[pass] benchy_home    BENCHY_HOME is writable: /home/devstop/.benchy
+[pass] models         4 external model endpoint(s) and 4 model(s) configured; 4 endpoint key reference(s) configured
+[warn] stale checkout checkout is 1 commit(s) behind origin/master (0367571f1517)

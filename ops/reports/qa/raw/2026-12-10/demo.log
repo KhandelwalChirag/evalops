@@ -1,0 +1,107 @@
+Benchy demo: fixture repo → onboarding gates → 2 tasks → planted OOM → evidence
+
+run       run_4387dc063a7fe82f
+status    COMPLETED
+runtime   docker
+score     2/2 scored (0 excluded)
+cost      $0.0002 · 2 calls · 0 unknown-price
+bundle    /home/devstop/.benchy-qa-demo-0367571/runs/run_4387dc063a7fe82f/bundle
+
+# Benchy report — run_4387dc063a7fe82f
+
+**Status:** COMPLETED  
+**Harness:** `harn_0d46351b63b8`  
+**Benchmark:** `bmkv_3043d0c8c483`  
+**Runtime:** docker (isolated)  
+**Spec hash:** `be73c0990d9c866da4f530c3d72f3f747b84324c27494e267c91fcb67d1e9942`
+
+## Security posture
+
+- Runtime: **docker** (isolated Docker boundary)
+- Agent egress: **docker-bridge** — enforcement=docker-bridge (custom bridge + controlled DNS + metadata pinned to loopback). Destination filtering is modeled by the policy checker and audited as policy.denied; host iptables/NAT kernel enforcement is not installed on this box (see HostNatAdapter seam).
+- Verifier network: **none** — kernel-isolated (no interface/route)
+- Docker isolation: True; metadata hosts pinned: True
+
+## Score with denominator integrity
+
+| attempted | scored | passed | failed | excluded | score |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 2 | 2 | 0 | 0 | 100.0% |
+
+## Trial timeouts
+
+- Run wall-clock budget: **900s**; per-run override: none; hard ceiling: 28800s
+- Precedence: run override → task-declared agent timeout → harness manifest timeout → default, then clamped by the run budget and ceiling.
+
+| trial | task | effective | source | task | manifest | clamped by |
+|---|---|---:|---|---:|---:|---|
+| `trial_8daa9fff52a71154` | add-two-numbers | 900s | manifest | — | 900 | — |
+| `trial_5efcc87f6e7b0ab3` | write-greeting | 900s | manifest | — | 900 | — |
+
+## Per-task
+
+| task | trials | pass | fail | excluded | attempts | cost |
+|---|---:|---:|---:|---:|---:|---:|
+| add-two-numbers | 1 | 1 | 0 | 0 | 1 | $0.0001 |
+| write-greeting | 1 | 1 | 0 | 0 | 2 | $0.0001 |
+
+## Cost truth
+
+- Cost status: **KNOWN**
+- Evaluated agent: **$0.0002** (2 calls, 131 prompt / 45 completion tokens)
+- Benchy internal agents: $0.0000
+- Unknown-price calls: 0 (0 prompt / 0 completion tokens)
+- all model calls had a recorded price
+
+### Cost dashboard
+
+- Evaluated vs internal: $0.0002 (100.0%) vs internal $0.0000 (0.0%) = total $0.0002
+- Estimate accuracy: **within 2x** (actual $0.0002 vs estimate $0.0090) — estimate $0.0090 vs actual $0.0002, ratio 0.024556, delta -97.54%
+- Tokens: 176 total (131 prompt / 45 completion), avg 88.0/trial
+
+| model | trials | cost | status | unknown-price calls |
+|---|---:|---:|---|---:|
+| fixture-model | 2 | $0.0002 | KNOWN | 0 |
+
+| task | trials | cost | cost/trial | tokens/trial | share |
+|---|---:|---:|---:|---:|---:|
+| add-two-numbers | 1 | $0.0001 | $0.0001 | 85.0 | 48.0% |
+| write-greeting | 1 | $0.0001 | $0.0001 | 91.0 | 52.0% |
+
+| trial | cost | prompt | completion | duration |
+|---|---:|---:|---:|---:|
+| `trial_8daa9fff52a71154` | $0.0001 | 64 | 21 | 7.71s |
+| `trial_5efcc87f6e7b0ab3` | $0.0001 | 67 | 24 | 7.062s |
+
+- Budget: spent $0.0002 of $5.0000 (remaining $4.9998)
+- Token caps: prompt 131/500000 (remaining 499869), completion 45/50000 (remaining 49955)
+
+## Verifier repeatability
+
+- Repeats per scored trial: 2
+- Verifier-unstable trials: 0
+  - `trial_8daa9fff52a71154`: 2/2 PASS (scored)
+  - `trial_5efcc87f6e7b0ab3`: 2/2 PASS (scored)
+
+## Recovery and automation audit
+
+- Retries: 1  Restarts: 1  Escalations: 0  Pauses: 0  Checkpoint rejections: 0
+- `RESTART_TRIAL` (guardian): INFRA_SANDBOX: planted OOM killed the agent sandbox; attempt 1 failed, restarting in a fresh sandbox
+
+## Integrity signals
+
+- Silent exclusions: **0**
+- Unknown price rendered as known zero: **0**
+- Cost status conflicts: **0**
+- Tampered paths: none
+- All terminal trials have evidence: **True**
+
+## Reproduce
+
+```bash
+benchy verify <bundle-dir>
+benchy run start --harness harn_0d46351b63b8 --benchmark bmkv_3043d0c8c483 --tasks add-two-numbers,write-greeting --model mep_benchy_fake::fixture-model --trials 1
+```
+
+_Reproduction uses the same frozen manifest, benchmark digest, model id, and verifier contract. Model output is not expected to be byte-identical._
+
