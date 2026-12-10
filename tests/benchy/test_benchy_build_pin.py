@@ -391,14 +391,18 @@ def test_the_nightly_prompt_routes_every_wsl_command_through_exec():
     pin_lines = [line for line in commanded if "git worktree add" in line]
     assert pin_lines, "qa-nightly.md no longer pins a tree with `git worktree add`"
     for line in pin_lines:
-        if "--quiet" not in line:
+        # Only the `add` clause is measured: `2>/dev/null` earlier on the same line
+        # belongs to the sibling `git worktree remove`, and would satisfy a check on
+        # the whole line while the add clause's own redirect went missing (round 1).
+        tail = line[line.index("git worktree add") :]
+        if "--quiet" not in tail:
             problems.append(
                 f"`{line}` — the pin must pass `--quiet`: `git worktree add` writes "
                 "`Preparing worktree …` / `HEAD is now at …` to stdout, so the PIN "
                 "block returns prose instead of the SHA (`2>/dev/null` only drops "
                 "the stderr progress)"
             )
-        if "2>/dev/null" not in line:
+        if "2>/dev/null" not in tail:
             problems.append(
                 f"`{line}` — the pin must silence git's stderr with `2>/dev/null`: "
                 "the `Updating files: N%` progress buries the one line that is the pin"
