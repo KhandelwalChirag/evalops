@@ -566,6 +566,10 @@ case "${1:-} ${2:-}" in
       # safety kill reaps it, and SIG_IGN survives the exec.
       ignore-term) echo $$ > "${FAKE_UV_PID_FILE:-/dev/null}"; trap '' TERM; exec sleep 60 ;;
       red)  echo "1 failed, 2 passed in 0.10s"; exit 1 ;;
+      # Killed from outside (t_5974efed): the step dies from SIGTERM, so the
+      # gate sees exit=143 with no pytest summary at all. That must not read as
+      # a red suite. See case g) below.
+      self-term) kill -TERM $$ ;;
       *)    echo "3 passed in 0.10s" ;;
     esac
     exit 0 ;;
@@ -693,6 +697,31 @@ GITSTUB3
   check_has red-description "local gates failed: pytest" "$line"
   check_has red-summary "1 failed, 2 passed" \
     "$(cat "$S/root/ops/reports/ci/pr-504-${SHA_RED:0:12}.log" 2>/dev/null)"
+
+  echo "  g) acceptance: a step killed by SIGTERM is reported as killed, not as a red test"
+  # t_5974efed: PR #115's gate printed `=== pytest exit=143 ===` at 58% with no
+  # summary line and posted `failure: local gates failed: pytest`. 143 is
+  # SIGTERM -- nothing failed a test, the process was killed. That is not a
+  # measurement (AGENTS trust invariant 3), and `failure` is terminal for the
+  # sweeper, so the head was re-gated blind. The verdict must name the signal
+  # and the elapsed time, say the gate's own bound was never reached, and be
+  # posted as `error` so the head stays re-gateable.
+  fresh_case 506
+  local SHA_KILL=ffffffff00001111222233334444555555556666
+  run_gate_case 506 self-term 60 "$SHA_KILL" "$S/t506.out"; rc=$?
+  check killterm-exit 1 "$rc"
+  line=$(status_line "$SHA_KILL")
+  check_has killterm-status "state=error" "$line"
+  check_has killterm-description "killed by SIGTERM in pytest after" "$line"
+  check killterm-not-a-red 0 "$(printf '%s' "$line" | grep -c 'local gates failed' || true)"
+  local LOG506="$S/root/ops/reports/ci/pr-506-${SHA_KILL:0:12}.log"
+  check_has killterm-log-exit "=== pytest exit=143 ===" "$(cat "$LOG506" 2>/dev/null)"
+  check_has killterm-log-killed "killed: step pytest died from SIGTERM after" "$(cat "$LOG506" 2>/dev/null)"
+  check_has killterm-log-bound "bound for pytest is 60s and was never reached" "$(cat "$LOG506" 2>/dev/null)"
+  check killterm-log-no-timeout 0 "$(grep -c 'gates timed out' "$LOG506" 2>/dev/null || true)"
+  check_has killterm-diagnostics "kill-diagnostics: loadavg" "$(cat "$LOG506" 2>/dev/null)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check killterm-lock-released gone "$lk"
 
   echo "  e) kill -TERM a sweep mid-gate: the pass lock is released"
   local W="$S/sweep"
