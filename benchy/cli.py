@@ -602,9 +602,84 @@ def cmd_run_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_events_path(run_id: str, home: Optional[str]) -> str:
+    """Where this run's event log lives locally, if it lives here at all.
+
+    The CLI may be pointed at a remote ``--url``, so an absent local file is not
+    an error: the caller falls back to naming the command that streams it.
+    """
+    try:
+        settings = Settings.load(home, ensure=False)
+    except Exception:  # noqa: BLE001 - a summary must never fail on path lookup
+        return ""
+    candidate = settings.runs_dir / run_id / "events.jsonl"
+    return str(candidate) if candidate.is_file() else ""
+
+
+def _print_run_summary(payload: dict[str, Any], home: Optional[str] = None) -> None:
+    """A short, human-readable view of one run and where its evidence sits.
+
+    The denominator comes from the sealed report when the run has finished; an
+    unfinished run says so instead of showing a score it does not have yet.
+    """
+    run_id = str(payload.get("run_id") or "")
+    summary = payload.get("summary") or {}
+    denominator = summary.get("denominator") or {}
+    totals = payload.get("totals") or {}
+    bundle = payload.get("bundle") or {}
+    print(f"{'run':<10} {run_id}")
+    print(f"{'status':<10} {payload.get('status')}")
+    benchmark = payload.get("benchmark") or {}
+    if benchmark:
+        print(
+            f"{'benchmark':<10} {benchmark.get('benchmark_id')} {benchmark.get('version')}"
+            f" · {benchmark.get('task_count')} tasks · {benchmark.get('verifier_mode')}"
+        )
+    harness = payload.get("harness") or {}
+    if harness:
+        print(f"{'harness':<10} {harness.get('name')} {harness.get('version')}")
+    models = ", ".join(
+        str(model.get("model_id") or "") for model in payload.get("models") or []
+    )
+    if models:
+        print(f"{'model':<10} {models}")
+    if denominator:
+        print(
+            f"{'score':<10} {denominator.get('passed', 0)}/{denominator.get('scored', 0)} scored"
+            f" · {denominator.get('excluded', 0)} excluded"
+            f" · {denominator.get('score_display')}"
+        )
+    else:
+        print(
+            f"{'score':<10} not sealed yet · {totals.get('passed', 0)}/{totals.get('scored', 0)}"
+            f" scored · {totals.get('excluded', 0)} excluded"
+        )
+    cost_display = totals.get("cost_display") or display_cost(
+        float(totals.get("cost_usd") or 0.0), str(totals.get("cost_status") or "UNKNOWN")
+    )
+    print(f"{'cost':<10} {cost_display} · {totals.get('calls', 0)} calls")
+    if bundle.get("path"):
+        verified = "verified" if bundle.get("verified") else "NOT VERIFIED"
+        print(f"{'bundle':<10} {bundle['path']} · {verified}")
+    else:
+        print(f"{'bundle':<10} not sealed yet")
+    if bundle.get("digest"):
+        print(f"{'digest':<10} {bundle['digest']}")
+    for error in bundle.get("errors") or []:
+        print(f"{'evidence':<10} {error}")
+    report_ready = "ready" if payload.get("report_ready") else "not ready"
+    print(f"{'report':<10} {report_ready} · benchy run report {run_id} --format md")
+    events = _run_events_path(run_id, home)
+    print(f"{'events':<10} {events or f'benchy run watch {run_id}'}")
+
+
 def cmd_run_show(args: argparse.Namespace) -> int:
     client = _client(args)
-    _print(client.get(f"/runs/{args.run_id}"), args.json)
+    payload = client.get(f"/runs/{args.run_id}")
+    if args.json:
+        _print(payload, True)
+    else:
+        _print_run_summary(payload, getattr(args, "home", None))
     return EXIT_OK
 
 
