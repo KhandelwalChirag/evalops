@@ -82,8 +82,12 @@ Prerequisites:
 
 ```bash
 .venv/bin/pip install -e ".[dev,e2e]"
-.venv/bin/playwright install chromium
+.venv/bin/playwright install --with-deps chromium
 ```
+
+`--with-deps` is not optional on a bare Ubuntu: the bundled driver `node` links
+`libatomic.so.1` and Chromium needs `libnspr4`/`libnss3`, so a `playwright
+install chromium` alone leaves a browser that cannot start.
 
 Run:
 
@@ -116,9 +120,17 @@ When Playwright is missing the module skips with:
 browser E2E needs Playwright: pip install -e '.[dev,e2e]' && playwright install chromium
 ```
 
-When Playwright is installed but Chromium is not, the fixture skips with the
-`playwright install chromium` command. These skips are gaps and are listed in
-section 8.
+When Playwright is installed but Chromium, or the driver itself, cannot start,
+the fixture skips with the same install hint and the underlying error:
+
+```text
+browser E2E needs a launchable Playwright browser: pip install -e '.[dev,e2e]' && playwright install --with-deps chromium (browser could not start: Connection closed while reading from the driver)
+```
+
+A driver that cannot start is an unavailable browser, so it is a skip. Before
+2026-12-10 it was an **error** (`libatomic.so.1` missing on the WSL host), which
+made the nightly gate red for three tests that never ran (`t_f356483c`). These
+skips are gaps and are listed in section 8.
 
 ---
 
