@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-09T21:20:00Z",
+  "updated_at": "2026-12-10T12:15:00Z",
   "posts": [
     {
       "id": "mkt-2026-12-04-01",
@@ -250,17 +250,20 @@
         "result": "reproduced",
         "caveat": "fixture tasks (add-two-numbers, write-greeting) and fixture-model: this is the demo harness, not a model result. No pass rate is quoted."
       },
-      "status": "for_human",
+      "status": "ready",
       "drafted_for": "2026-12-10",
       "created_at": "2026-12-09T11:09:18+05:30",
-      "scheduled_for": "2026-12-09T09:30:00+05:30",
+      "scheduled_for": "2026-12-11T09:30:00+05:30",
       "chars": 262,
       "brand_self_check": "one idea; no banned words; no model-quality claim; every claim traceable to the proof field; no hashtags; ASCII only",
       "notes": [
         "Draft-only: account check failed (logged out / 403), so nothing was published.",
-        "re-identified from mkt-2026-12-09-01: the 2026-12-08 branch already used that id for a different draft"
+        "re-identified from mkt-2026-12-09-01: the 2026-12-08 branch already used that id for a different draft",
+        "2026-12-10: status for_human -> ready, publish_channel human; the browser path is still 403 (t_f8677b02)."
       ],
-      "original_id": "mkt-2026-12-09-01"
+      "original_id": "mkt-2026-12-09-01",
+      "publish_channel": "human copy-paste",
+      "blocked_by": "t_f8677b02 - x.com returns 403 to the persistent browser profile (checked 2026-12-10 17:38 IST)"
     },
     {
       "id": "mkt-2026-12-10-02",
@@ -283,17 +286,20 @@
         "result": "reproduced",
         "caveat": "The egress line describes this host's configuration; it is not a claim that other deployments are modeled-only."
       },
-      "status": "for_human",
+      "status": "ready",
       "drafted_for": "2026-12-10",
       "created_at": "2026-12-09T11:09:18+05:30",
-      "scheduled_for": "2026-12-09T13:00:00+05:30",
+      "scheduled_for": "2026-12-11T18:30:00+05:30",
       "chars": 278,
       "brand_self_check": "one idea; no banned words; no model-quality claim; every claim traceable to the proof field; no hashtags; ASCII only",
       "notes": [
         "Draft-only: account check failed (logged out / 403), so nothing was published.",
-        "re-identified from mkt-2026-12-09-02: the 2026-12-08 branch already used that id for a different draft"
+        "re-identified from mkt-2026-12-09-02: the 2026-12-08 branch already used that id for a different draft",
+        "2026-12-10: status for_human -> ready, publish_channel human; the browser path is still 403 (t_f8677b02)."
       ],
-      "original_id": "mkt-2026-12-09-02"
+      "original_id": "mkt-2026-12-09-02",
+      "publish_channel": "human copy-paste",
+      "blocked_by": "t_f8677b02 - x.com returns 403 to the persistent browser profile (checked 2026-12-10 17:38 IST)"
     },
     {
       "id": "mkt-2026-12-11-01",
@@ -316,17 +322,20 @@
         "result": "verified",
         "caveat": "Repository/contest split is post-hoc and the authors say so; the post keeps that word. Differences are 'conditional on the selected pool'."
       },
-      "status": "for_human",
+      "status": "ready",
       "drafted_for": "2026-12-11",
       "created_at": "2026-12-09T11:09:18+05:30",
-      "scheduled_for": "2026-12-09T18:30:00+05:30",
+      "scheduled_for": "2026-12-14T09:30:00+05:30",
       "chars": 266,
       "brand_self_check": "one idea; no banned words; no model-quality claim; every claim traceable to the proof field; no hashtags; ASCII only",
       "notes": [
         "Draft-only: account check failed (logged out / 403), so nothing was published.",
-        "re-identified from mkt-2026-12-09-03: the 2026-12-08 branch already used that id for a different draft"
+        "re-identified from mkt-2026-12-09-03: the 2026-12-08 branch already used that id for a different draft",
+        "2026-12-10: status for_human -> ready, publish_channel human; the browser path is still 403 (t_f8677b02)."
       ],
-      "original_id": "mkt-2026-12-09-03"
+      "original_id": "mkt-2026-12-09-03",
+      "publish_channel": "human copy-paste",
+      "blocked_by": "t_f8677b02 - x.com returns 403 to the persistent browser profile (checked 2026-12-10 17:38 IST)"
     },
     {
       "id": "mkt-2026-12-11-02",
@@ -349,17 +358,140 @@
         "result": "verified",
         "caveat": "Counts are from one study's six cells with a 1,200 s per-run ceiling; not a general cancellation rate."
       },
-      "status": "for_human",
+      "status": "ready",
       "drafted_for": "2026-12-11",
       "created_at": "2026-12-09T11:09:18+05:30",
-      "scheduled_for": "2026-12-09T21:30:00+05:30",
+      "scheduled_for": "2026-12-15T09:30:00+05:30",
       "chars": 275,
       "brand_self_check": "one idea; no banned words; no model-quality claim; every claim traceable to the proof field; no hashtags; ASCII only",
       "notes": [
         "Draft-only: account check failed (logged out / 403), so nothing was published.",
-        "re-identified from mkt-2026-12-09-04: the 2026-12-08 branch already used that id for a different draft"
+        "re-identified from mkt-2026-12-09-04: the 2026-12-08 branch already used that id for a different draft",
+        "2026-12-10: status for_human -> ready, publish_channel human; the browser path is still 403 (t_f8677b02)."
       ],
-      "original_id": "mkt-2026-12-09-04"
+      "original_id": "mkt-2026-12-09-04",
+      "publish_channel": "human copy-paste",
+      "blocked_by": "t_f8677b02 - x.com returns 403 to the persistent browser profile (checked 2026-12-10 17:38 IST)"
+    },
+    {
+      "id": "mkt-2026-12-10-03",
+      "status": "ready",
+      "drafted_for": "2026-12-10",
+      "created_at": "2026-12-10T17:45:00+05:30",
+      "pillar": "proof",
+      "hook": "One command, five arms, five verified bundles",
+      "text": "One command, five arms, five bundles.\nhandoff evaluate found the harness, froze one manifest, ran 5 model-arm pairs, then verified each bundle offline: 5 ok, 0 failed.\nNo model delta published: three of the five carry no comparability key.",
+      "chars": 239,
+      "why_it_travels": "The refusal is the story. Everyone else shipping an eval would print the five numbers as a ranking; naming the field that makes the ranking invalid is the credibility signal.",
+      "visual": "none",
+      "best_time": "09:30",
+      "scheduled_for": "2026-12-12T09:30:00+05:30",
+      "source": "ops/NORTH_STAR.md section 'Measured 2026-12-09 - handoff-produced PASS and the 10-repo onboarding rate' (Part 1); ops/reports/qa/2026-W50-E1-zero-touch.md",
+      "proof": "ops/reports/qa/2026-W50-E1-zero-touch.md lines 161-171 (Comparability); bundles run_1f649a948db4d698, run_cfd283ad9c33f06c, run_489050ca2d24de2b, run_29f0d35676127326, run_0f8fcf8a246a56f6",
+      "warmup_safe": true,
+      "is_link_post": false,
+      "publish_channel": "human copy-paste",
+      "blocked_by": "t_f8677b02 - x.com returns 403 to the persistent browser profile (checked 2026-12-10 17:38 IST)",
+      "asset": "",
+      "asset_note": "none by design; a screenshot of the five-row table would show model names, which the post does not rank",
+      "brand_self_check": "one idea; no banned words; no model-quality claim; no competitor; product is the suite, handoff evaluate is named as a command, not as the product",
+      "proof_checked": {
+        "checked_at": "2026-12-10T17:40+05:30",
+        "where": "ops/NORTH_STAR.md lines 350-400 and ops/reports/qa/2026-W50-E1-zero-touch.md lines 141-175",
+        "quote": "totals.arms = 5, totals.verify_ok = 5, totals.verify_failed = 0, five distinct bundle digests. ... config.capabilities / config.comparability_key are empty in three of the five runs ... The five-arm result is therefore reported as bundle production only: no model delta is presented.",
+        "result": "verified against the QA report; the post quotes no pass rate and no model name",
+        "caveat": "exit code was 1 (EXIT_FAILED_MEASUREMENT) because one arm was still RUNNING when the per-arm wait bound elapsed; that arm finished later with a verified bundle. The post says five bundles verified, not five arms finished inside the command."
+      }
+    },
+    {
+      "id": "mkt-2026-12-10-04",
+      "status": "ready",
+      "drafted_for": "2026-12-10",
+      "created_at": "2026-12-10T17:45:00+05:30",
+      "pillar": "hands-off onboarding",
+      "hook": "Ten unseen repos, zero reached a run",
+      "text": "Ten unseen public harness repos, one handoff command each. Zero reached a run.\nSix had no agent entrypoint the scanner could drive. Four got a proposed manifest and a gate refused it; two of those got 7 of 9 gates through.\n0 of 10 is the number we publish.",
+      "chars": 256,
+      "why_it_travels": "A negative rate published with its classes is rarer than a win. Teams that tried to onboard other people's agent repos recognise the six that have no entrypoint at all.",
+      "visual": "none",
+      "best_time": "18:30",
+      "scheduled_for": "2026-12-12T18:30:00+05:30",
+      "source": "ops/NORTH_STAR.md section 'Measured 2026-12-09' Part 2; ops/reports/qa/2026-W50-E1-zero-touch.md lines 200-230",
+      "proof": "ops/reports/qa/2026-W50-E1-zero-touch.md (reached_frozen 0/10, verified_bundle 0/10; 6 UNSUPPORTED at scan, 4 BLOCKED at gates) and its .json",
+      "warmup_safe": true,
+      "is_link_post": false,
+      "publish_channel": "human copy-paste",
+      "blocked_by": "t_f8677b02 - x.com returns 403 to the persistent browser profile (checked 2026-12-10 17:38 IST)",
+      "asset": "",
+      "asset_note": "none by design",
+      "brand_self_check": "one idea; names no competitor (repos are the subjects, not vendor tools); no invented metric; negative result published rather than dropped",
+      "proof_checked": {
+        "checked_at": "2026-12-10T17:41+05:30",
+        "where": "ops/reports/qa/2026-W50-E1-zero-touch.md lines 205-230",
+        "quote": "**`reached_frozen`: 0 / 10. `verified_bundle`: 0 / 10.** ... UNSUPPORTED (scan) | 6 | the deterministic scanner found no runnable agent entrypoint; no gate ran ... BLOCKED (gates) | 4 ... gemini-cli and smolagents got as far as **7 of 9 gates**",
+        "result": "verified; class counts sum to the 10-repo denominator",
+        "caveat": "one attempt per repo with a single bounded retry on an infrastructure signature only; time_to_first_trial is null for every row because no repo reached a run, so the post makes no timing claim."
+      }
+    },
+    {
+      "id": "mkt-2026-12-10-05",
+      "status": "ready",
+      "drafted_for": "2026-12-10",
+      "created_at": "2026-12-10T17:45:00+05:30",
+      "pillar": "benchmark literacy",
+      "hook": "One in three passing trials does not satisfy its task",
+      "text": "One in three passing trials does not satisfy its task.\n4,487 passing trials, 6 model backends, 5 benchmarks: prompt-grounded tests refute 1,545, and resolution over 8,862 trials falls 50.6% -> 33.2%.\nA fixed test set is an evaluator agents learn to satisfy.\narXiv 2610.10619",
+      "chars": 274,
+      "why_it_travels": "It converts a leaderboard number into a claim about the evaluator, which is the argument anyone building private evals has to win internally.",
+      "visual": "none",
+      "best_time": "09:30",
+      "scheduled_for": "2026-12-13T09:30:00+05:30",
+      "source": "https://arxiv.org/abs/2610.10619 (v1, 2026-10-07); detail page https://arxiv.org/html/2610.10619",
+      "proof": "https://arxiv.org/abs/2610.10619",
+      "warmup_safe": true,
+      "is_link_post": false,
+      "publish_channel": "human copy-paste",
+      "blocked_by": "t_f8677b02 - x.com returns 403 to the persistent browser profile (checked 2026-12-10 17:38 IST)",
+      "asset": "",
+      "asset_note": "no image: the numbers live in the abstract, and a figure crop would need a licence check this run did not do",
+      "brand_self_check": "one idea; quoted third-party result, not our measurement; no model named; source cited by arXiv id (warm-up: no clickable link)",
+      "proof_checked": {
+        "checked_at": "2026-12-10T17:42+05:30",
+        "where": "arxiv.org/abs/2610.10619, Abstract",
+        "quote": "Across 6 frontier model backends and 5 benchmarks such as DeepSWE and SWE Marathon, we find that about 34.4% of the model trials currently judged correct violate the task requirements, lowering the overall resolution rate from 50.6% to 33.2%.",
+        "result": "verbatim match on all four numbers; 1,545/4,487 = 34.4% and 8,862 trials is from the HTML body (section 'Of 4,487 benchmark-passing trials')",
+        "caveat": "the 8,862-trial denominator and 1,545 refutations are in the paper body, not the abstract; the abstract says 'about 34.4%', the post rounds down to 'one in three' (1,545/4,487 = 34.4%). Benchmarks are agentic coding suites; the post does not generalise past them."
+      }
+    },
+    {
+      "id": "mkt-2026-12-10-06",
+      "status": "ready",
+      "drafted_for": "2026-12-10",
+      "created_at": "2026-12-10T17:45:00+05:30",
+      "pillar": "the product thesis",
+      "hook": "A score cannot say whether the harness or the model earned it",
+      "text": "A score cannot say whether the harness or the model earned it.\nOf the top-20 single-model entries, 9 of 17 on Terminal-Bench 2.0 sit in a complete 2x2, 8 of 13 on SWE-bench Verified. None has all four runs inside 30 days with matching harness versions.\narXiv 2612.00693",
+      "chars": 269,
+      "why_it_travels": "It gives a buyer a reason to stop reading leaderboards and run two harnesses on their own repo, which is the only comparison that answers the question.",
+      "visual": "none",
+      "best_time": "18:30",
+      "scheduled_for": "2026-12-13T18:30:00+05:30",
+      "source": "https://arxiv.org/abs/2612.00693 (v1, 2026-12-01, Agent Evaluation Science Symposium 2026)",
+      "proof": "https://arxiv.org/abs/2612.00693",
+      "warmup_safe": true,
+      "is_link_post": false,
+      "publish_channel": "human copy-paste",
+      "blocked_by": "t_f8677b02 - x.com returns 403 to the persistent browser profile (checked 2026-12-10 17:38 IST)",
+      "asset": "",
+      "asset_note": "none",
+      "brand_self_check": "one idea; competitor leaderboards named as benchmarks, not attacked; every number cited; no product claim, so no product link needed",
+      "proof_checked": {
+        "checked_at": "2026-12-10T17:43+05:30",
+        "where": "arxiv.org/abs/2612.00693, Abstract",
+        "quote": "On Terminal-Bench 2.0, 9 of the 17 single-model entries in the top 20 lie in a complete square, against 8 of 13 on SWE-bench Verified. None of these entries has a square whose four submissions fall within 30 days and record matching harness versions",
+        "result": "verbatim match",
+        "caveat": "a 'complete square' means two models x two harnesses; the paper's own remedy (re-using submitted scores plus five more Terminal-Bench runs) is not mentioned in the post, so the post must not read as 'no comparison is possible'. It reads as 'these public records cannot certify one'."
+      }
     }
   ]
 }
