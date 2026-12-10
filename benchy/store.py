@@ -1499,6 +1499,49 @@ class Store:
             c.execute(f"UPDATE runs SET {', '.join(fields)} WHERE run_id=?", tuple(params))
         self._notify()
 
+    def set_run_finalization(
+        self,
+        run_id: str,
+        status: RunStatus | str,
+        *,
+        summary: dict[str, Any],
+        md: str,
+        html: str,
+        recovery: dict[str, Any],
+    ) -> None:
+        """Seal a finished run in one write.
+
+        Status, report, summary and recovery land in the same UPDATE, so a
+        reader can never observe ``runs.status`` disagreeing with
+        ``report_json->run->status``.  That disagreement is what a
+        cross-process finalize race produced on the live store
+        (``run_29f0d35676127326``): the loser recorded ``FAILED`` while the
+        winner sealed a COMPLETED report.
+        """
+        status = RunStatus(status)
+        stamp = now()
+        with self._tx() as c:
+            row = c.execute("SELECT status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"run not found: {run_id}")
+            c.execute(
+                "UPDATE runs SET status=?, report_json=?, report_md=?, report_html=?, "
+                "summary_json=?, recovery_json=?, finished_at=?, updated_at=? "
+                "WHERE run_id=?",
+                (
+                    status.value,
+                    canonical_json(summary),
+                    md,
+                    html,
+                    canonical_json(summary),
+                    canonical_json(recovery),
+                    stamp,
+                    stamp,
+                    run_id,
+                ),
+            )
+        self._notify()
+
     def set_run_plan(self, run_id: str, plan: RunPlan) -> None:
         with self._tx() as c:
             c.execute(
