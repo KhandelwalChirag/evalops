@@ -100,6 +100,44 @@ implied no next step left the PR sitting for as long as nobody looked at it
 - The remedy never merges and never weakens the gate: it costs one hosted run on
   code that did not change, and the next pass re-decides on the new verdict.
 
+### Merge trains — how a batch lands
+
+The gate is 15–22 minutes and serial under one lock, so gating 32 reviewed PRs
+one at a time spends ~10 hours of lock time learning what one gate can prove.
+A **merge train** is the sanctioned way to land a batch without weakening
+verification (human directive 2026-12-10, `t_034bd3d4`).
+
+- **Members are reviewed before the head is cut.** Every PR in a train carries
+  rule 2's review and, where rule 3 applies, qa's sign-off recorded on its card
+  *before* the train head exists. A train never gates a member to find out
+  whether it is ready; a member that is not ready is not in the train.
+- **One branch, one gate.** Cut `train/<date>-<n>` from `master`, merge the
+  member heads in dependency order (resolve each conflict once, in the train,
+  never on five branches), then run rule 1's gate — `local-ci` **and** hosted
+  `ci`, both success — on the train head SHA. That is the only gate the batch
+  consumes.
+- **Cross-member interaction is re-checked at the head.** Two members that touch
+  the same seam (both change run finalization; both rewrite the gate queue) can
+  each be green alone and wrong together. `lead` records that check in the
+  train's card; where members disagree, the card states whose semantics won and
+  the other hunk is dropped, never merged twice.
+- **The gated tree is the merged tree.** Merge the train head with `--no-ff`
+  immediately after the gate, holding the single-flight lock across
+  update → gate → merge. `git diff <train-head> origin/master` must be empty
+  afterwards.
+- **Each member is closed with the batch evidence.** Close each member PR with a
+  comment naming the train head SHA, the `local-ci` and hosted run ids, and the
+  merge commit (`merged in <sha>`). Closed, never re-gated: a member that was in
+  the gated tree is not gated again, and no member merges twice.
+- **Hard limits.** One train in flight (the lock enforces it). At most ~12
+  members; a larger batch splits so conflicts stay resolvable. No train merges
+  on a red, pending, stale or unreviewed head, and adding a member after the
+  gate invalidates the gate — the head is re-cut.
+
+A merge train is not an exception to rule 1. It applies rule 1 to the tree that
+actually lands, once, and makes every member's authorisation traceable to that
+gate.
+
 ## Measurements and the record of record
 
 The board is the working surface; `ops/NORTH_STAR.md` on `master` is what a
