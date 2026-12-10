@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Acceptance test for the watchdog probe contract (t_7d947e71).
-#   cd <repo> && bash ops/bin/test-watchdog-probes       # git-bash
-#   cd <repo> && wsl bash ops/bin/test-watchdog-probes   # WSL (python3 ledger backend)
+#   cd <repo> && bash ops/bin/test-watchdog-probes       # git-bash (MSYS) -- the cron context
+#   cd <repo> && wsl bash ops/bin/test-watchdog-probes   # WSL -- where the gate runs
+#
+# Both entry points reach fail=0. A case that cannot run in the current shell
+# prints "skip <case> - <reason>" and is never counted as a pass.
 #
 # Four alarms on 2026-12-10 shared one shape: a probe printed a verdict without
 # the check behind it, so nobody could tell a real fault from a probe that had
@@ -13,10 +16,18 @@
 # fault's verdict is followed by the command, the root it looked at, and what
 # came back.
 #
-# Everything is a mktemp scratch root, a stub `wsl`/`gh`/`git`/`sleep` earlier on
-# PATH, and a scratch Hermes home: no Docker, no network, no live API, no live
-# cron state, no live board. The script under test is resolved from this file's
-# own directory, so a worktree run tests the worktree copy.
+# Isolation: every root is a mktemp scratch dir, every tool a stub earlier on
+# PATH (`wsl`, `gh`, `git`, `sleep`, and a wrapped ledger reader), and the Hermes
+# home is a scratch dir -- no network, no live API, no live board or cron state,
+# and no live `gh`/`git`. Two things are deliberately real: the venv cases cross
+# the actual WSL bridge when this shell is MSYS (that is the context the 21:33
+# alarm reproduced in, so a stub there would test nothing -- only `bash` runs on
+# the other side, no service is contacted), and the shell's own mkdir/printf on
+# the scratch root. A stub that does not win PATH is a FAIL, never a silent fall
+# through to the live tool: need_stub() proves each one is reachable first.
+#
+# The script under test is resolved from this file's own directory, so a worktree
+# run tests the worktree copy.
 set -u
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 WD="$HERE/watchdog.sh"
@@ -27,6 +38,7 @@ bash -n "$WD" || { echo "FAIL: syntax error in $WD"; exit 1; }
 # watchdog body against this host.
 for pat in '^probe_run()' '^verdict()' '^first_line()' '^venv_probe()' \
            '^api_check()' '^ci_check()' '^delivery_audit()' '^ledger_rows()' \
+           '^wsl_path()' '^root_note()' '^WATCHDOG_ROOT_LINUX=' \
            -- '--probe-only' '--api-only' '--ci-only' '--deliveries-only' \
            'WATCHDOG_PROBE_RETRY_SLEEP'; do
   grep -q -- "$pat" "$WD" || { echo "FAIL: $WD has no $pat"; exit 1; }
@@ -46,10 +58,38 @@ check_lacks() {
 check_first() {  # check_first <label> <expected first line> <output>
   check "$1" "$2" "$(printf '%s\n' "$3" | sed -n '1p')"
 }
+counter() { cat "$1" 2>/dev/null || echo 0; }
 
+# ---------------------------------------------------------------------------
+# One scratch root, three spellings. This is the reason this file failed from
+# git-bash in review round 1 (t_7d947e71): MSYS bash needs the POSIX form for
+# mkdir and for PATH (a `C:/...` PATH entry is NOT searched for executables, so
+# every stub was bypassed and the suite read the LIVE gh/git), native
+# sqlite3/python3 need `C:/...` to open a database, and the wsl bridge can only
+# open `/mnt/c/...`. Same directory, three names.
+# ---------------------------------------------------------------------------
 T=$(mktemp -d "${TMPDIR:-/tmp}/wd-probes.XXXXXX") || exit 1
-if command -v cygpath >/dev/null 2>&1; then T=$(cygpath -m "$T"); fi
 trap 'rm -rf "$T"' EXIT
+NATIVE="$T"    # for native Windows binaries: sqlite3, python3
+BRIDGE="$T"    # for the WSL side of the bridge
+MSYS_HERE=0
+if command -v cygpath >/dev/null 2>&1; then
+  MSYS_HERE=1
+  NATIVE=$(cygpath -m "$T")                        # /tmp/x -> C:/Users/.../Temp/x
+  _drive=$(printf '%s' "${NATIVE%%:*}" | tr '[:upper:]' '[:lower:]')
+  BRIDGE="/mnt/$_drive/${NATIVE#?:/}"              # ...     -> /mnt/c/Users/.../Temp/x
+fi
+# The root a bridged probe opens, and therefore the one its verdict prints.
+LROOT="$BRIDGE"
+
+# A bridged case needs the far side to see the same directory; without that the
+# retry cannot be exercised and the case must say so instead of passing.
+BRIDGE_OK=0
+if [ "$BRIDGE" = "$T" ]; then
+  BRIDGE_OK=1
+elif wsl bash -c "test -d '$BRIDGE'" >/dev/null 2>&1; then
+  BRIDGE_OK=1
+fi
 
 BIN="$T/bin"; mkdir -p "$BIN"
 # The settle sleeps (4 s after a restart, 3 s between probe attempts) are what
@@ -57,6 +97,20 @@ BIN="$T/bin"; mkdir -p "$BIN"
 # retry with WATCHDOG_PROBE_RETRY_SLEEP=0.
 printf '#!/bin/sh\nexit 0\n' >"$BIN/sleep"; chmod +x "$BIN/sleep"
 export WATCHDOG_PROBE_RETRY_SLEEP=0
+
+# need_stub <dir> <name>...: the stub must be the winner, or the case below would
+# be reading the live tool and reporting on this host instead of on the fixture.
+need_stub() {
+  local dir="$1" n got
+  shift
+  for n in "$@"; do
+    got=$(PATH="$dir:$PATH" command -v "$n" 2>/dev/null)
+    case "$got" in
+      "$dir"/*) ok "stub $n wins PATH ($dir/$n)" ;;
+      *) bad "stub $n is NOT reachable: resolves to [${got:-nothing}] instead of $dir/$n - the case would read the LIVE $n" ;;
+    esac
+  done
+}
 
 # stub_wsl <state dir>: the WSL bridge. Every call is counted (wsl_calls) so a
 # case can prove the probe went through `wsl` instead of executing the Linux
@@ -85,15 +139,29 @@ case "$snippet" in
 esac
 STUB
   chmod +x "$BIN/wsl"
+  need_stub "$BIN" wsl
+}
+
+# The API probe's production default root; 2d asserts the verdict names it.
+DEFAULT_ROOT=/mnt/c/Users/hkhan/evalops
+# The spelling a bridged probe opens and prints for a path inside the scratch
+# root; the root itself is mapped, any deeper path keeps its suffix.
+bridge_of() {
+  case "$1" in
+    /mnt/*) printf '%s' "$1" ;;
+    "$T"/*) printf '%s%s' "$LROOT" "${1#"$T"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
 
 run_api() {  # run_api <state dir> <mode> [healthy-from]
+  local r="${ROOT:-$DEFAULT_ROOT}"
   mkdir -p "$1"
   # MSYSTEM=MSYS pins the production branch: the cron runs this probe from
   # git-bash, where `benchy` can only be reached through `wsl`.
   OUT=$(MSYSTEM=MSYS STUB_STATE="$1" STUB_MODE="$2" STUB_HEALTHY_FROM="${3:-1}" \
-    STUB_BIN="${ROOT:-/mnt/c/Users/hkhan/evalops}/.venv/bin/benchy" \
-    PATH="$BIN:$PATH" WATCHDOG_ROOT="${ROOT:-/mnt/c/Users/hkhan/evalops}" \
+    STUB_BIN="$(bridge_of "$r")/.venv/bin/benchy" \
+    PATH="$BIN:$PATH" WATCHDOG_ROOT="$r" \
     bash "$WD" --api-only 2>&1)
   RC=$?
 }
@@ -107,7 +175,9 @@ run_ci() {
   OUT=$(env "$@" STUB_STATE="$st" PATH="$BIN:$PATH" bash "$WD" --ci-only 2>&1)
   RC=$?
 }
-up_calls() { cat "$1/up_calls" 2>/dev/null | wc -l | tr -d ' '; }
+up_calls() { [ -s "$1/up_calls" ] && awk 'END { print NR }' "$1/up_calls" || echo 0; }
+health_calls() { counter "$1/health_calls"; }
+ci_calls() { counter "$1/ci_calls"; }
 
 # ---------------------------------------------------------------------------
 # 1) The shared .venv (21:33 alarm: "no working .venv/bin/python" on a healthy
@@ -119,13 +189,28 @@ echo "1) .venv: a first look that fails is retried, never a verdict on its own"
 mkdir -p "$T/venv-flaky/.venv/bin"
 cat >"$T/venv-flaky/.venv/bin/python" <<'STUB'
 #!/bin/sh
-c="$(dirname "$0")/../calls"
-n=$(cat "$c" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$c"
-[ "$n" -ge 2 ]
+# Fails the first `import benchy` look and works on the retry: a gate rebuilding
+# the venv under the probe. Counts only the import looks, because the probe also
+# runs `-V` on the failure path and a raw call count could not tell one attempt
+# from two -- a stub that is never executed looks exactly like a pass.
+d="$(dirname "$0")/.."
+case "${1:-}" in
+  -c)
+    n=$(cat "$d/import_calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$d/import_calls"
+    [ "$n" -ge 2 ] ;;
+  -V) echo "Python 3.99.0-stub" ;;
+  *) : ;;
+esac
 STUB
 chmod +x "$T/venv-flaky/.venv/bin/python"
-OUT=$(WATCHDOG_ROOT="$T/venv-flaky" bash "$WD" --probe-only 2>&1); RC=$?
-check "1a a venv that is healthy on the retry is silent" "0|" "$RC|$OUT"
+if [ "$BRIDGE_OK" = 1 ]; then
+  OUT=$(WATCHDOG_ROOT="$T/venv-flaky" bash "$WD" --probe-only 2>&1); RC=$?
+  check "1a a venv that is healthy on the retry is silent" "0|" "$RC|$OUT"
+  check "1a and the import was really looked at twice (transient, not a silent skip)" 2 \
+    "$(counter "$T/venv-flaky/.venv/import_calls")"
+else
+  skip_ "1a the wsl bridge cannot reach $T from this shell, so the retry cannot be exercised here"
+fi
 
 mkdir -p "$T/venv-dead/.venv"
 printf 'home = /nonexistent\n' >"$T/venv-dead/.venv/pyvenv.cfg"
@@ -133,9 +218,9 @@ OUT=$(WATCHDOG_ROOT="$T/venv-dead" bash "$WD" --probe-only 2>&1); RC=$?
 check_first "1b a venv that is really broken still says so" \
   'Shared .venv is broken (no working .venv/bin/python); rebuild it only from a dedicated ops task (POLICY §Shared toolchain) — cards must not delete or --clear it.' "$OUT"
 check "1b exit code" 1 "$RC"
-check_has "1b names the check it ran" "probe: " "$OUT"
-check_has "1b names the root it looked at" "root:  $T/venv-dead" "$OUT"
-check_has "1b quotes what came back" "saw:   missing: no executable at $T/venv-dead/.venv/bin/python" "$OUT"
+check_has "1b names the check it ran" "probe: $LROOT/venv-dead/.venv/bin/python" "$OUT"
+check_has "1b names the root it looked at" "root:  $LROOT/venv-dead" "$OUT"
+check_has "1b quotes what came back" "saw:   missing: no executable at $LROOT/venv-dead/.venv/bin/python" "$OUT"
 check_has "1b admits the retry" "(attempts: 2)" "$OUT"
 
 # ---------------------------------------------------------------------------
@@ -146,19 +231,22 @@ stub_wsl "$T/api-healthy"
 run_api "$T/api-healthy" healthy
 check "2a healthy API is silent" "0|" "$RC|$OUT"
 check "2a and is not restarted" 0 "$(up_calls "$T/api-healthy")"
+check "2a the health check really ran (the stub, not this host)" 1 "$(health_calls "$T/api-healthy")"
 
 stub_wsl "$T/api-flaky"
 run_api "$T/api-flaky" healthy 2
 check "2b a health call that fails once is not an outage" "0|" "$RC|$OUT"
 check "2b no restart on one failed look" 0 "$(up_calls "$T/api-flaky")"
+check "2b the retry was exercised (two health calls)" 2 "$(health_calls "$T/api-flaky")"
 
 stub_wsl "$T/api-missing"
 ROOT="$T/cron-worktree"
+RL="$(bridge_of "$ROOT")"
 run_api "$T/api-missing" missing
 check_first "2c a missing binary is reported as unreadable, not down" \
-  "Could not determine Benchy API state: '$T/cron-worktree/.venv/bin/benchy' is not runnable (probe looked at root $T/cron-worktree) - a missing binary, not a down API; not restarting." "$OUT"
+  "Could not determine Benchy API state: '$RL/.venv/bin/benchy' is not runnable (probe looked at root $RL) - a missing binary, not a down API; not restarting." "$OUT"
 check "2c exit code" 0 "$RC"
-check_has "2c names the root it looked at" "root:  $T/cron-worktree" "$OUT"
+check_has "2c names the root it looked at" "root:  $RL" "$OUT"
 check_has "2c quotes the missing-binary error" "No such file or directory" "$OUT"
 check "2c nothing was restarted" 0 "$(up_calls "$T/api-missing")"
 check_lacks "2c and the API is never called down" "Benchy API is down" "$OUT"
@@ -169,11 +257,12 @@ run_api "$T/api-dead" down
 check_first "2d a persistent outage is a fault, with the evidence after it" \
   "Benchy API is down and did not start (see /tmp/benchy-up.log)." "$OUT"
 check_has "2d names the check it ran" "probe: " "$OUT"
-check_has "2d names the root it looked at" "root:  /mnt/c/Users/hkhan/evalops" "$OUT"
+check_has "2d names the root it looked at" "root:  $DEFAULT_ROOT" "$OUT"
 check_has "2d quotes what came back" "saw:   curl: (7) Failed to connect" "$OUT"
 check "2d exactly one restart attempt" 1 "$(up_calls "$T/api-dead")"
 
 stub_wsl "$T/api-recovered"
+ROOT=""
 run_api "$T/api-recovered" healthy 3
 check_first "2e a real outage that the restart fixes says so" "Benchy API was down; started it." "$OUT"
 check "2e exactly one restart attempt" 1 "$(up_calls "$T/api-recovered")"
@@ -212,6 +301,7 @@ esac
 exit 0
 STUB
 chmod +x "$BIN/git"
+need_stub "$BIN" gh git
 
 run_ci "$T/ci-down" STUB_CI_OK_FROM=99
 check_first "3a a failed read is unreadable, not red" \
@@ -219,6 +309,7 @@ check_first "3a a failed read is unreadable, not red" \
 check_has "3a quotes what came back" "saw:   gh: HTTP 502 Bad Gateway" "$OUT"
 check_has "3a admits the retry" "(attempts: 2)" "$OUT"
 check_lacks "3a never says red" "master CI is red" "$OUT"
+check "3a the read was retried through the stub (two gh calls)" 2 "$(ci_calls "$T/ci-down")"
 
 run_ci "$T/ci-empty"
 check_first "3b no run at all is unreadable, not green and not red" \
@@ -231,6 +322,7 @@ check_has "3c quotes what came back" "saw:   9999|completed|failure|abc1234|ci" 
 
 run_ci "$T/ci-flaky" STUB_CI_OK_FROM=2 STUB_CI_ROWS="9999|completed|success|abc1234|ci"
 check "3d a read that fails once is not an alarm" "0|" "$RC|$OUT"
+check "3d the first read really failed (two gh calls)" 2 "$(ci_calls "$T/ci-flaky")"
 
 # ---------------------------------------------------------------------------
 # 4) The delivery queue (t_d64432c8: an accurate alarm that sent the reader to
@@ -238,6 +330,8 @@ check "3d a read that fails once is not an alarm" "0|" "$RC|$OUT"
 # ---------------------------------------------------------------------------
 echo "4) delivery queue: the verdict carries the store and the ledger's own count"
 ISO() { date -d "@$1" -Is; }
+# The ledger half is read by whichever native sqlite3/python3 is on PATH, so every
+# db and jobs path here is spelled the way a native binary opens it ($NATIVE).
 make_deliveries() {  # make_deliveries <db> <exec>|<status>|<epoch> ...
   local db="$1"; shift
   mkdir -p "$(dirname "$db")"
@@ -281,14 +375,14 @@ for spec in os.environ["JOBS"].split(" "):
 json.dump({"jobs": jobs}, open(os.environ["WD_JOBS_FILE"], "w", encoding="utf-8"), indent=2)
 PY
 }
-run_da() {  # run_da <hermes home> [path-prefix]
+run_da() {  # run_da <hermes home, native spelling> [path-prefix]
   OUT=$(WATCHDOG_HERMES_HOME="$1" WATCHDOG_DELIVERY_STALE_MIN=120 \
     PATH="${2:-$BIN}:$PATH" bash "$WD" --deliveries-only 2>&1)
   RC=$?
 }
 
 NOW=$(date +%s)
-D="$T/hermes-marker"
+D="$NATIVE/hermes-marker"
 make_deliveries "$D/cron/deliveries.db" "d-ok|delivered|$((NOW - 9 * 3600))"
 make_jobs "$D/cron/jobs.json" "chief-evening|1|$((NOW - 5 * 3600))"
 run_da "$D"
@@ -299,7 +393,7 @@ check_has "4a quotes the marker it read" "saw:   chief-evening|" "$OUT"
 check_has "4a and answers the question the reader actually had" \
   "ledger: $D/cron/deliveries.db -> 0 pending/delivering row(s)" "$OUT"
 
-D2="$T/hermes-broken"
+D2="$NATIVE/hermes-broken"
 mkdir -p "$D2/cron"
 printf 'not a database at all\n' >"$D2/cron/deliveries.db"
 run_da "$D2"
@@ -333,7 +427,8 @@ echo "$n" >"$c"
 exec "$FAILONCE_REAL" "$@"
 STUB
   chmod +x "$BIN2/$BE"
-  D3="$T/hermes-flaky"
+  need_stub "$BIN2" "$BE"
+  D3="$NATIVE/hermes-flaky"
   make_deliveries "$D3/cron/deliveries.db" "d-ok|delivered|$((NOW - 9 * 3600))"
   make_jobs "$D3/cron/jobs.json" "clean-job||$((NOW - 6 * 3600))"
   rm -f "$T/failonce"
@@ -388,10 +483,10 @@ check_evidence "5d delivery fault" "$OUT" "Stuck delivery queue: chief-evening"
 #    so "does /mnt/c exist" cannot decide whether the Linux interpreter may be
 #    executed in place -- it cannot: `.venv/bin/python` is a Linux ELF symlink
 #    there, so `test -x` fails and a healthy venv was reported broken on every
-#    tick. From MSYS the probe must go through `wsl`, hand it the /mnt/c path as
-#    an argument, and name the branch it took.
+#    tick. From MSYS the probe must go through `wsl`, hand it a path the Linux
+#    side can actually open, and name the branch it took.
 # ---------------------------------------------------------------------------
-echo "6) MSYS: the probe goes through wsl instead of executing the Linux venv"
+echo "6) MSYS: the probe goes through wsl, with a path the Linux side can open"
 stub_wsl "$T/msys-healthy"
 rm -f "$T/msys-healthy/wsl_calls"
 OUT=$(MSYSTEM=MSYS STUB_STATE="$T/msys-healthy" PATH="$BIN:$PATH" \
@@ -423,6 +518,33 @@ check_has "6b names the interpreter path it used" \
 check_has "6b quotes what came back" "saw:   missing: no executable" "$OUT"
 check_has "6b wsl received the Linux path as an argument" \
   "test -x '/mnt/c/Users/hkhan/evalops/.venv/bin/python'" "$(cat "$T/msys.log" 2>/dev/null)"
+
+# 6c: from git-bash the same venv can be named /tmp/..., C:/... or /mnt/c/... --
+# only the last one exists inside WSL. The probe must translate the root it was
+# handed, or a healthy venv reads as "missing: no executable at /tmp/..." (the
+# false alarm this card is about, one spelling further in).
+if [ "$MSYS_HERE" = 1 ]; then
+  mkdir -p "$T/bin-msys2"
+  cat >"$T/bin-msys2/wsl" <<'STUB'
+#!/bin/sh
+echo "$3" >>"$MSYS_LOG"
+echo "missing: no executable at $MSYS_PY"
+exit 3
+STUB
+  chmod +x "$T/bin-msys2/wsl"
+  rm -f "$T/msys2.log"
+  OUT=$(MSYSTEM=MSYS MSYS_LOG="$T/msys2.log" MSYS_PY="$LROOT/venv-flaky/.venv/bin/python" \
+    PATH="$T/bin-msys2:$PATH" WATCHDOG_ROOT="$T/venv-flaky" \
+    bash "$WD" --probe-only 2>&1); RC=$?
+  check "6c an MSYS-spelled root is a fault only once it is really missing" 1 "$RC"
+  check_has "6c the snippet carries the /mnt spelling, not this shell's" \
+    "test -x '$LROOT/venv-flaky/.venv/bin/python'" "$(cat "$T/msys2.log" 2>/dev/null)"
+  check_has "6c the verdict names the root the probe actually opened" "root:  $LROOT/venv-flaky" "$OUT"
+  check_has "6c and shows this shell's spelling beside it" "(= $T/venv-flaky in this shell)" "$OUT"
+  check_has "6c the check line names the same path" "probe: $LROOT/venv-flaky/.venv/bin/python" "$OUT"
+else
+  skip_ "6c the MSYS->WSL spelling translation only exists from git-bash (this shell is WSL)"
+fi
 
 echo
 echo "== pass=$pass fail=$fail skip=$skip"

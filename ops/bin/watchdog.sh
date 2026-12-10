@@ -40,6 +40,44 @@ linux_sh() {
   esac
 }
 
+# A path spelled the way the Linux side can open it. From MSYS one file has three
+# names -- /tmp/x, C:/Users/.../Temp/x, /mnt/c/Users/.../Temp/x -- and only the
+# last exists inside WSL. Handing the bridge an MSYS spelling produced
+# "missing: no executable at /tmp/..." for a venv that is perfectly healthy: the
+# 2026-12-10 wrong-world verdict again, one spelling further in (t_7d947e71).
+# /mnt paths are already right and must not be touched (cygpath reads /mnt as a
+# relative path and returns ".../git-2.56.1+1-win32-x64/mnt/c/..."), so only a
+# c:/... or other MSYS spelling is converted, and never by guessing.
+wsl_path() {
+  local p="$1" d
+  [ "$WATCHDOG_HOST" = msys ] || { printf '%s' "$p"; return 0; }
+  case "$p" in /mnt/*) printf '%s' "$p"; return 0 ;; esac
+  if command -v cygpath >/dev/null 2>&1; then
+    d=$(cygpath -m "$p" 2>/dev/null) && [ -n "$d" ] && p="$d"
+  fi
+  case "$p" in
+    [A-Za-z]:/*)
+      d=$(printf '%s' "${p%%:*}" | tr '[:upper:]' '[:lower:]')
+      printf '/mnt/%s/%s' "$d" "${p#?:/}" ;;
+    *) printf '%s' "$p" ;;
+  esac
+}
+
+# The root as the Linux side spells it: what a bridged probe opens, and what its
+# verdict prints, so "where did it look" is answerable from the log alone.
+WATCHDOG_ROOT_LINUX=$(wsl_path "$WATCHDOG_ROOT")
+
+# The same root, with this shell's spelling when the two differ -- a reader in
+# git-bash sees "/mnt/c/... (= /tmp/... in this shell)" and can tell at a glance
+# whether the probe crossed the bridge or looked beside them.
+root_note() {
+  if [ "$WATCHDOG_ROOT_LINUX" = "$WATCHDOG_ROOT" ]; then
+    printf '%s' "$WATCHDOG_ROOT"
+  else
+    printf '%s (= %s in this shell)' "$WATCHDOG_ROOT_LINUX" "$WATCHDOG_ROOT"
+  fi
+}
+
 # The name the probes and the docs used before the MSYS/WSL split was named.
 venv_sh() { linux_sh "$1"; }
 
@@ -145,7 +183,7 @@ probe_run() {
 # the version it reported, so the fault verdict can quote it instead of leaving
 # the reader with a bare exit status.
 venv_probe() {
-  local py="$WATCHDOG_ROOT/.venv/bin/python" snip
+  local py="$WATCHDOG_ROOT_LINUX/.venv/bin/python" snip
   snip="test -x '$py' || { echo 'missing: no executable at $py'; exit 3; }; '$py' -c 'import benchy' || { rc=\$?; echo \"import benchy failed (rc \$rc) on \$('$py' -V 2>&1)\"; exit 4; }"
   probe_run "$py: test -x && import benchy" "$snip"
 }
@@ -154,7 +192,7 @@ venv_probe() {
 # drives this so no docker/gh/dispatch side effect fires during the test.
 if [ "${1:-}" = "--probe-only" ]; then
   if venv_probe; then exit 0; fi
-  verdict "$VENV_BROKEN" "$WATCHDOG_ROOT"
+  verdict "$VENV_BROKEN" "$(root_note)"
   printf '%s' "$msg"
   exit 1
 fi
@@ -697,7 +735,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 # the missing binary: "no such file" is now its own message, and nothing is
 # restarted on the strength of it.
 api_check() {
-  local root="$WATCHDOG_ROOT"
+  local root="$WATCHDOG_ROOT_LINUX"
   local health="cd '$root' && .venv/bin/benchy health --json"
   local up="cd '$root' && setsid nohup .venv/bin/benchy up >/tmp/benchy-up.log 2>&1 < /dev/null &"
 
@@ -707,16 +745,16 @@ api_check() {
 
   case "$PROBE_OUT" in
     *"No such file or directory"*|*"command not found"*|*": not found"*)
-      verdict "Could not determine Benchy API state: '$root/.venv/bin/benchy' is not runnable (probe looked at root $root) - a missing binary, not a down API; not restarting." "$root"
+      verdict "Could not determine Benchy API state: '$root/.venv/bin/benchy' is not runnable (probe looked at root $root) - a missing binary, not a down API; not restarting." "$(root_note)"
       return 0 ;;
   esac
 
   probe_run "$up" "$up" >/dev/null 2>&1
   sleep 4
   if probe_run "$health" "$health"; then
-    verdict "Benchy API was down; started it." "$root"
+    verdict "Benchy API was down; started it." "$(root_note)"
   else
-    verdict "Benchy API is down and did not start (see /tmp/benchy-up.log)." "$root"
+    verdict "Benchy API is down and did not start (see /tmp/benchy-up.log)." "$(root_note)"
   fi
 }
 
@@ -799,7 +837,7 @@ STATE="${WATCHDOG_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchd
 # misread it (a missing python used to surface as "Benchy API is down"). The
 # probe retried once: gates and cards rebuild this venv under it.
 venv_ok=0
-if venv_probe; then venv_ok=1; else verdict "$VENV_BROKEN" "$WATCHDOG_ROOT"; fi
+if venv_probe; then venv_ok=1; else verdict "$VENV_BROKEN" "$(root_note)"; fi
 
 # Docker Desktop / WSL daemon. Skipped while the venv is broken: `benchy up`
 # runs from that interpreter, so starting Docker would only hard-fail. The 30

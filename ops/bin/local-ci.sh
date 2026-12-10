@@ -310,7 +310,10 @@ elif ! run_gate "probeselftest" env -u WATCHDOG_ROOT -u WATCHDOG_HERMES_HOME \
   # reproduced (`[ -d /mnt/c ]` is true in git-bash, so the old shell test sent
   # the Linux interpreter down a MSYS path). Stubs `wsl`/`gh`/`git`/`sleep` on
   # PATH, mktemp scratch roots, no network, no live API and no live cron state;
-  # seconds. The env scrub keeps a caller's live WATCHDOG_* out of the suite.
+  # seconds. Its venv cases deliberately cross the local `wsl` bridge (a stub
+  # there would not test the context the alarm reproduced in; no service is
+  # contacted) and every tool stub is proven to win PATH first.
+  # The env scrub keeps a caller's live WATCHDOG_* out of the suite.
   FAILED="probeselftest"
 elif ! run_gate "watchdogselftest" env -u WATCHDOG_KANBAN_DB \
     bash ops/bin/test-watchdog-worktrees; then
