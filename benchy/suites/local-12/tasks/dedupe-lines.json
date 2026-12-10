@@ -1,0 +1,28 @@
+{
+  "task_id": "dedupe-lines",
+  "instruction": "Read names.txt in the workspace, one name per line. Write the distinct names to unique.txt in first-appearance order, one per line, each followed by exactly one newline; ignore blank lines.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "network": false,
+    "files": { "names.txt": "alpha\nbeta\nalpha\ngamma\nbeta\ndelta\n" }
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["unique.txt"],
+    "command": "python verify.py unique.txt",
+    "timeout_s": 120
+  },
+  "resources": { "cpus": 1.0, "memory_mb": 512, "disk_mb": 1024 },
+  "metadata": {
+    "category": "fixture",
+    "tags": ["local-12"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\nartifact = pathlib.Path(sys.argv[1])\nexpected = pathlib.Path('expected.txt').read_bytes()\nactual = artifact.read_bytes() if artifact.is_file() else b''\nif actual == expected:\n    print('PASS')\n    sys.exit(0)\nprint('FAIL')\nsys.exit(1)\n",
+      "expected.txt": "alpha\nbeta\ngamma\ndelta\n"
+    },
+    "gold_files": { "unique.txt": "alpha\nbeta\ngamma\ndelta\n" }
+  }
+}

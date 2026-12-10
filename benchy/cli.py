@@ -31,6 +31,7 @@ from benchy.hashing import canonical_json
 from benchy.launch import dashboard_source, dashboard_url
 from benchy.report import EvidenceService
 from benchy.states import RunStatus
+from benchy.suites import SuiteNotFound, list_suites, load_suite, validate_manifest_file
 
 EXIT_OK = 0
 EXIT_FAILED_MEASUREMENT = 1
@@ -222,7 +223,18 @@ def cmd_up(args: argparse.Namespace) -> int:
     settings = Settings.load(args.home)
     host = args.host or settings.host
     port = args.port or settings.port
-    app = create_app(settings, start_worker=True)
+    # One home is executed by one worker: a second `benchy up` used to start
+    # against the same ~/.benchy and revoke the first one's live leases as
+    # "worker restarted" (LEASE_LOST, t_84f3c7ef). Claim the home before the
+    # port is bound so the refusal is one named line, not a lifespan traceback.
+    context = AppContext.create(settings)
+    try:
+        context.worker.claim_home()
+    except BenchyError as exc:
+        print(f"error: {exc.detail}", file=sys.stderr)
+        context.close()
+        return EXIT_INFRA
+    app = create_app(settings, context=context, start_worker=True)
     url = dashboard_url(settings, host=host, port=port)
     print(f"Benchy {__version__} starting at {url}", flush=True)
     print(f"Dashboard: {url}", flush=True)
@@ -230,7 +242,10 @@ def cmd_up(args: argparse.Namespace) -> int:
     print("Press Ctrl-C to stop.", flush=True)
     if args.open:
         _open_dashboard(url)
-    uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    try:
+        uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    finally:
+        context.close()
     return EXIT_OK
 
 
@@ -602,9 +617,84 @@ def cmd_run_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_events_path(run_id: str, home: Optional[str]) -> str:
+    """Where this run's event log lives locally, if it lives here at all.
+
+    The CLI may be pointed at a remote ``--url``, so an absent local file is not
+    an error: the caller falls back to naming the command that streams it.
+    """
+    try:
+        settings = Settings.load(home, ensure=False)
+    except Exception:  # noqa: BLE001 - a summary must never fail on path lookup
+        return ""
+    candidate = settings.runs_dir / run_id / "events.jsonl"
+    return str(candidate) if candidate.is_file() else ""
+
+
+def _print_run_summary(payload: dict[str, Any], home: Optional[str] = None) -> None:
+    """A short, human-readable view of one run and where its evidence sits.
+
+    The denominator comes from the sealed report when the run has finished; an
+    unfinished run says so instead of showing a score it does not have yet.
+    """
+    run_id = str(payload.get("run_id") or "")
+    summary = payload.get("summary") or {}
+    denominator = summary.get("denominator") or {}
+    totals = payload.get("totals") or {}
+    bundle = payload.get("bundle") or {}
+    print(f"{'run':<10} {run_id}")
+    print(f"{'status':<10} {payload.get('status')}")
+    benchmark = payload.get("benchmark") or {}
+    if benchmark:
+        print(
+            f"{'benchmark':<10} {benchmark.get('benchmark_id')} {benchmark.get('version')}"
+            f" · {benchmark.get('task_count')} tasks · {benchmark.get('verifier_mode')}"
+        )
+    harness = payload.get("harness") or {}
+    if harness:
+        print(f"{'harness':<10} {harness.get('name')} {harness.get('version')}")
+    models = ", ".join(
+        str(model.get("model_id") or "") for model in payload.get("models") or []
+    )
+    if models:
+        print(f"{'model':<10} {models}")
+    if denominator:
+        print(
+            f"{'score':<10} {denominator.get('passed', 0)}/{denominator.get('scored', 0)} scored"
+            f" · {denominator.get('excluded', 0)} excluded"
+            f" · {denominator.get('score_display')}"
+        )
+    else:
+        print(
+            f"{'score':<10} not sealed yet · {totals.get('passed', 0)}/{totals.get('scored', 0)}"
+            f" scored · {totals.get('excluded', 0)} excluded"
+        )
+    cost_display = totals.get("cost_display") or display_cost(
+        float(totals.get("cost_usd") or 0.0), str(totals.get("cost_status") or "UNKNOWN")
+    )
+    print(f"{'cost':<10} {cost_display} · {totals.get('calls', 0)} calls")
+    if bundle.get("path"):
+        verified = "verified" if bundle.get("verified") else "NOT VERIFIED"
+        print(f"{'bundle':<10} {bundle['path']} · {verified}")
+    else:
+        print(f"{'bundle':<10} not sealed yet")
+    if bundle.get("digest"):
+        print(f"{'digest':<10} {bundle['digest']}")
+    for error in bundle.get("errors") or []:
+        print(f"{'evidence':<10} {error}")
+    report_ready = "ready" if payload.get("report_ready") else "not ready"
+    print(f"{'report':<10} {report_ready} · benchy run report {run_id} --format md")
+    events = _run_events_path(run_id, home)
+    print(f"{'events':<10} {events or f'benchy run watch {run_id}'}")
+
+
 def cmd_run_show(args: argparse.Namespace) -> int:
     client = _client(args)
-    _print(client.get(f"/runs/{args.run_id}"), args.json)
+    payload = client.get(f"/runs/{args.run_id}")
+    if args.json:
+        _print(payload, True)
+    else:
+        _print_run_summary(payload, getattr(args, "home", None))
     return EXIT_OK
 
 
@@ -1218,6 +1308,66 @@ def cmd_handoff_repair(args: argparse.Namespace) -> int:
         context.close()
 
 
+def cmd_suites_list(args: argparse.Namespace) -> int:
+    rows = list_suites()
+    if args.json:
+        _print(rows, True)
+        return EXIT_OK
+    for row in rows:
+        state = "valid" if row["valid"] else f"INVALID ({len(row['errors'])} violation(s))"
+        print(f"{row['name']}  {row['version']}  {row['counted']} counted  {state}")
+    return EXIT_OK
+
+
+def cmd_suites_show(args: argparse.Namespace) -> int:
+    try:
+        suite = load_suite(args.name)
+    except SuiteNotFound as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    payload = suite.summary()
+    if args.json:
+        _print(payload, True)
+        return EXIT_OK
+    print(
+        f"{payload['name']} {payload['version']} "
+        f"({payload['counted']} counted, {len(payload['excluded'])} excluded)"
+    )
+    print(payload["description"])
+    for task_id in payload["task_ids"]:
+        entry = payload["health"].get(task_id)
+        status = (
+            str(entry.get("status") or "unmeasured") if isinstance(entry, dict) else "unmeasured"
+        )
+        print(f"  {task_id:<22} {status}")
+    return EXIT_OK
+
+
+def cmd_suites_validate(args: argparse.Namespace) -> int:
+    try:
+        suite = load_suite(args.name)
+    except SuiteNotFound as exc:
+        if args.json:
+            _print({"suite": args.name, "path": "", "ok": False, "errors": [str(exc)]}, True)
+        else:
+            print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    errors = validate_manifest_file(suite.manifest_path)
+    ok = not errors
+    if args.json:
+        _print(
+            {"suite": suite.name, "path": str(suite.manifest_path), "ok": ok, "errors": errors},
+            True,
+        )
+    elif ok:
+        print(f"OK {suite.name}: {suite.counted} counted task(s), {len(suite.excluded)} excluded")
+    else:
+        print(f"INVALID {suite.name}: {len(errors)} violation(s)")
+        for error in errors:
+            print(f"  {error}")
+    return EXIT_OK if ok else EXIT_FAILED_MEASUREMENT
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="benchy", description=__doc__)
     parser.add_argument("--version", action="version", version=f"benchy {__version__}")
@@ -1485,6 +1635,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", required=True)
     p.add_argument("--repeats", type=int, default=3)
     p.set_defaults(func=cmd_benchmarks_health)
+
+    # suites (repository manifests: read-only, local context, no API)
+    suites = sub.add_parser("suites", help="repository suite manifests")
+    s_sub = suites.add_subparsers(required=True)
+    p = s_sub.add_parser("list", help="list repository suites")
+    common(p, needs_api=False)
+    p.set_defaults(func=cmd_suites_list)
+    p = s_sub.add_parser("show", help="show one suite manifest")
+    common(p, needs_api=False)
+    p.add_argument("name")
+    p.set_defaults(func=cmd_suites_show)
+    p = s_sub.add_parser("validate", help="validate one suite manifest (exit 1 on any violation)")
+    common(p, needs_api=False)
+    p.add_argument("name")
+    p.set_defaults(func=cmd_suites_validate)
 
     # models
     models = sub.add_parser("models", help="model catalog and endpoints")
