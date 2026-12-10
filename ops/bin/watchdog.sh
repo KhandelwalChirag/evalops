@@ -14,6 +14,14 @@ VENV_BROKEN='Shared .venv is broken (no working .venv/bin/python); rebuild it on
 # boundary this script was started from: cron runs it in git-bash, where the
 # Linux interpreter has to be reached through wsl.
 venv_sh() {
+  # Detect the shell, do not infer it from a path. `/mnt/c` can EXIST in
+  # git-bash on Windows (a bare /mnt directory) while `/mnt/c/...` still does
+  # not resolve to the C: drive, so `[ -d /mnt/c ]` says "we are in WSL" from a
+  # shell where the Linux interpreter is unreachable. That produced a
+  # permanent false "shared .venv is broken" alarm on 2026-12-10.
+  case "$(uname -s 2>/dev/null)" in
+    MSYS*|MINGW*|CYGWIN*) wsl bash -lc "$1"; return $? ;;
+  esac
   if [ -n "${WSL_DISTRO_NAME:-}" ] || [ -d /mnt/c ]; then bash -c "$1"
   else wsl bash -lc "$1"; fi
 }
