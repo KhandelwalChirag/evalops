@@ -64,10 +64,24 @@ fi
 
 INSTALL_PY="$PY_VERSION"
 INSTALL_PY_NOTE="system python3"
+
+# pipx builds each app venv from its own default interpreter, which need not be
+# $PATH's python3, so ask it rather than blaming the host version. The probe
+# runs with HOME in a throwaway dir: pipx creates its state directories on
+# first use, and a dry run must not write the caller's HOME.
+probe_pipx_python() {
+  local probe_home pipx_py
+  probe_home="$(mktemp -d 2>/dev/null || true)"
+  [ -n "$probe_home" ] || return 0
+  pipx_py="$(HOME="$probe_home" PIPX_HOME="$probe_home/pipx" \
+    PIPX_BIN_DIR="$probe_home/bin" \
+    pipx environment --value PIPX_DEFAULT_PYTHON 2>/dev/null || true)"
+  rm -rf "$probe_home"
+  printf '%s' "$pipx_py"
+}
+
 if [ "$INSTALLER" = "pipx" ]; then
-  # pipx builds each app venv from its own default interpreter, which need not
-  # be $PATH's python3. Ask it; fall back to the host version if it cannot say.
-  PIPX_PY="$(pipx environment --value PIPX_DEFAULT_PYTHON 2>/dev/null || true)"
+  PIPX_PY="$(probe_pipx_python)"
   if [ -n "$PIPX_PY" ] && [ -x "$PIPX_PY" ]; then
     INSTALL_PY="$("$PIPX_PY" -V 2>&1 | awk '{print $2}' || true)"
     INSTALL_PY="${INSTALL_PY:-unknown}"

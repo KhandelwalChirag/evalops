@@ -316,6 +316,31 @@ def test_install_pipx_path_checks_pipx_s_own_interpreter(tmp_path: Path):
     assert "Would run: pipx install" in output, output
 
 
+def test_install_dry_run_does_not_let_the_pipx_probe_write_home(tmp_path: Path):
+    """pipx creates state dirs on first use; asking it must not write the caller's HOME.
+
+    The hosted install-matrix caught this on Linux, where pipx is installed: the
+    dry run created $HOME only because the probe ran pipx out of it.
+    """
+    pipx_py = tmp_path / "python3.12"
+    pipx_py.write_text("#!/bin/sh\n" + _python_stub("3.12.5") + "\n", encoding="utf-8")
+    pipx_py.chmod(0o755)
+    bin_dir = _stub_bin(
+        tmp_path,
+        {
+            "python3": _python_stub("3.12.5"),
+            "git": "exit 0",
+            "pipx": 'mkdir -p "$HOME/pipx-state"\necho "' + pipx_py.as_posix() + '"',
+        },
+    )
+    env = _env_for(tmp_path, bin_dir, BENCHY_INSTALL_DRY_RUN="1")
+    result = _run(["bash", str(INSTALL)], env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "Install interpreter: Python 3.12.5" in output, output
+    assert not (tmp_path / "home").exists(), "the pipx probe wrote HOME"
+
+
 def test_install_pipx_path_refuses_a_3_10_pipx_interpreter(tmp_path: Path):
     """A pipx built on 3.10 fails late today; the script must refuse instead."""
     pipx_py = tmp_path / "python3.10"
