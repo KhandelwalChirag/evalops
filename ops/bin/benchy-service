@@ -14,8 +14,8 @@
 #
 # Usage: benchy-service {status|start|stop|restart|update|logs} [--dir DIR]
 #
-# Exit codes for `status`: 0 settled, 3 no server, 5 stale checkout or dirty
-# tree, 2 usage error.
+# Exit codes for `status`: 0 settled, 3 no server, 5 stale checkout, foreign
+# checkout or dirty tree, 2 usage error.
 set -uo pipefail
 
 SERVICE_DIR=${BENCHY_SERVICE_DIR:-/home/devstop/benchy-service}
@@ -123,13 +123,18 @@ cmd_status() {
   echo "origin/master (live)     : ${REMOTE_SHA:0:12}"
   echo "tracked dirt : $DIRTY file(s)"
 
-  local rc=0
+  local rc=0 foreign=0
   if [ "$cwd" != "$SERVICE_DIR" ]; then
-    echo "WARNING: not the service location (server cwd is $cwd, expected $SERVICE_DIR)"
+    echo "FOREIGN CHECKOUT: the listener was started from $cwd, not $SERVICE_DIR."
+    echo "               Whatever its HEAD, this is not the service: its worker owns"
+    echo "               the home and executes every run there (t_84f3c7ef)."
+    echo "               Fix: ops/bin/benchy-service stop && ops/bin/benchy-service start"
+    rc=5
+    foreign=1
   fi
-  if [ -n "$REMOTE_SHA" ] && [ "$HEAD_SHA" = "$REMOTE_SHA" ]; then
+  if [ "$foreign" = "0" ] && [ -n "$REMOTE_SHA" ] && [ "$HEAD_SHA" = "$REMOTE_SHA" ]; then
     echo "checkout    : SETTLED (server HEAD == origin/master)"
-  else
+  elif [ "$foreign" = "0" ]; then
     echo "STALE CHECKOUT: the server is executing ${HEAD_SHA:0:12}, not origin/master ${REMOTE_SHA:0:12}; ${BEHIND} commit(s) behind the checkout's own origin/master."
     echo "               Stale product code can exclude trials as INFRA_ENV (t_aaf8c3e9)."
     echo "               Fix: benchy-service update && benchy-service restart"
