@@ -22,9 +22,11 @@ uv run benchy up          # http://127.0.0.1:8787
 uv run pytest -q
 ```
 
-The demo requires no Docker, no API key, and no network. It uses a real fixture
-harness subprocess, the real per-trial gateway, real verifier commands, real
-artifact hashing, a real git repo, and a planted OOM.
+The demo requires no API key and no network. Docker is used when it is reachable;
+onboarding gates fail closed without it, so on a Docker-less machine set
+`BENCHY_RUNTIME=process` explicitly to run the fixture on the host. It uses a real
+fixture harness subprocess, the real per-trial gateway, real verifier commands,
+real artifact hashing, a real git repo, and a planted OOM.
 
 ---
 
@@ -204,8 +206,10 @@ uv run pytest tests/test_docker_integration.py -q
 uv run pytest tests/benchy -q
 
 # demo + offline verification, without the API
-uv run benchy demo
-uv run benchy verify ~/.benchy/runs/<run_id>/bundle
+# (its own home: the default ~/.benchy may be owned by a live `benchy up` worker,
+#  and one home admits one worker — t_84f3c7ef)
+uv run benchy demo --home /tmp/benchy-demo
+uv run benchy verify /tmp/benchy-demo/runs/<run_id>/bundle
 
 # API/OpenAPI
 uv run benchy up &

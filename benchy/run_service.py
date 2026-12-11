@@ -7,11 +7,13 @@ worker owns execution; finalization writes the report and portable evidence.
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 from dataclasses import replace
 from typing import Any, Mapping, Optional
 
+from benchy import build_info
 from benchy.artifacts import ArtifactStore, trial_artifact_name
 from benchy.config import Settings
 from benchy.filelock import exclusive_file_lock
@@ -181,7 +183,14 @@ class RunService:
             project_id=project_id,
             status=RunStatus.DRAFT,
             spec=sealed,
-            recovery={"preflight_exclusions": []},
+            # The build that submitted this run, kept outside the sealed spec so
+            # the spec hash (and idempotency) is unchanged. The report compares
+            # it with the build that finalised the run: a bundle must be able to
+            # say whether one process's code produced its own number (t_84f3c7ef).
+            recovery={
+                "preflight_exclusions": [],
+                "build": {"submitted": build_info.executing_identity()},
+            },
         )
         self.store.create_run(run, [])
         self.store.append_event(
@@ -416,12 +425,52 @@ class RunService:
             )
         return results
 
+    def _live_workers(self) -> list[dict[str, Any]]:
+        return self.store.live_workers(
+            ttl_s=max(15.0, float(self.settings.heartbeat_s) * 3),
+            host=socket.gethostname() or "localhost",
+        )
+
+    def foreign_worker(self) -> dict[str, Any] | None:
+        """The live worker that would execute this process's runs with other code.
+
+        ``None`` when no worker owns the home or when the owner is this build.
+        An unprovable build is a refusal: "some process, unknown code" is not a
+        measurement.
+        """
+        mine = build_info.executing_identity()
+        for worker in self._live_workers():
+            if build_info.same_build(worker.get("build"), mine) is not True:
+                return worker
+        return None
+
+    def ensure_single_build(self) -> None:
+        """Refuse to enqueue measurement work for a different build's worker.
+
+        ``handoff evaluate --wait`` used to create runs and wait on *any* worker
+        in the database; a stale ``benchy up`` from the shared checkout then
+        executed them with old code and the bundle could not say so
+        (t_84f3c7ef). One home, one build at a time is what this enforces.
+        """
+        other = self.foreign_worker()
+        if other is None:
+            return
+        mine = build_info.executing_identity()
+        raise Conflict(
+            "this home is owned by a different benchy build: the live worker is "
+            f"{build_info.describe(other.get('build'))} (pid {other.get('pid')}), "
+            f"this process is {build_info.describe(mine)}. Runs it executed would "
+            "be a mixed-code measurement, so nothing was enqueued. Stop that "
+            "worker (ops/bin/benchy-service stop) or run from its checkout."
+        )
+
     def start(self, run_id: str, *, reason: str = "user requested start") -> Run:
         run = self.store.get_run(run_id)
         if run.status is RunStatus.QUEUED or run.status is RunStatus.RUNNING:
             return run
         if run.status not in {RunStatus.DRAFT, RunStatus.PLANNED}:
             raise Conflict(f"run is {run.status.value}; it cannot start")
+        self.ensure_single_build()
         plan = run.plan or self.plan(run_id)
         run = self.store.get_run(run_id)
         if not plan.budget_ok:

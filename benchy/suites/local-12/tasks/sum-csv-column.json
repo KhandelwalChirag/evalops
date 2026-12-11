@@ -1,0 +1,28 @@
+{
+  "task_id": "sum-csv-column",
+  "instruction": "Read sales.csv in the workspace: a header row followed by region,units data rows. Write the sum of the units column to total.txt as a plain decimal integer followed by exactly one newline; do not include the header, a thousands separator, or any other text.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "network": false,
+    "files": { "sales.csv": "region,units\nnorth,12\nsouth,7\neast,25\nwest,6\n" }
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["total.txt"],
+    "command": "python verify.py total.txt",
+    "timeout_s": 120
+  },
+  "resources": { "cpus": 1.0, "memory_mb": 512, "disk_mb": 1024 },
+  "metadata": {
+    "category": "fixture",
+    "tags": ["local-12"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\nartifact = pathlib.Path(sys.argv[1])\nexpected = pathlib.Path('expected.txt').read_bytes()\nactual = artifact.read_bytes() if artifact.is_file() else b''\nif actual == expected:\n    print('PASS')\n    sys.exit(0)\nprint('FAIL')\nsys.exit(1)\n",
+      "expected.txt": "50\n"
+    },
+    "gold_files": { "total.txt": "50\n" }
+  }
+}
