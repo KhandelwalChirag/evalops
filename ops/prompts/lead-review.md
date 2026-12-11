@@ -14,6 +14,7 @@
 >   the lock. Stop.
 > - `held by …` with `LEAD_SWEEP_WRAPPER_PID` unset — you were started outside
 >   the wrapper and a foreign sweep owns the lock. Stop.
+> - `free` — no sweep holds the lock. Proceed with step 1.
 
 1. If `ops/STOP` exists, stop.
 2. Run `ops/bin/lead-sweep --plan`. It is read-only: it reads the `local-ci`

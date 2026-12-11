@@ -340,6 +340,7 @@ test_own_wrapper_lock_is_not_foreign() {
   printf 'wrapper_pid=%s\n' "${LEAD_SWEEP_WRAPPER_PID:-unset}"
   printf 'lock=%s\n' "${LEAD_SWEEP_LOCK:-unset}"
   printf 'lock_present=%s\n' "$([ -n "${LEAD_SWEEP_LOCK:-}" ] && [ -d "$LEAD_SWEEP_LOCK" ] && echo yes || echo no)"
+  printf 'owner_pid=%s\n' "$(sed -n 's/^pid=//p' "${LEAD_SWEEP_LOCK:-/nonexistent}/owner" 2>/dev/null | head -1)"
 } >"$(dirname "$0")/hermes.env"
 exit 0
 EOF
@@ -351,13 +352,19 @@ EOF
   local wrapper=$!
   wait "$wrapper"
   local rc=$?
-  local env_pid
+  local env_pid owner_pid
   env_pid=$(sed -n 's/^wrapper_pid=//p' "$dir/hermes.env" 2>/dev/null)
   [ "$rc" = 0 ] || { bad "$name" "run exited $rc: $(cat "$dir/run.out")"; return; }
   [ "$env_pid" = "$wrapper" ] \
     || { bad "$name" "LEAD_SWEEP_WRAPPER_PID='$env_pid' is not the wrapper pid $wrapper"; return; }
   grep -qx 'lock_present=yes' "$dir/hermes.env" \
     || { bad "$name" "LEAD_SWEEP_LOCK is not the held lock: $(cat "$dir/hermes.env")"; return; }
+  # The pid the wrapper exports must be the pid it wrote into the owner file.
+  # The probe reads the owner file, so a `$$` divergence between write_owner
+  # and the export would leave the whole fix silently dead in production.
+  owner_pid=$(sed -n 's/^owner_pid=//p' "$dir/hermes.env" 2>/dev/null)
+  [ "$owner_pid" = "$env_pid" ] \
+    || { bad "$name" "owner pid '$owner_pid' is not the exported wrapper pid '$env_pid'"; return; }
 
   # A live holder, owned by the pid an agent inside the wrapper would see.
   LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=6 "$SWEEP" --noop >"$dir/holder.out" 2>&1 &
@@ -380,6 +387,21 @@ EOF
     bad "$name" "own lock still prints a bare 'held by': $(cat "$dir/own.out")"
     kill "$holder" 2>/dev/null; return
   fi
+
+  # 2b. The probe describes the lock the wrapper exported in LEAD_SWEEP_LOCK,
+  #     not one derived from the probe's own state dir, and names that path. An
+  #     agent whose LEAD_SWEEP_STATE differs from the wrapper's still reads the
+  #     lock its parent holds (the knob the wrapper exports must be read).
+  local decoy="$dir/decoy-state"
+  mkdir -p "$decoy"
+  LEAD_SWEEP_WRAPPER_PID="$pid" LEAD_SWEEP_STATE="$decoy" \
+    LEAD_SWEEP_LOCK="$state/lead-sweep.lock" "$SWEEP" --probe >"$dir/exported.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "exported-lock probe exited $rc: $(cat "$dir/exported.out")"; kill "$holder" 2>/dev/null; return; }
+  grep -q "^own wrapper lock: pid=$pid " "$dir/exported.out" \
+    || { bad "$name" "exported lock not read from LEAD_SWEEP_LOCK: $(cat "$dir/exported.out")"; kill "$holder" 2>/dev/null; return; }
+  grep -qF "lock=$state/lead-sweep.lock" "$dir/exported.out" \
+    || { bad "$name" "probe does not name the exported lock path: $(cat "$dir/exported.out")"; kill "$holder" 2>/dev/null; return; }
 
   # 3. A different wrapper pid is a foreign sweep: `held by`, said out loud, and
   #    no own-lock line. The pass stops here.
@@ -409,10 +431,22 @@ EOF
     || { bad "$name" "prompt has no ownership test (LEAD_SWEEP_WRAPPER_PID): $prompt"; return; }
   grep -q 'own wrapper lock' "$prompt" \
     || { bad "$name" "prompt does not name the own-lock probe output"; return; }
+  grep -q '`free`' "$prompt" \
+    || { bad "$name" "prompt states no rule for the 'free' probe answer"; return; }
   if grep -qiE 'stop +(on +)?`?held by' "$prompt"; then
     bad "$name" "prompt still carries an unqualified 'stop on held by': $(grep -niE 'stop +(on +)?`?held by' "$prompt" | head -1)"
     return
   fi
+
+  # 6. POLICY.md is the document of record for Single flight. It must qualify
+  #    the held rule to another pid and state the own-wrapper case, or the two
+  #    documents can drift apart again and the written rule is the one that
+  #    loses a pass.
+  local policy="$HERE/../POLICY.md"
+  grep -q 'held by \*\*another pid\*\*' "$policy" \
+    || { bad "$name" "POLICY.md still states the unqualified held-by rule"; return; }
+  grep -q 'own wrapper lock' "$policy" \
+    || { bad "$name" "POLICY.md does not state the own-wrapper case"; return; }
   ok "$name"
 }
 

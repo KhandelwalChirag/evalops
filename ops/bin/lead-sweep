@@ -34,7 +34,10 @@
 #                                     the pid that owns the lock, so the agent can
 #                                     tell its own parent's lock from a foreign
 #                                     sweep's (t_2fddb1f3)
-#   LEAD_SWEEP_LOCK                   the lock path, exported for the same message
+#   LEAD_SWEEP_LOCK                   the lock path, exported for the same
+#                                     message; --probe describes this path when
+#                                     it is set, so the exported lock is the one
+#                                     named
 #   LEAD_SWEEP_HERMES                 hermes executable (default: found on PATH)
 #   LEAD_SWEEP_STALE_MINUTES          age at which a lock is abandoned (default: 45)
 #   LEAD_SWEEP_HOLD                   seconds --noop holds the lock (default: 2)
@@ -180,11 +183,11 @@ abandon_reason() {
 }
 
 lock_description() {
-  local profile pid since
-  profile="$(owner_field profile)"
-  pid="$(owner_field pid)"
-  since="$(owner_field since)"
-  [ -n "$since" ] || since="$(date -r "$LOCK" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo unknown)"
+  local dir="${1:-$LOCK}" profile pid since
+  profile="$(owner_field_in "$dir" profile)"
+  pid="$(owner_field_in "$dir" pid)"
+  since="$(owner_field_in "$dir" since)"
+  [ -n "$since" ] || since="$(date -r "$dir" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo unknown)"
   printf 'held by %s pid %s since %s\n' "${profile:-unknown}" "${pid:-unknown}" "$since"
 }
 
@@ -194,21 +197,22 @@ lock_description() {
 # `held by lead pid 78651` for the agent's own wrapper and the pass stood down
 # without reviewing or dispatching anything (t_2fddb1f3).
 own_wrapper_lock() {
-  local pid
+  local dir="${1:-$LOCK}" pid
   [ -n "${LEAD_SWEEP_WRAPPER_PID:-}" ] || return 1
-  pid="$(owner_field pid)"
+  pid="$(owner_field_in "$dir" pid)"
   [ -n "$pid" ] && [ "$pid" = "$LEAD_SWEEP_WRAPPER_PID" ]
 }
 
 # The own-lock counterpart of lock_description. It deliberately contains no
 # "held by": a stand-down check that greps for that phrase must not trip over
-# the agent's own wrapper.
+# the agent's own wrapper. The lock path is named from the lock being described,
+# which is the one the wrapper exported when LEAD_SWEEP_LOCK is set.
 own_lock_description() {
-  local since
-  since="$(owner_field since)"
-  [ -n "$since" ] || since="$(date -r "$LOCK" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo unknown)"
-  printf 'own wrapper lock: pid=%s profile=%s since=%s (LEAD_SWEEP_WRAPPER_PID)\n' \
-    "$(owner_field pid)" "$(owner_field profile)" "$since"
+  local dir="${1:-$LOCK}" since
+  since="$(owner_field_in "$dir" since)"
+  [ -n "$since" ] || since="$(date -r "$dir" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo unknown)"
+  printf 'own wrapper lock: pid=%s profile=%s since=%s lock=%s (LEAD_SWEEP_WRAPPER_PID)\n' \
+    "$(owner_field_in "$dir" pid)" "$(owner_field_in "$dir" profile)" "$since" "$dir"
 }
 
 write_owner() {
@@ -611,20 +615,24 @@ print("%s\t%s\t%s\t%s" % (d.get("headRefOid") or "", d.get("state") or "",
 case "$MODE" in
   probe)
     # Read-only: a probe never takes the lock and never disturbs a live sweep.
-    if [ -d "$LOCK" ]; then
+    # The wrapper exports LEAD_SWEEP_LOCK for the agent it starts; describe that
+    # path when it is set, so an agent whose own LEAD_SWEEP_STATE differs still
+    # reads the lock its parent holds (t_2fddb1f3).
+    PROBE_LOCK="${LEAD_SWEEP_LOCK:-$LOCK}"
+    if [ -d "$PROBE_LOCK" ]; then
       # The agent the wrapper started stands inside its own parent's lock. Tell
       # it apart from a foreign sweep here, from the exported owner pid, so the
       # answer does not depend on the agent reading the process tree.
-      if own_wrapper_lock; then
-        own_lock_description
+      if own_wrapper_lock "$PROBE_LOCK"; then
+        own_lock_description "$PROBE_LOCK"
       else
-        lock_description
+        lock_description "$PROBE_LOCK"
         if [ -n "${LEAD_SWEEP_WRAPPER_PID:-}" ]; then
-          printf '(foreign to LEAD_SWEEP_WRAPPER_PID=%s: another sweep owns the lock)\n' \
-            "$LEAD_SWEEP_WRAPPER_PID"
+          printf '(foreign to LEAD_SWEEP_WRAPPER_PID=%s: another sweep owns the lock at %s)\n' \
+            "$LEAD_SWEEP_WRAPPER_PID" "$PROBE_LOCK"
         fi
       fi
-      if [ -n "$(older_than "$LOCK")" ]; then
+      if [ -n "$(older_than "$PROBE_LOCK")" ]; then
         echo "(lock is older than ${STALE_MIN}m; a run would break it)"
       fi
       exit 0
