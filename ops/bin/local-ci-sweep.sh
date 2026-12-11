@@ -51,7 +51,9 @@
 #   LOCAL_CI_HOSTED_EXCEPTIONS       bootstrap exception file for the hosted gate
 #                                    (default: sibling ../ci/hosted-gate-exceptions)
 #   LOCAL_CI_BOARD_DB                board DB read for card-note review evidence
-#                                    (default: HERMES_KANBAN_DB, then the benchy board)
+#                                    (default: HERMES_KANBAN_DB, then the benchy
+#                                    board at the spelling that exists on this
+#                                    host -- see review-gate.sh)
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 ROOT="${LOCAL_CI_ROOT:-/mnt/c/Users/hkhan/evalops}"
@@ -98,7 +100,7 @@ REVIEW_LIB="$SELF_DIR/review-gate.sh"
 [ -f "$REVIEW_LIB" ] || REVIEW_LIB="$ROOT/ops/bin/review-gate.sh"
 # shellcheck source=review-gate.sh
 . "$REVIEW_LIB" 2>/dev/null || { echo "local-ci-sweep: cannot load $REVIEW_LIB" >&2; exit 2; }
-RG_BOARD_DB="${LOCAL_CI_BOARD_DB:-$RG_BOARD_DB}"
+RG_BOARD_DB="${LOCAL_CI_BOARD_DB:-${RG_BOARD_DB:-}}"
 
 # free | held | stale. Staleness is aged from the owner's heartbeat, not from
 # `kill -0`: a run started in another pid namespace is alive there but invisible

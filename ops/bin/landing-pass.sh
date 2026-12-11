@@ -59,7 +59,9 @@
 #                            <repo>/ops/ci/hosted-gate-exceptions)
 #   LANDING_REVIEW_LIB       POLICY rules 2/3 (default sibling review-gate.sh)
 #   LANDING_BOARD_DB         board DB read for card-note review evidence
-#                            (default HERMES_KANBAN_DB, then the benchy board)
+#                            (default HERMES_KANBAN_DB, then the benchy board at
+#                            the spelling that exists on this host -- see
+#                            review-gate.sh)
 #   LANDING_HOSTED_POLL      seconds between hosted polls (default 30)
 #   LANDING_HOSTED_TIMEOUT   seconds to wait for a hosted green (default 2700)
 #   LANDING_HEARTBEAT_SECONDS lock heartbeat while the pass holds it (default 60)
@@ -132,7 +134,7 @@ HCG_EXCEPTIONS="${LANDING_HOSTED_EXCEPTIONS:-$(cd "$(dirname "$HOSTED_LIB")/.." 
 REVIEW_LIB="${LANDING_REVIEW_LIB:-$SELF_DIR/review-gate.sh}"
 [ -f "$REVIEW_LIB" ] || REVIEW_LIB="$ROOT/ops/bin/review-gate.sh"
 RG_GH="$GH_BIN"
-RG_BOARD_DB="${LANDING_BOARD_DB:-$RG_BOARD_DB}"
+RG_BOARD_DB="${LANDING_BOARD_DB:-${RG_BOARD_DB:-}}"
 # shellcheck source=review-gate.sh
 . "$REVIEW_LIB" 2>/dev/null || { echo "landing-pass: cannot load $REVIEW_LIB" >&2; exit 2; }
 

@@ -99,4 +99,21 @@ if ! "$GH_BIN" pr view "$PR" --json reviews 2>/dev/null \
   echo "review-sign: the review was posted but the marker is not on PR #$PR at ${SHA:0:12}; not claiming a record" >&2
   exit 1
 fi
+
+# The head is read again after the post, for the reason the header states: the
+# marker names the revision the reviewer actually saw, so a push during the post
+# leaves a record of a tree nobody merged-worthy -- a merge path would refuse it,
+# and the reviewer has to sign the new head. Measured before this read existed:
+# a stub gh handing out two different SHAs got exit 0 and a marker on the old
+# head (t_829d370c, t_f8165e23). An unreadable head is not a moved head, so that
+# arm warns instead of failing a post that already verified.
+SHA_NOW=$("$GH_BIN" pr view "$PR" --json headRefOid -q .headRefOid 2>/dev/null)
+case "$SHA_NOW" in
+  ''|*[!0-9a-f]*)
+    echo "review-sign: review recorded on PR #$PR at ${SHA:0:12}, but the head could not be re-read; check it before relying on the record" >&2 ;;
+  "$SHA") : ;;
+  *)
+    echo "review-sign: the head of PR #$PR moved while the review was posting (${SHA:0:12} -> ${SHA_NOW:0:12}); the marker names ${SHA:0:12}, which is not the head -- re-sign the new head" >&2
+    exit 1 ;;
+esac
 echo "review recorded: PR #$PR at ${SHA:0:12} (reviewer=$ROLE verdict=$VERDICT)"

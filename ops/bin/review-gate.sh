@@ -32,15 +32,64 @@
 # a refusal is visible instead of silent.
 #
 # Knobs: RG_GH (gh binary), RG_HELPER (review-evidence.py), RG_BOARD_DB (the
-# board DB read for card notes), RG_PY (python3).
+# board DB read for card notes), RG_BOARD_DB_DEFAULT (where the board lives when
+# nothing names it), RG_BOARD_DB_MNT (the Windows drive mount root), RG_PY
+# (python3).
 
 RG_GH="${RG_GH:-gh}"
 RG_PY="${RG_PY:-python3}"
 RG_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 RG_HELPER="${RG_HELPER:-$RG_DIR/review-evidence.py}"
-# Same board as the kanban tooling and the watchdog read; overridable for tests,
-# which point it at a scratch database (or at nothing at all).
-RG_BOARD_DB="${RG_BOARD_DB:-${HERMES_KANBAN_DB:-C:/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/kanban.db}}"
+
+# The board DB is the same one the kanban tooling and the watchdog read; the
+# knobs exist so a test can point it at a scratch database (or at nothing).
+#
+# The default is a Windows path because the board is a Windows artifact, but
+# every merge path runs inside WSL, where `C:/...` is not a path at all. That is
+# not a cosmetic mismatch: `review-evidence.py`'s card_notes() found no board,
+# returned nothing, and POLICY's card-note form of the record silently vanished
+# on the host that merges -- five of 28 open PRs (#216 #190 #188 #181 #153) were
+# refused for a review they carried, with a log line reading "no approving
+# verdict on card t_...". The suite missed it because every case passes
+# LOCAL_CI_BOARD_DB/RG_BOARD_DB explicitly: a green suite and a broken default
+# (t_f8165e23).
+#
+# So the default is resolved against the filesystem instead of assumed: the
+# first candidate that exists wins; a drive-letter candidate is also tried at
+# its POSIX spelling (/mnt/<drive>/... under WSL, /<drive>/... under Git for
+# Windows); and when nothing exists the first candidate is kept verbatim, so a
+# refusal still names the board it looked for and never silently reviews
+# against some other file.
+RG_BOARD_DB_DEFAULT="${RG_BOARD_DB_DEFAULT:-C:/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/kanban.db}"
+# The drive mount root is a knob so the drive-spelling rule below is exercisable
+# on a host with no /mnt at all (the Ubuntu CI runner), where the WSL branch
+# would otherwise be untested code.
+RG_BOARD_DB_MNT="${RG_BOARD_DB_MNT:-/mnt}"
+
+# rg_board_db_path <candidate>... -> <path>. Nothing is written; existence is
+# the whole test. `C:/x` is a spelling, not a location, so it is translated
+# before it is believed.
+rg_board_db_path() {
+  local c rest drive alt
+  for c in "$@"; do
+    [ -n "$c" ] || continue
+    [ -e "$c" ] && { printf '%s' "$c"; return 0; }
+  done
+  for c in "$@"; do
+    [ -n "$c" ] || continue
+    case "$c" in
+      [A-Za-z]:/*)
+        drive=$(printf '%s' "${c%%:*}" | tr 'A-Z' 'a-z')
+        rest=${c#?:}
+        for alt in "$RG_BOARD_DB_MNT/$drive$rest" "/$drive$rest"; do
+          [ -e "$alt" ] && { printf '%s' "$alt"; return 0; }
+        done ;;
+    esac
+  done
+  for c in "$@"; do [ -n "$c" ] && { printf '%s' "$c"; return 0; }; done
+  printf '%s' "$RG_BOARD_DB_DEFAULT"
+}
+RG_BOARD_DB=$(rg_board_db_path "${RG_BOARD_DB:-}" "${HERMES_KANBAN_DB:-}" "$RG_BOARD_DB_DEFAULT")
 
 review_why=""
 

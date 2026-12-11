@@ -44,7 +44,9 @@
 #   LEAD_SWEEP_PENDING_STALE_MINUTES  a `pending` with no live run behind it is
 #                                     absent after this many minutes (default: 20)
 #   LEAD_SWEEP_BOARD_DB               board DB read for card-note review evidence
-#                                     (default HERMES_KANBAN_DB, then the benchy board)
+#                                     (default HERMES_KANBAN_DB, then the benchy
+#                                     board at the spelling that exists on this
+#                                     host -- see review-gate.sh)
 #
 # Exit codes: 0 when the sweep ran, when the lock was held by someone else
 # (that is a normal no-op, not an error), when --probe reported state, or when
@@ -139,7 +141,7 @@ REVIEW_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/review-gate.sh"
   exit 2
 }
 RG_GH="$GH_BIN"
-RG_BOARD_DB="${LEAD_SWEEP_BOARD_DB:-$RG_BOARD_DB}"
+RG_BOARD_DB="${LEAD_SWEEP_BOARD_DB:-${RG_BOARD_DB:-}}"
 
 ACQUIRED=0
 HB_PID=""
