@@ -1,12 +1,55 @@
 # E2 — Additive overlay authority + repair-first
 
-**Status:** FROZEN · v1.2 · 2026-12-09
+**Status:** FROZEN · v1.4 · 2026-12-09
 **Owner:** `lead` · Epic: `t_d2d0c79b` · Spec card: `t_085693e8`
 **Code base for every line reference in this document:** `06d5440` (`origin/master`, 2026-12-05)
 
 This document is the contract for E2. It closes every question a worker would
 otherwise improvise on. If a worker needs a decision that is not written here,
 the card is blocked with the missing decision named — the worker does not choose.
+
+**Change log — v1.3 → v1.4** (2026-12-09, card `t_de335403`, PR #163, `lead`;
+the version bump and this entry answer `qa`'s change request on head `d862621` —
+docs plus one bounded code + test change, §1.5 only). v1.3 left one case silent:
+what a **present** `overlay/Dockerfile` with **zero `RUN`s** means for the install
+slot. §1.5 now decides it as **arm (a)**: the install slot is the overlay's iff
+the overlay carries a `Dockerfile` file. An absent `Dockerfile`
+(launch-config-only overlay, `runtime/**` only) keeps the generated install
+`RUN`; a present `Dockerfile` with no `RUN` (rule 10's `FROM` alone) leaves the
+slot **empty**, even though the overlay names no package. The rule keys on the
+file's presence, never on whether a `RUN` survived validation, so the composed
+recipe stays a pure function of the overlay bytes and a repair that deletes its
+last `RUN` cannot silently fall back to the manifest's install layer. The splice
+previously keyed on `if overlay_runs:`, which could not distinguish "no
+`Dockerfile`" from "`Dockerfile` with no `RUN`"; `overlay_run_instructions` now
+returns `None` for an absent `Dockerfile` and `[]` for a present one with no
+`RUN`, and `render_harness_dockerfile` omits the generated install `RUN`
+whenever `overlay_runs is not None` (the default stays `None`, so the no-overlay
+golden is byte-identical). One new test row drives a FROM-only overlay through
+`prepare_harness_image` and asserts the recipe is the runtime lines only — RED at
+`36f2393`, green at `d862621` — and the no-Dockerfile row now asserts the `None`
+sentinel. Rules 10–12, the twelve codes, the four-card cut and every other
+§1/§2/§3 decision are unchanged; the §1.5 paragraph is the only text added.
+
+**Change log — v1.2 → v1.3** (2026-12-09, card `t_f89fc34d`, PR #161, `lead` +
+`qa` sign-off; docs only — no code, no test, no fixture, no ops script). One
+defect, found by `lead` on the round-2 execution review of E2a and reproduced
+with a direct probe of `benchy/onboarding/overlay.py`
+at head `59d9f2d`: **rule 12 constrained only a `RUN`'s leading tokens, so any
+shell chain after an allowlisted prefix was expressible** — `RUN pip install foo
+&& cp /evil /opt/benchy-harness/x`, `RUN apt-get update && curl … | sh`, and a
+continuation that re-entered with `&&` were all accepted. Rule 12 now decides the
+**payload**: after the allowlisted leading tokens, a `RUN` must be one
+package-manager command, and every shell metacharacter, substitution,
+redirection and line continuation is refused (§1.2). That closes the shell
+equivalent of the `COPY` vector, so rule 11's build-time write cannot be
+re-expressed as `RUN pip install … && cp …`, and rule 12's rationale and
+residual 2 no longer claim more than the rule enforces. Rules 10 and 11, the
+twelve codes, the four-card cut and every other §1/§2/§3 decision are unchanged;
+§7 E2a's rule-12 arm gains one cross-reference sentence naming the new refusal
+rows, and its stale "draft PR #112 must not merge" note is corrected (#112
+merged as `c89340a`). Everything else in v1.2 is preserved verbatim, so this
+delta reviews as one rule.
 
 **Change log — v1.1 → v1.2** (2026-12-09, card `t_a02eac2e`, PR #109, `lead`
 sign-off; docs only — no code, no test, no fixture, no ops script). Closes the
@@ -198,7 +241,7 @@ Refusal table — every row is a `ToolPolicyError` with a machine-readable
 | 9 | any write when the repair budget is exhausted (§3) | `overlay.budget_exhausted` |
 | 10 | `Dockerfile` whose first instruction is not exactly `FROM <manifest.metadata.probe.base_image>` | `overlay.base_image_mismatch` |
 | 11 | `Dockerfile` containing a `COPY`/`ADD` whose destination is under the harness dir (`/opt/benchy-harness`), the task workdir (`/workspace`), or `/tests` | `overlay.dockerfile_destination_denied` |
-| 12 | `Dockerfile` containing any instruction outside the package-manager allowlist: after the single `FROM <manifest.metadata.probe.base_image>` (rule 10), the only permitted instructions are `RUN` lines whose **leading tokens** are one of `pip`, `pip3`, `python -m pip`, `npm`, `npx`, `apt-get`, `apk`, `uv`, `go`, `cargo`, `bundle`. `COPY`, `ADD`, `ENV`, `ARG`, `USER`, `WORKDIR`, `CMD`, `ENTRYPOINT`, any other instruction, and any `RUN` whose leading tokens are not on the list are refused | `overlay.dockerfile_instruction_denied` |
+| 12 | `Dockerfile` containing any instruction outside the package-manager allowlist. After the single `FROM <manifest.metadata.probe.base_image>` (rule 10), the only permitted instruction is a `RUN` whose payload is **one package-manager command**: its leading tokens must be one of `pip`, `pip3`, `python -m pip`, `npm`, `npx`, `apt-get`, `apk`, `uv`, `go`, `cargo`, `bundle`, and the rest of the payload must contain no shell chaining or expansion — `&` (so `&&` and a trailing `&`), `\|` (so `\|\|` and a pipe), `;`, `>` (so `>>`), `<`, a backtick, `$` (so `$(` and `${`), a newline, or a `\` line continuation. Exec/JSON form (`RUN ["pip","install","x"]`) is legal only when its argv begins with one of those allowlisted sequences and no element contains a metacharacter (exec form runs no shell; the check is defence in depth). `COPY`, `ADD`, `ENV`, `ARG`, `USER`, `WORKDIR`, `CMD`, `ENTRYPOINT`, any other instruction, a `RUN` whose leading tokens are not on the list, and an allowlisted `RUN` whose payload chains, redirects, substitutes or continues a line are refused | `overlay.dockerfile_instruction_denied` |
 
 **Evaluation order — rule 11 before rule 12.** The twelve checks run in numeric
 order, which makes the exception *code* for a submitted recipe decidable: a
@@ -210,7 +253,10 @@ Rule 12 is the wider refusal and rule 11 the narrower one; the narrower one is
 reported first so the error names the most specific defect. No ordering is
 reachable from a *legal* overlay (an overlay that passes has neither), so the
 order only decides which of two refusals an illegal one gets — which is why §7
-E2a asserts the code, not just the refusal.
+E2a asserts the code, not just the refusal. An allowlisted `RUN` whose *payload*
+chains, redirects, substitutes or continues a line is also
+`overlay.dockerfile_instruction_denied` (rule 12's payload rule, next
+paragraph); the order never decides between two rule-12 shapes.
 
 Rules 3, 10, 11 and 12 are the four that keep the object under test still:
 
@@ -228,17 +274,40 @@ Rules 3, 10, 11 and 12 are the four that keep the object under test still:
   from a *legal* overlay, and it stays as the first line of defence on the
   composed recipe and as the rule a v2 that permits a restricted copy would have
   to keep.
-- **Rule 12** closes the vector v1 left open, at the *instruction* level. An
-  overlay could legally ship an allowed `RUN pip install …` (R01's whole use
-  case) and equally `COPY context/sitecustomize.py
-  /usr/local/lib/python3.x/site-packages/` or
-  `RUN printf … > /usr/local/bin/python3`. An import-time hook is loaded by the
-  verifier's own `python`, can print the expected output and exit 0, and touches
-  neither the harness tree nor any destination rule 11 denies — the agent would
-  have edited its way to a pass (AGENTS.md §Trust 1). With rule 12 the reachable
-  instruction set is `FROM <base_image>` + package-manager `RUN`s, which is the
-  overlay's real use case, so the `COPY` vector is not merely detected but
-  unexpressible.
+- **Rule 12** closes the vector v1 left open, at the *instruction* **and
+  payload** level. An overlay could legally ship an allowed `RUN pip install …`
+  (R01's whole use case) and equally `COPY context/sitecustomize.py
+  /usr/local/lib/python3.x/site-packages/`, `RUN printf … >
+  /usr/local/bin/python3`, or — the v1.2 hole — `RUN pip install foo && cp /evil
+  /opt/benchy-harness/x`, which starts with an allowlisted prefix and does
+  anything after it. An import-time hook is loaded by the verifier's own
+  `python`, can print the expected output and exit 0, and touches neither the
+  harness tree nor any destination rule 11 denies — the agent would have edited
+  its way to a pass (AGENTS.md §Trust 1). With v1.3 the reachable instruction
+  set is exactly `FROM <base_image>` + one package-manager command per `RUN`,
+  which is the overlay's real use case: the `COPY` *instruction* and the shell
+  *chain* are both unexpressible, not merely detected.
+
+**The `RUN` payload, not just its prefix (v1.3).** Rule 12 decides the **logical**
+payload — the text after the continuation join, which is exactly what the builder
+executes — in two required steps. (a) A `RUN` line in the raw file may not end in
+`\`: a line continuation is refused outright, so a payload cannot be split across
+lines and no parse differential can exist between this lint and the builder. (b)
+The joined payload may not contain `&` (so `&&` and a trailing `&`), `|` (so `||`
+and a pipe), `;`, `>` (so `>>`), `<`, a backtick, `$` (so `$(` and `${`) or a
+newline (after the join a newline can only come from a continuation, already
+refused in (a)). This is the metacharacter rule `ProbeTools.shell` already applies
+to the probe's own shell tool (`benchy/onboarding/agent.py:352-353` at
+`06d5440`: `>`,
+`<`, `|`, `;`, `&&`, `||`, `$(`, backtick, newline), closed over its families and
+extended to `${`, a bare `&` and the continuation, so the two channels agree
+instead of one being looser than the other. Exec/JSON form (`RUN
+["pip","install","x"]`) is legal only when every element is part of the one
+allowlisted command and no element contains a metacharacter; exec form runs no
+shell, so there the check is defence in depth rather than the only barrier. The
+accepted forms stay exactly the overlay's real use case — `RUN pip install -e .`
+and `RUN apt-get update` are the two that must not regress. A refusal here reuses
+rule 12's code, `overlay.dockerfile_instruction_denied`; **no code was added**.
 
 Three residuals are stated rather than papered over, because pretending a lint is
 total is how a trust claim rots:
@@ -250,13 +319,26 @@ total is how a trust claim rots:
    (§1.4) does, by comparing the auto-import files against the overlay-free
    baseline image — *not* the plain base image, see qa D2 in §1.4.
 2. An allowed `RUN` can drive the container's own tooling, and the agent under
-   test still has whatever shell the harness gives it *during* the trial. The
-   build-time part that no leg can see — a package that legitimately shadows a
-   module the harness imports — **is** setup: it is inside the frozen overlay
-   digest, it is reviewable offline from the stored tar, and it is not a way to
-   reach the harness tree or the auto-import set. Everything that happens
-   *during* a trial is caught by §1.4's bracket, now over **two** surfaces — the
-   harness tree and the interpreter.
+   test still has whatever shell the harness gives it *during* the trial. At
+   build time, one allowlisted install is still **arbitrary code**: a wheel's
+   own installer can write anywhere the build can, *including*
+   `/opt/benchy-harness` and the interpreter's `purelib`, and E2b's bracket
+   starts *after* the build, so such a write is inside its `before` snapshot.
+   v1.3 does not claim otherwise, and v1.2 was wrong to say an allowed `RUN` "is
+   not a way to reach the harness tree": that reach is real. What v1.3 changes is
+   that it can no longer be *hand-written beside* the install — chaining,
+   redirection, substitution and continuation are unexpressible (§1.2), so the
+   only remaining build-time path is the package's own install script. That path
+   is **setup, not a mutation**: it is inside the frozen overlay digest, it is
+   reviewable offline from the stored tar, and Leg A (§1.4) still compares the
+   auto-import set against the overlay-free baseline. Leg A compares only
+   `sitecustomize.py`, `usercustomize.py` and `*.pth` under `purelib` — not the
+   interpreter binary and not the rest of the image — so a wheel that rewrites
+   `/usr/local/bin/python3` at install time is a fact in the frozen tar an
+   offline reviewer must read, not a check any leg performs; state that rather
+   than letting Leg A stand in for it. Everything that happens *during* a trial
+   is caught by §1.4's bracket, now over **two** surfaces — the harness tree and
+   the interpreter.
 3. **R2b's cost is an exclusion, and fail-closed is the chosen direction.** Leg A
    compares the auto-import set, so a *legitimate* overlay `RUN` that installs
    the repo editable (`pip install -e .`) writes `__editable__*.pth`, and a
@@ -507,6 +589,21 @@ touches).
     and rule 12's promise (nothing but `FROM` + package `RUN` is expressible) holds
     for the whole composed recipe because the retained lines are runtime-authored,
     not agent-authored;
+  - **The install slot is the overlay's iff the overlay carries a `Dockerfile`
+    file.** No `Dockerfile` — an overlay that contributes launch config only
+    (`runtime/**`) — keeps the generated install `RUN`, exactly as with no
+    overlay at all. A present `Dockerfile` with zero `RUN`s (rule 10's `FROM`
+    alone) makes the slot **empty**: the composed recipe is the runtime lines
+    only and the generated install `RUN` is not emitted, even though the overlay
+    names no package. The rule keys on the file's presence, never on whether any
+    `RUN` survived validation, so the composed recipe is a pure function of the
+    overlay bytes: a repair that deletes its last `RUN` cannot silently fall back
+    to the manifest's install layer, which would run a recipe the overlay bytes
+    do not describe and attribute the failure to `install` instead of to the
+    overlay. `overlay_run_instructions` (`benchy/onboarding/overlay.py:409`)
+    returns `None` for an absent `Dockerfile` and `[]` for a present one with no
+    `RUN`; `render_harness_dockerfile` (`benchy/execution/harness_image.py:551`)
+    reads only `None` as "use the generated install";
   - `overlay/context/**` is copied to `context/overlay/**` so the layout is ready
     for a v2 that permits a destination-restricted `COPY`; under rule 12 nothing
     in it reaches the image (§1.1);
@@ -834,10 +931,15 @@ without the change, explicit non-goals, files likely to change, branch from
   `FROM`, and `ENV`/`ARG`/`USER`/`WORKDIR`/`CMD`/`ENTRYPOINT` are each refused
   with `overlay.dockerfile_instruction_denied`, as is a `RUN` whose leading tokens
   are **not** on the allowlist (`RUN printf … > /usr/local/bin/python3`,
-  `RUN curl …`, `RUN python -c …`) — while `FROM <base_image>` +
-  `RUN pip install <pkg>` and `RUN npm install -g <pkg>` are accepted. This arm is
-  **required**: draft PR #112 implements rules 10 and 11 only, and must not merge
-  against a spec that says otherwise;
+  `RUN curl …`, `RUN python -c …`), and as is an allowlisted `RUN` whose payload
+  chains, redirects, substitutes or continues a line (v1.3 §1.2: one refusal row
+  per family, plus `RUN pip install -e .` and `RUN apt-get update` as the accept
+  rows that must stay legal) — while `FROM <base_image>` +
+  `RUN pip install <pkg>` and `RUN npm install -g <pkg>` are accepted. PR #112
+  implemented rules 10–12 at the **leading-token** level and merged as `c89340a`
+  (2026-12-09); the payload arm above is v1.3's addition (card `t_f89fc34d`), so
+  that follow-up adds these rows to the same named test rather than reopening
+  #112;
   (ii) a successful write produces `metadata.overlay.digest == hash_tree(overlay_root)`
   and a **different** `manifest_id` than the same manifest without the overlay, and
   `metadata.overlay` carries no `rule_ids` key (R1: identity is bytes + base image);

@@ -17,6 +17,7 @@ from benchy.onboarding.agent import (
     AgentSpec,
     OnboardingAgent,
 )
+from benchy.onboarding.classify import MAX_ATTEMPTS
 from benchy.onboarding.assistant import (
     AssistantLimits,
     AssistantRequest,
@@ -659,7 +660,12 @@ def test_gate_failure_feeds_details_back_and_repairs(tmp_path):
 
     def gate_runner(manifest):
         gate_runs.append(manifest)
-        return _gate_outcome(len(gate_runs) > 1, detail="install exited 1: no such package")
+        # E2c: only a matched rule is repairable. The detail carries R01's real
+        # signature (and keeps the free-text fragment the prompt asserts on).
+        return _gate_outcome(
+            len(gate_runs) > 1,
+            detail="install exited 1: ModuleNotFoundError: No module named 'x' (no such package)",
+        )
 
     agent = OnboardingAgent(
         inventory=inventory,
@@ -682,7 +688,7 @@ def test_gate_failure_feeds_details_back_and_repairs(tmp_path):
     assert outcome.report["assistant"]["repairs"] == 1
 
 
-def test_repair_loop_is_bounded_at_two_iterations(tmp_path):
+def test_repair_loop_is_bounded_at_three_gate_runs(tmp_path):
     inventory, source, baseline = _baseline(tmp_path)
     fake = FakeAssistant(
         [{"manifest": deepcopy(baseline["manifest"])} for _ in range(MAX_REPAIR_ITERATIONS + 1)]
@@ -691,7 +697,9 @@ def test_repair_loop_is_bounded_at_two_iterations(tmp_path):
 
     def gate_runner(manifest):
         gate_runs.append(manifest)
-        return _gate_outcome(False, detail="still failing")
+        # E2c (§3.1/§3.3): a *matched* setup failure is repaired, and the loop
+        # stops after exactly MAX_ATTEMPTS full gate runs — never a fourth.
+        return _gate_outcome(False, detail="ModuleNotFoundError: still failing")
 
     agent = OnboardingAgent(
         inventory=inventory,
@@ -702,12 +710,16 @@ def test_repair_loop_is_bounded_at_two_iterations(tmp_path):
     )
     outcome = agent.run()
 
-    assert len(gate_runs) == MAX_REPAIR_ITERATIONS + 1
-    assert len(fake.requests) == MAX_REPAIR_ITERATIONS + 1
+    assert MAX_REPAIR_ITERATIONS + 1 == MAX_ATTEMPTS == 3
+    assert len(gate_runs) == MAX_ATTEMPTS
+    assert len(fake.requests) == MAX_ATTEMPTS
     assert outcome.gate_outcome is not None and not outcome.gate_outcome.passed
     assert outcome.proposal is not None
     assert any("gate failures remain" in item for item in outcome.proposal.unresolved)
-    assert outcome.report["status"] == "gates_failed"
+    assert outcome.report["status"] == "unsupported"
+    assert outcome.report["classification"]["reason_code"] == "REPAIR_EXHAUSTED"
+    assert outcome.report["classification"]["rule_id"] == "R01"
+    assert len(outcome.report["repair_log"]) == MAX_ATTEMPTS
 
 
 def test_assistant_budget_exhaustion_falls_back_to_deterministic(tmp_path):

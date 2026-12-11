@@ -12,6 +12,9 @@ site-*/
 .evalops/
 .benchy/
 benchy.db
+# Build-time commit stamp: written into the wheel build tree, never committed.
+# A stray copy in the working tree would shadow live git identity.
+benchy/_build_stamp.json
 probes/
 .env
 .worktrees/

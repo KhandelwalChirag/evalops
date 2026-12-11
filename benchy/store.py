@@ -12,6 +12,7 @@ only place SQL lives.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -48,8 +49,9 @@ from benchy.domain import (
     Trial,
 )
 from benchy.errors import Conflict, NotFound
-from benchy.hashing import canonical_json, now
-from benchy.states import LeaseStatus, RunStatus, TrialState
+from benchy.gate_diagnostics import classify_gate_report
+from benchy.hashing import canonical_json, now, sha256_json
+from benchy.states import LeaseStatus, ManifestStatus, RunStatus, TrialState
 
 _SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -94,6 +96,22 @@ CREATE TABLE IF NOT EXISTS harnesses (
   frozen_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_harnesses_project ON harnesses(project_id, status);
+
+-- Every gate run ever recorded for a manifest, including re-probes. The
+-- `harnesses` row is the record of record (and is what a run reads), so a
+-- re-gate appends here instead of rewriting that row.
+CREATE TABLE IF NOT EXISTS harness_gate_attempts (
+  attempt_id TEXT PRIMARY KEY,
+  manifest_id TEXT NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  verdict TEXT NOT NULL DEFAULT '',
+  failure_class TEXT NOT NULL DEFAULT '',
+  report_json TEXT,
+  attempted_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_harness_gate_attempts_manifest
+  ON harness_gate_attempts(manifest_id, attempted_at);
 
 CREATE TABLE IF NOT EXISTS benchmarks (
   benchmark_id TEXT PRIMARY KEY,
@@ -503,6 +521,23 @@ CREATE TABLE IF NOT EXISTS node_placements (
 CREATE INDEX IF NOT EXISTS idx_node_placements_node ON node_placements(node_id, status);
 CREATE INDEX IF NOT EXISTS idx_node_placements_run ON node_placements(run_id);
 
+-- One home (one SQLite database) may be executed by ONE worker process.
+-- A second `benchy up` used to start happily against the same ~/.benchy and,
+-- on its own startup, revoke the first worker's live leases as
+-- "worker restarted" — a measurement corruption that reads as LEASE_LOST
+-- (t_84f3c7ef). The row carries the worker's build identity so a caller can
+-- also refuse to submit work that a different build would execute.
+CREATE TABLE IF NOT EXISTS workers (
+  worker_key TEXT PRIMARY KEY,
+  host TEXT NOT NULL,
+  pid INTEGER NOT NULL,
+  holder_id TEXT NOT NULL,
+  build_json TEXT NOT NULL DEFAULT '{}',
+  started_at REAL NOT NULL,
+  heartbeat_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workers_heartbeat ON workers(heartbeat_at);
+
 -- Cross-process checkpoint handshake for node preemption (issue #24).
 -- A CLI process cannot reach the worker's live sandbox, so it asks the worker
 -- that owns the lease to capture the checkpoint and waits for an outcome.
@@ -530,6 +565,27 @@ class Claim:
     trial: Trial
     lease: Lease
     attempt: Attempt
+
+
+def _pid_alive(pid: int) -> bool:
+    """Best-effort liveness for a worker row's pid (POSIX only).
+
+    On Windows this returns True: the check exists to free a home promptly after
+    SIGKILL, and the heartbeat TTL is the fallback everywhere else.
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
 
 
 class Store:
@@ -756,7 +812,23 @@ class Store:
     # -- harnesses --------------------------------------------------------
 
     def save_harness(self, harness: HarnessRecord) -> HarnessRecord:
+        """Persist a harness record, appending the gate attempt it carries.
+
+        A gate re-run on the same manifest content is a new *attempt*, not a new
+        record. ``manifest_id`` is derived from the content hash, so a same-id
+        write is the same manifest by construction, and a failed re-probe must
+        not downgrade a ``GATED``/``FROZEN`` row or rewrite the ``created_at``
+        and ``gate_report_json`` that a run bound to that hash was measured
+        under. An edited manifest has a different content hash and still
+        replaces the row.
+        """
         with self._tx() as c:
+            stored = c.execute(
+                "SELECT * FROM harnesses WHERE manifest_id=?", (harness.manifest_id,)
+            ).fetchone()
+            self._record_harness_gate_attempt(c, harness)
+            if stored is not None and self._harness_is_sealed(stored, harness):
+                return self._harness_row(stored)
             c.execute(
                 "INSERT OR REPLACE INTO harnesses(manifest_id,project_id,source_id,status,name,version,"
                 "content_hash,manifest_json,gate_report_json,confidence,unresolved_json,report_md,"
@@ -781,6 +853,86 @@ class Store:
                 ),
             )
         return harness
+
+    # A row in one of these states is the record a past run was measured under.
+    _HARNESS_SEALED: tuple[ManifestStatus, ...] = (
+        ManifestStatus.GATED,
+        ManifestStatus.FROZEN,
+    )
+
+    @classmethod
+    def _harness_is_sealed(cls, stored: sqlite3.Row, incoming: HarnessRecord) -> bool:
+        """True when the stored row must survive this write untouched."""
+        if not stored["content_hash"] or incoming.content_hash != stored["content_hash"]:
+            return False  # edited content under the same id may replace the row
+        status = ManifestStatus(stored["status"])
+        if status is ManifestStatus.FROZEN:
+            return True  # frozen is immutable
+        if status is ManifestStatus.GATED:
+            # GATED -> FROZEN is the one legitimate forward transition.
+            return incoming.status is not ManifestStatus.FROZEN
+        # An infra-only attempt is not evidence about the manifest, so it must
+        # not turn a rejected manifest into a merely proposed one either.
+        return (
+            status is ManifestStatus.REJECTED
+            and incoming.status is ManifestStatus.PROPOSED
+        )
+
+    @staticmethod
+    def _record_harness_gate_attempt(
+        c: sqlite3.Connection, harness: HarnessRecord
+    ) -> None:
+        """Append the gate attempt this record carries; idempotent per gate run.
+
+        The key is the gate run's own timestamp, so a save that merely
+        re-persists an existing report (a freeze, a retried write) does not
+        invent a second attempt, while a re-probe always gets its own row. The
+        first row wins: it is the one that records what that run concluded.
+        """
+        report = harness.gate_report or {}
+        attempted_at = float(report.get("created_at") or 0.0)
+        if not attempted_at:
+            return
+        verdict = str(report.get("verdict") or "")
+        failure_class = "" if verdict == "pass" else classify_gate_report(report)
+        attempt_id = "gatt_" + sha256_json(
+            {"manifest_id": harness.manifest_id, "attempted_at": attempted_at}
+        )[:16]
+        c.execute(
+            "INSERT OR IGNORE INTO harness_gate_attempts(attempt_id,manifest_id,content_hash,"
+            "status,verdict,failure_class,report_json,attempted_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                attempt_id,
+                harness.manifest_id,
+                harness.content_hash,
+                harness.status.value,
+                verdict,
+                failure_class,
+                canonical_json(report),
+                attempted_at,
+            ),
+        )
+
+    def list_harness_gate_attempts(self, manifest_id: str) -> list[dict[str, Any]]:
+        """Every gate attempt recorded for a manifest, oldest first."""
+        rows = self._all(
+            "SELECT * FROM harness_gate_attempts WHERE manifest_id=? "
+            "ORDER BY attempted_at, attempt_id",
+            (manifest_id,),
+        )
+        return [
+            {
+                "attempt_id": row["attempt_id"],
+                "manifest_id": row["manifest_id"],
+                "content_hash": row["content_hash"],
+                "status": row["status"],
+                "verdict": row["verdict"],
+                "failure_class": row["failure_class"],
+                "report": json.loads(row["report_json"]) if row["report_json"] else None,
+                "attempted_at": row["attempted_at"],
+            }
+            for row in rows
+        ]
 
     def get_harness(self, manifest_id: str) -> HarnessRecord:
         row = self._one("SELECT * FROM harnesses WHERE manifest_id=?", (manifest_id,))
@@ -819,6 +971,10 @@ class Store:
 
     def delete_harness(self, manifest_id: str) -> None:
         with self._tx() as c:
+            # The attempt log is append-only within a harness's life, not after
+            # it: `retry_gates` renames a manifest id and deletes the old row,
+            # and rows left here would belong to no harness at all.
+            c.execute("DELETE FROM harness_gate_attempts WHERE manifest_id=?", (manifest_id,))
             c.execute("DELETE FROM harnesses WHERE manifest_id=?", (manifest_id,))
 
     # -- benchmarks -------------------------------------------------------
@@ -1499,6 +1655,49 @@ class Store:
             c.execute(f"UPDATE runs SET {', '.join(fields)} WHERE run_id=?", tuple(params))
         self._notify()
 
+    def set_run_finalization(
+        self,
+        run_id: str,
+        status: RunStatus | str,
+        *,
+        summary: dict[str, Any],
+        md: str,
+        html: str,
+        recovery: dict[str, Any],
+    ) -> None:
+        """Seal a finished run in one write.
+
+        Status, report, summary and recovery land in the same UPDATE, so a
+        reader can never observe ``runs.status`` disagreeing with
+        ``report_json->run->status``.  That disagreement is what a
+        cross-process finalize race produced on the live store
+        (``run_29f0d35676127326``): the loser recorded ``FAILED`` while the
+        winner sealed a COMPLETED report.
+        """
+        status = RunStatus(status)
+        stamp = now()
+        with self._tx() as c:
+            row = c.execute("SELECT status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"run not found: {run_id}")
+            c.execute(
+                "UPDATE runs SET status=?, report_json=?, report_md=?, report_html=?, "
+                "summary_json=?, recovery_json=?, finished_at=?, updated_at=? "
+                "WHERE run_id=?",
+                (
+                    status.value,
+                    canonical_json(summary),
+                    md,
+                    html,
+                    canonical_json(summary),
+                    canonical_json(recovery),
+                    stamp,
+                    stamp,
+                    run_id,
+                ),
+            )
+        self._notify()
+
     def set_run_plan(self, run_id: str, plan: RunPlan) -> None:
         with self._tx() as c:
             c.execute(
@@ -1719,6 +1918,95 @@ class Store:
             (run_id,),
         )
         return int(row["n"] or 0) == 0
+
+    # -- worker registry --------------------------------------------------
+    #
+    # One home is executed by one worker process. The row is a heartbeat, not
+    # a lock: a crashed worker's row is pruned when its pid is gone on this
+    # host or when its heartbeat is older than the TTL, so a restart is never
+    # blocked by a corpse.
+
+    @staticmethod
+    def _worker_row(row: Any) -> dict[str, Any]:
+        try:
+            build = json.loads(row["build_json"] or "{}")
+        except (TypeError, ValueError):
+            build = {}
+        return {
+            "worker_key": row["worker_key"],
+            "host": row["host"],
+            "pid": int(row["pid"]),
+            "holder_id": row["holder_id"],
+            "build": build if isinstance(build, dict) else {},
+            "started_at": float(row["started_at"]),
+            "heartbeat_at": float(row["heartbeat_at"]),
+        }
+
+    def _prune_workers(self, c: sqlite3.Connection, *, cutoff: float, host: str) -> None:
+        c.execute("DELETE FROM workers WHERE heartbeat_at < ?", (cutoff,))
+        for row in c.execute("SELECT worker_key, host, pid FROM workers").fetchall():
+            if row["host"] == host and not _pid_alive(int(row["pid"])):
+                c.execute("DELETE FROM workers WHERE worker_key=?", (row["worker_key"],))
+
+    def live_workers(self, *, ttl_s: float, host: str = "") -> list[dict[str, Any]]:
+        """Workers whose heartbeat is fresh, stale rows pruned in the same pass."""
+        cutoff = now() - max(1.0, float(ttl_s))
+        with self._tx() as c:
+            self._prune_workers(c, cutoff=cutoff, host=host)
+            rows = c.execute(
+                "SELECT * FROM workers WHERE heartbeat_at >= ? ORDER BY started_at",
+                (cutoff,),
+            ).fetchall()
+        return [self._worker_row(row) for row in rows]
+
+    def register_worker(
+        self,
+        *,
+        worker_key: str,
+        host: str,
+        pid: int,
+        holder_id: str,
+        build: dict[str, Any],
+        ttl_s: float,
+    ) -> list[dict[str, Any]]:
+        """Claim the home for this process, or return the workers already there.
+
+        An empty list means registered. A non-empty list is the refusal: another
+        live process is executing this database, and two workers on one queue is
+        how a live lease gets revoked as "worker restarted" (LEASE_LOST).
+        """
+        ts = now()
+        cutoff = ts - max(1.0, float(ttl_s))
+        with self._tx() as c:
+            self._prune_workers(c, cutoff=cutoff, host=host)
+            others = [
+                self._worker_row(row)
+                for row in c.execute(
+                    "SELECT * FROM workers WHERE worker_key<>? ORDER BY started_at",
+                    (worker_key,),
+                ).fetchall()
+            ]
+            if others:
+                return others
+            c.execute(
+                "INSERT INTO workers(worker_key,host,pid,holder_id,build_json,started_at,heartbeat_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_key) DO UPDATE SET "
+                "heartbeat_at=excluded.heartbeat_at, build_json=excluded.build_json, "
+                "pid=excluded.pid, host=excluded.host",
+                (worker_key, host, pid, holder_id, canonical_json(build), ts, ts),
+            )
+        return []
+
+    def heartbeat_worker(self, worker_key: str) -> bool:
+        with self._tx() as c:
+            row = c.execute(
+                "UPDATE workers SET heartbeat_at=? WHERE worker_key=?", (now(), worker_key)
+            )
+            return row.rowcount > 0
+
+    def unregister_worker(self, worker_key: str) -> None:
+        with self._tx() as c:
+            c.execute("DELETE FROM workers WHERE worker_key=?", (worker_key,))
 
     # -- queue / leases ---------------------------------------------------
 
@@ -2202,6 +2490,7 @@ class Store:
         limit: int = 500,
         kind: str | None = None,
         trial_id: str | None = None,
+        tail: bool = False,
     ) -> list[Event]:
         sql = "SELECT * FROM events WHERE run_id=? AND seq>?"
         params: list[Any] = [run_id, int(after_seq)]
@@ -2211,8 +2500,15 @@ class Store:
         if trial_id:
             sql += " AND trial_id=?"
             params.append(trial_id)
-        sql += " ORDER BY seq LIMIT ?"
+        # `limit` windows forward from the cursor by default, so a caller that
+        # asks for "the latest event" gets the oldest ones instead. `tail=True`
+        # selects the newest `limit` rows; they are still returned oldest-first
+        # so timelines keep their ordering.
+        sql += " ORDER BY seq DESC LIMIT ?" if tail else " ORDER BY seq LIMIT ?"
         params.append(int(limit))
+        rows = self._all(sql, params)
+        if tail:
+            rows = list(reversed(rows))
         return [
             Event(
                 seq=r["seq"],
@@ -2225,7 +2521,7 @@ class Store:
                 node_id=r["node_id"],
                 actor=json.loads(r["actor_json"] or "{}"),
             )
-            for r in self._all(sql, params)
+            for r in rows
         ]
 
     def event_seq(self, run_id: str) -> int:

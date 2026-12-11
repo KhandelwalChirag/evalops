@@ -48,6 +48,14 @@ RUN_PREFIXES = (
     ("bundle",),
 )
 
+# Rule 12's payload rule (v1.3): after an allowlisted prefix the payload may not
+# chain, redirect or expand, and a line continuation is refused outright. The set
+# closes over the families ``ProbeTools.shell`` already refuses
+# (``benchy/onboarding/agent.py``: ``>``, ``<``, ``|``, ``;``, ``&&``, ``||``,
+# ``$(``, backtick, newline) and adds ``${`` and a bare ``&``, so the two
+# channels agree instead of one being looser than the other.
+RUN_METACHARACTERS = ("&", "|", ";", ">", "<", "`", "$", "\n")
+
 # Rule 5: the secret-name patterns already used for bundle/workspace scanning —
 # the probe's read guard (``agent.py``: .env*, .pem/.key/.p12/.pfx, id_rsa*) plus
 # ``write_harness``'s ignore list (``base.py``: .aws, .ssh). Anchored to the whole
@@ -178,22 +186,36 @@ def _check_destination_type(root: Path, target: Path, path: str) -> None:
 
 def _dockerfile_instructions(text: str) -> list[str]:
     """Logical instructions: comments dropped, ``\\`` continuations joined."""
-    instructions: list[str] = []
+    return [instruction for instruction, _ in _dockerfile_instruction_scan(text)]
+
+
+def _dockerfile_instruction_scan(text: str) -> list[tuple[str, bool]]:
+    """Each logical instruction, plus whether a ``\\`` continuation joined it.
+
+    Rule 12 step (a) refuses a continuation outright, and the joined form cannot
+    see the trailing ``\\``, so the flag has to be captured here, where the
+    splitter still sees the raw line. Join semantics are unchanged: this is the
+    same pass ``_dockerfile_instructions`` has always done.
+    """
+    instructions: list[tuple[str, bool]] = []
     pending = ""
+    continued = False
     for raw in text.splitlines():
         line = raw.strip()
         if not pending and (not line or line.startswith("#")):
             continue
         if line.endswith("\\"):
             pending += line[:-1].rstrip() + " "
+            continued = True
             continue
         pending += line
         instruction = pending.strip()
         pending = ""
         if instruction and not instruction.startswith("#"):
-            instructions.append(instruction)
+            instructions.append((instruction, continued))
+        continued = False
     if pending.strip():
-        instructions.append(pending.strip())
+        instructions.append((pending.strip(), continued))
     return instructions
 
 
@@ -239,8 +261,8 @@ def _denied_destination(resolved: str) -> str | None:
     return None
 
 
-def _run_tokens(rest: str) -> list[str]:
-    """A RUN payload's leading tokens, in shell or exec/JSON form."""
+def _run_payload(rest: str) -> tuple[list[str], bool]:
+    """A RUN payload's tokens and whether it is exec/JSON form."""
     body = rest.strip()
     if body.startswith("["):
         try:
@@ -248,17 +270,36 @@ def _run_tokens(rest: str) -> list[str]:
         except json.JSONDecodeError:
             parsed = None
         if isinstance(parsed, list):
-            return [str(item) for item in parsed]
-    return body.split()
+            return [str(item) for item in parsed], True
+    return body.split(), False
 
 
-def _run_is_allowed(rest: str) -> bool:
-    tokens = _run_tokens(rest)
-    return any(tuple(tokens[: len(prefix)]) == prefix for prefix in RUN_PREFIXES)
+def _run_is_allowed(rest: str, continued: bool = False) -> bool:
+    """Rule 12: one allowlisted package-manager command, and nothing after it.
+
+    An allowlisted leading prefix is necessary but not sufficient (v1.3): the
+    payload the builder actually executes is the joined text, so a chain after
+    the prefix — ``&&``, ``||``/``|``, ``;``, ``>``/``>>``, ``<``, a backtick,
+    ``$``/``$(``/``${``, a bare ``&`` — is refused, and so is any ``\\`` line
+    continuation, even one whose joined payload is clean. A chained RUN is the
+    ``COPY`` instruction's shell equivalent and could write into the harness tree
+    at build time, which E2b's byte-identical bracket starts *after*.
+    """
+    tokens, is_exec = _run_payload(rest)
+    if not any(tuple(tokens[: len(prefix)]) == prefix for prefix in RUN_PREFIXES):
+        return False
+    if continued:
+        return False
+    if is_exec:
+        # Exec form runs no shell; refusing a metacharacter argv element is
+        # defence in depth rather than the only barrier.
+        return not any(char in token for token in tokens for char in RUN_METACHARACTERS)
+    return not any(char in rest for char in RUN_METACHARACTERS)
 
 
 def _check_dockerfile(text: str, base_image: str, path: str) -> None:
-    instructions = _dockerfile_instructions(text)
+    scan = _dockerfile_instruction_scan(text)
+    instructions = [instruction for instruction, _ in scan]
     match = re.match(
         r"^FROM\s+(\S+)(?:\s+AS\s+\S+)?$", instructions[0] if instructions else "", re.IGNORECASE
     )
@@ -308,8 +349,9 @@ def _check_dockerfile(text: str, base_image: str, path: str) -> None:
                 f"COPY/ADD resolves to {resolved}, which would write under {denied}",
                 path,
             )
-    # Rule 12: exactly the single FROM above, then package-manager RUNs only.
-    for index, instruction in enumerate(instructions):
+    # Rule 12: exactly the single FROM above, then package-manager RUNs only —
+    # decided on the payload, not just the leading tokens (v1.3).
+    for index, (instruction, continued) in enumerate(scan):
         head = instruction.split(None, 1)
         keyword = head[0].upper()
         rest = head[1].strip() if len(head) > 1 else ""
@@ -327,11 +369,12 @@ def _check_dockerfile(text: str, base_image: str, path: str) -> None:
                 f"{keyword} is outside the package-manager allowlist",
                 path,
             )
-        if not _run_is_allowed(rest):
+        if not _run_is_allowed(rest, continued):
             _refuse(
                 "overlay.dockerfile_instruction_denied",
-                "RUN must start with an allowlisted package manager "
-                "(pip, pip3, python -m pip, npm, npx, apt-get, apk, uv, go, cargo, bundle)",
+                "RUN must be one allowlisted package manager command "
+                "(pip, pip3, python -m pip, npm, npx, apt-get, apk, uv, go, cargo, bundle) "
+                "with no shell chaining, redirect, expansion or line continuation",
                 path,
             )
 
@@ -404,6 +447,47 @@ def validate_overlay(root: str | os.PathLike[str], base_image: str) -> list[str]
     if len(files) > MAX_FILES or sum(item.stat().st_size for item in files) > MAX_TREE_BYTES:
         codes.add("overlay.too_large")
     return sorted(codes)
+
+
+def overlay_run_instructions(
+    root: str | os.PathLike[str], base_image: str
+) -> list[str] | None:
+    """The validated ``RUN`` payloads of ``overlay/Dockerfile`` (§1.5).
+
+    ``None`` means the overlay carries no ``Dockerfile``: such an overlay only
+    contributes launch config, so the generated install layer still applies.
+    ``[]`` means a ``Dockerfile`` **is** present and names no ``RUN`` (rule 10's
+    ``FROM`` alone): the overlay owns the install slot and the slot is empty, so
+    the caller must not fall back to the generated install — the composed recipe
+    stays a pure function of the overlay bytes. The two cases are a different
+    overlay identity (different digests) and therefore must not render the same
+    image.
+
+    The tree is re-validated first — a frozen manifest arrives from another
+    machine, so the build never trusts a tree it did not check (§1.2 rules
+    10-12). An invalid tree raises :class:`OverlayPolicyError` carrying the
+    §1.2 code; the caller never falls back to the generated install.
+    """
+    root_path = Path(root)
+    codes = validate_overlay(root_path, base_image)
+    if codes:
+        raise OverlayPolicyError(
+            codes[0], "overlay tree violates §1.2: " + ", ".join(codes), path=DOCKERFILE
+        )
+    dockerfile = root_path / DOCKERFILE
+    if not dockerfile.is_file():
+        return None
+    runs: list[str] = []
+    for instruction in _dockerfile_instructions(dockerfile.read_text(encoding="utf-8")):
+        head = instruction.split(None, 1)
+        if not head:
+            continue
+        if head[0].upper() == "FROM":
+            # §1.5: the recipe's FROM is runtime-authored and already matches
+            # (rule 10); the overlay's single FROM is never re-emitted.
+            continue
+        runs.append(head[1].strip() if len(head) > 1 else "")
+    return [run for run in runs if run]
 
 
 def overlay_artifact_bytes(root: str | os.PathLike[str]) -> bytes:

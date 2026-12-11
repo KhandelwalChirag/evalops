@@ -841,6 +841,11 @@ class TrialExecutor:
         }
         for key, value in (entry.get("env") or {}).items():
             env[str(key)] = _substitute(str(value), values)
+        # §1.5: the overlay's launch config arrives read-only at a fixed path;
+        # the entrypoint learns about it by env var, never by an edited template.
+        overlay_dir = str(getattr(group, "overlay_dir", "") or "")
+        if overlay_dir:
+            env["BENCHY_OVERLAY_DIR"] = overlay_dir
         entry_workdir = entry.get("workdir") or harness_dir
         if entry_workdir in {"/workspace", "workspace"} and task.environment.get("workdir"):
             entry_workdir = str(task.environment["workdir"])
