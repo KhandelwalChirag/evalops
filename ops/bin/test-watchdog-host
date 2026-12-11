@@ -342,17 +342,25 @@ run_da
 check "same output" "$FIRST" "$OUT"
 
 # ---------------------------------------------------------------------------
-# 10) Degrade, never lie: a home with no ledgers, an unreadable deliveries.db
-#     and a corrupt jobs.json are all silence with exit 0. The hook runs from
-#     cron every 15 minutes; a parse error must not page.
+# 10) Absence is normal, unreadable is not. A home with no ledgers at all is
+#     silence (nothing has been queued yet), but a ledger that EXISTS and cannot
+#     be read is its own message: silence there reads as "nothing is stuck", which
+#     is exactly the conflation t_7d947e71 forbids. Neither may crash -- the hook
+#     runs from cron every 15 minutes.
 # ---------------------------------------------------------------------------
-echo "10) missing/broken state is silence, not a crash"
+echo "10) an absent ledger is silence; an unreadable one is named as unreadable"
 H2="$T/hermes-broken"; mkdir -p "$H2/cron"
 printf 'not a database at all\n' >"$H2/cron/deliveries.db"
 printf '{ this is not json\n' >"$H2/cron/jobs.json"
-OUT=$(WATCHDOG_HERMES_HOME="$H2" bash "$WD" --deliveries-only 2>&1); RC=$?
+OUT=$(WATCHDOG_HERMES_HOME="$H2" WATCHDOG_PROBE_RETRY_SLEEP=0 \
+  bash "$WD" --deliveries-only 2>&1); RC=$?
 check "exit code" 0 "$RC"
-check "silent" "" "$OUT"
+check_has "an unreadable deliveries.db is named, with the store" \
+  "Could not determine the delivery queue for default: the ledger exists but could not be read - state unreadable, not a stuck send." "$OUT"
+check_has "... and the path it tried" "store: $H2/cron/deliveries.db" "$OUT"
+check_has "a corrupt jobs.json is named too" \
+  "Could not determine the delivery markers for default: jobs.json exists but could not be parsed" "$OUT"
+check_lacks "neither is dressed up as a stuck send" "has a send still" "$OUT"
 OUT=$(WATCHDOG_HERMES_HOME="$T/nowhere" bash "$WD" --deliveries-only 2>&1); RC=$?
 check "a Hermes home that does not exist is silent" "" "$OUT"
 check "and exits 0" 0 "$RC"

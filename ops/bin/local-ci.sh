@@ -297,6 +297,24 @@ elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
   # scrub keeps a caller's LEAD_SWEEP_* out of the suite, and the private
   # TMPDIR/state keep it off the real <state>/lead-sweep.lock a live sweep holds.
   FAILED="sweepselftest"
+elif ! run_gate "probeselftest" env -u WATCHDOG_ROOT -u WATCHDOG_HERMES_HOME \
+    -u WATCHDOG_KANBAN_DB -u WATCHDOG_PROBE_RETRY_SLEEP \
+    bash ops/bin/test-watchdog-probes; then
+  # ops/bin/test-watchdog-probes is the acceptance suite for the probe evidence
+  # contract (t_7d947e71): four false alarms on 2026-12-10 all printed a verdict
+  # without the check behind it, so nobody could tell a real fault from a probe
+  # that looked in the wrong place — three sent the chief into the wrong
+  # subsystem and one cost a restart. It pins one retry before any fault verdict,
+  # the command/root/output attached to every verdict, the separate "could not
+  # determine" message, and the MSYS context where the venv alarm actually
+  # reproduced (`[ -d /mnt/c ]` is true in git-bash, so the old shell test sent
+  # the Linux interpreter down a MSYS path). Stubs `wsl`/`gh`/`git`/`sleep` on
+  # PATH, mktemp scratch roots, no network, no live API and no live cron state;
+  # seconds. Its venv cases deliberately cross the local `wsl` bridge (a stub
+  # there would not test the context the alarm reproduced in; no service is
+  # contacted) and every tool stub is proven to win PATH first.
+  # The env scrub keeps a caller's live WATCHDOG_* out of the suite.
+  FAILED="probeselftest"
 elif ! run_gate "watchdogselftest" env -u WATCHDOG_KANBAN_DB \
     bash ops/bin/test-watchdog-worktrees; then
   # ops/bin/test-watchdog-worktrees is the acceptance suite for the watchdog's

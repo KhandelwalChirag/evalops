@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Benchy watchdog: silent when healthy, prints only state changes.
-# Acceptance tests: ops/bin/test-watchdog-venv (venv + API probes) and
-# ops/bin/test-watchdog-worktrees (the orphan sweep) — both drive this file
-# through their own --*-only entrypoint and touch no live state.
+# Acceptance tests: ops/bin/test-watchdog-probes (the four-probe evidence/retry
+# contract, including the MSYS context), ops/bin/test-watchdog-venv (the shared
+# venv), ops/bin/test-watchdog-host (host availability + delivery queue) and
+# ops/bin/test-watchdog-worktrees (the orphan sweep) — each drives this file
+# through its own --*-only entrypoint and touches no live state.
 set -uo pipefail
 
 # The shared toolchain lives at the repo root; WATCHDOG_ROOT is overridable so
@@ -10,31 +12,188 @@ set -uo pipefail
 WATCHDOG_ROOT="${WATCHDOG_ROOT:-/mnt/c/Users/hkhan/evalops}"
 VENV_BROKEN='Shared .venv is broken (no working .venv/bin/python); rebuild it only from a dedicated ops task (POLICY §Shared toolchain) — cards must not delete or --clear it.'
 
-# Run a snippet against the shared venv on whichever side of the Windows/WSL
-# boundary this script was started from: cron runs it in git-bash, where the
-# Linux interpreter has to be reached through wsl.
-venv_sh() {
-  if [ -n "${WSL_DISTRO_NAME:-}" ] || [ -d /mnt/c ]; then bash -c "$1"
-  else wsl bash -lc "$1"; fi
+# Run a snippet on the Linux side of the Windows/WSL boundary. This is NOT
+# decided by testing `/mnt/c`: MSYS maps that path to a real directory, so
+# `[ -d /mnt/c ]` is TRUE in git-bash on this host and the old test sent every
+# probe through MSYS bash with a Linux path. `/mnt/c/.../.venv/bin/python` is a
+# Linux ELF symlink there, so `test -x` fails deterministically and a healthy
+# venv was reported broken on every tick (2026-12-10 21:33, root-caused by chief:
+# same two lines, different worlds -- MSYS "No such file or directory", WSL
+# "Python 3.12.15"). Detect the SHELL, and print the branch with every verdict.
+watchdog_host() {
+  case "${MSYSTEM:-}" in
+    ?*) printf 'msys'; return 0 ;;
+  esac
+  if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf 'wsl'; return 0; fi
+  case "$(uname -s 2>/dev/null)" in
+    MSYS*|MINGW*|CYGWIN*) printf 'msys' ;;
+    Linux) if grep -qi microsoft /proc/version 2>/dev/null; then printf 'wsl'; else printf 'linux'; fi ;;
+    *) printf 'unknown' ;;
+  esac
+}
+WATCHDOG_HOST=$(watchdog_host)
+
+linux_sh() {
+  case "$WATCHDOG_HOST" in
+    msys) wsl bash -lc "$1" ;;
+    *)    bash -c "$1" ;;
+  esac
+}
+
+# A path spelled the way the Linux side can open it. From MSYS one file has three
+# names -- /tmp/x, C:/Users/.../Temp/x, /mnt/c/Users/.../Temp/x -- and only the
+# last exists inside WSL. Handing the bridge an MSYS spelling produced
+# "missing: no executable at /tmp/..." for a venv that is perfectly healthy: the
+# 2026-12-10 wrong-world verdict again, one spelling further in (t_7d947e71).
+# /mnt paths are already right and must not be touched (cygpath reads /mnt as a
+# relative path and returns ".../git-2.56.1+1-win32-x64/mnt/c/..."), so only a
+# c:/... or other MSYS spelling is converted, and never by guessing.
+wsl_path() {
+  local p="$1" d
+  [ "$WATCHDOG_HOST" = msys ] || { printf '%s' "$p"; return 0; }
+  case "$p" in /mnt/*) printf '%s' "$p"; return 0 ;; esac
+  if command -v cygpath >/dev/null 2>&1; then
+    d=$(cygpath -m "$p" 2>/dev/null) && [ -n "$d" ] && p="$d"
+  fi
+  case "$p" in
+    [A-Za-z]:/*)
+      d=$(printf '%s' "${p%%:*}" | tr '[:upper:]' '[:lower:]')
+      printf '/mnt/%s/%s' "$d" "${p#?:/}" ;;
+    *) printf '%s' "$p" ;;
+  esac
+}
+
+# The root as the Linux side spells it: what a bridged probe opens, and what its
+# verdict prints, so "where did it look" is answerable from the log alone.
+WATCHDOG_ROOT_LINUX=$(wsl_path "$WATCHDOG_ROOT")
+
+# The same root, with this shell's spelling when the two differ -- a reader in
+# git-bash sees "/mnt/c/... (= /tmp/... in this shell)" and can tell at a glance
+# whether the probe crossed the bridge or looked beside them.
+root_note() {
+  if [ "$WATCHDOG_ROOT_LINUX" = "$WATCHDOG_ROOT" ]; then
+    printf '%s' "$WATCHDOG_ROOT"
+  else
+    printf '%s (= %s in this shell)' "$WATCHDOG_ROOT_LINUX" "$WATCHDOG_ROOT"
+  fi
+}
+
+# The name the probes and the docs used before the MSYS/WSL split was named.
+venv_sh() { linux_sh "$1"; }
+
+msg=""
+add() { msg="${msg}$1"$'\n'; }
+
+# ---- Probe evidence ---------------------------------------------------------
+# Four alarms on 2026-12-10 shared one shape: a probe printed a verdict without
+# printing the check behind it, so a reader could not tell a real fault from a
+# probe that had looked in the wrong place (t_7d947e71). Three sent the chief
+# into the wrong subsystem; the fourth cost a restart. Every probe here owes the
+# reader four things:
+#   * the command it ran and the first line of what it got -- never a verdict alone;
+#   * one retry after a short sleep before it may declare a fault, because gates
+#     and cards rebuild the shared venv and restart the suite constantly;
+#   * the root (and, where there is one, the store) it looked at, spelled out, so
+#     "it looked in the worktree" is visible without opening this file;
+#   * a distinct message for "could not determine": an unreadable state is its own
+#     answer -- never a red verdict, and never silence.
+PROBE_RETRY_SLEEP="${WATCHDOG_PROBE_RETRY_SLEEP:-3}"
+PROBE_CMD="" PROBE_OUT="" PROBE_RC=0 PROBE_TRIES=0 PROBE_VIA=""
+
+# The branch a probe took, in words, so a reader never has to guess which world
+# the path was resolved in.
+probe_via() {
+  case "$WATCHDOG_HOST" in
+    msys) printf 'wsl bash -lc (MSYS -> WSL bridge)' ;;
+    *)    printf 'bash -c in place (%s)' "$WATCHDOG_HOST" ;;
+  esac
+}
+PROBE_VIA=$(probe_via)
+
+# One line, CRs stripped (Windows CLIs end their lines with CRLF), 160 chars.
+first_line() {
+  local l
+  l=$(printf '%s\n' "${1:-}" | tr -d '\r' | sed -n '1p')
+  if [ -z "$l" ]; then printf '(no output)'; else printf '%s' "${l:0:160}"; fi
+}
+
+# verdict <line> [root] [store]: print a finding WITH the evidence behind it.
+# The line itself carries the judgement (fault vs "could not determine"); this
+# only attaches what the probe ran, which shell branch resolved it, where it
+# looked, and what came back.
+verdict() {
+  local show="${PROBE_CMD:-}" saw tries=""
+  [ ${#show} -gt 200 ] && show="${show:0:200}..."
+  saw=$(first_line "${PROBE_OUT:-}")
+  [ "${PROBE_TRIES:-1}" -gt 1 ] 2>/dev/null && tries=" (attempts: $PROBE_TRIES)"
+  add "$1"
+  [ -n "$show" ] && add "  probe: $show"
+  [ -n "${PROBE_VIA:-}" ] && add "  via:   $PROBE_VIA"
+  [ -n "${2:-}" ] && add "  root:  $2"
+  [ -n "${3:-}" ] && add "  store: $3"
+  add "  saw:   ${saw}${tries}"
+  return 0
+}
+
+# local_evidence <command-shown> <output> [attempts]: evidence for a probe that
+# runs in this shell (a ledger read, a file test, df) rather than through a
+# bridge, so verdict() does not claim a shell branch it never used.
+local_evidence() {
+  PROBE_CMD="$1"; PROBE_OUT="$2"; PROBE_TRIES="${3:-1}"
+  PROBE_VIA="in this shell ($WATCHDOG_HOST)"
+}
+
+# probe_run <command-as-shown> <snippet> [local]
+# Runs the snippet on the Linux side (linux_sh), and retries ONCE after
+# PROBE_RETRY_SLEEP when the first look fails -- gates and cards rebuild the
+# shared venv under it. `local` runs it in this shell instead, for probes whose
+# tool (gh, git) lives on whichever side the watchdog itself runs on: pushing
+# them through `wsl` made `gh run list` inherit a MSYS-spelled worktree and fail
+# with "not a git repository" (caught by running the probe from this worktree).
+# Sets PROBE_CMD/PROBE_OUT/PROBE_RC/PROBE_TRIES/PROBE_VIA for verdict().
+probe_run() {
+  local shown="$1" snippet="$2" where="${3:-}" n=0
+  PROBE_CMD="$shown"
+  if [ "$where" = "local" ]; then
+    PROBE_VIA="bash -c in this shell ($WATCHDOG_HOST)"
+  else
+    PROBE_VIA=$(probe_via)
+  fi
+  while :; do
+    n=$((n + 1))
+    if [ "$where" = "local" ]; then
+      PROBE_OUT=$(bash -c "$snippet" 2>&1)
+    else
+      PROBE_OUT=$(linux_sh "$snippet" 2>&1)
+    fi
+    PROBE_RC=$?
+    [ "$PROBE_RC" -eq 0 ] && break
+    [ "$n" -ge 2 ] && break
+    sleep "$PROBE_RETRY_SLEEP"
+  done
+  PROBE_TRIES=$n
+  return "$PROBE_RC"
 }
 
 # Healthy means the editable install works, not just that the directory shape
 # exists: the 2026-12-02 breakage had pyvenv.cfg and no bin/ at all, and a
 # half-rebuilt venv can have a python that cannot `import benchy`. Detect only:
 # this function never writes inside the venv (POLICY §Shared toolchain).
+# The snippet names the stage that failed and, when the interpreter is reachable,
+# the version it reported, so the fault verdict can quote it instead of leaving
+# the reader with a bare exit status.
 venv_probe() {
-  local py="$WATCHDOG_ROOT/.venv/bin/python"
-  venv_sh "test -x '$py' && '$py' -c 'import benchy'" >/dev/null 2>&1
+  local py="$WATCHDOG_ROOT_LINUX/.venv/bin/python" snip
+  snip="test -x '$py' || { echo 'missing: no executable at $py'; exit 3; }; '$py' -c 'import benchy' || { rc=\$?; echo \"import benchy failed (rc \$rc) on \$('$py' -V 2>&1)\"; exit 4; }"
+  probe_run "$py: test -x && import benchy" "$snip"
 }
-
-msg=""
-add() { msg="${msg}$1"$'\n'; }
 
 # `--probe-only` runs just the venv check and reports it; ops/bin/test-watchdog-venv
 # drives this so no docker/gh/dispatch side effect fires during the test.
 if [ "${1:-}" = "--probe-only" ]; then
   if venv_probe; then exit 0; fi
-  printf '%s\n' "$VENV_BROKEN"
+  verdict "$VENV_BROKEN" "$(root_note)"
+  printf '%s' "$msg"
   exit 1
 fi
 
@@ -107,7 +266,7 @@ pid_alive() {
 # python3). -readonly and </dev/null for the same reasons as task_row's loop:
 # stdin is never inherited and nothing can write to a live ledger.
 db_rows() {
-  local db="${1:-}" sql="${2:-}" bin c
+  local db="${1:-}" sql="${2:-}" bin c err="${WD_DB_ERR:-/dev/null}"
   [ -f "$db" ] || return 1
   bin=$(command -v sqlite3 2>/dev/null)
   if [ -z "${bin:-}" ]; then
@@ -116,9 +275,9 @@ db_rows() {
     done
   fi
   if [ -n "${bin:-}" ]; then
-    "$bin" -readonly -noheader -separator '|' "$db" "$sql" 2>/dev/null </dev/null | tr -d '\r'
+    "$bin" -readonly -noheader -separator '|' "$db" "$sql" 2>>"$err" </dev/null | tr -d '\r'
   elif command -v python3 >/dev/null 2>&1; then
-    WD_DB="$db" WD_SQL="$sql" python3 - <<'PY' 2>/dev/null
+    WD_DB="$db" WD_SQL="$sql" python3 - 2>>"$err" <<'PY'
 import os, sqlite3
 con = sqlite3.connect("file:" + os.environ["WD_DB"].replace("?", "%3f") + "?mode=ro", uri=True)
 for row in con.execute(os.environ["WD_SQL"]):
@@ -458,36 +617,54 @@ home_label() {
 
 # One statement per database; the two-backend reader (sqlite3 CLI on git-bash,
 # python3 on WSL) is db_rows above, shared with the board query.
-delivery_audit() {
-  local home label db rows status created name since age age_h age_m
-  [ -d "$WATCHDOG_HERMES" ] || return 0
-  for home in "$WATCHDOG_HERMES" "$WATCHDOG_HERMES"/profiles/*/; do
-    home="${home%/}"
-    label=$(home_label "$home")
+#
+# Every read below is a probe, so it carries the evidence contract at the top of
+# this file: one retry, the store it looked at, the first line of what came back,
+# and a separate answer for "could not determine". On 2026-12-10 the marker alarm
+# was literally true ("the outcome cannot be read from the job record") and
+# practically misleading: the ledger row had been consumed, so the answer was
+# "0 rows, it went fine" -- three investigations away. The verdict now prints the
+# ledger's own count beside the marker, and a ledger that exists but cannot be
+# read is reported as unreadable instead of passing as "nothing is stuck".
+LEDGER_ERR_FILE="${WD_LEDGER_ERR:-${TMPDIR:-/tmp}/benchy-watchdog-ledger.$$}"
 
-    db="$home/cron/deliveries.db"
-    if [ -f "$db" ]; then
-      rows=$(db_rows "$db" "select status, created_at from deliveries
-                             where status in ('pending','delivering')
-                               and (julianday('now') - julianday(created_at)) * 1440 > $DELIVERY_STALE_MIN
-                             order by created_at limit 3;")
-      while IFS='|' read -r status created; do
-        [ -n "${status:-}" ] || continue
-        add "Stuck delivery queue: $label has a send still '${status}' since $(humantime "$created") (over ${DELIVERY_STALE_MIN}m) - an unsettled send is never replayed, so this one is lost."
-      done <<<"${rows:-}"
+# ledger_rows <db> <sql>: one ledger read, retried once, keeping the reader's own
+# error text for the "could not determine" message.
+# rc 0 -> LEDGER_ROWS holds the rows; rc 2 -> LEDGER_ERR holds what went wrong.
+ledger_rows() {
+  local db="$1" sql="$2" n=0
+  LEDGER_ROWS="" LEDGER_ERR="" LEDGER_TRIES=0
+  while :; do
+    n=$((n + 1))
+    : >"$LEDGER_ERR_FILE" 2>/dev/null
+    if LEDGER_ROWS=$(WD_DB_ERR="$LEDGER_ERR_FILE" db_rows "$db" "$sql" 2>&1); then
+      LEDGER_TRIES=$n
+      return 0
     fi
+    LEDGER_ERR=$(cat "$LEDGER_ERR_FILE" 2>/dev/null)
+    [ -n "$LEDGER_ERR" ] || LEDGER_ERR="(reader exited non-zero with no message)"
+    [ "$n" -ge 2 ] && { LEDGER_TRIES=$n; return 2; }
+    sleep "$PROBE_RETRY_SLEEP"
+  done
+}
 
-    # The jobs.json half needs a JSON reader; without python3 the deliveries.db
-    # half above still reports a live stuck queue, so this degrades rather than
-    # lying. Rows are "name|last_run_at|job_id".
-    db="$home/cron/jobs.json"
-    if [ -f "$db" ] && command -v python3 >/dev/null 2>&1; then
-      rows=$(python3 - "$db" <<'PY' 2>/dev/null
+# jobs_rows <jobs.json>: the marker half needs a JSON reader. A file that exists
+# but cannot be parsed is "could not determine", never silence -- silence reads
+# as "no stuck marker", which is the conflation this card forbids.
+# rc 0 -> JOBS_ROWS holds "name|last_run_at|job_id"; rc 2 -> JOBS_ERR.
+# Rows are "name|last_run_at|job_id".
+jobs_rows() {
+  local db="$1" n=0 out rc
+  JOBS_ROWS="" JOBS_ERR="" JOBS_TRIES=0
+  while :; do
+    n=$((n + 1))
+    out=$(python3 - "$db" <<'PY' 2>&1
 import json, sys
 try:
     doc = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
+except Exception as e:
+    print("jobs.json unreadable: %s" % e)
+    sys.exit(2)
 jobs = doc if isinstance(doc, list) else doc.get("jobs", doc)
 if isinstance(jobs, dict):
     jobs = list(jobs.values())
@@ -498,15 +675,80 @@ for j in jobs:
                         j.get("id") or "?"))
 PY
 )
-      while IFS='|' read -r name since _jid; do
-        [ -n "${name:-}" ] && [ -n "${since:-}" ] || continue
-        age=$(( $(date +%s) - $(date -d "$since" +%s 2>/dev/null || date +%s) ))
-        [ "$age" -gt $((DELIVERY_STALE_MIN * 60)) ] || continue
-        age_h=$((age / 3600)); age_m=$((age % 3600 / 60))
-        add "Stuck delivery queue: $name ($label) still carries a queued-delivery marker from $(humantime "$since") (${age_h}h ${age_m}m) - it never cleared, so the send's outcome cannot be read from the job record."
-      done <<<"${rows:-}"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then JOBS_ROWS="$out"; JOBS_TRIES=$n; return 0; fi
+    JOBS_ERR="$out"
+    [ "$n" -ge 2 ] && { JOBS_TRIES=$n; return 2; }
+    sleep "$PROBE_RETRY_SLEEP"
+  done
+}
+
+# ledger_note <cron home>: how many sends the ledger still holds unsettled. One
+# line, so a stale marker cannot be read as "a send is stuck" without the reader
+# also seeing whether the queue agrees.
+ledger_note() {
+  local db="$1/deliveries.db" n
+  if [ ! -f "$db" ]; then
+    add "  ledger: $db -> no file (no queued send can exist)"
+    return 0
+  fi
+  if n=$(db_rows "$db" "select count(*) from deliveries where status in ('pending','delivering');" 2>/dev/null); then
+    add "  ledger: $db -> ${n:-0} pending/delivering row(s)"
+  else
+    add "  ledger: $db -> unreadable (queue state cannot be confirmed from it)"
+  fi
+  return 0
+}
+
+delivery_audit() {
+  local home label db rows status created name since age age_h age_m
+  [ -d "$WATCHDOG_HERMES" ] || return 0
+  for home in "$WATCHDOG_HERMES" "$WATCHDOG_HERMES"/profiles/*/; do
+    home="${home%/}"
+    label=$(home_label "$home")
+
+    db="$home/cron/deliveries.db"
+    if [ -f "$db" ]; then
+      if ledger_rows "$db" "select status, created_at from deliveries
+                             where status in ('pending','delivering')
+                               and (julianday('now') - julianday(created_at)) * 1440 > $DELIVERY_STALE_MIN
+                             order by created_at limit 3;"; then
+        rows="$LEDGER_ROWS"
+        while IFS='|' read -r status created; do
+          [ -n "${status:-}" ] || continue
+          local_evidence "read $db (deliveries: pending/delivering older than ${DELIVERY_STALE_MIN}m)" "$status|$created" "$LEDGER_TRIES"
+          verdict "Stuck delivery queue: $label has a send still '${status}' since $(humantime "$created") (over ${DELIVERY_STALE_MIN}m) - an unsettled send is never replayed, so this one is lost." "$home/cron" "$db"
+          ledger_note "$home/cron"
+        done <<<"${rows:-}"
+      else
+        local_evidence "read $db (deliveries: pending/delivering older than ${DELIVERY_STALE_MIN}m)" "$LEDGER_ERR" "$LEDGER_TRIES"
+        verdict "Could not determine the delivery queue for $label: the ledger exists but could not be read - state unreadable, not a stuck send." "$home/cron" "$db"
+      fi
+    fi
+
+    # The jobs.json half needs a JSON reader; without python3 the deliveries.db
+    # half above still reports a live stuck queue, so this degrades rather than
+    # lying. Rows are "name|last_run_at|job_id".
+    db="$home/cron/jobs.json"
+    if [ -f "$db" ] && command -v python3 >/dev/null 2>&1; then
+      if jobs_rows "$db"; then
+        while IFS='|' read -r name since _jid; do
+          [ -n "${name:-}" ] && [ -n "${since:-}" ] || continue
+          age=$(( $(date +%s) - $(date -d "$since" +%s 2>/dev/null || date +%s) ))
+          [ "$age" -gt $((DELIVERY_STALE_MIN * 60)) ] || continue
+          age_h=$((age / 3600)); age_m=$((age % 3600 / 60))
+          local_evidence "python3 read $db (jobs.json: last_delivery_queued)" "$name|$since|$_jid" "$JOBS_TRIES"
+          verdict "Stuck delivery queue: $name ($label) still carries a queued-delivery marker from $(humantime "$since") (${age_h}h ${age_m}m) - it never cleared, so the send's outcome cannot be read from the job record." "$home/cron" "$db"
+          ledger_note "$home/cron"
+        done <<<"${JOBS_ROWS:-}"
+      else
+        local_evidence "python3 read $db (jobs.json: last_delivery_queued)" "$JOBS_ERR" "$JOBS_TRIES"
+        verdict "Could not determine the delivery markers for $label: jobs.json exists but could not be parsed - state unreadable, not a stuck queue." "$home/cron" "$db"
+      fi
     fi
   done
+  rm -f "$LEDGER_ERR_FILE" 2>/dev/null
+  return 0
 }
 
 # `--host-only` / `--deliveries-only` run one hook each and print what it would
@@ -529,15 +771,33 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
 # Benchy API/worker: start it after a reboot or crash. Health is cheap; the
 # nohup/setsid child must outlive this WSL invocation.
+#
+# Every path is spelled from WATCHDOG_ROOT, and the root is printed with every
+# verdict. On 2026-12-10 the restart ran `.venv/bin/benchy` out of the cron
+# worktree, which has no venv by design, and the alarm blamed a healthy API for
+# the missing binary: "no such file" is now its own message, and nothing is
+# restarted on the strength of it.
 api_check() {
-  if ! wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && .venv/bin/benchy health --json >/dev/null 2>&1'; then
-    wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && setsid nohup .venv/bin/benchy up >/tmp/benchy-up.log 2>&1 < /dev/null &' >/dev/null 2>&1
-    sleep 4
-    if wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && .venv/bin/benchy health --json >/dev/null 2>&1'; then
-      add "Benchy API was down; started it."
-    else
-      add "Benchy API is down and did not start (see /tmp/benchy-up.log)."
-    fi
+  local root="$WATCHDOG_ROOT_LINUX"
+  local health="cd '$root' && .venv/bin/benchy health --json"
+  local up="cd '$root' && setsid nohup .venv/bin/benchy up >/tmp/benchy-up.log 2>&1 < /dev/null &"
+
+  # One look, then one retry (probe_run does the retry): a gate or a card
+  # rebuilding the shared venv is not a down API.
+  probe_run "$health" "$health" && return 0
+
+  case "$PROBE_OUT" in
+    *"No such file or directory"*|*"command not found"*|*": not found"*)
+      verdict "Could not determine Benchy API state: '$root/.venv/bin/benchy' is not runnable (probe looked at root $root) - a missing binary, not a down API; not restarting." "$(root_note)"
+      return 0 ;;
+  esac
+
+  probe_run "$up" "$up" >/dev/null 2>&1
+  sleep 4
+  if probe_run "$health" "$health"; then
+    verdict "Benchy API was down; started it." "$(root_note)"
+  else
+    verdict "Benchy API is down and did not start (see /tmp/benchy-up.log)." "$(root_note)"
   fi
 }
 
@@ -551,59 +811,106 @@ if [ "${1:-}" = "--api-only" ]; then
   exit 0
 fi
 
+# Latest master CI, distinguished four ways: not run yet, cannot run (billing or
+# workflow startup), a real failure, and "could not read". Reporting all of them
+# as "red" sent the chief chasing the 2026-12-02 billing wall as if it were a
+# test regression, and silence on a head with no run yet was the fourth alarm of
+# 2026-12-10 (t_7d947e71): the reader could not tell "nothing failed" from
+# "nobody looked". A read that fails is retried once, then reported as itself.
+CI_REPO="${WATCHDOG_CI_REPO:-KhandelwalChirag/evalops}"
+ci_check() {
+  local head_short wf_state ci run_id run_status run_conc run_sha run_title
+  local jobs_started jobs_failed
+  git fetch -q origin master 2>/dev/null || true
+  head_short=$(git rev-parse --short origin/master 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "")
+
+  # A disabled workflow explains "no run on the current head" far better than the
+  # run list does: on 2026-12-02 the ci workflow sat in `disabled_manually` while
+  # every agent assumed the billing wall was the only reason nothing ran.
+  wf_state=$(gh api "repos/$CI_REPO/actions/workflows" \
+    --jq '[.workflows[] | select(.path == ".github/workflows/ci.yml") | .state][0] // "unknown"' 2>/dev/null)
+  if [ -n "${wf_state:-}" ] && [ "$wf_state" != "active" ]; then
+    local_evidence "gh api repos/$CI_REPO/actions/workflows (ci.yml state)" "$wf_state" 1
+    verdict "master CI workflow is ${wf_state} - no run can start ('gh workflow enable ci.yml')"
+    return 0
+  fi
+
+  local jq_prog='.[0] | "\(.databaseId)|\(.status)|\(.conclusion // "-")|\(.headSha[0:7])|\(.displayTitle)"'
+  local list_cmd="gh run list --branch master --limit 1 --json databaseId,status,conclusion,displayTitle,headSha --jq '$jq_prog'"
+  if ! probe_run "$list_cmd" "$list_cmd" local; then
+    verdict "Could not determine master CI: 'gh run list --branch master' failed - state unreadable, not red."
+    return 0
+  fi
+  ci="$PROBE_OUT"
+  PROBE_OUT="$ci"
+  if [ -z "${ci//[[:space:]]/}" ]; then
+    verdict "Could not determine master CI: 'gh run list --branch master' returned no run at all (head ${head_short:-unknown}) - not red, just unread."
+    return 0
+  fi
+  IFS='|' read -r run_id run_status run_conc run_sha run_title <<< "$ci"
+  if [ -n "${run_sha:-}" ] && [ -n "${head_short:-}" ] && [ "$run_sha" != "$head_short" ]; then
+    verdict "master CI has not run on the current head ($head_short); latest run is $run_sha ($run_status/$run_conc)"
+  elif [ "${run_conc:-}" = "failure" ]; then
+    jobs_started=$(gh run view "$run_id" --json jobs --jq '[.jobs[] | (.steps | length)] | add' 2>/dev/null)
+    if [ "${jobs_started:-1}" = "0" ]; then
+      verdict "master CI cannot run: no job started on $run_sha (billing or workflow startup) - $run_title"
+    else
+      jobs_failed=$(gh run view "$run_id" --json jobs \
+        --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")' 2>/dev/null)
+      verdict "master CI is red: $run_sha $run_title${jobs_failed:+ (failed: $jobs_failed)}"
+    fi
+  fi
+}
+
+# `--ci-only` runs just the master-CI read; ops/bin/test-watchdog-probes drives
+# it with stub `gh`/`git` earlier on PATH, so the suite reads no live run and
+# touches no network. It sits above the git-bash `cd` like --api-only.
+if [ "${1:-}" = "--ci-only" ]; then
+  ci_check
+  printf '%s' "$msg"
+  exit 0
+fi
+
 cd /c/Users/hkhan/evalops 2>/dev/null || exit 0
 [ -f ops/STOP ] && exit 0
 
 STATE="${WATCHDOG_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchdog.state}"
 
 # Report a broken venv instead of letting every interpreter-backed check
-# misread it (a missing python used to surface as "Benchy API is down").
+# misread it (a missing python used to surface as "Benchy API is down"). The
+# probe retried once: gates and cards rebuild this venv under it.
 venv_ok=0
-if venv_probe; then venv_ok=1; else add "$VENV_BROKEN"; fi
+if venv_probe; then venv_ok=1; else verdict "$VENV_BROKEN" "$(root_note)"; fi
 
 # Docker Desktop / WSL daemon. Skipped while the venv is broken: `benchy up`
-# runs from that interpreter, so starting Docker would only hard-fail.
-if [ "$venv_ok" = 1 ] && ! wsl bash -lc 'docker version >/dev/null 2>&1'; then
+# runs from that interpreter, so starting Docker would only hard-fail. The 30
+# tries below ARE this probe's retries, so a single failed look never reaches a
+# verdict; the verdict quotes the last real output instead.
+if [ "$venv_ok" = 1 ] && ! linux_sh 'docker version >/dev/null 2>&1'; then
   cmd.exe /c start "" "C:\Program Files\Docker\Docker\Docker Desktop.exe" >/dev/null 2>&1
   ok=0
   for _ in $(seq 1 30); do
     sleep 3
-    if wsl bash -lc 'docker version >/dev/null 2>&1'; then ok=1; break; fi
+    if linux_sh 'docker version >/dev/null 2>&1'; then ok=1; break; fi
   done
-  if [ "$ok" = 1 ]; then add "Docker was down; started it."; else add "Docker is down and did not start within 90s."; fi
+  if [ "$ok" = 1 ]; then
+    add "Docker was down; started it."
+  else
+    PROBE_CMD="docker version (30 tries, 3s apart)"
+    PROBE_OUT=$(linux_sh 'docker version' 2>&1)
+    PROBE_TRIES=1
+    PROBE_VIA=$(probe_via)
+    verdict "Docker is down and did not start within 90s."
+  fi
 fi
 
 # Benchy API/worker. Skipped while the venv is broken: a missing interpreter
 # used to surface as "Benchy API is down", which is misleading.
 if [ "$venv_ok" = 1 ]; then api_check; fi
 
-# Latest master CI, distinguished three ways: not run yet, cannot run (billing or
-# workflow startup), or a real failure. Reporting all three as "red" sent the chief
-# chasing the 2026-12-02 billing wall as if it were a test regression.
-git fetch -q origin master 2>/dev/null || true
-head_short=$(git rev-parse --short origin/master 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "")
-# A disabled workflow explains "no run on the current head" far better than the
-# run list does: on 2026-12-02 the ci workflow sat in `disabled_manually` while
-# every agent assumed the billing wall was the only reason nothing ran.
-wf_state=$(gh api repos/KhandelwalChirag/evalops/actions/workflows   --jq '[.workflows[] | select(.path == ".github/workflows/ci.yml") | .state][0] // "unknown"' 2>/dev/null)
-ci=$(gh run list --branch master --limit 1 \
-  --json databaseId,status,conclusion,displayTitle,headSha \
-  --jq '.[0] | "\(.databaseId)|\(.status)|\(.conclusion // "-")|\(.headSha[0:7])|\(.displayTitle)"' 2>/dev/null)
-if [ -n "${wf_state:-}" ] && [ "$wf_state" != "active" ]; then
-  add "master CI workflow is ${wf_state} - no run can start ('gh workflow enable ci.yml')"
-elif [ -n "${ci:-}" ]; then
-  IFS='|' read -r run_id run_status run_conc run_sha run_title <<< "$ci"
-  if [ -n "${run_sha:-}" ] && [ -n "${head_short:-}" ] && [ "$run_sha" != "$head_short" ]; then
-    add "master CI has not run on the current head ($head_short); latest run is $run_sha ($run_status/$run_conc)"
-  elif [ "${run_conc:-}" = "failure" ]; then
-    jobs_started=$(gh run view "$run_id" --json jobs --jq '[.jobs[] | (.steps | length)] | add' 2>/dev/null)
-    if [ "${jobs_started:-1}" = "0" ]; then
-      add "master CI cannot run: no job started on $run_sha (billing or workflow startup) - $run_title"
-    else
-      add "master CI is red: $run_sha $run_title"
-    fi
-  fi
-fi
+# Latest master CI via ci_check() above: it distinguishes "has not run on this
+# head", "cannot run", "red" (naming the failed jobs), and "could not read".
+ci_check
 
 # Orphaned task worktrees block the dispatcher (see worktree_sweep above for the
 # full history): move aside the ones whose git admin dir is gone, never one whose
@@ -617,6 +924,10 @@ worktree_sweep "$PWD"
 # --max passes the remaining headroom: without it a single pass spawns every
 # ready card at once, so completing one parent can burst the board from 3 to 7
 # (observed 19:03 when t_1abbc407 completed and released three children).
+# An unreadable board is NOT an empty board, but `hermes kanban list` gives no
+# stable exit status to separate the two from here, and guessing wrong would stop
+# the pump for good -- so this stays a count, not a verdict (see t_7d947e71's
+# scope note: the four probed subsystems are venv, API, delivery queue, CI).
 running=$(hermes kanban list --status running 2>/dev/null | grep -c '^●')
 running=${running:-0}
 if [ "$running" -lt 5 ]; then
@@ -628,7 +939,8 @@ fi
 hour=$(date +%H)
 day=$(date +%F)
 if [ "$((10#$hour))" -ge 7 ] && [ ! -f "ops/reports/daily/${day}.md" ]; then
-  add "Daily digest missing for ${day}."
+  local_evidence "test -f ops/reports/daily/${day}.md" "absent: no file at $PWD/ops/reports/daily/${day}.md" 1
+  verdict "Daily digest missing for ${day}."
 fi
 
 # A sleep/wake gap longer than 2 h is written into that day's report here (see
@@ -649,7 +961,8 @@ delivery_audit
 # Disk headroom
 avail_kb=$(df -Pk /c 2>/dev/null | awk 'NR==2 {print $4}')
 if [ -n "${avail_kb:-}" ] && [ "$avail_kb" -lt 5242880 ]; then
-  add "Low disk: $((avail_kb / 1024 / 1024)) GB free on C:."
+  local_evidence "df -Pk /c" "$(df -Pk /c 2>/dev/null | sed -n 2p)" 1
+  verdict "Low disk: $((avail_kb / 1024 / 1024)) GB free on C:."
 fi
 
 if [ -n "$msg" ]; then

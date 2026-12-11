@@ -624,6 +624,10 @@ GITSTUB3
     # fireselftest (t_4d1721bc). Same 127 trap: without this line every case
     # below reds at hostselftest instead of at its own subject.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    # ... and the probe-evidence suite, which the gate now runs right after
+    # sweepselftest (t_7d947e71). Same trap again: a missing stand-in reds every
+    # case below at probeselftest, for a reason that is not its subject.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-probes"
     # ... and the evening-section suite, which the gate runs last before pytest
     # (t_b04e16d6). Same trap a third time: a missing stand-in is a 127 at
     # eveningselftest and every case below reports "local gates failed" for a
@@ -1131,6 +1135,7 @@ UVSWEEP
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
     # ... and the host-availability suite the gate runs after it (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-probes"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
@@ -1326,6 +1331,9 @@ UVSTUB6
   # ... and the host-availability suite that now runs after it (t_4d1721bc),
   # which would otherwise be the 127 that ends the run.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+  # ... and the probe-evidence suite, which the gate now runs right after
+  # sweepselftest (t_7d947e71): its 127 would end the run before the TERM.
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-probes"
   # ... and the evening-section suite, the last step before pytest (t_b04e16d6).
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
   : > "$G/gh.calls"
@@ -1539,6 +1547,7 @@ GITGUARD
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
     # ... and the host-availability suite it now hands over to (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-probes"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     # The guard suite under test is the real one from this worktree.
     cp "$HERE/test-shared-checkout-guard" "$wt/ops/bin/test-shared-checkout-guard"
@@ -1643,6 +1652,7 @@ UVWD
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
     # ... and the host-availability suite after it (t_4d1721bc), same reason.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-probes"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     # The worktree-sweep suite stand-in records that it ran and returns the
     # verdict the case wants.
@@ -1825,6 +1835,7 @@ FIRESUITE
     # about, so it only needs a passing stand-in (t_4d1721bc); without one the
     # green arm below would die at hostselftest 127 instead of reaching pytest.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-probes"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     chmod +x "$wt/ops/bin/test-local-ci-sweep" \
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
@@ -2022,7 +2033,7 @@ GHSTUB30
   mkdir -p "$wt/ops/bin"
   for suite in test-local-ci-sweep test-lead-sweep test-hosted-ci-gate \
       test-watchdog-worktrees test-shared-checkout-guard test-cron-fire-guard \
-      test-watchdog-host test-evening-section; do
+      test-watchdog-host test-watchdog-probes test-evening-section; do
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/$suite"
   done
 
