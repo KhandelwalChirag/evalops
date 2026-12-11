@@ -14,6 +14,14 @@ VENV_BROKEN='Shared .venv is broken (no working .venv/bin/python); rebuild it on
 # boundary this script was started from: cron runs it in git-bash, where the
 # Linux interpreter has to be reached through wsl.
 venv_sh() {
+  # Detect the shell, do not infer it from a path. `/mnt/c` can EXIST in
+  # git-bash on Windows (a bare /mnt directory) while `/mnt/c/...` still does
+  # not resolve to the C: drive, so `[ -d /mnt/c ]` says "we are in WSL" from a
+  # shell where the Linux interpreter is unreachable. That produced a
+  # permanent false "shared .venv is broken" alarm on 2026-12-10.
+  case "$(uname -s 2>/dev/null)" in
+    MSYS*|MINGW*|CYGWIN*) wsl bash -lc "$1"; return $? ;;
+  esac
   if [ -n "${WSL_DISTRO_NAME:-}" ] || [ -d /mnt/c ]; then bash -c "$1"
   else wsl bash -lc "$1"; fi
 }
@@ -383,6 +391,48 @@ host_availability() {
   done <<<"$out"
 }
 
+# ---- Scheduler absence ------------------------------------------------------
+# 2026-12-11 (t_33fb43ef): the host booted at 03:11:35 and nothing scheduled ran
+# until 11:08:21 - 8 h 03 m with the OS up. There was no Power-Troubleshooter
+# event to explain it (the box never slept) because the gateway is started by a
+# logon Startup item and nobody logged in until 11:06, so `host_availability`
+# above measured "no gap" for a day that lost 96 `cron-fire-guard` fires, 48
+# `local-ci-sweep` fires and the 06:00 brief.
+#
+# The same script measures the scheduler side (boot time from Kernel-General,
+# minus sleeps and minus the time the box was off, against every profile's
+# execution ledger). This hook decides what reaches the chat, and the rule is
+# "once per gap, not once per tick" (t_33fb43ef review, 12:17): a gap that has
+# CLOSED is announced exactly once and then lives in the day's report, because a
+# finished outage repeated every 15 minutes is the noise this detector was built
+# to replace. A gap that is still OPEN is a different message - "absent now,
+# since HH:MM" - and it is announced on every tick, which is what an alarm is
+# for. The announced lines are kept in SCHED_STATE so a restart of the gateway
+# does not re-announce the day's history.
+SCHED_STATE="${WATCHDOG_SCHED_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchdog.scheduler-absence}"
+
+scheduler_absence() {
+  local day out line
+  [ -x "${HOSTAVAIL_BIN:-}" ] || return 0
+  day=$(date +%F)
+  out=$("$HOSTAVAIL_BIN" --print-scheduler "$day" 2>/dev/null) || return 0
+  [ -n "${out:-}" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      *"Scheduler absent NOW"*)
+        add "Scheduler absence: ${line#- }"
+        continue ;;
+    esac
+    if grep -Fxq -- "$line" "$SCHED_STATE" 2>/dev/null; then continue; fi
+    printf '%s\n' "$line" >>"$SCHED_STATE" 2>/dev/null
+    if [ "$(wc -l <"$SCHED_STATE" 2>/dev/null || printf 0)" -gt 80 ]; then
+      tail -n 60 "$SCHED_STATE" >"$SCHED_STATE.tmp" 2>/dev/null && mv "$SCHED_STATE.tmp" "$SCHED_STATE"
+    fi
+    add "Scheduler absence: ${line#- }"
+  done <<<"$out"
+}
+
 # ---- Delivery queue audit ---------------------------------------------------
 # A send handed to the durable delivery queue that never settles leaves the job's
 # last_status at `delivery_queued`: `hermes cron list` says "Delivery still in
@@ -472,6 +522,7 @@ PY
 # event log, so the suite never reads this host's report or live cron state.
 if [ "${1:-}" = "--host-only" ]; then
   host_availability
+  scheduler_absence
   printf '%s' "$msg"
   exit 0
 fi
@@ -593,6 +644,11 @@ fi
 # reading the event log. Runs after the dead-man switch on purpose: the gap is
 # only attached once there is a report to attach it to.
 host_availability
+
+# The other half of "why did nothing run": the host was up and the scheduler was
+# not (a reboot nobody logged into). Named in the chat on the first tick after
+# the gap, and written into the day's report by host_availability above.
+scheduler_absence
 
 # A delivery that never settles silently outlives the run that produced it (see
 # delivery_audit above).

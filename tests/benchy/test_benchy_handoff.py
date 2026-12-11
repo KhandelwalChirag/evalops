@@ -256,6 +256,25 @@ def test_blocked_handoff_returns_verdict_artifact(context, git_repo):
     assert verdict["diagnosis"]
     assert verdict["next_step"]
     assert verdict["checks"] >= len(verdict["failing_gates"]) > 0
+    # E1b's schema is additive: the E2c `classification` block rides alongside
+    # it and `schema_version` stays 1. This assertion set is extended in
+    # tests/benchy/test_benchy_classify.py, never loosened.
+    assert set(verdict) == {
+        "schema_version",
+        "status",
+        "manifest_id",
+        "harness_status",
+        "failing_gates",
+        "diagnosis",
+        "next_step",
+        "checks",
+        "checks_passed",
+        "at",
+        "artifact",
+        "classification",
+    }
+    assert verdict["schema_version"] == 1
+    assert verdict["classification"] == {}
     artifact = verdict["artifact"]
     assert sha256_file(artifact["path"]) == artifact["sha256"]
 
@@ -293,6 +312,87 @@ def test_verdict_artifact_is_offline_recomputable(context, git_repo):
     # And the bytes on disk are the verdict itself (minus the self-reference).
     body = json.loads(Path(artifact["path"]).read_text())
     assert body == {key: value for key, value in verdict.items() if key != "artifact"}
+
+
+def test_rejected_handoff_verdict_carries_the_classification_block(context):
+    """E2c: the repair loop's classification rides E1b's verdict, additively."""
+    from benchy.domain import HarnessRecord
+
+    classification = {
+        "bucket": "SETUP_FIXABLE",
+        "rule_id": "R01",
+        "reason_code": "REPAIR_EXHAUSTED",
+        "evidence": {
+            "gate": "install",
+            "detail": "ModuleNotFoundError: No module named 'x'",
+            "last_failing_gates": [
+                {"name": "install", "detail": "ModuleNotFoundError: No module named 'x'"}
+            ],
+        },
+    }
+    record = HarnessRecord(
+        manifest_id="harn_e2c_rejected",
+        project_id=context.project.project_id,
+        source_id="src_e2c_rejected",
+        status=ManifestStatus.REJECTED,
+        name="repo",
+        version="1.0.0",
+        content_hash="",
+        manifest={"name": "repo", "version": "1.0.0", "capabilities": {}},
+        gate_report={
+            "checks": [
+                {
+                    "id": "install",
+                    "status": "fail",
+                    "required": True,
+                    "detail": "ModuleNotFoundError: No module named 'x'",
+                }
+            ],
+            "verdict": "fail",
+            "classification": classification,
+        },
+    )
+    error = context.handoff()._blocked_verdict(record)
+
+    assert isinstance(error, HandoffBlocked)
+    assert error.code == "HANDOFF_UNSUPPORTED"
+    verdict = error.verdict
+    assert verdict["schema_version"] == 1
+    assert verdict["status"] == "UNSUPPORTED" and verdict["status"] != "BLOCKED"
+    assert verdict["classification"]["rule_id"] == "R01"
+    assert verdict["classification"]["reason_code"] == "REPAIR_EXHAUSTED"
+    assert "repair budget" in verdict["next_step"]
+    assert [
+        gate["name"]
+        for gate in verdict["classification"]["evidence"]["last_failing_gates"]
+    ] == ["install"]
+    body = json.loads(Path(verdict["artifact"]["path"]).read_text())
+    assert body["classification"] == verdict["classification"]
+
+
+def test_fallback_next_step_never_names_a_trail_after_an_earlier_attempt():
+    """The out-of-loop fallback persists no repair log, even when a loop ran.
+
+    ``attempts_used`` counts gate runs in the agent run, so it is non-zero when
+    the loop gated an overlay before the assistant fell back. The baseline exit
+    still writes no ``overlay-repair-log.json`` (``_fallback`` returns the
+    deterministic outcome), so its next step may not name one — and it may not
+    claim no repair ran either.
+    """
+    from benchy.handoff_verdict import next_step_for_classification
+
+    classification = {
+        "bucket": "SETUP_FIXABLE",
+        "rule_id": "R01",
+        "reason_code": "REPAIR_EXHAUSTED",
+        "evidence": {"gate": "install", "attempts_used": 1, "stop_reason": "assistant_fallback"},
+    }
+    next_step = next_step_for_classification(classification, "read the gate detail")
+
+    assert "fallback" in next_step and "baseline" in next_step
+    assert "overlay-repair-log" not in next_step
+    assert "attempt trail" not in next_step and "repair budget" not in next_step
+    assert "no repair was attempted" not in next_step
 
 
 def test_handoff_api_and_cli_paths(tmp_path, api_client, context, builtins):

@@ -165,8 +165,12 @@ For each cell the script:
   the checkout, printed the `benchy doctor`/`benchy up --open` hand-off, and
   wrote nothing.
 
-`install.sh` prints `Platform: linux|wsl|macos` and `Python: ...` before doing
-any work. WSL is detected from the Microsoft kernel marker in `/proc/version`.
+`install.sh` prints `Platform: linux|wsl|macos`, `System Python: ...`, and the
+interpreter the chosen install path will actually use, before doing any work.
+That last line is a gate, not a caption: `uv` provisions its own 3.11+, while
+the `pipx` and private-virtualenv paths refuse a host or pipx interpreter below
+3.11 before cloning or installing anything. WSL is detected from the Microsoft
+kernel marker in `/proc/version`.
 
 ### WSL
 

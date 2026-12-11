@@ -194,3 +194,168 @@ def test_install_matrix_reports_a_crlf_checkout_explicitly(tmp_path: Path, monke
     assert "CRLF checkout detected" in payload["detail"]["line_endings"]
     assert "install.sh" in payload["detail"]["line_endings"]
     assert payload["ok"] is False
+
+
+# --- the Python floor is a gate, not a banner label ---------------------------
+#
+# `install.sh` advertised "Requires Python 3.11+" and then printed whatever
+# `python3` happened to be, stepping over the violation (t_6a3be972). The uv
+# path provisions its own interpreter, so a 3.10 host `python3` is harmless
+# there; the pipx and private-virtualenv paths build their environment from a
+# host interpreter, so they must refuse before they clone or install anything.
+# These tests drive the script with stub interpreters and installers, so no
+# Python has to be installed to prove the branch.
+
+
+def _python_stub(version: str) -> str:
+    return (
+        'if [ "${1:-}" = "-V" ]; then\n'
+        f'  echo "Python {version}"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'echo "stub python {version} cannot run: $*" >&2\n'
+        "exit 1"
+    )
+
+
+def _stub_bin(tmp_path: Path, stubs: dict[str, str]) -> Path:
+    """A PATH directory of tiny executables standing in for host tools."""
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    for name, body in stubs.items():
+        path = bin_dir / name
+        path.write_text("#!/bin/sh\nset -e\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+    return bin_dir
+
+
+def _env_for(tmp_path: Path, bin_dir: Path, **extra: str) -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(
+        {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(tmp_path / "home"),
+            "BENCHY_INSTALL_DIR": str(tmp_path / "src"),
+            **extra,
+        }
+    )
+    return env
+
+
+def test_install_refuses_a_host_python_below_the_stated_floor(tmp_path: Path):
+    """A 3.10 `python3` with no uv/pipx is refused, not silently stepped over."""
+    bin_dir = _stub_bin(tmp_path, {"python3": _python_stub("3.10.12"), "git": "exit 0"})
+    result = _run(["bash", str(INSTALL)], env=_env_for(tmp_path, bin_dir))
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "3.10.12" in output, output
+    assert "3.11" in output, output
+    # Refused up front: it never claimed to be installing or cloning.
+    assert "Installing Benchy from this checkout" not in output, output
+    assert "Installing with" not in output, output
+    assert not (tmp_path / "home").exists(), "the refused install wrote HOME"
+    assert not (tmp_path / "src").exists(), "the refused install wrote BENCHY_INSTALL_DIR"
+
+
+def test_install_dry_run_reports_the_refusal_instead_of_a_plan(tmp_path: Path):
+    """A dry run stays write-free and exit-0, but names the refusal honestly."""
+    bin_dir = _stub_bin(tmp_path, {"python3": _python_stub("3.10.12"), "git": "exit 0"})
+    env = _env_for(tmp_path, bin_dir, BENCHY_INSTALL_DRY_RUN="1")
+    result = _run(["bash", str(INSTALL)], env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "Would refuse:" in output, output
+    assert "3.10.12" in output and "3.11" in output, output
+    assert "Would run: benchy doctor" in output, output
+
+
+def test_install_venv_path_proceeds_when_the_host_python_meets_the_floor(tmp_path: Path):
+    """The gate is a floor, not a blanket refusal: 3.12 with no uv/pipx still plans."""
+    bin_dir = _stub_bin(tmp_path, {"python3": _python_stub("3.12.5"), "git": "exit 0"})
+    env = _env_for(tmp_path, bin_dir, BENCHY_INSTALL_DRY_RUN="1")
+    result = _run(["bash", str(INSTALL)], env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "Would refuse" not in output, output
+    assert "Would create" in output and ".venv" in output, output
+
+
+def test_install_uv_path_names_uv_as_the_install_interpreter(tmp_path: Path):
+    """uv provisions its own interpreter, so a 3.10 host python3 is not a blocker."""
+    bin_dir = _stub_bin(
+        tmp_path,
+        {"python3": _python_stub("3.10.12"), "git": "exit 0", "uv": "exit 0"},
+    )
+    env = _env_for(tmp_path, bin_dir, BENCHY_INSTALL_DRY_RUN="1")
+    result = _run(["bash", str(INSTALL)], env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "System Python: 3.10.12" in output, output
+    assert "uv" in output and "3.11" in output, output
+    assert "Would run: uv tool install" in output, output
+
+
+def test_install_pipx_path_checks_pipx_s_own_interpreter(tmp_path: Path):
+    """pipx builds venvs from its own default python, so that is the one gated."""
+    pipx_py = tmp_path / "python3.12"
+    pipx_py.write_text("#!/bin/sh\n" + _python_stub("3.12.5") + "\n", encoding="utf-8")
+    pipx_py.chmod(0o755)
+    bin_dir = _stub_bin(
+        tmp_path,
+        {
+            "python3": _python_stub("3.10.12"),
+            "git": "exit 0",
+            "pipx": f'echo "{pipx_py.as_posix()}"',
+        },
+    )
+    env = _env_for(tmp_path, bin_dir, BENCHY_INSTALL_DRY_RUN="1")
+    result = _run(["bash", str(INSTALL)], env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "3.12.5" in output, output
+    assert "Would run: pipx install" in output, output
+
+
+def test_install_dry_run_does_not_let_the_pipx_probe_write_home(tmp_path: Path):
+    """pipx creates state dirs on first use; asking it must not write the caller's HOME.
+
+    The hosted install-matrix caught this on Linux, where pipx is installed: the
+    dry run created $HOME only because the probe ran pipx out of it.
+    """
+    pipx_py = tmp_path / "python3.12"
+    pipx_py.write_text("#!/bin/sh\n" + _python_stub("3.12.5") + "\n", encoding="utf-8")
+    pipx_py.chmod(0o755)
+    bin_dir = _stub_bin(
+        tmp_path,
+        {
+            "python3": _python_stub("3.12.5"),
+            "git": "exit 0",
+            "pipx": 'mkdir -p "$HOME/pipx-state"\necho "' + pipx_py.as_posix() + '"',
+        },
+    )
+    env = _env_for(tmp_path, bin_dir, BENCHY_INSTALL_DRY_RUN="1")
+    result = _run(["bash", str(INSTALL)], env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "Install interpreter: Python 3.12.5" in output, output
+    assert not (tmp_path / "home").exists(), "the pipx probe wrote HOME"
+
+
+def test_install_pipx_path_refuses_a_3_10_pipx_interpreter(tmp_path: Path):
+    """A pipx built on 3.10 fails late today; the script must refuse instead."""
+    pipx_py = tmp_path / "python3.10"
+    pipx_py.write_text("#!/bin/sh\n" + _python_stub("3.10.12") + "\n", encoding="utf-8")
+    pipx_py.chmod(0o755)
+    bin_dir = _stub_bin(
+        tmp_path,
+        {
+            "python3": _python_stub("3.10.12"),
+            "git": "exit 0",
+            "pipx": f'echo "{pipx_py.as_posix()}"',
+        },
+    )
+    result = _run(["bash", str(INSTALL)], env=_env_for(tmp_path, bin_dir))
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "3.11" in output and "pipx" in output, output
+    assert "Installing with pipx" not in output, output

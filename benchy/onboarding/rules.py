@@ -547,6 +547,21 @@ SETUP_RESPONSE_SCHEMA: dict[str, Any] = {
             "items": {"type": "string"},
             "description": "Optional safe read-only probes; denied by the agent tool policy.",
         },
+        "overlay": {
+            "type": "array",
+            "maxItems": 8,
+            "description": (
+                "Optional overlay files that repair a setup defect. Accepted only on a repair "
+                "round (after a gate failure). Written through the fs.write guard; the runtime "
+                "computes metadata.overlay.digest - never send a digest."
+            ),
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["path", "content"],
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            },
+        },
     },
     "anyOf": [
         {"required": ["manifest"]},

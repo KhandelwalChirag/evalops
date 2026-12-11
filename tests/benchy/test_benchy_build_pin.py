@@ -355,6 +355,71 @@ def test_the_nightly_gate_runs_the_demo_in_its_own_home():
         )
 
 
+def test_the_nightly_prompt_routes_every_wsl_command_through_exec():
+    """A `wsl` line the default shell re-parses measures a tree it did not choose.
+
+    `wsl bash -lc 'WT=… && cd "$WT"'` reaches bash with `$WT` already eaten by
+    WSL's *default* shell: the step-2 pin aborted `rc=134` and every gate line
+    exited `127` (`bash: line 1: -m: command not found`) on 2026-12-10
+    (`t_7c11c3ce`). The prompt was fixed by hand to `wsl -e`; this test is what
+    stops the next edit from putting `wsl bash -lc` back.
+    """
+    prompt = (
+        Path(__file__).resolve().parents[2] / "ops" / "prompts" / "qa-nightly.md"
+    ).read_text(encoding="utf-8")
+    commanded = [
+        line.strip() for line in prompt.splitlines() if line.strip().startswith("wsl ")
+    ]
+    assert commanded, "qa-nightly.md no longer routes any command through `wsl`"
+
+    problems: list[str] = []
+
+    # 1. Every `wsl` command line hands argv straight to bash.
+    for line in commanded:
+        if line.startswith("wsl -e bash -lc"):
+            continue
+        # Sole exception: `make` installs as root and that line names no variable.
+        if line.startswith("wsl -u root bash -lc") and "apt-get" in line:
+            continue
+        problems.append(
+            f"`{line}` runs a wsl command without `-e`: a variable assigned inside "
+            "`wsl bash -lc '…'` is expanded by WSL's default shell and arrives "
+            "empty; use `wsl -e bash -lc`"
+        )
+
+    # 2. The pin block prints exactly one line — the SHA.
+    pin_lines = [line for line in commanded if "git worktree add" in line]
+    assert pin_lines, "qa-nightly.md no longer pins a tree with `git worktree add`"
+    for line in pin_lines:
+        # Only the `add` clause is measured: `2>/dev/null` earlier on the same line
+        # belongs to the sibling `git worktree remove`, and would satisfy a check on
+        # the whole line while the add clause's own redirect went missing (round 1).
+        tail = line[line.index("git worktree add") :]
+        if "--quiet" not in tail:
+            problems.append(
+                f"`{line}` — the pin must pass `--quiet`: `git worktree add` writes "
+                "`Preparing worktree …` / `HEAD is now at …` to stdout, so the PIN "
+                "block returns prose instead of the SHA (`2>/dev/null` only drops "
+                "the stderr progress)"
+            )
+        if "2>/dev/null" not in tail:
+            problems.append(
+                f"`{line}` — the pin must silence git's stderr with `2>/dev/null`: "
+                "the `Updating files: N%` progress buries the one line that is the pin"
+            )
+
+    # 3. `pin12` is literal: the first 12 characters, never the first 7.
+    pin12_at = prompt.find("pin12")
+    assert pin12_at != -1, "qa-nightly.md no longer names `pin12`"
+    if "first 12 characters" not in prompt[max(0, pin12_at - 400) : pin12_at + 400]:
+        problems.append(
+            "qa-nightly.md must define `pin12` as the first 12 characters next to "
+            "its name (the name is literal — it once read \"first 7 as `pin12`\")"
+        )
+
+    assert not problems, "\n\n".join(problems)
+
+
 def test_a_busy_home_is_a_refusal_not_an_empty_queue(settings):
     """`drain` must not turn "someone else owns this home" into "nothing to do"."""
     owner, other = _two_contexts(settings)
