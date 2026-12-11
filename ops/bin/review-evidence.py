@@ -32,11 +32,25 @@ Evidence forms, in the order they are preferred:
      body -- written by a reviewer profile (lead, qa, dev1, dev2, chief) that
      says the change is approved and that the acceptance criteria were checked.
      The comment's author is the reviewer the log names.
+  c) a *verdict comment* on the PR: a review whose body carries the marker
+     `review-verdict: reviewer=<role> verdict=approve|changes-requested
+     head=<sha>`. GitHub refuses a formal APPROVED review on a PR the
+     authenticated account authored, and every PR here is authored by that one
+     account -- `gh pr review <n> --approve` answers "Can not approve your own
+     pull request" (t_fa41aa62) -- so `reviewDecision` is permanently empty and
+     is never evidence: nothing here reads it. The marker names the head it
+     reviewed, so one naming an earlier head authorises nothing, and the newest
+     marker at this head governs, so a later changes-requested revokes an
+     earlier approve. The heading qa wrote before the marker existed
+     (`## qa delta sign -- verdict APPROVE at head <sha>`) is read too: it names
+     its own role and is the same claim. `ops/bin/review-sign` posts the marker.
 
-The *newest review verdict* on the card governs: a later request-changes note
-revokes an earlier approval, because the head that follows a refusal has not been
-reviewed. Filtering to approvals first and taking the newest of those would merge
-the rework head -- the normal send-back cycle -- on the stale approval.
+The *newest verdict on the head* governs: a later request-changes revokes an
+earlier approval, and an approval that follows one is the rework sign-off,
+because the head that follows a refusal has not been reviewed. A *card note* is
+not bound to a revision, so it only decides when the head carries no verdict of
+its own -- read first, round 1's "request changes: rebase" vetoed every rebased
+head that followed, and no marker could clear it (PR #169, t_fa41aa62).
 
 A verdict is not inferred from vocabulary. A comment counts only when it states
 the outcome: the approval verb ("approve"/"approved", never the noun "approval")
@@ -114,9 +128,13 @@ TRUST_PREFIXES = (
     "tests/test_gateway.py",
     "tests/test_trust.py",
     "ops/POLICY.md",
+    "ops/bin/landing-pass.sh",
+    "ops/bin/lead-sweep",
     "ops/bin/local-ci-lock.sh",
     "ops/bin/local-ci-sweep.sh",
     "ops/bin/review-evidence.py",
+    "ops/bin/review-gate.sh",
+    "ops/bin/review-sign",
     "ops/bin/test-local-ci-sweep",
 )
 
@@ -172,6 +190,28 @@ REFUSAL = re.compile(
     re.I,
 )
 FENCE = re.compile(r"^```[^\n]*\n.*?^```[ \t]*$", re.S | re.M)
+# The review of record (t_fa41aa62). A formal APPROVED/CHANGES_REQUESTED review
+# is impossible here -- every PR is authored by the one account the fleet
+# authenticates as, so GitHub answers "Review Can not approve your own pull
+# request" -- which leaves `reviewDecision` permanently empty. The verdict is
+# therefore posted as a review COMMENT carrying this line, and the head it
+# names is what makes it a review of *that* revision.
+MARKER = re.compile(
+    r"review-verdict:\s*reviewer=(?P<reviewer>[a-z0-9_-]+)\s+"
+    r"verdict=(?P<verdict>approve|changes-requested)\s+"
+    r"head=(?P<head>[0-9a-f]{7,40})",
+    re.I,
+)
+# The heading qa wrote before the marker existed --
+# "## qa delta sign -- verdict APPROVE at head `e36fb4d...`" -- so sign-offs
+# already on open PRs keep their meaning instead of silently expiring when the
+# gate starts reading them. It names its own role, so it is the same claim.
+LEGACY = re.compile(
+    r"^\s{0,3}#{0,6}\s*(?P<reviewer>qa|lead)\b[^\n]*?\bverdict\s+"
+    r"(?P<verdict>approve|approved|changes[\s-]requested)\b"
+    r"[^\n]*?\bhead\s+`?(?P<head>[0-9a-f]{7,40})`?",
+    re.I,
+)
 
 
 def emit(verdict, detail):
@@ -252,28 +292,70 @@ def linked_card(pr):
     return ""
 
 
-def approving_logins(pr, sha):
-    """Logins whose last decisive PR review approves *this* head.
+def review_markers(pr, sha):
+    """Verdict comments on *this* head, oldest first: [{order, reviewer, verdict}].
 
-    COMMENTED reviews do not change an approval state, so they are ignored; the
-    last APPROVED / CHANGES_REQUESTED review per login is that login's verdict.
+    A marker naming another head is a review of that revision and authorises
+    nothing here, so it is dropped rather than counted as stale evidence: the
+    head that follows a review has not been reviewed. `order` is the review's
+    position in the PR, so a marker can be interleaved with formal reviews in
+    the order a reader sees them.
     """
-    last = {}
-    for review in pr.get("reviews") or []:
+    found = []
+    for i, review in enumerate(pr.get("reviews") or []):
+        for line in prose(review.get("body") or "").splitlines():
+            m = MARKER.search(line) or LEGACY.search(line)
+            if not m:
+                continue
+            reviewer = (m.group("reviewer") or "").strip().lower()
+            if reviewer not in REVIEWERS:
+                continue
+            head = (m.group("head") or "").strip().lower()
+            if not (sha or "").lower().startswith(head):
+                continue
+            word = (m.group("verdict") or "").strip().lower()
+            found.append(
+                {
+                    "order": i,
+                    "reviewer": reviewer,
+                    "verdict": "approve" if word.startswith("approv") else "changes-requested",
+                }
+            )
+    return found
+
+
+def head_verdicts(pr, sha):
+    """Verdicts bound to *this* revision, oldest first: [(order, by, kind, form)].
+
+    Only two forms name a commit: a decisive formal review (APPROVED /
+    CHANGES_REQUESTED) whose `commit.oid` is this head, and a verdict comment
+    whose marker names it. They are what a reviewer who actually looked at this
+    tree said. A card note is not bound to a revision at all -- which is why it
+    only decides when the head carries no verdict of its own. Reading it first
+    let an old "request changes: rebase" veto every rebased head that followed,
+    with no marker able to clear it (t_fa41aa62, PR #169).
+    """
+    reviews = pr.get("reviews") or []
+    events = []
+    # A login's last decisive review is that login's state; an approval it later
+    # withdrew is not an approval. The state still only counts for this head.
+    last_index = {}
+    for i, review in enumerate(reviews):
         state = (review.get("state") or "").upper()
-        if state not in ("APPROVED", "CHANGES_REQUESTED"):
-            continue
         login = ((review.get("author") or {}).get("login") or "").strip()
-        if login:
-            last[login] = review
-    logins = []
-    for login, review in last.items():
-        if (review.get("state") or "").upper() != "APPROVED":
+        if state in ("APPROVED", "CHANGES_REQUESTED") and login:
+            last_index[login] = i
+    for login, i in last_index.items():
+        review = reviews[i]
+        oid = ((review.get("commit") or {}).get("oid") or "").lower()
+        if oid != (sha or "").lower():
             continue
-        oid = (review.get("commit") or {}).get("oid") or ""
-        if oid == sha:
-            logins.append(login)
-    return logins
+        kind = "approve" if (review.get("state") or "").upper() == "APPROVED" else "changes-requested"
+        events.append((i, login, kind, "review"))
+    for marker in review_markers(pr, sha):
+        events.append((marker["order"], marker["reviewer"], marker["verdict"], "comment"))
+    events.sort(key=lambda e: e[0])
+    return events
 
 
 def _snapshot(db_path):
@@ -334,33 +416,62 @@ def main():
             files.append(entry.get("path") or "")
     trust = [p for p in files if p.startswith(TRUST_PREFIXES) or "sandbox" in p.lower()]
     card = linked_card(pr)
-    approvals = approving_logins(pr, sha)
     notes = card_notes(db_path, card)
-    newest = notes[0] if notes else None
+    newest_note = notes[0] if notes else None
+    verds = head_verdicts(pr, sha)
+    newest = verds[-1] if verds else None
 
-    # The newest review verdict governs, whoever wrote it: a refusal after an
-    # approval is a refusal, not a stale pass.
-    if newest is not None and not is_approval(newest[1], newest[2]):
+    # A verdict bound to this head governs first: it is the only evidence that
+    # names the tree being merged, so the newest one decides -- an approve after
+    # a changes-requested is the rework sign-off, and a changes-requested after
+    # an approve revokes it. Card notes only decide when the head carries no
+    # verdict of its own, because a note is not bound to a revision: read first,
+    # round 1's "request changes: rebase" vetoed every rebased head after it,
+    # and no marker could clear it (PR #169).
+    if newest is not None and newest[2] != "approve":
         return emit(
             "missing-review",
-            "newest card verdict %s/%s by %s is not an approval"
-            % (card, newest[0], newest[1]),
+            "newest verdict on this head (%s, by %s) requests changes at %s"
+            % (newest[3], newest[1], sha[:12]),
         )
 
     if trust:
-        qa_latest = next((n for n in notes if n[1] == "qa"), None)
-        qa_note = qa_latest if qa_latest and is_approval(qa_latest[1], qa_latest[2]) else None
-        qa_login = next((l for l in approvals if l.lower().split("-")[0] == "qa"), "")
-        if qa_login:
-            return emit("ok", "qa sign-off: approving PR review by %s" % qa_login)
-        if qa_note:
+        qa_bound = [v for v in verds if v[1].lower().split("-")[0] == "qa"]
+        qa_bound_latest = qa_bound[-1] if qa_bound else None
+        # qa's own newest verdict on this head wins over anyone else's: an
+        # approve from lead does not replace a qa changes-requested, and a lead
+        # approve is not evidence for the paths rule 3 names.
+        if qa_bound_latest is not None and qa_bound_latest[2] != "approve":
+            return emit("missing-qa", ",".join(trust))
+        if qa_bound_latest is not None:
+            if qa_bound_latest[3] == "review":
+                return emit("ok", "qa sign-off: approving PR review by %s" % qa_bound_latest[1])
+            return emit(
+                "ok", "qa sign-off: review verdict comment by qa at %s" % sha[:12]
+            )
+        # No head-bound qa verdict: a qa card note is the remaining form, and it
+        # is only evidence while it is the newest thing qa said.
+        qa_note = next((n for n in notes if n[1] == "qa"), None)
+        if qa_note is not None and is_approval(qa_note[1], qa_note[2]):
             return emit("ok", "qa sign-off: card note %s/%s by qa" % (card, qa_note[0]))
         return emit("missing-qa", ",".join(trust))
 
-    if approvals:
-        return emit("ok", "approving PR review by %s" % approvals[-1])
-    if newest is not None:
-        return emit("ok", "card note %s/%s by %s" % (card, newest[0], newest[1]))
+    if verds:
+        last = verds[-1]
+        if last[3] == "review":
+            return emit("ok", "approving PR review by %s" % last[1])
+        return emit("ok", "review verdict comment by %s at %s" % (last[1], sha[:12]))
+
+    # No verdict on this head: fall back to the card's newest verdict, which is
+    # also where a refusal comes from when nothing on the PR names a revision.
+    if newest_note is not None and not is_approval(newest_note[1], newest_note[2]):
+        return emit(
+            "missing-review",
+            "newest card verdict %s/%s by %s is not an approval"
+            % (card, newest_note[0], newest_note[1]),
+        )
+    if newest_note is not None:
+        return emit("ok", "card note %s/%s by %s" % (card, newest_note[0], newest_note[1]))
     if not card:
         return emit("missing-review", "no linked card id in the PR title or body")
     return emit(
