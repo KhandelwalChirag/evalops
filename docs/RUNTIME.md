@@ -48,10 +48,15 @@ honestly when it is unavailable. See [`KEY-STORAGE.md`](KEY-STORAGE.md).
 
 - Default: SQLite WAL + filesystem artifacts under `BENCHY_HOME`, unsigned
   bundles. Unsigned v1 bundles keep verifying.
-- `BENCHY_DATABASE_URL=postgres://…` and `BENCHY_ARTIFACT_S3=s3://bucket/prefix`
-  select the configured adapters; without the `psycopg`/`boto3` driver they
-  raise honestly instead of pretending to connect. Explicit
-  `BENCHY_DATABASE_BACKEND` / `BENCHY_ARTIFACT_BACKEND` overrides are honoured.
+- SQLite WAL + filesystem artifacts is the **only shipped backend**.
+  `BENCHY_DATABASE_URL=postgres://…` and `BENCHY_ARTIFACT_S3=s3://bucket/prefix`
+  select an adapter **seam**, and selecting it fails closed with a named error:
+  without the `psycopg`/`boto3` driver a `RuntimeError` names the missing
+  driver, and with the driver installed a `NotImplementedError` names the
+  backend and says the adapter is not implemented in v1. Nothing pretends to
+  connect and no half-working store is returned — a method call on the seam can
+  never surface as an `AttributeError`. Explicit `BENCHY_DATABASE_BACKEND` /
+  `BENCHY_ARTIFACT_BACKEND` overrides are honoured.
 - Setting `BENCHY_SIGNING_HMAC_KEY` signs exported bundles (`signature.json`)
   and writes a CycloneDX-lite `sbom.json`; `BENCHY_SIGNING_SBOM=0` skips the
   SBOM, and `BENCHY_SIGNING_ENABLED=0` disables signing. `benchy verify`

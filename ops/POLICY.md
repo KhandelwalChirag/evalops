@@ -206,6 +206,9 @@ ops task.
 ## Host availability
 
 This box is a laptop that sleeps, and nothing in the repo can run while it does.
+It is also a box whose scheduler only starts at an interactive logon (item 5), so
+a reboot costs the schedule exactly as much as a sleep does — and a schedule has
+to survive both.
 On 2026-12-09 23:28 IST it went down until 2026-12-10 17:36 IST — **18 h 08 m**,
 a lid close / hibernate, not power-plan drift (`STANDBYIDLE` is already `0` on AC
 and DC, so no setting in this repo could have prevented it). The cost: the 06:00,
@@ -248,6 +251,47 @@ here pretends to keep the box up. What the schedule owes instead:
    nothing — the evening fire ran on time with one set for 23 h — but the job's
    record then no longer says whether its send landed, which is the thing that
    must stay true.
+5. **A reboot is not a sleep, and the scheduler's own absence is measured too.**
+   Measured 2026-12-11 (`t_33fb43ef`): the box shut down 03:09:42 and booted
+   03:11:35 (Kernel-General 13→12; `net statistics workstation` agrees, "since
+   03:11:47"), the last execution was 03:05:25 and the next one 11:08:21 — **8 h
+   03 m with the OS up** and no Power-Troubleshooter event anywhere, so item 3's
+   detector found nothing to name. The ledgers counted the loss: `cron-fire-guard`
+   `missed ×96`, `local-ci-sweep` ×48, `benchy-watchdog` ×32, `chief-morning`
+   `missed ×1 (collapsed into one catch-up run)` at 11:08, `lead-review` ×1
+   collapsed, `lead-shift` ×1 dropped (`catch_up: false`).
+
+   **The start path is a logon item, not a boot task.** The gateway is started by
+   `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Hermes_Gateway.vbs`,
+   which re-runs `%LOCALAPPDATA%\hermes\gateway-service\Hermes_Gateway.vbs`
+   (`python -m hermes_cli.main gateway run`). There is **no** scheduled task
+   (`schtasks /query` lists 314, none of them Hermes), **no** `Run` key entry and
+   **no** service. Startup-folder items fire at interactive logon, so on 12-11 the
+   schedule resumed when a human logged in: `explorer.exe` started 11:06:08 and
+   the gateway 11:07:30, **7 h 55 m after the boot**. Every reboot therefore costs
+   the schedule the time until somebody logs in, and that is what stranded PR
+   #196's `local-ci` gate at 03:23.
+
+   **It cannot be made boot-start from here, and the reason is not a missing
+   script.** A boot-time task needs elevation (this agent runs unelevated — the
+   Security log answers `Access is denied`), and a stored-credential task or
+   `AutoAdminLogon` needs the account password, which is a human credential
+   decision. A `SYSTEM` boot task is not an alternative either: the gateway's
+   workers shell into WSL, Docker Desktop and `gh`, all of which are per-user and
+   per-session, so a session-0 gateway would start and then fail every card —
+   worse than absent, because it looks alive. Both routes are the human's call and
+   are recorded as such on a `blocked` card; until one is taken, **the gap is
+   expected, named and detected**, not pretended away:
+   `ops/bin/host-availability.sh` now measures the OS-up window against every
+   profile's execution ledger (boot from Kernel-General, minus measured sleeps,
+   minus the time the box was off) and names "Scheduler absent …" in the same
+   `## Host availability` block; the watchdog reports the same line in the chat
+   **once per closed gap** and then stays quiet (a finished outage repeated every
+   15 minutes is the noise this detector exists to replace), while a gap that is
+   still open is announced on every tick as `absent NOW since <HH:MM>`. A window
+   is only named when the boot time is known, so "the scheduler was absent" is
+   never claimed for "the box was off", and a sleep that covers the window stays
+   item 3's finding.
 
 If the human wants the box to stay awake instead, that is a human decision and it
 is written here *before* any job starts relying on it. Until then, a schedule
