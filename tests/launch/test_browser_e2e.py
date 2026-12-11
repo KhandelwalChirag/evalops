@@ -3,12 +3,15 @@
 The test is intentionally self-contained: it starts ``benchy up`` on a free
 port with a throwaway home and the deterministic fixture harness, then drives
 the actual SPA in Chromium. It skips with an explicit install hint when
-Playwright or a browser binary is unavailable; CI installs the ``e2e`` extra and
-``playwright install --with-deps chromium`` so this is a real gate there.
+Playwright, the driver or a browser binary is unavailable -- including a driver
+that cannot even start because a host library is missing, which Playwright
+reports as a plain ``Exception`` rather than a ``PlaywrightError``; CI installs
+the ``e2e`` extra and ``playwright install --with-deps chromium`` so this is a
+real gate there.
 
 Run locally:
     .venv/bin/pip install -e ".[dev,e2e]"
-    .venv/bin/playwright install chromium
+    .venv/bin/playwright install --with-deps chromium
     .venv/bin/pytest tests/launch/test_browser_e2e.py -q
 """
 
@@ -24,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -124,20 +128,59 @@ def live_server(tmp_path_factory):
         log.close()
 
 
+INSTALL_HINT = (
+    "browser E2E needs a launchable Playwright browser: "
+    "pip install -e '.[dev,e2e]' && playwright install --with-deps chromium"
+)
+
+# A driver that cannot start is an unavailable browser, not a product failure.
+# Playwright reports the commonest shape -- its bundled ``node`` failing to load
+# because a host library is missing, e.g. ``libatomic.so.1: cannot open shared
+# object file`` on a host without ``libatomic1`` -- as a *plain* ``Exception``
+# from the driver transport, so the message is what identifies it.
+# ``PlaywrightError`` covers the driver and browser binaries Playwright itself
+# refuses to find.
+_UNAVAILABLE_BROWSER = re.compile(
+    r"Connection closed while reading from the driver"
+    r"|Cannot launch Node\.js executable"
+    r"|does not include Node\.js"
+    r"|Executable doesn't exist"
+    r"|Host system is missing dependencies"
+    r"|error while loading shared libraries",
+    re.IGNORECASE,
+)
+
+
+def _skip_if_browser_unavailable(exc: Exception) -> NoReturn:
+    """Skip the arm when the browser stack cannot start; re-raise anything else.
+
+    A broken driver, a missing browser binary and a missing host library are all
+    "the browser is unavailable", which this module promises to skip with an
+    install hint. Any other exception is a real failure and must stay one.
+    """
+    if isinstance(exc, PlaywrightError) or _UNAVAILABLE_BROWSER.search(str(exc)):
+        pytest.skip(f"{INSTALL_HINT} (browser could not start: {exc})")
+    raise exc
+
+
 @pytest.fixture(scope="module")
 def browser():
-    with sync_playwright() as playwright:
+    manager = sync_playwright()
+    try:
+        playwright = manager.__enter__()
+    except Exception as exc:  # the driver process could not start at all
+        _skip_if_browser_unavailable(exc)
+    try:
         try:
             instance = playwright.chromium.launch(headless=True)
         except PlaywrightError as exc:
-            pytest.skip(
-                "Playwright is installed but Chromium is unavailable: "
-                f"run `playwright install chromium` ({exc})"
-            )
+            _skip_if_browser_unavailable(exc)
         try:
             yield instance
         finally:
             instance.close()
+    finally:
+        manager.__exit__(None, None, None)
 
 
 @pytest.fixture
@@ -148,6 +191,53 @@ def page(browser):
         yield page
     finally:
         context.close()
+
+
+class _DeadDriver:
+    """A ``sync_playwright()`` whose driver dies the way a missing host lib does.
+
+    Playwright 1.65 raises a plain ``Exception`` from its driver transport when
+    the bundled ``node`` cannot load -- on this host ``libatomic.so.1`` is
+    missing, so every fixture that enters the driver errored instead of
+    skipping and the nightly gate read as a product failure (t_f356483c).
+    """
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error or Exception("Connection closed while reading from the driver")
+
+    def __enter__(self):
+        raise self.error
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
+
+
+def test_browser_fixture_skips_when_the_driver_cannot_start(monkeypatch):
+    """An unavailable driver is an unavailable browser: skip, never error.
+
+    The module promises to skip with an install hint when Playwright or a
+    browser binary is unavailable, and a driver that cannot start is exactly
+    that. Without the guard this raises the transport's exception and the
+    session errors.
+    """
+    monkeypatch.setattr(sys.modules[__name__], "sync_playwright", _DeadDriver)
+    with pytest.raises(pytest.skip.Exception, match="playwright install"):
+        next(getattr(browser, "__wrapped__")())
+
+
+def test_browser_fixture_still_fails_on_an_unexpected_driver_exception(monkeypatch):
+    """The skip is narrow: a bug that is not an unavailable browser must raise.
+
+    Without this, the guard could quietly turn any broken fixture into a skip
+    and the arm would report green while testing nothing.
+    """
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "sync_playwright",
+        lambda: _DeadDriver(RuntimeError("fixture bug, not an unavailable browser")),
+    )
+    with pytest.raises(RuntimeError, match="fixture bug"):
+        next(getattr(browser, "__wrapped__")())
 
 
 def _advance(page, title: str) -> None:

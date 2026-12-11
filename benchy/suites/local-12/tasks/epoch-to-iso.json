@@ -1,0 +1,28 @@
+{
+  "task_id": "epoch-to-iso",
+  "instruction": "Read epochs.txt in the workspace, one integer Unix timestamp (UTC seconds) per line. Write each timestamp as ISO-8601 in the exact form YYYY-MM-DDTHH:MM:SSZ to times.txt, one per line in input order, each followed by exactly one newline.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "network": false,
+    "files": { "epochs.txt": "0\n86400\n1700000000\n" }
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["times.txt"],
+    "command": "python verify.py times.txt",
+    "timeout_s": 120
+  },
+  "resources": { "cpus": 1.0, "memory_mb": 512, "disk_mb": 1024 },
+  "metadata": {
+    "category": "fixture",
+    "tags": ["local-12"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\nartifact = pathlib.Path(sys.argv[1])\nexpected = pathlib.Path('expected.txt').read_bytes()\nactual = artifact.read_bytes() if artifact.is_file() else b''\nif actual == expected:\n    print('PASS')\n    sys.exit(0)\nprint('FAIL')\nsys.exit(1)\n",
+      "expected.txt": "1970-01-01T00:00:00Z\n1970-01-02T00:00:00Z\n2023-11-14T22:13:20Z\n"
+    },
+    "gold_files": { "times.txt": "1970-01-01T00:00:00Z\n1970-01-02T00:00:00Z\n2023-11-14T22:13:20Z\n" }
+  }
+}
