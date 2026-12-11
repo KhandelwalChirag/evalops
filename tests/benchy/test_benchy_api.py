@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
-from benchy.states import RunStatus
+from benchy.states import ManifestStatus, RunStatus
 
 
 def test_handoff_problem_json_carries_verdict(api_client, git_repo):
@@ -27,6 +28,62 @@ def test_handoff_problem_json_carries_verdict(api_client, git_repo):
     # A plain conflict (no verdict) must not grow a "verdict" key.
     missing = api_client.get("/api/v1/runs/run_missing")
     assert "verdict" not in missing.json()
+
+
+def test_harness_list_serves_attempt_summaries_and_show_keeps_the_reports(
+    api_client, context, frozen_harness
+):
+    """The list projection must not carry the report body of every attempt.
+
+    `GET /harnesses` is the list route, so an append-only attempt log that
+    embedded each `report` made one harness's list row grow without bound
+    (qa measured 45,643 bytes for 22 attempts). The summaries keep the list
+    flat; `harness show` and `/harnesses/{id}/gates` still carry the reports.
+    """
+    prior = frozen_harness.gate_report or {}
+    attempted_at = float(prior.get("created_at") or 0.0) + 60.0
+    padding = "PADDING-" + ("x" * 4_000)
+    report = {
+        **prior,
+        "verdict": "fail",
+        "created_at": attempted_at,
+        "checks": [
+            {**check, "status": "fail", "detail": f"install failed: exit 137: {padding}"}
+            if check.get("id") == "install"
+            else check
+            for check in prior.get("checks", [])
+        ],
+    }
+    context.store.save_harness(
+        replace(frozen_harness, status=ManifestStatus.REJECTED, gate_report=report)
+    )
+    manifest_id = frozen_harness.manifest_id
+
+    listed = api_client.get("/api/v1/harnesses").json()["items"]
+    (item,) = listed
+    assert [a["verdict"] for a in item["gate_attempts"]] == ["pass", "fail"]
+    for attempt in item["gate_attempts"]:
+        assert set(attempt) == {
+            "attempt_id",
+            "status",
+            "verdict",
+            "failure_class",
+            "attempted_at",
+        }
+    assert item["gate_attempts"][-1]["failure_class"] == "infra"
+    # The report body is not in the list payload at all -- not just unnamed.
+    assert padding not in api_client.get("/api/v1/harnesses").text
+
+    show_path = f"/api/v1/harnesses/{manifest_id}"
+    shown = api_client.get(show_path).json()
+    assert [a["failure_class"] for a in shown["gate_attempts"]] == ["", "infra"]
+    assert shown["gate_attempts"][-1]["report"]["created_at"] == attempted_at
+    assert padding in api_client.get(show_path).text
+
+    gates_path = f"{show_path}/gates"
+    gates = api_client.get(gates_path).json()
+    assert gates["attempts"][-1]["report"]["verdict"] == "fail"
+    assert padding in api_client.get(gates_path).text
 
 
 def test_health_and_catalog(api_client):

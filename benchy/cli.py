@@ -19,7 +19,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Optional
 
-from benchy import __version__
+from benchy import __version__, build_info
 from benchy.benchmarks import ensure_builtins, register_local_suite, register_terminal_bench
 from benchy.config import Settings
 from benchy.context import AppContext
@@ -48,6 +48,18 @@ def _print(value: Any, as_json: bool = False) -> None:
         print(value)
     else:
         print(json.dumps(value, indent=2, sort_keys=True, default=str))
+
+
+def _print_fields(fields: dict[str, Any]) -> None:
+    """``label<10} value`` lines: the human default for a short record command.
+
+    ``_print`` dumps JSON for any non-``str`` value in *both* branches, so a
+    command that hands it a dict has no human default at all. These commands
+    print a few named fields instead, and keep the exact document behind
+    ``--json``.
+    """
+    for label, value in fields.items():
+        print(f"{label:<10} {value}")
 
 
 class ApiError(RuntimeError):
@@ -198,9 +210,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print("Benchy doctor\n")
         for check in payload["checks"].values():
             print(f"[{check['status']:<4}] {check['name']:<14} {check['detail']}")
-        print()
-        print(f"Dashboard: {payload['dashboard_url']}")
         if not payload["ok"]:
+            print()
             print("Required checks failed; fix them before starting an isolated scored run.")
     return EXIT_OK if payload["ok"] else EXIT_FAILED_MEASUREMENT
 
@@ -719,11 +730,49 @@ def cmd_run_report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_verify_summary(result: dict[str, Any]) -> None:
+    """The evidence verdict as a line or two; the verifier document is ``--json``.
+
+    ``ok=False`` is a failed measurement, so the errors travel with the verdict
+    instead of hiding behind a flag.
+    """
+    verdict = "OK" if result.get("ok") else "FAILED"
+    checked = result.get("artifacts_checked")
+    tail = f" · {checked} artifacts" if checked else ""
+    _print_fields(
+        {
+            "run": result.get("run_id"),
+            "evidence": f"{verdict} {result.get('path') or ''}{tail}",
+        }
+    )
+    for error in result.get("errors") or []:
+        print(f"{'error':<10} {error}")
+    for warning in result.get("warnings") or []:
+        print(f"{'warning':<10} {warning}")
+
+
 def cmd_run_verify(args: argparse.Namespace) -> int:
     client = _client(args)
     result = client.post(f"/runs/{args.run_id}:verify", {})
-    _print(result, args.json)
+    if args.json:
+        _print(result, True)
+    else:
+        _print_verify_summary(result)
     return EXIT_OK if result["ok"] else EXIT_FAILED_MEASUREMENT
+
+
+def _print_lifecycle_summary(
+    action: str, data: dict[str, Any], *, trial_id: str = ""
+) -> None:
+    """One lifecycle answer: what was asked, on which run, and where it landed."""
+    fields: dict[str, Any] = {
+        "action": action,
+        "run": data.get("run_id"),
+        "status": data.get("status"),
+    }
+    if trial_id:
+        fields["trial"] = trial_id
+    _print_fields(fields)
 
 
 def cmd_run_lifecycle(args: argparse.Namespace) -> int:
@@ -748,7 +797,10 @@ def cmd_run_lifecycle(args: argparse.Namespace) -> int:
     else:
         print(f"unknown lifecycle action: {action}", file=sys.stderr)
         return EXIT_USAGE
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_lifecycle_summary(action, data, trial_id=args.trial_id or "")
     return EXIT_OK
 
 
@@ -834,9 +886,42 @@ def cmd_harness_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_harness_summary(data: dict[str, Any]) -> None:
+    """One harness as a few lines: identity, source, gate verdict, and blockers."""
+    _print_fields(
+        {
+            "harness": f"{data.get('manifest_id')} {data.get('status')}",
+            "name": f"{data.get('name')} {data.get('version')}",
+            "hash": data.get("content_hash"),
+            "confidence": f"{float(data.get('confidence') or 0.0):.0%}",
+        }
+    )
+    source = data.get("source") or {}
+    if source:
+        print(f"{'source':<10} {source.get('repo_url')} @ {source.get('commit')}")
+    checks = data.get("gates") or (data.get("gate_report") or {}).get("checks") or []
+    if checks:
+        passed = sum(1 for check in checks if check.get("status") == "pass")
+        print(f"{'gates':<10} {passed}/{len(checks)} passed")
+    for check in checks:
+        if check.get("status") != "pass":
+            print(
+                f"{'gate':<10} [{check.get('status')}] {check.get('id')}: "
+                f"{str(check.get('detail') or '')[:120]}"
+            )
+    for item in data.get("unresolved") or []:
+        print(f"{'unresolved':<10} {item}")
+    if data.get("unsupported_reason"):
+        print(f"{'unsupported':<10} {data['unsupported_reason']}")
+
+
 def cmd_harness_show(args: argparse.Namespace) -> int:
     client = _client(args)
-    _print(client.get(f"/harnesses/{args.harness_id}"), args.json)
+    data = client.get(f"/harnesses/{args.harness_id}")
+    if args.json:
+        _print(data, True)
+    else:
+        _print_harness_summary(data)
     return EXIT_OK
 
 
@@ -847,7 +932,10 @@ def cmd_harness_freeze(args: argparse.Namespace) -> int:
         {"reason": args.reason},
         key=f"freeze-{args.harness_id}",
     )
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_harness_summary(data)
     return EXIT_OK if data["status"] == "frozen" else EXIT_FAILED_MEASUREMENT
 
 
@@ -863,6 +951,22 @@ def cmd_benchmarks_list(args: argparse.Namespace) -> int:
                       f"{version['verifier_mode']}  {version['task_count']} tasks  "
                       f"health={version['health']}  license={item['benchmark']['license']}")
     return EXIT_OK
+
+
+def _print_benchmark_summary(data: dict[str, Any]) -> None:
+    """One registered benchmark version: what it is and what it contains."""
+    benchmark = data.get("benchmark") or {}
+    version = data.get("version") or {}
+    _print_fields(
+        {
+            "benchmark": version.get("benchmark_version_id"),
+            "name": f"{benchmark.get('name')}@{version.get('version')}",
+            "verifier": version.get("verifier_mode"),
+            "tasks": f"{version.get('task_count')} tasks",
+            "health": version.get("health"),
+            "license": benchmark.get("license"),
+        }
+    )
 
 
 def cmd_benchmarks_register(args: argparse.Namespace) -> int:
@@ -883,7 +987,10 @@ def cmd_benchmarks_register(args: argparse.Namespace) -> int:
     if args.image_namespace:
         body["image_namespace"] = args.image_namespace
     data = client.post("/benchmarks:register", body, key=f"register-{args.name}")
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_benchmark_summary(data)
     return EXIT_OK
 
 
@@ -921,10 +1028,28 @@ def cmd_models_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_probe_summary(data: dict[str, Any]) -> None:
+    """An endpoint probe: did it answer, and which models did it list."""
+    _print_fields(
+        {
+            "endpoint": data.get("endpoint_id"),
+            "probe": "ok" if data.get("ok") else "failed",
+        }
+    )
+    models = data.get("models") or []
+    if models:
+        print(f"{'models':<10} {len(models)}: {', '.join(str(model) for model in models)}")
+    if data.get("error"):
+        print(f"{'error':<10} {data['error']}")
+
+
 def cmd_models_probe(args: argparse.Namespace) -> int:
     client = _client(args)
     data = client.post("/models:probe", {"endpoint_id": args.endpoint_id})
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_probe_summary(data)
     return EXIT_OK if data.get("ok") else EXIT_FAILED_MEASUREMENT
 
 
@@ -1060,6 +1185,25 @@ def cmd_models_preflight(args: argparse.Namespace) -> int:
     return EXIT_OK if data.get("verdict") in {"pass", "warn"} else EXIT_FAILED_MEASUREMENT
 
 
+def _print_endpoint_summary(data: dict[str, Any]) -> None:
+    """A registered endpoint: where it points, whose key it uses, and its models."""
+    _print_fields(
+        {
+            "endpoint": data.get("endpoint_id"),
+            "provider": data.get("provider"),
+            "label": data.get("label"),
+            "base_url": data.get("base_url"),
+            "key": (
+                f"source={data.get('key_source')} present={bool(data.get('key_present'))}"
+                f" required={bool(data.get('key_required'))}"
+            ),
+        }
+    )
+    models = [str(model.get("model_id")) for model in data.get("models") or []]
+    if models:
+        print(f"{'models':<10} {', '.join(models)}")
+
+
 def cmd_models_endpoint(args: argparse.Namespace) -> int:
     client = _client(args)
     body = {
@@ -1072,7 +1216,10 @@ def cmd_models_endpoint(args: argparse.Namespace) -> int:
         "pricing": json.loads(args.pricing) if args.pricing else {},
     }
     data = client.post("/endpoints", body, key=f"endpoint-{args.label}")
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_endpoint_summary(data)
     return EXIT_OK
 
 
@@ -1088,9 +1235,41 @@ def cmd_agents_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_settings_summary(data: dict[str, Any]) -> None:
+    """Where this server keeps its state and what it will run, not the whole document."""
+    key_store = data.get("key_store") or {}
+    telemetry = data.get("telemetry") or {}
+    _print_fields(
+        {
+            "runtime": (
+                f"{data.get('runtime')} · setting={data.get('runtime_setting')}"
+                f" · isolated={data.get('isolated')}"
+            ),
+            "workers": (
+                f"max_workers={data.get('max_workers')}"
+                f" · lease_ttl_s={data.get('lease_ttl_s')}"
+            ),
+            "home": data.get("home"),
+            "db": data.get("db"),
+            "runs": data.get("runs_dir"),
+            "project": data.get("project_id"),
+            "worker": "running" if data.get("worker_running") else "not running",
+            "key_store": (
+                f"available={bool(key_store.get('available'))}"
+                f" · backend={key_store.get('backend')}"
+            ),
+            "telemetry": telemetry.get("exporter") if telemetry.get("enabled") else "off",
+        }
+    )
+
+
 def cmd_settings(args: argparse.Namespace) -> int:
     client = _client(args)
-    _print(client.get("/settings"), args.json)
+    data = client.get("/settings")
+    if args.json:
+        _print(data, True)
+    else:
+        _print_settings_summary(data)
     return EXIT_OK
 
 
@@ -1102,6 +1281,11 @@ def cmd_health(args: argparse.Namespace) -> int:
     non-ok status). The watchdog gates restarts on this code, so a failure must
     never look healthy. With ``--json`` exactly one parseable object is printed,
     including the failure case.
+
+    The default is one line naming the status and the URL that answered (a
+    failure keeps its one `API error (<http status>): <detail>` line on stderr).
+    Health is not machine-only: the watchdog reads the exit code and always
+    passes ``--json``, so a human gets the verdict instead of a dumped document.
     """
     client = _client(args)
     try:
@@ -1123,7 +1307,10 @@ def cmd_health(args: argparse.Namespace) -> int:
         return EXIT_INFRA if exc.status == 0 else EXIT_DEGRADED
     payload = dict(data) if isinstance(data, dict) else {"data": data}
     payload["ok"] = payload.get("status") == "ok"
-    _print(payload, args.json)
+    if args.json:
+        _print(payload, True)
+    else:
+        print(f"{'status':<10} {payload.get('status')} · {client.base_url}")
     return EXIT_OK if payload["ok"] else EXIT_DEGRADED
 
 
@@ -1202,6 +1389,62 @@ def _print_handoff_verdict(verdict: dict[str, Any], as_json: bool) -> None:
         print(f"artifact   {artifact.get('path')}  sha256={artifact.get('sha256')}")
 
 
+def _print_handoff_run_summary(payload: dict[str, Any]) -> None:
+    """One handoff evaluation: the run(s) it produced and where their evidence sits.
+
+    Cost always renders through ``cost_display`` so an unknown price never reads
+    as ``$0.00``, and a field the payload does not carry is not printed: a run
+    with no totals shows no denominator.
+    """
+    harness = payload.get("harness") or {}
+    print(f"{'harness':<10} {harness.get('manifest_id')} {harness.get('status')}")
+    if "arms" in payload:
+        arms = payload["arms"]
+        failed = sum(1 for arm in arms if arm.get("verify") == "FAIL")
+        print(f"{'arms':<10} {len(arms)} · verify ok={len(arms) - failed} failed={failed}")
+        for arm in arms:
+            line = (
+                f"{'arm':<10} {arm.get('benchmark_version_id')}  {arm.get('model_ref')}  "
+                f"run={arm.get('run_id')}  status={arm.get('status')}"
+                f"  verify={arm.get('verify')}"
+            )
+            arm_totals = arm.get("totals") or {}
+            if arm_totals:
+                display = arm_totals.get("cost_display") or display_cost(
+                    float(arm_totals.get("cost_usd") or 0.0),
+                    str(arm_totals.get("cost_status") or "UNKNOWN"),
+                )
+                line += f"  {display}"
+            print(line)
+        return
+    run = payload.get("run") or {}
+    totals = run.get("totals") or {}
+    fields: dict[str, Any] = {"run": f"{run.get('run_id')} status={run.get('status')}"}
+    if "scored" in totals:
+        fields["score"] = (
+            f"{totals.get('passed', 0)}/{totals['scored']} scored"
+            f" · {totals.get('excluded', 0)} excluded"
+        )
+    if totals:
+        display = totals.get("cost_display") or display_cost(
+            float(totals.get("cost_usd") or 0.0), str(totals.get("cost_status") or "UNKNOWN")
+        )
+        fields["cost"] = f"{display} · {totals.get('calls', 0)} calls"
+    _print_fields(fields)
+    verification = payload.get("verification")
+    if verification is not None:
+        errors = verification.get("errors") or []
+        print(
+            f"{'bundle':<10} ok={verification.get('ok')}"
+            f" errors={', '.join(str(error) for error in errors) or 'none'}"
+        )
+    if payload.get("verify"):
+        print(
+            f"{'verify':<10} {payload['verify']}"
+            f"  digest={(payload.get('bundle_digest') or '')[:12]}"
+        )
+
+
 def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
     """Evaluate a repo. Exit codes: 0 ok, 1 failed measurement, 2 usage, 4 blocked."""
 
@@ -1245,16 +1488,11 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
             # A refusal is a verdict, not a crash: print it and exit 4.
             _print_handoff_verdict(exc.verdict, args.json)
             return EXIT_BLOCKED
-        _print(payload, args.json)
+        if args.json:
+            _print(payload, True)
+        else:
+            _print_handoff_run_summary(payload)
         if "arms" in payload:
-            if not args.json:
-                print(f"harness  {payload['harness']['manifest_id']} {payload['harness']['status']}")
-                print(f"verify   {payload['verify']}  totals={payload['totals']}")
-                for arm in payload["arms"]:
-                    print(
-                        f"arm      {arm['benchmark_version_id']}  {arm['model_ref']}  "
-                        f"run={arm['run_id']}  status={arm['status']}  verify={arm['verify']}"
-                    )
             completed = all(arm["status"] == "COMPLETED" for arm in payload["arms"])
             return (
                 EXIT_OK
@@ -1264,17 +1502,45 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
         run = payload["run"]
         if args.json:
             return EXIT_OK
-        totals = run.get("totals", {})
-        print(f"run      {run['run_id']}  status={run['status']}")
-        print(f"totals   {totals}")
-        print(f"harness  {payload['harness']['manifest_id']} {payload['harness']['status']}")
-        if payload.get("verification"):
-            print(f"bundle   ok={payload['verification']['ok']} errors={payload['verification']['errors']}")
-        if payload.get("verify"):
-            print(f"verify   {payload['verify']}  digest={(payload.get('bundle_digest') or '')[:12]}")
         return EXIT_OK if run["status"] == "COMPLETED" else EXIT_FAILED_MEASUREMENT
     finally:
         context.close()
+
+
+def _print_checkpoints_summary(payload: dict[str, Any]) -> None:
+    """A run's restorable captures, or one trial's restore preview.
+
+    The per-capture line is the one ``docs/RECOVERY.md`` records for
+    ``benchy handoff checkpoints <run_id>``; ``--json`` keeps the whole document.
+    """
+    if "checkpoints" in payload:
+        _print_fields(
+            {
+                "run": payload.get("run_id"),
+                "status": payload.get("status"),
+                "trials": payload.get("trial_count"),
+                "captures": len(payload.get("checkpoints") or []),
+            }
+        )
+        for item in payload.get("checkpoints") or []:
+            print(f"{item['checkpoint_id']}  trial={item['trial_id']}  kind={item['kind']}")
+        return
+    checkpoint = payload.get("checkpoint") or {}
+    _print_fields(
+        {
+            "checkpoint": checkpoint.get("checkpoint_id"),
+            "trial": checkpoint.get("trial_id"),
+            "kind": checkpoint.get("kind"),
+            "restorable": payload.get("restorable"),
+        }
+    )
+    if payload.get("restored_count") is not None:
+        print(f"{'restored':<10} {payload['restored_count']} file(s)")
+    validation = payload.get("validation") or {}
+    if validation.get("reason"):
+        print(f"{'why':<10} {validation['reason']}")
+    if payload.get("restore_error"):
+        print(f"{'error':<10} {payload['restore_error']}")
 
 
 def cmd_handoff_checkpoints(args: argparse.Namespace) -> int:
@@ -1285,10 +1551,10 @@ def cmd_handoff_checkpoints(args: argparse.Namespace) -> int:
             payload = handoff.restore_preview(args.run_id, args.trial_id)
         else:
             payload = handoff.checkpoints_for_run(args.run_id)
-        _print(payload, args.json)
-        if not args.json:
-            for item in payload.get("checkpoints", []):
-                print(f"{item['checkpoint_id']}  trial={item['trial_id']}  kind={item['kind']}")
+        if args.json:
+            _print(payload, True)
+        else:
+            _print_checkpoints_summary(payload)
         return EXIT_OK if payload.get("restorable", True) is not False else EXIT_FAILED_MEASUREMENT
     finally:
         context.close()
@@ -1298,14 +1564,47 @@ def cmd_handoff_repair(args: argparse.Namespace) -> int:
     context = _local_context(args)
     try:
         payload = context.handoff().repair_run(args.run_id, auto=not args.manual)
-        _print(payload, args.json)
-        if not args.json:
-            print(f"executed={len(payload['executed'])} escalated={len(payload['escalated'])}")
-            for row in payload["executed"] + payload["escalated"]:
+        if args.json:
+            _print(payload, True)
+        else:
+            _print_fields(
+                {
+                    "run": payload.get("run_id"),
+                    "executed": len(payload.get("executed") or []),
+                    "escalated": len(payload.get("escalated") or []),
+                }
+            )
+            for row in (payload.get("executed") or []) + (payload.get("escalated") or []):
                 print(f"  {row['type']:<22} {row['status']} {row.get('action_id','')}")
         return EXIT_OK
     finally:
         context.close()
+
+
+class _VersionAction(argparse.Action):
+    """``--version`` that resolves the build identity only when it is asked for.
+
+    Eagerly formatting the string would run git on every CLI start — ``benchy
+    up`` included — to print a flag nobody passed.
+    """
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, **kwargs):
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            **kwargs,
+        )
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        # argparse's own version action prints to stdout and exits 0; keep that
+        # contract (`--version` is piped and grepped). `parser.exit(message=…)`
+        # would go to stderr instead.
+        parser._print_message(
+            f"benchy {__version__} ({build_info.short_identity()})\n", sys.stdout
+        )
+        parser.exit(0)
 
 
 def cmd_suites_list(args: argparse.Namespace) -> int:
@@ -1370,7 +1669,13 @@ def cmd_suites_validate(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="benchy", description=__doc__)
-    parser.add_argument("--version", action="version", version=f"benchy {__version__}")
+    parser.add_argument(
+        "--version",
+        action=_VersionAction,
+        # Name the code, not just the release: an install that cannot say which
+        # commit it runs is the gap this surfaced from (t_de977a4d).
+        help="print the version and the commit this build was made from",
+    )
     sub = parser.add_subparsers(dest="command")
 
     def common(p: argparse.ArgumentParser, *, needs_api: bool = True) -> None:
