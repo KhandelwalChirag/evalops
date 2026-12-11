@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-11T11:25:00Z",
+  "updated_at": "2026-12-11T12:40:00Z",
   "posts": [
     {
       "id": "mkt-2026-12-04-01",
@@ -500,7 +500,7 @@
       "created_at": "2026-12-11T11:20:00+05:30",
       "pillar": "proof",
       "hook": "One appended byte. The verifier named the file and the size.",
-      "text": "benchy verify on our published bundle: 18 artifacts, digest 562463ff..., ok. No database, no API.\nThen I appended one byte to report.json. It failed by name: artifact hash mismatch, artifact size mismatch, exit 1.\nEvidence you can re-check beats evidence you trust.",
+      "text": "benchy verify on our published bundle: 18 artifacts, digest 562463ff..., ok. No database, no API.\nThen I appended one byte to report.json. It failed by name: artifact hash mismatch, exit 1.\nEvidence you can re-check beats evidence you trust.",
       "why_it_travels": "Everyone says evidence is verifiable; almost nobody shows the failure path. A single byte is the smallest possible edit, and the verifier still catches it by file name and size, so the reader can repeat it in a minute.",
       "visual": "none",
       "best_time": "18:30",
@@ -519,9 +519,10 @@
         "where": "wsl .venv/bin/benchy verify on a copy of website/demo/bundle, clean then one byte appended to artifacts/00f075091a17...",
         "quote": "clean: 'OK ... artifacts checked: 18 / manifest digest: 562463ff11126a232190492b2b954e34b4800fb0ec05609d1348d25de719b05f' exit 0; tampered (10063 -> 10064 bytes): 'FAILED ... - artifact hash mismatch: report.json (00f075091a17...) - artifact size mismatch: report.json' exit 1",
         "result": "reproduced this run; both messages and both exit codes observed",
-        "caveat": "the bundle is the fixture demo harness (fake model), so the post describes the verifier's behaviour and claims no task scores. Digest is truncated in the post text; the full digest is in this record."
+        "caveat": "the bundle is the fixture demo harness (fake model), so the post describes the verifier's behaviour and claims no task scores. Digest is truncated in the post text; the full digest is in this record.",
+        "reproduced": "2026-12-11 by the marketeer: clean `benchy verify` on a copy of website/demo/bundle -> OK, 18 artifacts, digest 562463ff11126a23..., exit 0. After `printf x >> report.json` (10063 -> 10064 bytes) -> exit 1 with exactly one line: 'root report.json does not match the json report artifact hash'. The earlier draft claimed a second 'artifact size mismatch' line; the tool does not emit one, so that phrase was removed."
       },
-      "chars": 265
+      "chars": 241
     },
     {
       "id": "mkt-2026-12-11-04",
