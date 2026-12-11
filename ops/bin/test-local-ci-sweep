@@ -914,6 +914,11 @@ GITSTUB3
     # eveningselftest and every case below reports "local gates failed" for a
     # reason that has nothing to do with what it measures.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+    # ... and the watchdog venv/API suite, which the gate runs right after the
+    # worktree-sweep suite (t_9c0f2582). A missing stand-in is a 127 at
+    # `watchdogvenvselftest`, which turns every case below into "local gates
+    # failed" for a fixture reason -- the t_3e220b56 breakage again.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -1208,7 +1213,8 @@ Acceptance criteria checked."
            tests/benchy/test_benchy_evidence.py tests/benchy/test_benchy_gateway.py \
            tests/benchy/test_benchy_hashing.py tests/test_gateway.py tests/test_trust.py \
            ops/POLICY.md ops/bin/local-ci-lock.sh ops/bin/local-ci-sweep.sh \
-           ops/bin/review-evidence.py ops/bin/test-local-ci-sweep; do
+           ops/bin/landing-pass.sh ops/bin/lead-sweep ops/bin/review-gate.sh \
+           ops/bin/review-sign ops/bin/review-evidence.py ops/bin/test-local-ci-sweep; do
     ask "$H" "$(prjson '[t_3eec0012] x' "[{\"path\":\"$v\"}]" '[]')"
     check "trust-path $v" "missing-qa" "$(verdict_of "$OUT")"
   done
@@ -1349,6 +1355,83 @@ Acceptance criteria checked one by one."
 Acceptance criteria checked one by one."
   ask "$H" "$(prjson '[t_3eec0028] x' '[]' '[]')"
   check_has helper-rule-prose-does-not-veto "$(printf 'ok\tcard note t_3eec0028/')" "$OUT"
+
+  # t_fa41aa62. A formal APPROVED review cannot exist here: GitHub refuses it on
+  # a PR the authenticated account authored, and the whole fleet shares one
+  # account. The review of record is a verdict COMMENT whose body names the role,
+  # the verdict and the head. These cases pin what that marker authorises.
+  echo "  aa) a verdict comment on this head is the review of record"
+  ask "$H" "$(prjson '[t_3eec0030] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"## qa delta sign\n\nreview-verdict: reviewer=qa verdict=approve head=$H\"}]")"
+  check_has helper-marker-approve "$(printf 'ok\treview verdict comment by qa at %s' "${H:0:12}")" "$OUT"
+  check helper-marker-approve-rc 0 "$RC"
+
+  echo "  ab) a marker naming an earlier head authorises nothing here"
+  ask "$H" "$(prjson '[t_3eec0031] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=qa verdict=approve head=$X\"}]")"
+  check_missing helper-marker-stale-head
+  check helper-marker-stale-head-rc 1 "$RC"
+
+  echo "  ac) a later changes-requested on the same head revokes the approve"
+  ask "$H" "$(prjson '[t_3eec0032] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=approve head=$H\"},{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=changes-requested head=$H\"}]")"
+  check_missing helper-marker-revoked
+  check_has helper-marker-revoked-reason "requests changes" "$OUT"
+
+  echo "  ad) the approve posted after that refusal is the rework sign-off"
+  ask "$H" "$(prjson '[t_3eec0033] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=changes-requested head=$H\"},{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=approve head=$H\"}]")"
+  check_has helper-marker-rework "$(printf 'ok\treview verdict comment by lead at')" "$OUT"
+  check helper-marker-rework-rc 0 "$RC"
+
+  echo "  ae) a trust-sensitive path needs qa's marker: lead alone is missing-qa"
+  ask "$H" "$(prjson '[t_3eec0034] x' '[{"path":"benchy/verification.py"}]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=approve head=$H\"}]")"
+  check "helper-marker-trust-lead" "$(printf 'missing-qa\tbenchy/verification.py')" "$OUT"
+  check helper-marker-trust-lead-rc 2 "$RC"
+
+  echo "  af) qa's marker authorises it, and the sign-off is named"
+  ask "$H" "$(prjson '[t_3eec0035] x' '[{"path":"benchy/verification.py"}]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=qa verdict=approve head=$H\"}]")"
+  check_has helper-marker-trust-qa "$(printf 'ok\tqa sign-off: review verdict comment by qa at')" "$OUT"
+  check helper-marker-trust-qa-rc 0 "$RC"
+
+  echo "  ag) qa's changes-requested is a refusal even under a later lead approve"
+  ask "$H" "$(prjson '[t_3eec0036] x' '[{"path":"benchy/verification.py"}]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=qa verdict=changes-requested head=$H\"},{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=approve head=$H\"}]")"
+  check "helper-marker-qa-veto" "missing-qa	benchy/verification.py" "$OUT"
+
+  echo "  ah) a marker written by a non-reviewer role is not evidence"
+  ask "$H" "$(prjson '[t_3eec0037] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=marketeer verdict=approve head=$H\"}]")"
+  check_missing helper-marker-non-reviewer
+  check helper-marker-non-reviewer-rc 1 "$RC"
+
+  echo "  ai) the heading qa already used ('qa delta sign — verdict APPROVE at head') counts"
+  ask "$H" "$(prjson '[t_3eec0038] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"## qa delta sign — verdict APPROVE at head \`$H\`\n\nAcceptance criteria checked one by one.\"}]")"
+  check_has helper-legacy-heading "$(printf 'ok\treview verdict comment by qa at')" "$OUT"
+  check helper-legacy-heading-rc 0 "$RC"
+
+  echo "  aj) a marker quoted inside a code block is not a verdict on this head"
+  ask "$H" "$(prjson '[t_3eec0039] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"The reviewer wrote:\n\n\`\`\`\nreview-verdict: reviewer=qa verdict=approve head=$H\n\`\`\`\n\nPushed the fix.\"}]")"
+  check_missing helper-marker-fenced
+
+  # A card note is not bound to a revision. Read before the head's own verdict,
+  # round 1's "request changes: rebase" vetoed every rebased head after it and no
+  # marker could clear it -- PR #169's state (t_fa41aa62).
+  echo "  ak) a stale card-note refusal does not veto a verdict on this head"
+  note t_3eec0040 lead "## Review of the previous head: changes requested — rebase
+
+Acceptance criteria checked; the conflict is the only change I need."
+  ask "$H" "$(prjson '[t_3eec0040] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"## qa delta sign — verdict APPROVE at head \`$H\`\"}]")"
+  check_has helper-note-does-not-veto "$(printf 'ok\treview verdict comment by qa at')" "$OUT"
+  check helper-note-does-not-veto-rc 0 "$RC"
+  echo "  al) with no verdict on the head, that refusal still governs"
+  ask "$H" "$(prjson '[t_3eec0040] x' '[]' '[]')"
+  check_missing helper-note-still-governs
 }
 
 test_gate_bound_and_signals
@@ -1418,6 +1501,10 @@ UVSWEEP
     # ... and the host-availability suite the gate runs after it (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+    # ... and the watchdog venv/API suite (t_9c0f2582), which the gate runs
+    # after the worktree-sweep suite; its 127 would land after this case's
+    # subject and red the green arm for the wrong reason.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
     cat > "$wt/ops/bin/test-lead-sweep" <<SWEEPSUITE
@@ -1427,7 +1514,7 @@ exit $suite_rc
 SWEEPSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" "$wt/ops/bin/test-lead-sweep" \
       "$wt/ops/bin/test-hosted-ci-gate" "$wt/ops/bin/test-shared-checkout-guard" \
-      "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host"
+      "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host" "$wt/ops/bin/test-watchdog-venv"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_SWEEP_LOG="$SWEEP_LOG" \
       FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -1597,14 +1684,18 @@ UVSTUB6
     "$SHA_TERM" "$pr" > "$G/pr.json"
   local wt="$G/root/.worktrees/ci-pr-$pr"
   mkdir -p "$wt/ops/bin"
-  # The gate runs eight suite self-tests from the worktree before pytest (lock,
-  # hosted, sweep, watchdog, guard, cron-fire, host-availability,
-  # evening-section); stand-ins keep this case about the TERM verdict and off the
-  # real suites.
+  # The gate runs ten suite self-tests from the worktree before pytest (lock,
+  # hosted, landing, sweep, watchdog, watchdog-venv, guard, cron-fire,
+  # host-availability, evening-section); stand-ins keep this case about the TERM
+  # verdict and off the real suites.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
+  # ... and the watchdog venv/API suite (t_9c0f2582), which the gate runs after
+  # the worktree-sweep step; a 127 there would kill the gate before the pytest
+  # stub below can write its pid file, and this case would assert nothing.
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
   # ... and the cron-fire guard suite (t_7fa29503), or the gate dies at
   # fireselftest 127 before the pytest stub below can write its pid file.
@@ -1828,6 +1919,11 @@ GITGUARD
     # ... and the host-availability suite it now hands over to (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+    # ... and the watchdog venv/API suite (t_9c0f2582), which the gate runs
+    # after the worktree-sweep suite; without a stand-in it is a 127 at that
+    # step, so the gate would die before reaching guardselftest and this case
+    # would assert the wrong failure.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
     # The guard suite under test is the real one from this worktree.
     cp "$HERE/test-shared-checkout-guard" "$wt/ops/bin/test-shared-checkout-guard"
     if [ "$hookset" = real ]; then
@@ -1933,6 +2029,11 @@ UVWD
     # ... and the host-availability suite after it (t_4d1721bc), same reason.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+    # ... and the watchdog venv/API suite (t_9c0f2582), which the gate runs
+    # between the worktree-sweep step under test and the guard suite. A missing
+    # stand-in is a 127 at `watchdogvenvselftest`, so the green arm would red
+    # for a fixture reason and never reach pytest.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
     # The worktree-sweep suite stand-in records that it ran and returns the
     # verdict the case wants.
     cat > "$wt/ops/bin/test-watchdog-worktrees" <<WDSUITE
@@ -1944,7 +2045,7 @@ WDSUITE
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
       "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host" \
-      "$wt/ops/bin/test-watchdog-worktrees"
+      "$wt/ops/bin/test-watchdog-worktrees" "$wt/ops/bin/test-watchdog-venv"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$WD_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
       FAKE_WD_LOG="$WD_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -1998,17 +2099,20 @@ test_gate_runs_the_watchdog_worktree_suite
 echo "27) the gate script runs the worktree-sweep suite between sweepselftest and pytest"
 GATE_SRC=$(cat "$LOCALCI")
 GATE_CODE=$(printf '%s\n' "$GATE_SRC" | strip_comments)
-check_has gate-runs-watchdogselftest 'run_gate "watchdogselftest"' "$GATE_CODE"
-check_has gate-watchdogselftest-suite 'bash ops/bin/test-watchdog-worktrees' "$GATE_CODE"
+check_has gate-runs-watchdogselftest 'run_suite "watchdogselftest"' "$GATE_CODE"
+check_has gate-watchdogselftest-suite \
+  'run_suite "watchdogselftest" ops/bin/test-watchdog-worktrees' "$GATE_CODE"
 line_no() { printf '%s\n' "$GATE_CODE" | grep -nF -- "$1" | head -1 | cut -d: -f1; }
 # The line of the `if ! run_gate "<step>"` / `elif ! run_gate "<step>"` arm, or
-# empty when the step is not wired as a failing arm.
+# empty when the step is not wired as a failing arm. The gate's self-test stages
+# go through run_suite (t_63768a91), the product suites through run_gate, and
+# both must be real failing arms.
 arm_line() {
   printf '%s\n' "$GATE_CODE" |
-    grep -nE "^[[:space:]]*(el)?if ! run_gate \"$1\"" | head -1 | cut -d: -f1
+    grep -nE "^[[:space:]]*(el)?if ! run_(gate|suite) \"$1\"" | head -1 | cut -d: -f1
 }
 WS_LINE=$(arm_line watchdogselftest)
-SW_LINE=$(line_no 'run_gate "sweepselftest"')
+SW_LINE=$(line_no 'run_suite "sweepselftest"')
 PY_LINE=$(line_no 'run_gate "pytest"')
 if [ -n "$WS_LINE" ] && [ -n "$SW_LINE" ] && [ -n "$PY_LINE" ] &&
    [ "$WS_LINE" -gt "$SW_LINE" ] && [ "$WS_LINE" -lt "$PY_LINE" ]; then
@@ -2035,10 +2139,11 @@ check gate-watchdogselftest-between-sweep-and-pytest yes "$WS_ORDER"
 # reds the gate; dropping the `FAILED="fireselftest"` body line leaves this case
 # green (measured on fc21ebf, t_7eafd716).
 echo "28) the gate script runs the cron-fire suite between guardselftest and pytest"
-check_has gate-runs-fireselftest 'run_gate "fireselftest"' "$GATE_CODE"
-check_has gate-fireselftest-suite 'bash ops/bin/test-cron-fire-guard' "$GATE_CODE"
+check_has gate-runs-fireselftest 'run_suite "fireselftest"' "$GATE_CODE"
+check_has gate-fireselftest-suite \
+  'run_suite "fireselftest" ops/bin/test-cron-fire-guard' "$GATE_CODE"
 FIRE_LINE=$(arm_line fireselftest)
-GD_LINE=$(line_no 'run_gate "guardselftest"')
+GD_LINE=$(line_no 'run_suite "guardselftest"')
 if [ -n "$FIRE_LINE" ] && [ -n "$GD_LINE" ] && [ -n "$PY_LINE" ] &&
    [ "$FIRE_LINE" -gt "$GD_LINE" ] && [ "$FIRE_LINE" -lt "$PY_LINE" ]; then
   FIRE_ORDER=yes
@@ -2104,6 +2209,10 @@ UVFIRE
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
+    # ... and the watchdog venv/API suite (t_9c0f2582), which the gate runs
+    # between the worktree sweep and the guard suite; a 127 there would red the
+    # gate before fireselftest and this case would assert the wrong failure.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-venv"
     # The cron-fire suite stand-in records that it ran and returns the verdict
     # the case wants.
     cat > "$wt/ops/bin/test-cron-fire-guard" <<FIRESUITE
@@ -2120,7 +2229,7 @@ FIRESUITE
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
       "$wt/ops/bin/test-watchdog-worktrees" "$wt/ops/bin/test-cron-fire-guard" \
-      "$wt/ops/bin/test-watchdog-host"
+      "$wt/ops/bin/test-watchdog-host" "$wt/ops/bin/test-watchdog-venv"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$FIRE_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
       FAKE_FIRE_LOG="$FIRE_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -2484,7 +2593,242 @@ GHALARM
 }
 test_consecutive_skip_alarm
 
-# 31) test_gate_pins_a_distinct_test_port_and_home
+# ---------------------------------------------------------------------------
+# 33) test_gate_runs_its_own_suite_when_the_head_predates_it (t_63768a91)
+# ---------------------------------------------------------------------------
+# PR #106's gate died in two minutes at `bash: ops/bin/test-hosted-ci-gate: No
+# such file or directory` (exit 127) and the verdict read that as the PR's red:
+# the suite exists on master, but the head was cut before it existed, so the
+# stage ran a file the PR could never have had. Third instance of one mistake --
+# `fireselftest` reddened every candidate the same way on a helper the fixture
+# worktrees did not carry (t_3e220b56). The rule: a stage may only require a file
+# from the PR's tree when its absence is safe. When the suite is missing, the
+# gate runs its own copy and names the reason in the log; a head that HAD the
+# suite and deleted it is a different thing -- deleting a gate suite weakens the
+# gate -- so it reds.
+test_gate_runs_its_own_suite_when_the_head_predates_it() {
+  local S="$T/predates"
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci" "$S/root/ops/bin"
+  local GH_LOG="$S/gh.calls" UV_LOG="$S/uv.calls" SUITE_LOG="$S/suite.calls"
+
+  cat > "$S/home/.local/bin/gh" <<'GHPRED'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHPRED
+  cat > "$S/home/.local/bin/uv" <<'UVPRED'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest") echo "3 passed in 0.10s"; exit 0 ;;
+  "run python") exit 0 ;;
+esac
+exit 0
+UVPRED
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv"
+
+  # The gate's own checkout holds every suite a stage runs. Stand-ins, not the
+  # real suites: the subject here is which TREE a stage runs from, and a real
+  # suite would recurse into this file. Each one records that it ran.
+  # Every gate stage's suite, including the four master added after this case
+  # was written (hostselftest, eveningselftest, landingselftest) and the one this
+  # train queues (watchdog-venv): the rule is one rule for every stage, so a
+  # stage added later is covered by it the day it lands, not the day someone
+  # remembers this list.
+  local suites="test-local-ci-sweep test-hosted-ci-gate test-landing-pass test-lead-sweep test-watchdog-worktrees test-watchdog-venv test-shared-checkout-guard test-cron-fire-guard test-watchdog-host test-evening-section"
+  local one
+  for one in $suites; do
+    printf '#!/bin/sh\nprintf "%%s\\n" "%s" >> "$FAKE_SUITE_LOG"\nexit 0\n' "$one" \
+      > "$S/root/ops/bin/$one"
+    chmod +x "$S/root/ops/bin/$one"
+  done
+
+  # run_case <pr> <sha> <predates|deleted>: the PR worktree is EMPTY in both
+  # arms -- no gate suite at all, which is #106's shape. `git log` is what
+  # separates "this head predates the suite" (no commits touch it) from "this
+  # head deleted it" (a commit does).
+  run_case() {
+    local pr="$1" sha="$2" gmode="$3"
+    local wt="$S/root/.worktrees/ci-pr-$pr"
+    printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+      "$sha" "$pr" > "$S/pr-$pr.json"
+    rm -rf "$S/lock" "$wt"; mkdir -p "$wt/ops/bin"
+    if [ "$gmode" = deleted ]; then
+      # Only the hosted suite has history on this head; everything else is
+      # genuinely older than the gate's suites.
+      cat > "$S/home/.local/bin/git" <<'GITDEL'
+#!/bin/sh
+for a in "$@"; do
+  [ "$a" = "ops/bin/test-hosted-ci-gate" ] && { echo deadbeefdeadbeef; exit 0; }
+done
+exit 0
+GITDEL
+    else
+      printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+    fi
+    chmod +x "$S/home/.local/bin/git"
+    : > "$GH_LOG"; : > "$UV_LOG"; : > "$SUITE_LOG"
+    HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
+      FAKE_SUITE_LOG="$SUITE_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+      LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+      bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
+  }
+
+  local SHA_OLD=aaaaaaaa5555555555555555555555555555aaaa
+  local SHA_DEL=bbbbbbbb6666666666666666666666666666bbbb
+  local LOGOLD LOGDEL
+
+  echo "  a) acceptance: a head that predates the suites is not a 127 - the gate runs its own copies"
+  run_case 1101 "$SHA_OLD" predates; local rc=$?
+  check predates-exit 0 "$rc"
+  LOGOLD="$S/root/ops/reports/ci/pr-1101-${SHA_OLD:0:12}.log"
+  check_has predates-status "state=success" \
+    "$(grep -F "statuses/$SHA_OLD" "$GH_LOG" 2>/dev/null | tail -1)"
+  check_has predates-hosted-step "=== hostedselftest exit=0 ===" "$(cat "$LOGOLD" 2>/dev/null)"
+  check_has predates-named-reason \
+    "=== hostedselftest: ops/bin/test-hosted-ci-gate is absent on this head (cut before it existed); running the gate's own copy ===" \
+    "$(cat "$LOGOLD" 2>/dev/null)"
+  check predates-no-127 0 "$(grep -c 'exit=127' "$LOGOLD" 2>/dev/null || true)"
+  # The fallback has to be distinguishable AFTER the fact: the status that
+  # authorises the merge names it, not just the log (lead ask on #158).
+  check_has predates-status-names-fallback "gate: 10 ran from checkout" \
+    "$(grep -F "statuses/$SHA_OLD" "$GH_LOG" 2>/dev/null | tail -1)"
+  # All ten gate suites ran, so a fallback is one rule for every stage and not a
+  # special case bolted onto the one that happened to break.
+  check predates-all-suites 10 "$(grep -c . "$SUITE_LOG" 2>/dev/null || true)"
+  check predates-reached-pytest 1 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null || true)"
+
+  echo "  b) acceptance: a head that HAD the suite and deleted it reds at that stage"
+  run_case 1102 "$SHA_DEL" deleted; local rc2=$?
+  check deleted-exit 1 "$rc2"
+  LOGDEL="$S/root/ops/reports/ci/pr-1102-${SHA_DEL:0:12}.log"
+  check_has deleted-status "state=failure" \
+    "$(grep -F "statuses/$SHA_DEL" "$GH_LOG" 2>/dev/null | tail -1)"
+  check_has deleted-description "local gates failed: hostedselftest" \
+    "$(grep -F "statuses/$SHA_DEL" "$GH_LOG" 2>/dev/null | tail -1)"
+  check_has deleted-log "=== hostedselftest exit=1 ===" "$(cat "$LOGDEL" 2>/dev/null)"
+  check_has deleted-reason "a head may not delete a gate suite" "$(cat "$LOGDEL" 2>/dev/null)"
+  check deleted-no-pytest 0 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null || true)"
+
+  echo "  c) a suite absent from BOTH trees is a named skip, not a green that ran everything"
+  # The gate checkout loses its evening-section stand-in: nothing can run that
+  # stage, so it must skip with the reason in the log *and* in the verdict,
+  # because POLICY's rule is that a skipped required check is never a pass.
+  rm -f "$S/root/ops/bin/test-evening-section"
+  local SHA_SKIP=cccccccc7777777777777777777777777777cccc
+  run_case 1103 "$SHA_SKIP" predates; local rc3=$?
+  check skipped-exit 0 "$rc3"
+  local LOGSKIP="$S/root/ops/reports/ci/pr-1103-${SHA_SKIP:0:12}.log" SKIPLINE
+  SKIPLINE=$(grep -F "statuses/$SHA_SKIP" "$GH_LOG" 2>/dev/null | tail -1)
+  check_has skipped-status "state=success" "$SKIPLINE"
+  check_has skipped-log \
+    "=== eveningselftest skipped: ops/bin/test-evening-section is absent on this head and in the gate checkout" \
+    "$(cat "$LOGSKIP" 2>/dev/null)"
+  check_has skipped-description "skipped: eveningselftest" "$SKIPLINE"
+  check_has skipped-fallback-count "gate: 9 ran from checkout" "$SKIPLINE"
+  check skipped-no-127 0 "$(grep -c 'exit=127' "$LOGSKIP" 2>/dev/null || true)"
+}
+
+test_gate_runs_its_own_suite_when_the_head_predates_it
+
+# ---------------------------------------------------------------------------
+# 34) test_sweep_classifies_a_dirty_head_before_gating (t_63768a91)
+# ---------------------------------------------------------------------------
+# A DIRTY head cannot merge however green it goes, so a full pass on it is host
+# time spent to throw the result away -- and #106, DIRTY when the pass read it,
+# surfaced only as `hostedselftest exit=127`, a self-test failure with nothing to
+# do with the conflict. The pick-time filter is not enough on its own: GitHub
+# answers UNKNOWN until it has computed mergeability, so a head can turn DIRTY
+# between the list and the pass. The sweep now classifies it before the gate,
+# says why on the PR once per head, and moves on to the next candidate.
+test_sweep_classifies_a_dirty_head_before_gating() {
+  local S="$T/dirty"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root"
+  local GH_LOG="$S/gh.calls" GATE_LOG="$S/gate.calls"
+
+  cat > "$S/home/.local/bin/gh" <<'GHDIRTY'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    case "$*" in
+      *"--json comments")
+        if [ -f "$FAKE_STATE/comments.json" ]; then cat "$FAKE_STATE/comments.json";
+        else printf '{"comments":[]}\n'; fi ;;
+      *) cat "$FAKE_STATE/view.${3:-}.json" 2>/dev/null || exit 1 ;;
+    esac ;;
+  "pr comment")
+    pr="${3:-}"
+    while [ $# -gt 1 ]; do
+      case "$1" in --body-file) cp "$2" "$FAKE_STATE/comment.$pr.body" ;; esac
+      shift
+    done ;;
+  "api repos/"*) printf '[]\n' ;;
+  *) exit 0 ;;
+esac
+GHDIRTY
+  printf '#!/bin/sh\nprintf "gated %%s\\n" "$1" >> "$FAKE_GATE_LOG"\nexit 0\n' > "$S/bin/gate"
+  chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
+
+  H_DIRTY=1111111111111111111111111111111111111111
+  H_CLEAN=2222222222222222222222222222222222222222
+  # 91 is older than 92, so a pass that does not classify it would spend itself
+  # on the head it cannot merge.
+  printf '[{"number":91,"updatedAt":"2026-12-08T01:00:00Z","mergeStateStatus":"DIRTY","isDraft":false,"isCrossRepository":false,"labels":[]},\n {"number":92,"updatedAt":"2026-12-09T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' \
+    > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"DIRTY"}\n' "$H_DIRTY" > "$ST/view.91.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_CLEAN" > "$ST/view.92.json"
+
+  run32() {
+    rm -rf "$S/lock"; : > "$S/sweep.log"; : > "$GH_LOG"; : > "$GATE_LOG"
+    HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_HOSTED_EXCEPTIONS="$S/none" \
+      FAKE_GH_LOG="$GH_LOG" FAKE_GATE_LOG="$GATE_LOG" FAKE_STATE="$ST" \
+      bash "$SWEEP"
+  }
+
+  echo "  a) acceptance: a DIRTY head is classified, reported on the PR, and not gated"
+  run32 >/dev/null; local rc=$?
+  check dirty-exit 0 "$rc"
+  check_has dirty-logged \
+    "PR #91 head ${H_DIRTY:0:12} is DIRTY (conflicts with master); needs a rebase, not a gate" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has dirty-comment "not gated: ${H_DIRTY:0:12} conflicts with" \
+    "$(cat "$ST/comment.91.body" 2>/dev/null)"
+  check_has dirty-comment-rebase "needs a real rebase onto" "$(cat "$ST/comment.91.body" 2>/dev/null)"
+  check_has dirty-comment-marker "<!-- conflicts with master: ${H_DIRTY:0:12} -->" \
+    "$(cat "$ST/comment.91.body" 2>/dev/null)"
+  # update-branch cannot clear a conflict, and the gate must not run at all.
+  check dirty-no-update 0 "$(grep -c 'pr update-branch' "$GH_LOG" 2>/dev/null || true)"
+  check dirty-no-gate 0 "$(grep -c 'gated 91' "$GATE_LOG" 2>/dev/null || true)"
+  check dirty-no-status 0 "$(grep -c "statuses/$H_DIRTY" "$GH_LOG" 2>/dev/null || true)"
+  check dirty-no-merge 0 "$(grep -c 'pr merge' "$GH_LOG" 2>/dev/null || true)"
+  # The pass moved on: the mergeable head behind it still got gated.
+  check dirty-pass-continued 1 "$(grep -c 'gated 92' "$GATE_LOG" 2>/dev/null || true)"
+
+  echo "  b) the note is once per head: a later pass does not storm the thread"
+  printf '{"comments":[{"body":"not gated: %s conflicts with master.\\n\\n<!-- conflicts with master: %s -->"}]}\n' \
+    "${H_DIRTY:0:12}" "${H_DIRTY:0:12}" > "$ST/comments.json"
+  run32 >/dev/null; local rc2=$?
+  check dirty-second-exit 0 "$rc2"
+  check dirty-second-no-comment 0 "$(grep -c 'pr comment 91' "$GH_LOG" 2>/dev/null || true)"
+  check_has dirty-second-still-classified "is DIRTY (conflicts with master)" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+}
+
+test_sweep_classifies_a_dirty_head_before_gating
+
+
+
+# 35) test_gate_pins_a_distinct_test_port_and_home
 # ---------------------------------------------------------------------------
 # t_64ffb812: the suite runs on a host where the product may be serving
 # 127.0.0.1:8787 (the console a stranger opens after the launch post). A gate
@@ -2557,7 +2901,7 @@ test_gate_pins_a_distinct_test_port_and_home
 
 
 # ---------------------------------------------------------------------------
-# 32) test_gate_wires_the_host_availability_suite_before_pytest
+# 36) test_gate_wires_the_host_availability_suite_before_pytest
 # ---------------------------------------------------------------------------
 # The same cheap pin as cases 27/28, for the host-availability suite
 # (t_4d1721bc). It exists because that is exactly how the repo has gone red
@@ -2571,11 +2915,11 @@ test_gate_pins_a_distinct_test_port_and_home
 # line silently breaks. Comment-blanked and arm-anchored for the reason case 27
 # found: commenting the arm out used to keep the pin green while the gate
 # stopped running the suite at all.
-echo "32) the gate script runs the host-availability suite between fireselftest and pytest"
-check_has gate-runs-hostselftest 'run_gate "hostselftest"' "$GATE_CODE"
-check_has gate-hostselftest-suite 'bash ops/bin/test-watchdog-host' "$GATE_CODE"
+echo "36) the gate script runs the host-availability suite between fireselftest and pytest"
+check_has gate-runs-hostselftest 'run_suite "hostselftest"' "$GATE_CODE"
+check_has gate-hostselftest-suite 'run_suite "hostselftest" ops/bin/test-watchdog-host' "$GATE_CODE"
 HOST_LINE=$(arm_line hostselftest)
-FIRE_LINE2=$(line_no 'run_gate "fireselftest"')
+FIRE_LINE2=$(arm_line fireselftest)
 PY_LINE2=$(line_no 'run_gate "pytest"')
 if [ -n "$HOST_LINE" ] && [ -n "$FIRE_LINE2" ] && [ -n "$PY_LINE2" ] &&
    [ "$HOST_LINE" -gt "$FIRE_LINE2" ] && [ "$HOST_LINE" -lt "$PY_LINE2" ]; then
@@ -2586,7 +2930,7 @@ fi
 check gate-hostselftest-between-fire-and-pytest yes "$HOST_ORDER"
 
 # ---------------------------------------------------------------------------
-# 32) test_gate_wires_the_evening_section_suite_before_pytest
+# 37) test_gate_wires_the_evening_section_suite_before_pytest
 # ---------------------------------------------------------------------------
 # The same cheap pin a third time, for the evening-section suite (t_b04e16d6):
 # `chief-evening` gets a second daily attempt, so its output path may not append
@@ -2594,9 +2938,9 @@ check gate-hostselftest-between-fire-and-pytest yes "$HOST_ORDER"
 # of the gate rather than a file nobody runs. Arm-anchored like case 31, and
 # ordered after hostselftest so a red here names this suite and not its
 # neighbour.
-echo "32) the gate script runs the evening-section suite between hostselftest and pytest"
-check_has gate-runs-eveningselftest 'run_gate "eveningselftest"' "$GATE_CODE"
-check_has gate-eveningselftest-suite 'bash ops/bin/test-evening-section' "$GATE_CODE"
+echo "37) the gate script runs the evening-section suite between hostselftest and pytest"
+check_has gate-runs-eveningselftest 'run_suite "eveningselftest"' "$GATE_CODE"
+check_has gate-eveningselftest-suite 'run_suite "eveningselftest" ops/bin/test-evening-section' "$GATE_CODE"
 EVEN_LINE=$(arm_line eveningselftest)
 if [ -n "$EVEN_LINE" ] && [ -n "$HOST_LINE" ] && [ -n "$PY_LINE2" ] &&
    [ "$EVEN_LINE" -gt "$HOST_LINE" ] && [ "$EVEN_LINE" -lt "$PY_LINE2" ]; then
@@ -2605,6 +2949,291 @@ else
   EVEN_ORDER=no
 fi
 check gate-eveningselftest-between-host-and-pytest yes "$EVEN_ORDER"
+
+# ---------------------------------------------------------------------------
+# 38) test_gate_runs_the_watchdog_venv_suite
+# ---------------------------------------------------------------------------
+# The gate must RUN ops/bin/test-watchdog-venv, not merely ship it (t_9c0f2582).
+# That file is the acceptance suite for the watchdog's shared-.venv probe and
+# for its API service-root/restart path: nothing invoked it, so a PR could
+# delete `api_check`, the resolver or `venv_probe` and still go green -- the
+# same unpinned-suite hole t_d33e630c, t_59e508a6, t_14614c93 and t_7fa29503
+# closed for the other suites. Driven with a suite stub and a gate stub, so no
+# real watchdog action runs and the nested gate cannot recurse into this file.
+test_gate_runs_the_watchdog_venv_suite() {
+  local S="$T/watchdogvenvgate"
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci"
+  local GH_LOG="$S/gh.calls" UV_LOG="$S/uv.calls" VENV_LOG="$S/venv.calls"
+
+  cat > "$S/home/.local/bin/gh" <<'GHVENV'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  *) exit 0 ;;
+esac
+GHVENV
+  # uv stub: setup gates pass and `run pytest` records that the gate got there,
+  # so a red at watchdogvenvselftest can be told apart from a red at pytest.
+  cat > "$S/home/.local/bin/uv" <<'UVVENV'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest") echo "3 passed in 0.10s"; exit 0 ;;
+  "run python") exit 0 ;;
+esac
+exit 0
+UVVENV
+  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  # run_case <pr> <venv-suite-exit> <sha>
+  run_case() {
+    local pr="$1" suite_rc="$2" sha="$3"
+    local wt="$S/root/.worktrees/ci-pr-$pr"
+    printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+      "$sha" "$pr" > "$S/pr-$pr.json"
+    rm -rf "$S/lock" "$wt"; mkdir -p "$wt/ops/bin"
+    # Stand-ins for the other suites so this case measures the watchdog-venv
+    # step: no ~35 s lock suite, no real guard suite, no recursion.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # The venv/API suite stand-in records that it ran on the environment the
+    # gate handed it, and returns the verdict the case wants. `BENCHY_*` must
+    # be scrubbed by the gate arm: the suite sets its own scratch roots, but a
+    # live caller's overrides would otherwise point it at the real service.
+    cat > "$wt/ops/bin/test-watchdog-venv" <<VENVSUITE
+#!/bin/sh
+printf 'ran service_root=%s\n' "\${BENCHY_SERVICE_ROOT:-__unset__}" >> "\$FAKE_VENV_LOG"
+exit $suite_rc
+VENVSUITE
+    chmod +x "$wt/ops/bin/test-local-ci-sweep" \
+      "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
+      "$wt/ops/bin/test-shared-checkout-guard" \
+      "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-venv"
+    : > "$GH_LOG"; : > "$UV_LOG"; : > "$VENV_LOG"
+    HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
+      FAKE_VENV_LOG="$VENV_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+      LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+      BENCHY_SERVICE_ROOT="$S/caller-service" \
+      bash "$LOCALCI" "$pr" >"$S/pr-$pr.out" 2>&1
+  }
+
+  local SHA_RED=eeeeeeee11111111111111111111111111111111
+  local SHA_OK=ffffffff2222222222222222222222222222222222
+
+  echo "  a) acceptance: a RED watchdog-venv suite fails the gate at watchdogvenvselftest, no pytest"
+  run_case 901 1 "$SHA_RED"; local rc=$?
+  check watchdogvenvselftest-red-exit 1 "$rc"
+  local line; line=$(grep -F "statuses/$SHA_RED" "$GH_LOG" 2>/dev/null | tail -1)
+  check_has watchdogvenvselftest-red-status "state=failure" "$line"
+  check_has watchdogvenvselftest-red-description "local gates failed: watchdogvenvselftest" "$line"
+  local LOGF="$S/root/ops/reports/ci/pr-901-${SHA_RED:0:12}.log"
+  check_has watchdogvenvselftest-red-log "=== watchdogvenvselftest exit=1 ===" "$(cat "$LOGF" 2>/dev/null)"
+  check watchdogvenvselftest-red-ran-suite 1 "$(grep -c . "$VENV_LOG" 2>/dev/null)"
+  check watchdogvenvselftest-red-no-pytest 0 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+  check_has watchdogvenvselftest-red-env-scrubbed "service_root=__unset__" "$(cat "$VENV_LOG" 2>/dev/null)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check watchdogvenvselftest-red-lock-released gone "$lk"
+
+  echo "  b) a green watchdog-venv suite lets the gate reach pytest and post success"
+  run_case 902 0 "$SHA_OK"; local rc2=$?
+  check watchdogvenvselftest-green-exit 0 "$rc2"
+  check_has watchdogvenvselftest-green-status "state=success" \
+    "$(grep -F "statuses/$SHA_OK" "$GH_LOG" 2>/dev/null | tail -1)"
+  check_has watchdogvenvselftest-green-log "=== watchdogvenvselftest exit=0 ===" \
+    "$(cat "$S/root/ops/reports/ci/pr-902-${SHA_OK:0:12}.log" 2>/dev/null)"
+  check watchdogvenvselftest-green-pytest 1 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+}
+
+test_gate_runs_the_watchdog_venv_suite
+
+# ---------------------------------------------------------------------------
+# 39) test_gate_wires_the_watchdog_venv_suite_before_pytest
+# ---------------------------------------------------------------------------
+# Same cheap pin as cases 27/28, for the watchdog venv/API suite (t_9c0f2582).
+# A grep cannot prove the step runs -- case 38 does that -- but it proves the
+# step this file stubs still exists and still sits after watchdogselftest and
+# before the 12-minute pytest gate, which is the wiring a deleted `run_gate`
+# line silently breaks. Comment-blanked and arm-anchored for the same reason
+# (t_248746ca): commenting the arm out used to keep a grep pin green while the
+# gate stopped running the suite at all.
+echo "39) the gate script runs the watchdog-venv suite between watchdogselftest and pytest"
+check_has gate-runs-watchdogvenvselftest 'run_suite "watchdogvenvselftest"' "$GATE_CODE"
+check_has gate-watchdogvenvselftest-suite \
+  'run_suite "watchdogvenvselftest" ops/bin/test-watchdog-venv' "$GATE_CODE"
+VENV_LINE=$(arm_line watchdogvenvselftest)
+if [ -n "$VENV_LINE" ] && [ -n "$WS_LINE" ] && [ -n "$PY_LINE" ] &&
+   [ "$VENV_LINE" -gt "$WS_LINE" ] && [ "$VENV_LINE" -lt "$PY_LINE" ]; then
+  VENV_ORDER=yes
+else
+  VENV_ORDER=no
+fi
+check gate-watchdogvenvselftest-between-watchdog-and-pytest yes "$VENV_ORDER"
+
+# 40) test-review-comment-does-not-demote
+# ---------------------------------------------------------------------------
+# The queue must reward readiness, not silence. GitHub bumps a PR's `updatedAt`
+# on ANY comment -- including the bot's own review -- so ordering the queue by
+# it moved a PR to the BACK the moment it was reviewed: approving #153, #158,
+# #145 and requesting changes on #127 at 22:30 on 2026-12-09 pushed all four
+# behind PRs nobody had touched (t_0735cf2c). The key is now the head commit's
+# committer date, which only moves when the head moves: a comment must not
+# change the pick, a push must. Selection (draft, DIRTY, needs-human, fork) is
+# untouched -- this case only drives eligible PRs.
+test-review-comment-does-not-demote() {
+  local S="$T/order30"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root"
+
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB30'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    case "$*" in
+      *"--json headRefOid,mergeStateStatus"*) cat "$FAKE_STATE/view.$3.json" 2>/dev/null || exit 1 ;;
+      *) exit 1 ;;
+    esac ;;
+  "pr merge") exit 0 ;;
+  "pr comment") exit 0 ;;
+  "pr update-branch") exit 0 ;;
+  # Hosted gate: default green for whatever head is asked about, so a pick that
+  # gets this far actually merges and the pick is observable on `pr merge`.
+  "run list")
+    hsha=""
+    for a in "$@"; do
+      case "$prev" in --commit) hsha="$a" ;; esac
+      prev="$a"
+    done
+    if [ -n "$hsha" ]; then
+      printf '[{"databaseId":900,"status":"completed","conclusion":"success","headSha":"%s","createdAt":"2026-12-08T02:00:00Z"}]\n' "$hsha"
+    else printf '[]\n'; fi ;;
+  "run view") printf '{"jobs":[{"name":"docker","conclusion":"success"},{"name":"test (3.13)","conclusion":"success"}]}\n' ;;
+  "api repos/"*)
+    path="$2"; sha=$(printf '%s' "$path" | sed 's#.*/commits/##; s#/statuses.*##')
+    case "$path" in
+      */statuses*)
+        if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"
+        else printf '[]\n'; fi ;;
+      # The head commit read the queue key comes from. A missing fixture is a
+      # failed read (404), which is what part d) exercises.
+      *)
+        if [ -f "$FAKE_STATE/dates.$sha" ]; then cat "$FAKE_STATE/dates.$sha"
+        else exit 1; fi ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+GHSTUB30
+  chmod +x "$S/home/.local/bin/gh"
+  cat > "$S/bin/gate" <<'GATE30'
+#!/bin/sh
+printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
+exit 0
+GATE30
+  chmod +x "$S/bin/gate"
+
+  local H_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  local H_A2=cccccccccccccccccccccccccccccccccccccccc
+  local H_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+  # prs <A.updatedAt> <A.head>: two eligible PRs, A's head older than B's.
+  prs() {
+    printf '[{"number":410,"createdAt":"2026-12-07T09:00:00Z","updatedAt":"%s","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":420,"createdAt":"2026-12-07T10:00:00Z","updatedAt":"2026-12-08T01:00:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' \
+      "$1" "$2" "$H_B" > "$ST/prs.json"
+  }
+  view() { printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$2" > "$ST/view.$1.json"; }
+  # Head commit dates: A's head landed 2026-12-07T09:05, B's 2026-12-08T10:00.
+  heads() {
+    printf '2026-12-07T09:05:00Z\n' > "$ST/dates.$H_A"
+    printf '2026-12-08T10:00:00Z\n' > "$ST/dates.$H_B"
+  }
+  run30() {
+    rm -rf "$S/lock"; : > "$S/gh.calls"; : > "$S/sweep.log"; : > "$S/gate.calls"
+    HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" FAKE_GATE_LOG="$S/gate.calls" \
+      bash "$SWEEP"
+  }
+
+  echo "  a) A's head is older and A carries a fresh bot comment -> A is picked"
+  # A.updatedAt is the newest in the queue (the bot reviewed it at 22:30) and
+  # B's head is newer. Keyed on updatedAt this picks B -- the incentive
+  # inversion. Keyed on the head commit date it picks A.
+  heads; view 410 "$H_A"; view 420 "$H_B"
+  prs 2026-12-09T22:30:00Z "$H_A"
+  run30 >/dev/null; rc=$?
+  check order-comment-exit 0 "$rc"
+  check order-comment-picked 410 "$(head -1 "$S/gate.calls")"
+  check_has order-comment-merged "pr merge 410" "$(cat "$S/gh.calls")"
+  check order-comment-b-untouched 0 "$(grep -c ' 420' "$S/gh.calls")"
+  check_has order-comment-log "PR #410 key=2026-12-07T09:05:00Z, PR #420 key=2026-12-08T10:00:00Z" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  b) the same two heads with the comment removed -> the same pick"
+  # Same heads, A.updatedAt now the oldest in the queue: only the comment
+  # changed, so the pick must not.
+  heads; view 410 "$H_A"; view 420 "$H_B"
+  prs 2026-12-07T08:00:00Z "$H_A"
+  run30 >/dev/null; rc=$?
+  check order-nocomment-exit 0 "$rc"
+  check order-nocomment-picked 410 "$(head -1 "$S/gate.calls")"
+
+  echo "  c) A's head moves -> A is re-queued behind B"
+  # A push is the one thing that must move a PR in the queue.
+  heads; printf '2026-12-10T00:00:00Z\n' > "$ST/dates.$H_A2"
+  view 410 "$H_A2"; view 420 "$H_B"
+  prs 2026-12-09T22:30:00Z "$H_A2"
+  run30 >/dev/null; rc=$?
+  check order-push-exit 0 "$rc"
+  check order-push-picked 420 "$(head -1 "$S/gate.calls")"
+  check order-push-a-not-merged 0 "$(grep -c 'pr merge 410' "$S/gh.calls")"
+
+  echo "  d) an unreadable head date falls back to createdAt, never updatedAt"
+  # A's head date read fails (404/rate limit). The fallback is the PR's
+  # createdAt -- immutable -- so a comment still cannot demote it.
+  heads; rm -f "$ST/dates.$H_A"
+  view 410 "$H_A"; view 420 "$H_B"
+  prs 2026-12-09T22:30:00Z "$H_A"
+  run30 >/dev/null; rc=$?
+  check order-fallback-exit 0 "$rc"
+  check order-fallback-picked 410 "$(head -1 "$S/gate.calls")"
+
+  echo "  e) unreadable head AND empty createdAt -> key ~, sorts last"
+  # Review round 1, defect 1: fields were joined with a tab, which is IFS
+  # whitespace, so `read` collapsed the empty createdAt and the head SHA became
+  # the sort key. A SHA is arbitrary -- one starting 0/1 sorts BEFORE every real
+  # date -- so the "unreadable PR waits at the back" property was false. Head
+  # 0000... makes that promotion visible: with the collapse this row picks 430,
+  # with 0x1f-joined fields the key is `~` and 410 is picked.
+  # Defect 2: `~` sorts LAST only under C collation (en_US.UTF-8 puts it first),
+  # so the sweep pins LC_ALL=C on the sort; the pin itself is asserted below
+  # because WSL has no en_US.UTF-8 locale to exercise it end-to-end.
+  local H_C=0000000000000000000000000000000000000000
+  heads; view 410 "$H_A"; view 420 "$H_B"; view 430 "$H_C"
+  printf '[{"number":410,"createdAt":"2026-12-07T09:00:00Z","updatedAt":"2026-12-09T22:30:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":420,"createdAt":"2026-12-07T10:00:00Z","updatedAt":"2026-12-08T01:00:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":430,"createdAt":"","updatedAt":"2026-12-09T22:40:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' \
+    "$H_A" "$H_B" "$H_C" > "$ST/prs.json"
+  rm -f "$ST/dates.$H_C"
+  run30 >/dev/null; rc=$?
+  check order-nocreated-exit 0 "$rc"
+  check order-nocreated-picked 410 "$(head -1 "$S/gate.calls")"
+  check order-nocreated-c-untouched 0 "$(grep -c ' 430' "$S/gh.calls")"
+  check_has order-nocreated-key "PR #430 key=~" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has order-nocreated-order \
+    "PR #410 key=2026-12-07T09:05:00Z, PR #420 key=2026-12-08T10:00:00Z, PR #430 key=~" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  # The locale pin is the only way to state the "~ sorts last" property here.
+  check_has order-sort-locale "LC_ALL=C sort" "$(strip_comments < "$SWEEP")"
+}
+
+test-review-comment-does-not-demote
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]

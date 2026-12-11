@@ -10,8 +10,11 @@
 # greens, every one of them BEHIND after a single merge.
 #
 # One pass is one atomic step:
-#   1. pick one candidate: oldest updatedAt, not draft, DIRTY, `needs-human`,
-#      or from a fork;
+#   1. pick one candidate: oldest head commit, not draft, DIRTY, `needs-human`,
+#      or from a fork. The queue key is the head's commit date, NOT `updatedAt`:
+#      GitHub bumps `updatedAt` on any comment, so a bot review demoted the PR it
+#      had just reviewed (t_0735cf2c). A DIRTY head is picked too, so the pass
+#      can say so on the PR instead of dropping it silently (t_63768a91);
 #   2. if its head is BEHIND -- decided by `git merge-base --is-ancestor
 #      origin/master <head>`, never by the asynchronous `mergeStateStatus` enum
 #      (t_96bf89e5) -- `gh pr update-branch` and treat the NEW head as the
@@ -432,19 +435,112 @@ hosted_red_refusal() {
 # merge can land on master between them.
 refresh_base
 
+# conflict_note <pr> <sha>: say on the PR, once per head, that the head is not
+# being gated because it cannot merge. A DIRTY head was either dropped at pick
+# time with no trace at all, or (when GitHub still answered UNKNOWN at pick time
+# and DIRTY by the time the pass read it) gated anyway -- 15 minutes of host
+# time for a green nobody could merge, whose eventual failure showed up as
+# whatever stage tripped on the head (t_63768a91: `hostedselftest exit=127` on
+# #106, a conflict with nothing to do with the self-test). `update-branch`
+# cannot clear a conflict, so the note names the one thing that can: a rebase.
+# The marker is the dedupe and the sweep stays stateless across passes; a
+# rebased head is a new SHA and therefore a new note.
+conflict_note() {
+  local pr="$1" sha="$2" marker body
+  marker="conflicts with master: ${sha:0:12}"
+  hcg_marker_seen "$pr" "$marker" && return 0
+  body=$(mktemp "${TMPDIR:-/tmp}/lcdirty.XXXXXX") || return 0
+  {
+    echo "not gated: ${sha:0:12} conflicts with \`master\`."
+    echo
+    echo "GitHub reports \`mergeStateStatus: DIRTY\` for this head, so it cannot be merged however green the gate goes. \`gh pr update-branch\` cannot clear a conflict either -- the branch needs a real rebase onto \`master\`."
+    echo
+    echo "The gate has not run on this head, and this is not a test failure: no stage was started. Rebase, push, and the next pass gates the new head."
+    echo
+    echo "<!-- $marker -->"
+  } >"$body"
+  hcg_comment "$pr" "$body"
+  rm -f "$body"
+  log "PR #$pr ${sha:0:12}: commented 'conflicts with master; needs a rebase'"
+}
+
 CANDIDATES=$(gh pr list --state open --limit 100 \
-  --json number,updatedAt,mergeStateStatus,isDraft,isCrossRepository,labels 2>/dev/null) || exit 0
-PICKS=$(printf '%s' "$CANDIDATES" | python3 -c '
+  --json number,createdAt,headRefOid,mergeStateStatus,isDraft,isCrossRepository,labels 2>/dev/null) || exit 0
+# The filters are deliberately unchanged -- t_0735cf2c is an ordering bug, not a
+# selection bug. `createdAt` and `headRefOid` ride along in the same call because
+# the queue key below is derived from them.
+# Fields are joined with 0x1f (unit separator), NOT a tab: tab is IFS
+# *whitespace*, so `read` collapses an empty field and every later field shifts
+# left -- an empty `createdAt` would silently turn the head SHA into the sort
+# key (t_0735cf2c review, defect 1). 0x1f is not whitespace, so an empty field
+# stays empty.
+ELIGIBLE=$(printf '%s' "$CANDIDATES" | python3 -c '
 import json, sys
 rows = json.load(sys.stdin) or []
 def named(pr, name):
     return any((l or {}).get("name") == name for l in (pr.get("labels") or []))
+# DIRTY is NOT filtered here: GitHub answers UNKNOWN until it has computed the
+# mergeability, so a pick-time filter misses the head that turns DIRTY by the
+# time the pass reads it -- and a filtered head gets no explanation at all. The
+# loop classifies it (conflict_note) and moves on to the next candidate.
 rows = [r for r in rows
         if not r.get("isDraft") and not r.get("isCrossRepository")
-        and (r.get("mergeStateStatus") or "") != "DIRTY"
         and not named(r, "needs-human")]
-rows.sort(key=lambda r: r.get("updatedAt") or "")
-print("\n".join(str(r.get("number")) for r in rows))' 2>/dev/null) || exit 0
+for r in rows:
+    print("\x1f".join([str(r.get("number")),
+                       r.get("createdAt") or "",
+                       r.get("headRefOid") or ""]))' 2>/dev/null) || exit 0
+# A Windows python under MSYS writes CRLF; a trailing \r in the head SHA makes
+# every commit read 404 and the queue would silently degrade to `createdAt`
+# ordering (still comment-immune, but a push would no longer re-queue).
+ELIGIBLE=${ELIGIBLE//$'\r'/}
+
+# head_key <createdAt> <head sha>: when this head landed, which is the only
+# ordering input a bot cannot move. Keying the queue on `updatedAt` inverted the
+# incentive it exists for: GitHub bumps that field on ANY comment, including a
+# bot review, so reviewing a PR pushed it to the BACK of the queue it had just
+# earned its way to the front of (2026-12-09 22:30: approving #153, #158, #145
+# and requesting changes on #127 demoted all four). A comment must not reorder
+# the queue; a push must -- a new head is new work and goes behind older heads.
+# A failed commit read falls back to `createdAt` (immutable, never comment-bumped)
+# and never to `updatedAt`; an unreadable PR with no `createdAt` either gets the
+# sentinel "~", which sorts last under the `LC_ALL=C` pin on the sort below, so
+# it waits at the back instead of jumping the queue on a failed read.
+head_key() {
+  local created="$1" sha="$2" key=""
+  if [ -n "$sha" ]; then
+    # `tr -d '\r'`: a native gh on Windows writes CRLF, and a trailing \r fails
+    # the shape check below, silently degrading the queue to `createdAt`.
+    key=$(gh api "repos/$REPO/commits/$sha" --jq '.commit.committer.date' 2>/dev/null | tr -d '\r')
+    case "$key" in
+      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z) ;;
+      *) key="" ;;
+    esac
+  fi
+  printf '%s\n' "${key:-${created:-~}}"
+}
+
+# "<key>\t<pr>" per eligible PR, then one stable ascending sort: oldest head
+# first, PR number breaking ties so two identical keys still order predictably.
+# 0x1f is the field separator upstream, so it must not be IFS whitespace here.
+KEYED=$(
+  while IFS=$'\x1f' read -r NUM CREATED SHA; do
+    [ -n "${NUM:-}" ] || continue
+    printf '%s\t%s\n' "$(head_key "$CREATED" "$SHA")" "$NUM"
+  done <<< "$ELIGIBLE"
+)
+ORDERED=""
+# LC_ALL=C pins the collation: under en_US.UTF-8 `~` sorts FIRST, which would
+# put an unreadable PR at the front of the queue. The property this ordering
+# claims ("~" last) has to hold in the caller's shell too, not just in mine.
+[ -n "$KEYED" ] && ORDERED=$(printf '%s' "$KEYED" | LC_ALL=C sort -s -k1,1 -k2,2n)
+PICKS=$(printf '%s\n' "$ORDERED" | cut -f2)
+# Logged so the next "why did the queue reorder" question is answered from
+# sweep.log rather than inferred from whoever's PR moved.
+if [ -n "$ORDERED" ]; then
+  log "queue order: $(printf '%s' "$ORDERED" \
+    | awk -F'\t' 'NF { printf "%sPR #%d key=%s", sep, $2, $1; sep = ", " }')"
+fi
 
 # How many times one pass may re-run the update -> gate -> merge sequence for
 # the SAME PR when the base moves under a gate it just paid for.
@@ -478,6 +574,17 @@ attempt_pr() {
   VIEW=$(view_pr "$PR"); SHA=${VIEW%% *}; MSTATE=${VIEW#* }
   # Empty or malformed answer: do not guess a SHA.
   if [ -z "$SHA" ] || [ "$SHA" = "$VIEW" ]; then return 4; fi
+
+  # A DIRTY head cannot merge however green it gets (merge_pr refuses it), so
+  # gating it spends the pass and then throws the result away. Classify it BEFORE
+  # the gate and before any base update, say why on the PR, and move on to the
+  # next candidate: this is the classification t_63768a91 asked for, and it comes
+  # before the BEHIND/forced arm because update-branch cannot clear a conflict.
+  if [ "$MSTATE" = DIRTY ]; then
+    log "PR #$PR head ${SHA:0:12} is DIRTY (conflicts with master); needs a rebase, not a gate"
+    conflict_note "$PR" "$SHA"
+    return 4
+  fi
 
   refresh_base
   # Step 2: never gate a head that does not contain master -- its green dies the
