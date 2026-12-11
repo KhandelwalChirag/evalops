@@ -261,7 +261,7 @@ PY
   fi
 }
 
-# make_jobs <jobs.json> <name>|<marker?>|<last_run_at epoch or ""> ...
+# make_jobs <jobs.json> <name>|<marker JSON or ->|<last_run_at epoch or ""> ...
 make_jobs() {
   local file="$1"; shift
   JOBS="$*" WD_JOBS_FILE="$file" python3 - <<'PY'
@@ -275,11 +275,69 @@ for spec in os.environ["JOBS"].split(" "):
     if run_at:
         import datetime
         job["last_run_at"] = datetime.datetime.fromtimestamp(int(run_at)).astimezone().isoformat()
-    if marker:
-        job["last_delivery_queued"] = {"bot-chat:chief": {"status": "queued",
-                                                          "delivery_id": "deadbeef" + name}}
+    if marker != "-":
+        job["last_delivery_queued"] = json.loads(marker)
     jobs.append(job)
-json.dump({"jobs": jobs}, open(os.environ["WD_JOBS_FILE"], "w", encoding="utf-8"), indent=2)
+json.dump({"jobs": jobs, "updated_at": "2026-12-10T21:00:00+05:30"},
+          open(os.environ["WD_JOBS_FILE"], "w", encoding="utf-8"), indent=2)
+PY
+}
+
+# make_tombstones <db> <exec>|<terminal_status> ...: a consumed delivery's row is
+# moved here, so absence from `deliveries` alone is not proof of anything.
+make_tombstones() {
+  local db="$1"; shift
+  WD_DB="$db" python3 - <<'PY'
+import os, sqlite3
+con = sqlite3.connect(os.environ["WD_DB"])
+con.execute('create table if not exists delivery_tombstones (execution_id text primary key, terminal_status text not null, finished_at text)')
+con.commit()
+PY
+  local r id status
+  for r in "$@"; do
+    IFS='|' read -r id status <<<"$r"
+    WD_DB="$db" WD_ID="$id" WD_ST="$status" python3 - <<'PY'
+import os, sqlite3
+con = sqlite3.connect(os.environ["WD_DB"])
+con.execute("insert or replace into delivery_tombstones (execution_id, terminal_status, finished_at) values (?,?,?)",
+            (os.environ["WD_ID"], os.environ["WD_ST"], "2026-12-10T00:00:00+05:30"))
+con.commit()
+PY
+  done
+}
+
+# make_receipt <home> <delivery_id> <status>: the bot-chat lane's durable receipt
+# (`settled` once the target admitted the turn) - a file, never a deliveries row.
+make_receipt() {
+  mkdir -p "$1/runtime/bot_live_delivery"
+  printf '{"delivery_id": "%s", "status": "%s"}\n' "$2" "$3" >"$1/runtime/bot_live_delivery/$2.json"
+}
+
+# make_pending <home> <delivery_id> <status>: a send parked because the target's
+# owner was not running when the fire happened.
+make_pending() {
+  mkdir -p "$1/cron/bot_chat_pending"
+  printf '{"id": "%s", "status": "%s"}\n' "$2" "$3" >"$1/cron/bot_chat_pending/$2.json"
+}
+
+job_field() {  # job_field <jobs.json> <job name> <field> -> JSON value
+  WD_F="$1" WD_N="$2" WD_K="$3" python3 - <<'PY'
+import json, os
+doc = json.load(open(os.environ["WD_F"], encoding="utf-8-sig"))
+for job in doc.get("jobs") or []:
+    if job.get("name") == os.environ["WD_N"]:
+        print(json.dumps(job.get(os.environ["WD_K"])))
+        break
+else:
+    print("MISSING")
+PY
+}
+
+doc_field() {  # doc_field <jobs.json> <top-level key> -> JSON value
+  WD_F="$1" WD_K="$2" python3 - <<'PY'
+import json, os
+doc = json.load(open(os.environ["WD_F"], encoding="utf-8-sig"))
+print(json.dumps(doc.get(os.environ["WD_K"])))
 PY
 }
 
@@ -295,31 +353,116 @@ make_deliveries "$H/cron/deliveries.db" \
   "d-stuck|pending|$((NOW - 3 * 3600))" \
   "d-mid|delivering|$((NOW - 4 * 3600))" \
   "d-young|pending|$((NOW - 600))" \
-  "d-ok|delivered|$((NOW - 5 * 3600))"
+  "d-ok|delivered|$((NOW - 5 * 3600))" \
+  "q-row|pending|$((NOW - 6 * 3600))" \
+  "q-failed|failed|$((NOW - 7 * 3600))"
+make_tombstones "$H/cron/deliveries.db" "q-tomb|delivered"
 make_deliveries "$H/profiles/chief/cron/deliveries.db" \
   "c-ok|delivered|$((NOW - 20 * 3600))"
-make_jobs "$H/cron/jobs.json" \
-  "stale-marker|1|$((NOW - 5 * 3600))" \
-  "fresh-marker|1|$((NOW - 300))" \
-  "clean-job||$((NOW - 6 * 3600))"
-make_jobs "$H/profiles/chief/cron/jobs.json" "chief-evening|1|$((NOW - 140 * 60))"
 
-echo "8) --deliveries-only reports stuck queues and stuck markers, and nothing else"
+# The shapes that must clear silently: the send's own store says it landed (or
+# nothing was left behind because it was consumed), while the marker stayed.
+# `stale-marker` has no record anywhere - the 2026-12-10 shape; `bot-settled` has
+# the receipt that proves it; `canon-tombstoned` left a tombstone; `canon-consumed`
+# left nothing. `fresh-marker` is inside the stale window, so its bookkeeping may
+# still land, and an id-less marker is never guessed at.
+make_jobs "$H/cron/jobs.json" \
+  'stale-marker|{"bot-chat:chief":{"status":"queued","delivery_id":"deadbeefstale"}}|'"$((NOW - 5 * 3600))" \
+  'bot-settled|{"bot-chat:chief":{"status":"queued","delivery_id":"r-settled"}}|'"$((NOW - 5 * 3600))" \
+  'canon-consumed|{"canonical":{"status":"pending","execution_id":"q-absent"}}|'"$((NOW - 5 * 3600))" \
+  'canon-tombstoned|{"canonical":{"status":"pending","execution_id":"q-tomb"}}|'"$((NOW - 5 * 3600))" \
+  'bot-inflight|{"bot-chat:chief":{"status":"queued","delivery_id":"r-queued"}}|'"$((NOW - 5 * 3600))" \
+  'bot-awaiting|{"bot-chat:chief":{"status":"queued","delivery_id":"p-parked"}}|'"$((NOW - 5 * 3600))" \
+  'marker-in-db|{"bot-chat:chief":{"status":"queued","delivery_id":"q-row"}}|'"$((NOW - 6 * 3600))" \
+  'canon-pending|{"canonical":{"status":"pending","execution_id":"q-row"}}|'"$((NOW - 6 * 3600))" \
+  'canon-failed|{"canonical":{"status":"pending","execution_id":"q-failed"}}|'"$((NOW - 7 * 3600))" \
+  'unknown-shape|{"weird":{"status":"queued"}}|'"$((NOW - 6 * 3600))" \
+  'bot-corrupt|{"bot-chat:chief":{"status":"queued","delivery_id":"r-corrupt"}}|'"$((NOW - 6 * 3600))" \
+  'fresh-marker|{"bot-chat:chief":{"status":"queued","delivery_id":"deadbeeffresh"}}|'"$((NOW - 300))" \
+  'clean-job|-|'"$((NOW - 6 * 3600))"
+make_receipt "$H/profiles/chief" "r-settled" "settled"
+make_receipt "$H/profiles/chief" "r-queued" "queued"
+make_pending "$H" "p-parked" "queued"
+# A store that exists but cannot be read proves nothing either way: the marker
+# must survive and the tick must stay silent - never "unreadable = it went fine".
+printf 'not a receipt\n' >"$H/profiles/chief/runtime/bot_live_delivery/r-corrupt.json"
+# The profile's own jobs deliver into its own Bot Chat: same store, same check.
+make_jobs "$H/profiles/chief/cron/jobs.json" \
+  'chief-evening|{"bot-chat:chief":{"status":"queued","delivery_id":"c-settled"}}|'"$((NOW - 140 * 60))" \
+  'chief-morning|{"bot-chat:chief":{"status":"queued","delivery_id":"c-queued"}}|'"$((NOW - 3 * 3600))"
+make_receipt "$H/profiles/chief" "c-settled" "settled"
+make_receipt "$H/profiles/chief" "c-queued" "queued"
+
+echo "8) --deliveries-only reports real stuck queues and clears stale markers"
 run_da
 check "exit code" 0 "$RC"
-check_has "names the stuck pending send" \
+check_has "names the stuck pending queue row" \
   "Stuck delivery queue: default has a send still 'pending' since $(local_hhmm $((NOW - 3 * 3600)))" "$OUT"
-check_has "names the stuck delivering send" \
+check_has "names the stuck delivering queue row" \
   "still 'delivering' since $(local_hhmm $((NOW - 4 * 3600)))" "$OUT"
-check_has "names the stale marker on a job" \
-  "Stuck delivery queue: stale-marker (default) still carries a queued-delivery marker from $(local_hhmm $((NOW - 5 * 3600))) (5h 0m)" "$OUT"
-check_has "names the stale marker in a profile home" \
-  "Stuck delivery queue: chief-evening (chief)" "$OUT"
-check_lacks "a 10-minute-old send is not stuck" "d-young" "$OUT"
-check_lacks "a delivered send is not stuck" "'delivered'" "$OUT"
+# A delivery_id that IS an unsettled row is a real stuck delivery, and the alarm
+# says which store answered and what it said.
+check_has "a delivery_id that is a pending row is named" \
+  "Stuck delivery queue: marker-in-db (default) carries a queued-delivery marker" "$OUT"
+check_has "and the alarm names the store consulted" \
+  "for bot-chat:chief: cron/deliveries.db reports 'pending'" "$OUT"
+check_has "a canonical pending row is named" \
+  "canon-pending (default) carries a queued-delivery marker" "$OUT"
+check_has "a failed row is stuck, not resolved" \
+  "for canonical: cron/deliveries.db reports 'failed'" "$OUT"
+check_has "an unsettled bot-chat receipt keeps the alarm" \
+  "bot-inflight (default) carries a queued-delivery marker" "$OUT"
+check_has "and the alarm names the receipt store" \
+  "for bot-chat:chief: runtime/bot_live_delivery receipt reports 'queued'" "$OUT"
+check_has "a send parked for a stopped owner is named from bot_chat_pending" \
+  "for bot-chat:chief: cron/bot_chat_pending record reports 'queued'" "$OUT"
+check_has "a profile home's stuck marker keeps its label" \
+  "Stuck delivery queue: chief-morning (chief) carries a queued-delivery marker" "$OUT"
+check_lacks "a 10-minute-old queue row is not stuck" "d-young" "$OUT"
+check_lacks "a delivered queue row is not stuck" "'delivered'" "$OUT"
 check_lacks "a fresh marker is not stuck" "fresh-marker" "$OUT"
 check_lacks "a job with no marker is not named" "clean-job" "$OUT"
-check "one line per finding" 4 "$(printf '%s\n' "$OUT" | grep -c '^Stuck delivery queue:')"
+check_lacks "a settled receipt is not a stuck send" "bot-settled" "$OUT"
+check_lacks "a consumed canonical id is not a stuck send" "canon-consumed" "$OUT"
+check_lacks "a delivered tombstone is not a stuck send" "canon-tombstoned" "$OUT"
+check_lacks "an unreadable receipt is not paged" "bot-corrupt" "$OUT"
+# 3 stale queue rows (d-stuck, d-mid, q-row) + 6 stuck markers; q-row is both a
+# queue row and the id behind two jobs, which is the point of `marker-in-db`.
+check "one line per finding" 9 "$(printf '%s\n' "$OUT" | grep -c '^Stuck delivery queue:')"
+
+# A stale marker with nothing alive behind it is bookkeeping, not a lost send:
+# it is cleared (the edit the scheduler's own bookkeeping makes) and not paged.
+check "an unrecorded marker is cleared" "null" \
+  "$(job_field "$H/cron/jobs.json" stale-marker last_delivery_queued)"
+check "a settled receipt clears the marker" "null" \
+  "$(job_field "$H/cron/jobs.json" bot-settled last_delivery_queued)"
+check "a consumed canonical id clears the marker" "null" \
+  "$(job_field "$H/cron/jobs.json" canon-consumed last_delivery_queued)"
+check "a delivered tombstone clears the marker" "null" \
+  "$(job_field "$H/cron/jobs.json" canon-tombstoned last_delivery_queued)"
+check "a profile home's settled marker is cleared too" "null" \
+  "$(job_field "$H/profiles/chief/cron/jobs.json" chief-evening last_delivery_queued)"
+# ... while a real stuck marker keeps its evidence and a fresh one is untouched.
+check_has "a stuck marker is NOT cleared" "r-queued" \
+  "$(job_field "$H/cron/jobs.json" bot-inflight last_delivery_queued)"
+check_has "a parked send is NOT cleared" "p-parked" \
+  "$(job_field "$H/cron/jobs.json" bot-awaiting last_delivery_queued)"
+check_has "a marker with no id is never guessed at" "weird" \
+  "$(job_field "$H/cron/jobs.json" unknown-shape last_delivery_queued)"
+check_has "a fresh marker is left for its own bookkeeping" "deadbeeffresh" \
+  "$(job_field "$H/cron/jobs.json" fresh-marker last_delivery_queued)"
+check_has "an unreadable receipt keeps its marker" "r-corrupt" \
+  "$(job_field "$H/cron/jobs.json" bot-corrupt last_delivery_queued)"
+# Clearing one field must not touch the record around it or the evidence itself.
+check "job count survives the rewrite" 13 \
+  "$(doc_field "$H/cron/jobs.json" jobs | grep -o '"name"' | wc -l | tr -d ' ')"
+EXPECTED_RUN_AT=$(printf '"%s"' "$(ISO $((NOW - 5 * 3600)))")
+check "last_run_at survives the rewrite" "$EXPECTED_RUN_AT" \
+  "$(job_field "$H/cron/jobs.json" stale-marker last_run_at)"
+check "the settled receipt is still on disk" "present" \
+  "$([ -f "$H/profiles/chief/runtime/bot_live_delivery/r-settled.json" ] && echo present || echo absent)"
+check "updated_at is bumped by the rewrite" "bumped" \
+  "$([ "$(doc_field "$H/cron/jobs.json" updated_at)" = '2026-12-10T21:00:00+05:30' ] && echo unchanged || echo bumped)"
 
 # ---------------------------------------------------------------------------
 # 9) A second pass over unchanged state says the same thing: --deliveries-only
@@ -328,8 +471,14 @@ check "one line per finding" 4 "$(printf '%s\n' "$OUT" | grep -c '^Stuck deliver
 # ---------------------------------------------------------------------------
 echo "9) the audit is deterministic on unchanged state"
 FIRST="$OUT"
+STAMP1="$(doc_field "$H/cron/jobs.json" updated_at)"
 run_da
 check "same output" "$FIRST" "$OUT"
+check "a pass with nothing to clear rewrites nothing" "$STAMP1" "$(doc_field "$H/cron/jobs.json" updated_at)"
+check "the cleared marker stays cleared" "null" \
+  "$(job_field "$H/cron/jobs.json" stale-marker last_delivery_queued)"
+check_has "the stuck marker stays put" "r-queued" \
+  "$(job_field "$H/cron/jobs.json" bot-inflight last_delivery_queued)"
 
 # ---------------------------------------------------------------------------
 # 10) Degrade, never lie: a home with no ledgers, an unreadable deliveries.db
@@ -346,6 +495,19 @@ check "silent" "" "$OUT"
 OUT=$(WATCHDOG_HERMES_HOME="$T/nowhere" bash "$WD" --deliveries-only 2>&1); RC=$?
 check "a Hermes home that does not exist is silent" "" "$OUT"
 check "and exits 0" 0 "$RC"
+
+# ... but a readable jobs.json next to an unreadable ledger must not be taken as
+# "the delivery went fine": the marker survives and the tick stays silent, which
+# is the difference between degrading and lying.
+H3="$T/hermes-bad-ledger"; mkdir -p "$H3/cron"
+printf 'not a database at all\n' >"$H3/cron/deliveries.db"
+make_jobs "$H3/cron/jobs.json" \
+  'canon-bad-ledger|{"canonical":{"status":"pending","execution_id":"e-bad"}}|'"$((NOW - 6 * 3600))"
+OUT=$(WATCHDOG_HERMES_HOME="$H3" WATCHDOG_DELIVERY_STALE_MIN=120 bash "$WD" --deliveries-only 2>&1); RC=$?
+check "an unreadable ledger does not page" "" "$OUT"
+check "and exits 0" 0 "$RC"
+check_has "and keeps the marker it cannot resolve" "e-bad" \
+  "$(job_field "$H3/cron/jobs.json" canon-bad-ledger last_delivery_queued)"
 
 echo
 if [ "$fail" -eq 0 ]; then
