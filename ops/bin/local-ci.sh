@@ -262,7 +262,9 @@ elif ! run_gate "install" uv pip install -e ".[dev]"; then
   FAILED="install"
 elif ! run_gate "lockselftest" env -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
     -u LOCAL_CI_LOCK_SINCE -u LOCAL_CI_LOCK_HOST -u LOCAL_CI_ROOT \
-    -u LOCAL_CI_SWEEP_LOG bash ops/bin/test-local-ci-sweep; then
+    -u LOCAL_CI_SWEEP_LOG -u LOCAL_CI_MAX_ATTEMPTS \
+    -u LOCAL_CI_SKIP_STATE -u LOCAL_CI_SKIP_MARKER \
+    -u LOCAL_CI_SKIP_ALARM bash ops/bin/test-local-ci-sweep; then
   # The lock/sweep suite asserts the lock-identity and bound rules this gate
   # itself depends on, so a regression has to cost the PR its green, not wait
   # for an operator to run it by hand (t_d33e630c). It runs the worktree's own
@@ -282,6 +284,16 @@ elif ! run_gate "hostedselftest" env -u HCG_GH -u HCG_REPO -u HCG_EXCEPTIONS \
   # stubs `gh`, never touches the network, and runs in ~1 s, so it comes right
   # after the lock suite and before the 12-minute one.
   FAILED="hostedselftest"
+elif ! run_gate "landingselftest" env -u LANDING_ROOT -u LANDING_LOCK -u LANDING_GATE \
+    -u LANDING_GH -u LANDING_HOSTED_LIB -u LANDING_PENDING_STALE_MIN \
+    -u LOCAL_CI_PENDING_STALE_MINUTES bash ops/bin/test-landing-pass; then
+  # ops/bin/test-landing-pass is the acceptance suite for the local-ci status
+  # rule of the sanctioned landing order (t_94e77611): a `pending` left by an
+  # abandoned run must be re-gated under the lock, not read as "a suite is
+  # running" forever. Treating any pending as live declined that PR silently
+  # with exit 0, i.e. the same no-op class this gate exists to keep out of the
+  # merge path. It stubs gh/hosted/gate, needs no network, and takes ~2 s.
+  FAILED="landingselftest"
 elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
     -u LEAD_SWEEP_REPO -u LEAD_SWEEP_PROFILE -u LEAD_SWEEP_PROMPT \
     -u LEAD_SWEEP_HERMES -u LEAD_SWEEP_STALE_MINUTES \
@@ -340,6 +352,8 @@ elif ! run_gate "fireselftest" env -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAU
   FAILED="fireselftest"
 elif ! run_gate "hostselftest" env -u HOSTAVAIL_OPS_ROOT -u HOSTAVAIL_WEVTUTIL \
     -u HOSTAVAIL_MIN_GAP -u HOSTAVAIL_MAX_EVENTS -u WATCHDOG_HOSTAVAIL \
+    -u HOSTAVAIL_MIN_SCHED_GAP -u HOSTAVAIL_HERMES_HOME -u HOSTAVAIL_LOOKBACK_DAYS \
+    -u HOSTAVAIL_NOW -u WATCHDOG_SCHED_STATE \
     -u WATCHDOG_HERMES_HOME -u WATCHDOG_DELIVERY_STALE_MIN \
     bash ops/bin/test-watchdog-host; then
   # ops/bin/test-watchdog-host is the acceptance suite for the host-availability
