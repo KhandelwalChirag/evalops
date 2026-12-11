@@ -77,6 +77,47 @@ def test_unknown_price_is_explicit_and_token_counts_survive(context, run_factory
     assert verification.ok
 
 
+def test_harness_tree_hash_uses_the_absolute_harness_path(tmp_path):
+    """§1.4 surface 1: one primitive, and it hashes the *harness* tree.
+
+    The relative form (``tree_hash("harness")``) maps to the workspace and
+    hashes a different tree; the absolute form is the contract on both drivers.
+    ``DEFAULT_EXCLUDES`` keeps interpreter caches from false-positiving.
+    """
+    from benchy.execution.base import HARNESS_TREE_PATH, LocalGroup, harness_tree_hash
+    from benchy.execution.factory import harness_tree_hash as factory_harness_tree_hash
+
+    group = LocalGroup(
+        group_id="grp_harness_hash",
+        run_id="run_harness_hash",
+        trial_id="trial_harness_hash",
+        recipe_id="rec_harness_hash",
+        node_id="node_local",
+        purpose="agent",
+        root=tmp_path / "group",
+    )
+    group.harness_dir.mkdir(parents=True, exist_ok=True)
+    (group.harness_dir / "harness.py").write_text("print('hi')\n", encoding="utf-8")
+    (group.workspace / "harness").mkdir(parents=True, exist_ok=True)
+    (group.workspace / "harness" / "decoy.py").write_text("decoy\n", encoding="utf-8")
+
+    assert HARNESS_TREE_PATH == "/opt/benchy-harness"
+    assert harness_tree_hash(group) == factory_harness_tree_hash(group)
+    assert harness_tree_hash(group) != group.tree_hash("harness")
+
+    before = harness_tree_hash(group)
+    (group.harness_dir / "__pycache__").mkdir()
+    (group.harness_dir / "__pycache__" / "harness.cpython-312.pyc").write_bytes(b"x")
+    assert harness_tree_hash(group) == before
+
+
+def test_harness_tree_mutation_is_excludable_and_never_a_model_fail():
+    from benchy.states import EXCLUDABLE_FAILURES, FAILURE_COUNTS_AGAINST_MODEL
+
+    assert FailureClass.HARNESS_TREE_MUTATED in EXCLUDABLE_FAILURES
+    assert FailureClass.HARNESS_TREE_MUTATED not in FAILURE_COUNTS_AGAINST_MODEL
+
+
 def test_token_cap_kills_runaway_trial(context, run_factory):
     run = run_factory(
         models=["mystery-model"],
