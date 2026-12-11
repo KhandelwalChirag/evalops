@@ -1,0 +1,180 @@
+........................................................................ [  6%]
+........................................................................ [ 12%]
+........................................................................ [ 18%]
+........................................................................ [ 25%]
+........................................................................ [ 31%]
+........................................................................ [ 37%]
+........................................................................ [ 44%]
+........................................................................ [ 50%]
+........................................................................ [ 56%]
+........................................................................ [ 62%]
+........................................................................ [ 69%]
+........................EEE............................................. [ 75%]
+........................................................................ [ 81%]
+........................................................................ [ 88%]
+....................s................................................... [ 94%]
+.................................................................        [100%]
+==================================== ERRORS ====================================
+_________ ERROR at setup of test_guided_run_reaches_verified_evidence __________
+
+    @pytest.fixture(scope="module")
+    def browser():
+>       with sync_playwright() as playwright:
+             ^^^^^^^^^^^^^^^^^
+
+tests/launch/test_browser_e2e.py:129: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/mnt/c/Users/hkhan/evalops/.venv/lib/python3.12/site-packages/playwright/sync_api/_context_manager.py:90: in __enter__
+    self._playwright = SyncPlaywright(self._client._playwright.result())
+                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <playwright._impl.out_of_process.PlaywrightClient object at 0x7fd26dd86630>
+connection = <playwright._impl.connection.Connection object at 0x7fd26dd84bc0>
+
+    async def _run(self, connection: Connection) -> Playwright:
+        try:
+            await self._transport.connect()
+        except Exception:
+            # Python: the driver did not start, so stop() has nothing to wait for.
+            self._close_promise.set_result(None)
+            raise
+        reader = asyncio.ensure_future(self._transport.run())
+    
+        def on_close(reader: "asyncio.Future[None]") -> None:
+            # Python: reads the error of the reader, so that asyncio does not log it
+            # as never retrieved.
+            if not reader.cancelled():
+                reader.exception()
+            if not self._close_promise.done():
+                self._close_promise.set_result(None)
+            # Python: the calls in flight fail when the driver goes away; upstream
+            # leaves them pending.
+            connection.close()
+    
+        reader.add_done_callback(on_close)
+        initialize = asyncio.ensure_future(connection.initialize_playwright())
+        done, _ = await asyncio.wait(
+            {initialize, self._transport.on_error_future},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if initialize not in done:
+            initialize.cancel()
+>       return next(iter(done)).result()
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Exception: Connection closed while reading from the driver
+
+/mnt/c/Users/hkhan/evalops/.venv/lib/python3.12/site-packages/playwright/_impl/out_of_process.py:87: Exception
+---------------------------- Captured stderr setup -----------------------------
+/mnt/c/Users/hkhan/evalops/.venv/lib/python3.12/site-packages/playwright/driver/node: error while loading shared libraries: libatomic.so.1: cannot open shared object file: No such file or directory
+____ ERROR at setup of test_keyboard_focus_and_skip_link_in_a_real_browser _____
+
+    @pytest.fixture(scope="module")
+    def browser():
+>       with sync_playwright() as playwright:
+             ^^^^^^^^^^^^^^^^^
+
+tests/launch/test_browser_e2e.py:129: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/mnt/c/Users/hkhan/evalops/.venv/lib/python3.12/site-packages/playwright/sync_api/_context_manager.py:90: in __enter__
+    self._playwright = SyncPlaywright(self._client._playwright.result())
+                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <playwright._impl.out_of_process.PlaywrightClient object at 0x7fd26dd86630>
+connection = <playwright._impl.connection.Connection object at 0x7fd26dd84bc0>
+
+    async def _run(self, connection: Connection) -> Playwright:
+        try:
+            await self._transport.connect()
+        except Exception:
+            # Python: the driver did not start, so stop() has nothing to wait for.
+            self._close_promise.set_result(None)
+            raise
+        reader = asyncio.ensure_future(self._transport.run())
+    
+        def on_close(reader: "asyncio.Future[None]") -> None:
+            # Python: reads the error of the reader, so that asyncio does not log it
+            # as never retrieved.
+            if not reader.cancelled():
+                reader.exception()
+            if not self._close_promise.done():
+                self._close_promise.set_result(None)
+            # Python: the calls in flight fail when the driver goes away; upstream
+            # leaves them pending.
+            connection.close()
+    
+        reader.add_done_callback(on_close)
+        initialize = asyncio.ensure_future(connection.initialize_playwright())
+        done, _ = await asyncio.wait(
+            {initialize, self._transport.on_error_future},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if initialize not in done:
+            initialize.cancel()
+>       return next(iter(done)).result()
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Exception: Connection closed while reading from the driver
+
+/mnt/c/Users/hkhan/evalops/.venv/lib/python3.12/site-packages/playwright/_impl/out_of_process.py:87: Exception
+___________ ERROR at setup of test_reduced_motion_in_a_real_browser ____________
+
+    @pytest.fixture(scope="module")
+    def browser():
+>       with sync_playwright() as playwright:
+             ^^^^^^^^^^^^^^^^^
+
+tests/launch/test_browser_e2e.py:129: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/mnt/c/Users/hkhan/evalops/.venv/lib/python3.12/site-packages/playwright/sync_api/_context_manager.py:90: in __enter__
+    self._playwright = SyncPlaywright(self._client._playwright.result())
+                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <playwright._impl.out_of_process.PlaywrightClient object at 0x7fd26dd86630>
+connection = <playwright._impl.connection.Connection object at 0x7fd26dd84bc0>
+
+    async def _run(self, connection: Connection) -> Playwright:
+        try:
+            await self._transport.connect()
+        except Exception:
+            # Python: the driver did not start, so stop() has nothing to wait for.
+            self._close_promise.set_result(None)
+            raise
+        reader = asyncio.ensure_future(self._transport.run())
+    
+        def on_close(reader: "asyncio.Future[None]") -> None:
+            # Python: reads the error of the reader, so that asyncio does not log it
+            # as never retrieved.
+            if not reader.cancelled():
+                reader.exception()
+            if not self._close_promise.done():
+                self._close_promise.set_result(None)
+            # Python: the calls in flight fail when the driver goes away; upstream
+            # leaves them pending.
+            connection.close()
+    
+        reader.add_done_callback(on_close)
+        initialize = asyncio.ensure_future(connection.initialize_playwright())
+        done, _ = await asyncio.wait(
+            {initialize, self._transport.on_error_future},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if initialize not in done:
+            initialize.cancel()
+>       return next(iter(done)).result()
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Exception: Connection closed while reading from the driver
+
+/mnt/c/Users/hkhan/evalops/.venv/lib/python3.12/site-packages/playwright/_impl/out_of_process.py:87: Exception
+=============================== warnings summary ===============================
+../../../mnt/c/Users/hkhan/evalops/.venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /mnt/c/Users/hkhan/evalops/.venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+ERROR tests/launch/test_browser_e2e.py::test_guided_run_reaches_verified_evidence
+ERROR tests/launch/test_browser_e2e.py::test_keyboard_focus_and_skip_link_in_a_real_browser
+ERROR tests/launch/test_browser_e2e.py::test_reduced_motion_in_a_real_browser
+1141 passed, 1 skipped, 1 warning, 3 errors in 1128.27s (0:18:48)
