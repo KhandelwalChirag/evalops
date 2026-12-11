@@ -176,6 +176,9 @@ _FAILURE_CAUSE = {
     FailureClass.INFRA_SANDBOX.value: "sandbox or controller infrastructure",
     FailureClass.INFRA_MODEL.value: "model endpoint or provider infrastructure",
     FailureClass.HARNESS_CRASH.value: "a harness process crash",
+    FailureClass.HARNESS_TREE_MUTATED.value: (
+        "a harness tree that moved during the trial (the measurement is void)"
+    ),
     FailureClass.BUDGET_EXHAUSTED.value: "an exhausted budget or timeout",
     FailureClass.SETUP_BUDGET.value: (
         "a ceiling below the harness's own workflow (setup defect, not a model failure)"
@@ -195,6 +198,7 @@ _FAILURE_ACTIONS = {
     FailureClass.INFRA_SANDBOX.value: ["REBUILD_ENV", "REQUEUE"],
     FailureClass.INFRA_MODEL.value: ["RESTART_TRIAL", "ESCALATE"],
     FailureClass.HARNESS_CRASH.value: ["RESTART_TRIAL", "ESCALATE"],
+    FailureClass.HARNESS_TREE_MUTATED.value: ["ESCALATE"],
     FailureClass.BUDGET_EXHAUSTED.value: ["RAISE_TIMEOUT", "ESCALATE"],
     FailureClass.SETUP_BUDGET.value: ["RAISE_TIMEOUT", "ESCALATE"],
     FailureClass.POLICY_BLOCKED.value: ["ESCALATE"],

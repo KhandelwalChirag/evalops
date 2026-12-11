@@ -69,6 +69,19 @@ NEXT_STEP_BY_REASON: dict[str, str] = {
         "the onboarding rate"
     ),
 }
+# The assistant-fallback exit reaches the table outside the repair loop (the
+# assistant *is* what fell back), so it writes no ``overlay-repair-log.json`` —
+# that file only comes from the agent's in-loop persist paths, and the fallback
+# returns the deterministic outcome instead. The exhaustion wording above would
+# tell a human the attempt trail is on disk, which is a false claim in the
+# verdict of record, so this path leads with what actually happened and keeps
+# the reason's own guidance.
+ASSISTANT_FALLBACK_LEAD = "the assistant fallback gated the deterministic baseline once"
+ASSISTANT_FALLBACK_TAIL_BY_REASON: dict[str, str] = {
+    "REPAIR_EXHAUSTED": (
+        "fix the failing gate(s) above or restore the assistant, then re-scan"
+    ),
+}
 
 
 def gate_order(name: str) -> int:
@@ -120,6 +133,33 @@ def next_step_for(status: str, gates: list[dict[str, Any]]) -> str:
         if gate["required"]:
             return NEXT_STEPS.get(gate["name"], FALLBACK_NEXT_STEP)
     return FALLBACK_NEXT_STEP
+
+
+def next_step_for_classification(classification: dict[str, Any], default: str) -> str:
+    """§2.3 next step for a coded exit: the reason decides, unless it would lie.
+
+    ``REPAIR_EXHAUSTED`` normally means a bounded loop ran and its attempt trail
+    is on disk. The assistant-fallback exit takes that arm only because no
+    repairer exists, and it persists no trail, so it never names one — for any
+    reason code. Other reason codes keep their own guidance, which stays true
+    here; the fallback only adds the context a human needs to read it.
+    """
+    reason_code = str(classification.get("reason_code") or "")
+    evidence = classification.get("evidence") or {}
+    attempts = evidence.get("attempts_used")
+    spent = attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else None
+    if str(evidence.get("stop_reason") or "") == "assistant_fallback":
+        lead = ASSISTANT_FALLBACK_LEAD
+        # `attempts_used` counts gate runs in the agent run, so it can be non-zero
+        # when the loop gated an overlay before the assistant fell back; the
+        # wording may only say no repair ran when the count is actually zero.
+        if spent in (0, None):
+            lead = f"{lead} and no repair was attempted"
+        tail = ASSISTANT_FALLBACK_TAIL_BY_REASON.get(reason_code) or NEXT_STEP_BY_REASON.get(
+            reason_code, default
+        )
+        return f"{lead}; {tail}"
+    return NEXT_STEP_BY_REASON.get(reason_code, default)
 
 
 @dataclass(frozen=True)
@@ -183,9 +223,7 @@ def build_handoff_verdict(*, record: Any, at: float) -> HandoffVerdict:
         )
     next_step = next_step_for(status, gates)
     if classification:
-        next_step = NEXT_STEP_BY_REASON.get(
-            classification["reason_code"], next_step
-        )
+        next_step = next_step_for_classification(classification, next_step)
     return HandoffVerdict(
         status=status,
         manifest_id=str(record.manifest_id),

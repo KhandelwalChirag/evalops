@@ -44,6 +44,23 @@ lc_owner_line() {
   tr '\n' ' ' < "$1/owner" 2>/dev/null | sed 's/[[:space:]]*$//'
 }
 
+# lc_owner_age <lock-dir>: seconds since the owner's newest heartbeat (`beat=`,
+# or `since=` for an older owner file, or the directory mtime for an ownerless
+# lock). 0 when nothing is knowable. Clamped at 0 because this host's wall clock
+# steps backwards (t_4ae7c5ea), and a negative age in a WARNING line is worse
+# than none. Read by local-ci-sweep.sh's consecutive-skip alarm.
+lc_owner_age() {
+  local dir="$1" ref now age
+  now=$(lc_now)
+  ref=$(lc_owner_get "$dir" beat)
+  [ -n "$ref" ] || ref=$(lc_owner_get "$dir" since)
+  [ -n "$ref" ] || ref=$(stat -c %Y "$dir" 2>/dev/null || echo "$now")
+  case "$ref" in ''|*[!0-9]*) ref="$now" ;; esac
+  age=$(( now - ref ))
+  [ "$age" -lt 0 ] && age=0
+  echo "$age"
+}
+
 # lc_write_owner <lock-dir> <line>: replace the owner file atomically, so a
 # concurrent reader never sees a half-written heartbeat.
 lc_write_owner() {

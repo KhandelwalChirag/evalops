@@ -42,12 +42,15 @@ from benchy.domain import (
 )
 from benchy.errors import BenchyError
 from benchy.execution.base import (
+    HARNESS_TREE_PATH,
     ExecResult,
     LocalGroup,
     SandboxError,
     SandboxOOM,
     SandboxTimeout,
     build_fsdiff,
+    harness_tree_hash,
+    harness_tree_snapshot,
     safe_relative,
     snapshot_tree,
 )
@@ -92,6 +95,13 @@ class StaleWorker(RuntimeError):
 
 class BudgetStop(RuntimeError):
     pass
+
+
+def _overlay_digest(manifest: HarnessRecord) -> str:
+    """The overlay digest declared in ``metadata.overlay.digest``, or ``""``."""
+    metadata = (manifest.manifest or {}).get("metadata") or {}
+    overlay = metadata.get("overlay") if isinstance(metadata, dict) else None
+    return str(overlay.get("digest") or "") if isinstance(overlay, dict) else ""
 
 
 @dataclass
@@ -442,10 +452,33 @@ class TrialExecutor:
             env_digest = agent_group.tree_hash()
             trial.env_digest = env_digest
             trial.manifest_hash = manifest.content_hash
+            # §1.4 surface 1: the bracket starts *after* the harness image is
+            # built/installed (the build is setup, not a mutation). The
+            # ``after`` capture happens at the transition into COLLECTING.
+            overlay_digest = _overlay_digest(manifest)
+            harness_tree_before, harness_tree_before_files, capture_error = (
+                self._harness_tree_state(agent_group)
+            )
+            if capture_error:
+                raise InfraFailure(
+                    FailureClass.INFRA_ENV,
+                    f"cannot capture the harness tree at READY: {capture_error}",
+                    retryable=False,
+                )
+            verification = dict(trial.verification or {})
+            verification["harness_tree"] = {
+                "surface": "harness",
+                "leg": "tree",
+                "harness_tree_before": harness_tree_before,
+                "overlay_digest": overlay_digest,
+            }
+            trial.verification = verification
             self._set(trial, TrialState.READY, "sandbox.ready", {
                 "group_id": agent_group.group_id,
                 "env_digest": env_digest,
                 "tree_hash": env_digest,
+                "harness_tree_before": harness_tree_before,
+                "harness_dir": str(agent_group.map_path(HARNESS_TREE_PATH)),
             })
 
             gateway = self._start_gateway(run, trial, model, manifest)
@@ -493,6 +526,18 @@ class TrialExecutor:
             gateway.stop()
             gateway = None
             stats = self._gateway_stats(trial)
+            # §1.4 surface 1: the ``after`` capture at the transition into
+            # COLLECTING, before verification. A moved tree voids the
+            # measurement: excluded, ERROR, never MODEL_FAIL, never scored.
+            harness_assertion = self._assert_harness_tree(
+                agent_group,
+                trial,
+                before=harness_tree_before,
+                before_files=harness_tree_before_files,
+                overlay_digest=overlay_digest,
+            )
+            if not harness_assertion["identical"]:
+                return self._exclude_harness_mutation(claim, run, trial, harness_assertion)
             self._set(trial, TrialState.COLLECTING, "trial.state", {
                 "from": TrialState.RUNNING.value,
                 "to": TrialState.COLLECTING.value,
@@ -857,6 +902,134 @@ class TrialExecutor:
                 f"harness exited {result.exit_code}: {text[:800]}",
                 retryable=True,
             )
+
+    # -- harness-tree assertion (§1.4 surface 1) ---------------------------
+
+    @staticmethod
+    def _harness_tree_state(group: Any) -> tuple[str, dict[str, str], str]:
+        """``(digest, per-file map, error)`` for the harness tree.
+
+        An error is returned rather than raised so the caller can distinguish
+        "the tree cannot be read at READY" (infra) from "the tree disappeared
+        during the trial" (a mutation, and therefore an exclusion).
+        """
+        try:
+            return (
+                harness_tree_hash(group),
+                harness_tree_snapshot(group),
+                "",
+            )
+        except (SandboxError, OSError) as exc:  # FileNotFoundError is an OSError
+            return "", {}, f"{type(exc).__name__}: {exc}"[:300]
+
+    def _assert_harness_tree(
+        self,
+        group: Any,
+        trial: Trial,
+        *,
+        before: str,
+        before_files: dict[str, str],
+        overlay_digest: str,
+    ) -> dict[str, Any]:
+        """Capture ``harness_tree_after`` and record the assertion + event."""
+        after, after_files, capture_error = self._harness_tree_state(group)
+        assertion: dict[str, Any] = {
+            "surface": "harness",
+            "leg": "tree",
+            "harness_tree_before": before,
+            "harness_tree_after": after,
+            "identical": bool(after) and after == before,
+            "overlay_digest": overlay_digest,
+            "harness_dir": str(group.map_path(HARNESS_TREE_PATH)),
+        }
+        if not assertion["identical"]:
+            if capture_error:
+                assertion["error"] = capture_error
+                changed: list[str] = []
+            else:
+                diff = json.loads(build_fsdiff(before_files, after_files))
+                changed = sorted((diff.get("changes") or {}).keys())
+            assertion["changed_paths"] = changed[:50]
+        verification = dict(trial.verification or {})
+        verification["harness_tree"] = assertion
+        trial.verification = verification
+        self._event(trial, "overlay.tree_asserted", dict(assertion))
+        return assertion
+
+    def _exclude_harness_mutation(
+        self, claim: Claim, run: Run, trial: Trial, assertion: dict[str, Any]
+    ) -> Trial:
+        """A moved harness tree: exclude, verdict ERROR, name the evidence.
+
+        Never ``MODEL_FAIL`` and never scored — the object under test moved, so
+        the trial is not a measurement of the model.
+        """
+        failure = FailureClass.HARNESS_TREE_MUTATED
+        changed = [str(path) for path in assertion.get("changed_paths") or []]
+        reason = (
+            f"{failure.value}: the harness tree moved during the trial "
+            f"({len(changed)} changed path(s)"
+            + (f"; first: {changed[0]}" if changed else "; tree unreadable")
+            + ")"
+        )
+        trial.failure_class = failure
+        trial.excluded = True
+        trial.verdict = Verdict.ERROR
+        trial.exclude_reason = reason
+        evidence = {
+            key: assertion[key]
+            for key in (
+                "surface",
+                "leg",
+                "harness_tree_before",
+                "harness_tree_after",
+                "overlay_digest",
+                "harness_dir",
+                "changed_paths",
+            )
+            if key in assertion
+        }
+        self._record_exclusion(trial, reason, failure, evidence=evidence)
+        self._set(
+            trial,
+            TrialState.DEAD,
+            "trial.excluded",
+            {
+                "reason": reason,
+                "failure_class": failure.value,
+                "attempts": trial.attempts,
+                "evidence": evidence,
+            },
+        )
+        self.store.finish_attempt(
+            trial.trial_id,
+            claim.attempt.attempt,
+            state="FAILED",
+            failure_class=failure.value,
+            reason=reason,
+        )
+        self._action(
+            trial,
+            ActionType.ESCALATE,
+            "the harness tree moved under a running trial; the measurement is voided",
+            payload={"failure_class": failure.value, "changed_paths": changed},
+            status=ActionStatus.SUCCEEDED,
+        )
+        self._release(claim)
+        self.store.append_event(
+            trial.run_id,
+            "trial.result",
+            {
+                "state": trial.state.value,
+                "verdict": trial.verdict.value,
+                "failure_class": failure.value,
+                "excluded": True,
+                "reason": reason,
+            },
+            trial_id=trial.trial_id,
+        )
+        self._tier_b_early_check(run, trial)
+        return trial
 
     def _run_simulated_agent(
         self,
@@ -1422,6 +1595,10 @@ class TrialExecutor:
         group: Any = None,
     ) -> Trial:
         trial = claim.trial
+        # The harness-tree assertion is captured before verification; keep it in
+        # the persisted verification payload when the verifier's own dict replaces
+        # ``trial.verification`` below.
+        tree_assertion = dict((trial.verification or {}).get("harness_tree") or {})
         # A ceiling below the harness's own workflow is a setup defect, not a
         # model failure: exclude it with evidence instead of scoring it.
         budget_evidence = None
@@ -1454,6 +1631,8 @@ class TrialExecutor:
             trial.evidence[f"verifier_run_{repeat.repeat}"] = artifact.sha256
         verification_payload = outcome.to_dict()
         verification_payload["gateway"] = gateway_stats
+        if tree_assertion:
+            verification_payload["harness_tree"] = tree_assertion
         if budget_evidence is not None:
             verification_payload["budget"] = budget_evidence
         verification_payload["repeats_requested"] = run.spec.verification.repeats

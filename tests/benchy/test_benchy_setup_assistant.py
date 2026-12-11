@@ -623,6 +623,180 @@ def test_assistant_denied_command_falls_back_to_deterministic(tmp_path):
     assert tool_steps and tool_steps[0].status == "error"
 
 
+def _fallback_scan(
+    context,
+    monkeypatch,
+    gates: GateOutcome,
+    *,
+    error: str = "AssistantUnavailable: endpoint unreachable",
+):
+    """``start_scan`` with an unavailable assistant and one fabricated gate run.
+
+    The agent never proposes, so the fallback's baseline is gated once by the
+    service — the path the reported rows took. Patching ``_run_gates`` keeps the
+    signature under test exact and the test offline.
+    """
+    calls: list[dict] = []
+
+    def fake_run_gates(source, manifest):
+        calls.append(dict(manifest))
+        return gates
+
+    monkeypatch.setattr(context.onboarding, "_run_gates", fake_run_gates)
+    source = context.onboarding.resolve_source(
+        project_id=context.project.project_id, repo_url="fixture://demo-harness"
+    )
+    fake = FakeAssistant([AssistantResponse(status="unavailable", error=error)])
+    agent_run, record = context.onboarding.start_scan(
+        source_id=source.source_id, assistant=fake
+    )
+    return calls, agent_run, record
+
+
+# The fallback exit spends no attempt and writes no ``overlay-repair-log.json``
+# (that file only comes from the agent's in-loop persist paths), so the verdict
+# of record may not claim either.
+FALLBACK_NEXT_STEP_FORBIDDEN = ("overlay-repair-log", "attempt trail", "repair budget")
+
+
+def _assert_fallback_next_step(next_step: str) -> None:
+    """The refusal's next step must describe the fallback, not a spent repair loop."""
+    lowered = str(next_step).lower()
+    assert "fallback" in lowered, next_step
+    assert "baseline" in lowered, next_step
+    for forbidden in FALLBACK_NEXT_STEP_FORBIDDEN:
+        assert forbidden not in lowered, next_step
+
+
+def test_assistant_fallback_gate_refusal_is_classified_by_the_table(context, monkeypatch):
+    """E2c §2.3: a gate-level fallback exit carries exactly one reason code.
+
+    The assistant falls back to the deterministic baseline, the service gates
+    that baseline once, and the table — not the fallback reason — names the
+    bucket. Nothing can repair on this path (the assistant *is* what fell back),
+    so the exit takes the table's exhaustion arm; the evidence keeps that visible
+    instead of implying a repair will follow.
+    """
+    gates = _gate_outcome(
+        False,
+        fail_gate="install",
+        detail="install exited 1: ModuleNotFoundError: No module named 'x'",
+    )
+    calls, _agent_run, record = _fallback_scan(context, monkeypatch, gates)
+
+    assert len(calls) == 1  # the baseline is gated once, outside the loop
+    classification = record.gate_report["classification"]
+    assert classification["bucket"] == "SETUP_FIXABLE"
+    assert classification["rule_id"] == "R01"
+    assert classification["reason_code"] == "REPAIR_EXHAUSTED"
+    evidence = classification["evidence"]
+    assert evidence["gate"] == "install"
+    assert [gate["name"] for gate in evidence["last_failing_gates"]] == ["install"]
+    assert evidence["attempts_used"] == 0
+    assert evidence["stop_reason"] == "assistant_fallback"
+    assert "unavailable" in evidence["fallback"].lower()
+    verdict = context.handoff()._blocked_verdict(record).verdict
+    assert verdict["classification"] == classification
+    assert verdict["status"] == "UNSUPPORTED"
+    # The exhaustion arm's next step names the attempt trail in
+    # overlay-repair-log.json; this path writes no such file, so the verdict of
+    # record must describe the fallback and the single gated baseline instead.
+    _assert_fallback_next_step(verdict["next_step"])
+    body = json.loads(Path(verdict["artifact"]["path"]).read_text())
+    assert body["next_step"] == verdict["next_step"]
+
+
+def test_assistant_fallback_unmatched_gate_evidence_is_an_honest_gap(context, monkeypatch):
+    """No rule for the failing gate ⇒ UNCLASSIFIED, never a guessed bucket."""
+    gates = GateOutcome(
+        checks=[
+            # The 5c9f2a4 sweep's real signature: one_task runs a binary the
+            # install gate never provided (exit 127) and gateway_transcript is
+            # consequential (no model call ever reached the gateway).
+            GateCheck(
+                gate_id="one_task",
+                required=True,
+                status="fail",
+                detail="command: agent-canvas 'Create response.txt' -> exit: 127 (model calls: 0)",
+            ),
+            GateCheck(
+                gate_id="gateway_transcript",
+                required=True,
+                status="fail",
+                detail="gateway: calls=0",
+            ),
+            GateCheck(gate_id="clean_exit", required=True, status="pass", detail="clean"),
+        ],
+        verdict="fail",
+    )
+    _calls, _agent_run, record = _fallback_scan(context, monkeypatch, gates)
+
+    classification = record.gate_report["classification"]
+    assert classification["bucket"] == "UNCLASSIFIED"
+    assert classification["rule_id"] == ""
+    assert classification["reason_code"] == "UNCLASSIFIED_SIGNATURE"
+    assert classification["evidence"]["gate"] == "one_task"
+    assert "exit: 127" in classification["evidence"]["detail"]
+    assert [gate["name"] for gate in classification["evidence"]["last_failing_gates"]] == [
+        "one_task",
+        "gateway_transcript",
+    ]
+
+
+def test_deterministic_scan_is_not_classified_by_the_fallback_arm(context, monkeypatch):
+    """The asymmetry, pinned: no assistant ⇒ no repair promise ⇒ no code.
+
+    The deterministic scanner's own exit is E1b's documented `{}` path (and
+    ``test_blocked_handoff_returns_verdict_artifact`` asserts it). Only the
+    assistant-fallback exit — which promised a bounded repair loop and then
+    could not run it — grows a classification.
+    """
+    monkeypatch.delenv("BENCHY_SETUP_ASSISTANT", raising=False)
+    monkeypatch.setattr(
+        context.onboarding,
+        "_run_gates",
+        lambda source, manifest: _gate_outcome(
+            False, fail_gate="install", detail="ModuleNotFoundError: No module named 'x'"
+        ),
+    )
+    source = context.onboarding.resolve_source(
+        project_id=context.project.project_id, repo_url="fixture://demo-harness"
+    )
+    _agent_run, record = context.onboarding.start_scan(source_id=source.source_id)
+
+    assert "classification" not in record.gate_report
+
+
+def test_fallback_with_an_all_infra_gate_run_keeps_the_probe_open(context, monkeypatch):
+    """#175's open probe outranks a code: infra is not a disposition.
+
+    Every independent failure died of an infrastructure signature, so the record
+    stays ``proposed`` and a later probe decides. No §2.3 row can source that (the
+    table has no rule for ``exit 137``), so the fallback arm must not invent one.
+    """
+    gates = GateOutcome(
+        checks=[
+            GateCheck(
+                gate_id="install",
+                required=True,
+                status="fail",
+                detail="install command failed: exit 137 (SIGKILL, host OOM)",
+            ),
+            GateCheck(
+                gate_id="one_task",
+                required=True,
+                status="fail",
+                detail="skipped: install failed",
+            ),
+        ],
+        verdict="fail",
+    )
+    _calls, _agent_run, record = _fallback_scan(context, monkeypatch, gates)
+
+    assert record.status is ManifestStatus.PROPOSED
+    assert "classification" not in record.gate_report
+
+
 def test_assistant_manifest_policy_rejects_dangerous_commands(tmp_path):
     inventory, source, baseline = _baseline(tmp_path)
     unsafe = deepcopy(baseline["manifest"])
@@ -900,6 +1074,75 @@ def test_start_scan_uses_injected_assistant_and_records_it_in_trace(context):
     assert "fake:fake-model" in record.report_md
     # The assistant proposal is what got gated, not a secret derived field.
     assert record.content_hash
+
+
+def test_fallback_gate_refusal_reaches_the_verdict_with_exactly_one_code(context, git_repo):
+    """The reported symptom: a gate-level BLOCKED row reported `classification: {}`.
+
+    The assistant is unavailable, so the proposal is the deterministic baseline
+    and the service gates it once. The record's gate report and E1b's verdict
+    must both carry the table's one code, and the artifact must persist it.
+    """
+    repo = git_repo(
+        "fallback-cli",
+        {
+            "README.md": "# mytool\n\nA small CLI.\n",
+            "package.json": '{"name": "mytool", "version": "1.2.3", "bin": {"mytool": "cli.js"}}',
+        },
+    )
+    source = context.onboarding.resolve_source(
+        project_id=context.project.project_id, repo_url=f"file://{repo}"
+    )
+    fake = FakeAssistant(
+        [AssistantResponse(status="unavailable", error="AssistantUnavailable: unreachable")]
+    )
+    _agent_run, record = context.onboarding.start_scan(
+        source_id=source.source_id, assistant=fake
+    )
+
+    assert record.status not in {ManifestStatus.GATED, ManifestStatus.FROZEN}
+    classification = record.gate_report.get("classification")
+    assert isinstance(classification, dict) and classification, record.report_md
+    assert set(classification) == {"bucket", "rule_id", "reason_code", "evidence"}
+    assert classification["reason_code"]
+    assert classification["evidence"]["last_failing_gates"]
+    verdict = context.handoff()._blocked_verdict(record).verdict
+    assert verdict["classification"]["reason_code"] == classification["reason_code"]
+    assert verdict["classification"]["bucket"] == classification["bucket"]
+    assert verdict["status"] in {"BLOCKED", "UNSUPPORTED"}
+    body = json.loads(Path(verdict["artifact"]["path"]).read_text())
+    assert body["classification"] == verdict["classification"]
+    # The persisted refusal is what a human reads: it carries the fallback's own
+    # next step, never the in-loop exhaustion wording.
+    assert body["next_step"] == verdict["next_step"]
+    _assert_fallback_next_step(body["next_step"])
+
+
+def test_fallback_gate_refusal_redacts_secrets_in_its_evidence(context, monkeypatch):
+    """Free text copied onto the fallback exit is scrubbed as it is copied.
+
+    The arm is the one place this path copies a failing gate's detail and the
+    assistant's error onto the record, so a credential in either must not reach
+    the classification evidence or the verdict that repeats it.
+    """
+    secret = "sk-" + "probe" * 4  # matches _SECRET_VALUE_PATTERNS, not a real key
+    gates = _gate_outcome(
+        False,
+        fail_gate="install",
+        detail=f"install exited 1: 401 for {secret}",
+    )
+    _calls, _agent_run, record = _fallback_scan(
+        context, monkeypatch, gates, error=f"AssistantUnavailable: token {secret} rejected"
+    )
+
+    classification = record.gate_report["classification"]
+    evidence = classification["evidence"]
+    assert evidence["fallback"].count(secret) == 0
+    assert "<redacted>" in evidence["fallback"]
+    assert evidence["detail"].count(secret) == 0
+    assert "<redacted>" in evidence["detail"]
+    assert [gate["detail"].count(secret) for gate in evidence["last_failing_gates"]] == [0]
+    assert secret not in json.dumps(classification)
 
 
 def test_start_scan_defaults_to_deterministic_even_with_assistant_env(context, monkeypatch):
