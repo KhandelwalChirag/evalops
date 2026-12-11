@@ -25,10 +25,11 @@ for f in "$HA" "$WD"; do bash -n "$f" || { echo "FAIL: syntax error in $f"; exit
 
 # Pre-flight: without these the suite would pass while asserting nothing (or,
 # worse, run the live watchdog body against this host).
-for pat in '^event_pairs()' '^gap_lines()' '^write_section()' '--print' '--report'; do
+for pat in '^event_pairs()' '^gap_lines()' '^write_section()' '^sched_gaps()' '^sched_negative()' \
+           '^host_windows()' '^ledger_activity()' '--print' '--print-scheduler' '--report'; do
   grep -q -- "$pat" "$HA" || { echo "FAIL: $HA has no $pat"; exit 1; }
 done
-for pat in '^host_availability()' '^delivery_audit()' '^db_rows()' '--host-only' '--deliveries-only' 'WATCHDOG_HOSTAVAIL'; do
+for pat in '^host_availability()' '^scheduler_absence()' '^delivery_audit()' '^db_rows()' '--host-only' '--deliveries-only' 'WATCHDOG_HOSTAVAIL'; do
   grep -q -- "$pat" "$WD" || { echo "FAIL: $WD has no $pat"; exit 1; }
 done
 
@@ -102,8 +103,14 @@ seed_day() {  # seed_day <day>: a report for another day, so cases cannot borrow
 
 run_ha() {  # run_ha <wevtutil-stub> [args...] -> OUT, RC
   local wev="$1"; shift
+  # HOSTAVAIL_HERMES_HOME is always set: unset, the script would read THIS host's
+  # real cron ledgers and the suite would assert against live state (and, in the
+  # watchdog cases, page the chat from a test). HA_HOME lets a case point at a
+  # fixture root; the default is a home with no ledger at all.
   OUT=$(HOSTAVAIL_WEVTUTIL="$wev" HOSTAVAIL_OPS_ROOT="$ROOT" \
-    HOSTAVAIL_MIN_GAP=7200 bash "$HA" "$@" 2>&1)
+    HOSTAVAIL_HERMES_HOME="${HA_HOME:-$T/nohome}" \
+    HOSTAVAIL_MIN_GAP=7200 HOSTAVAIL_MIN_SCHED_GAP=1800 \
+    bash "$HA" "$@" 2>&1)
   RC=$?
 }
 
@@ -209,6 +216,7 @@ echo "6) watchdog --host-only writes the section and stays silent"
 newrepo hook
 seed_report
 OUT=$(HOSTAVAIL_OPS_ROOT="$ROOT" HOSTAVAIL_WEVTUTIL="$STUB/wevtutil" \
+  HOSTAVAIL_HERMES_HOME="$T/nohome" HOSTAVAIL_MIN_SCHED_GAP=1800 \
   WATCHDOG_ROOT="$ROOT" bash "$WD" --host-only 2>&1); RC=$?
 check "exit code" 0 "$RC"
 check "silent when it wrote the section" "" "$OUT"
@@ -223,6 +231,7 @@ check_has "the report names the gap" "Host asleep $(local_hhmm "$S1") -> $(local
 echo "7) watchdog --host-only names an unrecorded gap in its message"
 newrepo hook-missing
 OUT=$(HOSTAVAIL_OPS_ROOT="$ROOT" HOSTAVAIL_WEVTUTIL="$STUB/wevtutil" \
+  HOSTAVAIL_HERMES_HOME="$T/nohome" HOSTAVAIL_MIN_SCHED_GAP=1800 \
   WATCHDOG_ROOT="$ROOT" bash "$WD" --host-only 2>&1); RC=$?
 check "exit code" 0 "$RC"
 check_has "the message names the gap" "Host availability: Host asleep $(local_hhmm "$S1")" "$OUT"
@@ -346,6 +355,196 @@ check "silent" "" "$OUT"
 OUT=$(WATCHDOG_HERMES_HOME="$T/nowhere" bash "$WD" --deliveries-only 2>&1); RC=$?
 check "a Hermes home that does not exist is silent" "" "$OUT"
 check "and exits 0" 0 "$RC"
+
+# ---------------------------------------------------------------------------
+# 11) Scheduler absence (t_33fb43ef). The host is up and the scheduler is not:
+#     2026-12-11 booted 03:11:35, nothing ran from 03:05 to 11:08:21, no sleep
+#     event anywhere, and `cron-fire-guard` booked missed x96. The sleep half of
+#     this script called that day "no measured gap"; the point of these cases is
+#     that the same block now names the absence, the day it ended, and the reason
+#     that is specific to this host (the gateway starts at logon).
+#
+#     Fixtures: a Hermes root with a real executions.db, a stub System log that
+#     carries Kernel-General 12 (boot) beside the Power-Troubleshooter events,
+#     and a gateway.pid with a start_time. Every time is a fixed instant on
+#     today's date, so nothing here depends on when the suite runs.
+# ---------------------------------------------------------------------------
+pt_event() {  # pt_event <sleep-epoch> <wake-epoch>
+  printf "<Event xmlns='e'><System><EventID>1</EventID></System><EventData><Data Name='SleepTime'>%s</Data><Data Name='WakeTime'>%s</Data><Data Name='SleepDuration'>655</Data></EventData></Event>" \
+    "$(iso_utc "$1")" "$(iso_utc "$2")"
+}
+kg_event() {  # kg_event <event-id> <epoch>: Kernel-General 12 started / 13 shut down
+  printf "<Event xmlns='e'><System><Provider Name='Microsoft-Windows-Kernel-General'/><EventID>%s</EventID><TimeCreated SystemTime='%s'/></System></Event>\n" \
+    "$1" "$(iso_utc "$2")"
+}
+
+# make_executions <db> <epoch>|<status> ...: the columns the reader actually
+# touches, in both ledger backends (sqlite3 CLI on git-bash, python3 on WSL).
+make_executions() {
+  local db="$1"; shift
+  mkdir -p "$(dirname "$db")"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 "$db" 'create table executions (id text primary key, job_id text not null, source text not null, process_id text not null, pid integer not null, status text not null, claimed_at text not null, started_at text, finished_at text, error text);'
+    local i=0 r epoch status ts
+    for r in "$@"; do
+      IFS='|' read -r epoch status <<<"$r"
+      i=$((i + 1))
+      ts=$(date -d "@$epoch" -Is)
+      sqlite3 "$db" "insert into executions (id,job_id,source,process_id,pid,status,claimed_at,started_at,finished_at) values ('e$i','job','cron','p',1,'$status','$ts','$ts','$ts');"
+    done
+  else
+    ROWS="$(printf '%s\n' "$@")" WD_DB="$db" python3 - <<'PY'
+import datetime, os, sqlite3
+con = sqlite3.connect(os.environ["WD_DB"])
+con.execute("create table executions (id text primary key, job_id text not null, "
+            "source text not null, process_id text not null, pid integer not null, "
+            "status text not null, claimed_at text not null, started_at text, "
+            "finished_at text, error text)")
+for i, line in enumerate(os.environ["ROWS"].splitlines(), 1):
+    if not line.strip():
+        continue
+    epoch, status = line.split("|")
+    ts = datetime.datetime.fromtimestamp(int(epoch)).astimezone().isoformat()
+    con.execute("insert into executions (id,job_id,source,process_id,pid,status,"
+                "claimed_at,started_at,finished_at) values (?,?,?,?,?,?,?,?,?)",
+                ("e%d" % i, "job", "cron", "p", 1, status, ts, ts, ts))
+con.commit()
+PY
+  fi
+}
+stub_log() {  # stub_log <file> <stub-name>; the body is copied from stdin
+  cat >"$T/$1"
+  printf '#!/bin/sh\ncat "%s"\n' "$T/$1" >"$STUB/$2"
+  chmod +x "$STUB/$2"
+}
+
+# The incident, to the second: last execution 03:05:00, boot 03:11:35, gateway
+# 11:07:30, first execution after the gap 11:08:00.
+BOOT=$(date -d "$D 03:11:35" +%s)
+LAST=$(date -d "$D 03:05:00" +%s)
+RECOV=$(date -d "$D 11:08:00" +%s)
+GW=$(date -d "$D 11:07:30" +%s)
+SCHED="$T/sched-home"
+make_executions "$SCHED/cron/executions.db" \
+  "$((LAST - 300))|completed" "$LAST|completed" "$RECOV|completed" "$((RECOV + 300))|completed"
+printf '{"pid": 4242, "kind": "hermes-gateway", "start_time": %s}\\n' "$((GW * 100))" >"$SCHED/gateway.pid"
+{ kg_event 12 "$BOOT"; pt_event "$((BOOT - 4000))" "$((BOOT - 3800))"; } \
+  | stub_log sched-boot.xml wevtutil-sched
+HA_HOME="$SCHED"
+
+echo "11) a reboot nobody logged into is named as a scheduler absence"
+newrepo sched
+run_ha "$STUB/wevtutil-sched" --print-scheduler "$D"
+check "exit code" 0 "$RC"
+check_has "names the window and the day it ended" \
+  "- Scheduler absent $(local_hhmm "$LAST") -> $(local_hhmm "$RECOV")" "$OUT"
+check_has "carries the measured OS-up duration" "(8h 03m with the OS up" "$OUT"
+check_has "names the gateway as the late arrival, with both instants" \
+  "7h 55m after the host booted at $(date -d "@$BOOT" '+%Y-%m-%d %H:%M:%S')" "$OUT"
+check_has "names the mechanism the reader can act on" "logon Startup item" "$OUT"
+check "one line per absence, not one per boundary" 1 \
+  "$(printf '%s\\n' "$OUT" | grep -c 'Scheduler absent')"
+check_lacks "and claims no sleep it did not measure" "Host asleep" "$OUT"
+check_lacks "another day is not named for this one" "$DPREV" "$OUT"
+
+# 12) The same window, actually slept through, is NOT a scheduler fault: the
+#     residual OS-up time is under the floor, and the sleep half names it.
+echo "12) a window the host slept through is the sleep detector's finding, not this one"
+{ kg_event 12 "$BOOT"; pt_event "$((BOOT + 500))" "$((RECOV - 480))"; } \
+  | stub_log sched-slept.xml wevtutil-slept
+run_ha "$STUB/wevtutil-slept" --print "$D"
+check "exit code" 0 "$RC"
+check_has "the sleep is what gets named" "Host asleep" "$OUT"
+check_lacks "the sleep is not re-reported as a scheduler absence" "Scheduler absent" "$OUT"
+
+# 13) Under the floor: a 20-minute gap is not named, and the report carries the
+#     negative WITH its denominator - "nothing was wrong" has to be checkable.
+echo "13) a sub-threshold gap is not named and the negative carries its denominator"
+SCHED2="$T/sched-quiet"
+B2=$(date -d "$D 09:50:00" +%s)
+make_executions "$SCHED2/cron/executions.db" \
+  "$(date -d "$D 10:00:00" +%s)|completed" "$(date -d "$D 10:20:00" +%s)|completed" \
+  "$(date -d "$D 10:40:00" +%s)|completed"
+{ kg_event 12 "$B2"; } | stub_log sched-quiet.xml wevtutil-quiet
+HA_HOME="$SCHED2"
+newrepo sched-quiet
+seed_report
+run_ha "$STUB/wevtutil-quiet" --report "$D"
+check "exit code" 0 "$RC"
+check "silent when the report exists" "" "$OUT"
+TEXT=$(cat "$REPORT")
+check_lacks "no absence is claimed" "Scheduler absent" "$TEXT"
+check_has "the negative line is written" "No scheduler absence longer than 30m ended on $D" "$TEXT"
+check_has "and it says how much it read" "(3 execution row(s) read from 1 ledger(s)" "$TEXT"
+
+# 14) A `missed` booking is the coordinator noticing its own downtime, so it ends
+#     an absence - but it can never be the last real execution that starts one.
+echo "14) a missed booking ends the window, and never starts it"
+SCHED3="$T/sched-missed"
+make_executions "$SCHED3/cron/executions.db" \
+  "$LAST|completed" "$RECOV|missed" "$((RECOV + 120))|completed"
+HA_HOME="$SCHED3"
+run_ha "$STUB/wevtutil-sched" --print-scheduler "$D"
+check "exit code" 0 "$RC"
+check_has "the window ends at the booking that proves the scheduler ticked" \
+  "-> $(local_hhmm "$RECOV")" "$OUT"
+check_has "and still starts at the last real execution" \
+  "Scheduler absent $(local_hhmm "$LAST") ->" "$OUT"
+check_has "measuring the card's 8 h 03 m, not the 2 minutes later" "(8h 03m with the OS up" "$OUT"
+
+# 15) No ledger: "could not look" is its own answer, never a gap-free day.
+echo "15) no ledger says so instead of reporting a healthy schedule"
+HA_HOME="$T/no-such-home"
+newrepo sched-noledger
+seed_report
+run_ha "$STUB/wevtutil-sched" --report "$D"
+TEXT=$(cat "$REPORT")
+check_has "the report says it could not measure" "Scheduler absence not measured for $D" "$TEXT"
+check_has "and names what was missing" "no cron execution ledger under" "$TEXT"
+check_lacks "without claiming an absence" "Scheduler absent" "$TEXT"
+
+# 16) A readable ledger but no boot event: the OS-up window cannot be bounded, so
+#     an absence cannot be told apart from the box being off. Silence with a
+#     reason, never a guess.
+echo "16) no boot event is 'not measured', not 'the scheduler was absent'"
+HA_HOME="$SCHED"
+newrepo sched-noboot
+seed_report
+run_ha "$STUB/wevtutil" --report "$D"     # the PT-only log from the sleep cases
+TEXT=$(cat "$REPORT")
+check_has "the reason names the missing event" "no Kernel-General start event in the System log" "$TEXT"
+check_lacks "and no absence is invented" "Scheduler absent" "$TEXT"
+
+# 17) --report writes both halves into the one machine-owned block, keeps the
+#     human body byte-identical, and does not churn on a second tick.
+echo "17) --report writes the absence into the same machine-owned block"
+HA_HOME="$SCHED"
+newrepo sched-report
+seed_report
+run_ha "$STUB/wevtutil-sched" --report "$D"
+TEXT=$(cat "$REPORT")
+check "exit code" 0 "$RC"
+check_has "the block names the absence" "Scheduler absent $(local_hhmm "$LAST") -> $(local_hhmm "$RECOV")" "$TEXT"
+check_has "and the mechanism" "logon Startup item" "$TEXT"
+check_has "the human body survives" "Hand-written body that must survive." "$TEXT"
+check "one marker" 1 "$(grep -c 'host-availability:begin' "$REPORT")"
+BEFORE=$(cksum "$REPORT")
+run_ha "$STUB/wevtutil-sched" --report "$D"
+check "a second tick rewrites nothing" "$BEFORE" "$(cksum "$REPORT")"
+
+# 18) The watchdog hook is what puts it in front of a human: the chat line, on
+#     the first tick after the gap.
+echo "18) watchdog --host-only names the scheduler absence in its message"
+HA_HOME="$SCHED"
+newrepo hook-sched
+seed_report
+OUT=$(HOSTAVAIL_OPS_ROOT="$ROOT" HOSTAVAIL_WEVTUTIL="$STUB/wevtutil-sched" \
+  HOSTAVAIL_HERMES_HOME="$SCHED" HOSTAVAIL_MIN_SCHED_GAP=1800 \
+  WATCHDOG_ROOT="$ROOT" bash "$WD" --host-only 2>&1); RC=$?
+check "exit code" 0 "$RC"
+check_has "the message names the absence" "Scheduler absence: Scheduler absent $(local_hhmm "$LAST")" "$OUT"
+check_has "and why it happened" "logon Startup item" "$OUT"
+check_has "the report gets the same bullets" "Scheduler absent $(local_hhmm "$LAST")" "$(cat "$REPORT")"
 
 echo
 if [ "$fail" -eq 0 ]; then
