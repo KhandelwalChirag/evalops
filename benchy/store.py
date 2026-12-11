@@ -971,6 +971,10 @@ class Store:
 
     def delete_harness(self, manifest_id: str) -> None:
         with self._tx() as c:
+            # The attempt log is append-only within a harness's life, not after
+            # it: `retry_gates` renames a manifest id and deletes the old row,
+            # and rows left here would belong to no harness at all.
+            c.execute("DELETE FROM harness_gate_attempts WHERE manifest_id=?", (manifest_id,))
             c.execute("DELETE FROM harnesses WHERE manifest_id=?", (manifest_id,))
 
     # -- benchmarks -------------------------------------------------------
@@ -2486,6 +2490,7 @@ class Store:
         limit: int = 500,
         kind: str | None = None,
         trial_id: str | None = None,
+        tail: bool = False,
     ) -> list[Event]:
         sql = "SELECT * FROM events WHERE run_id=? AND seq>?"
         params: list[Any] = [run_id, int(after_seq)]
@@ -2495,8 +2500,15 @@ class Store:
         if trial_id:
             sql += " AND trial_id=?"
             params.append(trial_id)
-        sql += " ORDER BY seq LIMIT ?"
+        # `limit` windows forward from the cursor by default, so a caller that
+        # asks for "the latest event" gets the oldest ones instead. `tail=True`
+        # selects the newest `limit` rows; they are still returned oldest-first
+        # so timelines keep their ordering.
+        sql += " ORDER BY seq DESC LIMIT ?" if tail else " ORDER BY seq LIMIT ?"
         params.append(int(limit))
+        rows = self._all(sql, params)
+        if tail:
+            rows = list(reversed(rows))
         return [
             Event(
                 seq=r["seq"],
@@ -2509,7 +2521,7 @@ class Store:
                 node_id=r["node_id"],
                 actor=json.loads(r["actor_json"] or "{}"),
             )
-            for r in self._all(sql, params)
+            for r in rows
         ]
 
     def event_seq(self, run_id: str) -> int:

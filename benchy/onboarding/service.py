@@ -18,10 +18,16 @@ from benchy.errors import Conflict, NotFound, PolicyError, ValidationError
 from benchy.execution.factory import GroupManager
 from benchy.fake_model import FakeModel
 from benchy.gate_diagnostics import INFRA, classify_gate_report
+from benchy.harness_budget import budget_from_manifest
 from benchy.hashing import hash_tree, sha256_json
 from benchy.ids import new_id
 from benchy.onboarding.agent import AgentOutcome, AgentSpec, OnboardingAgent
-from benchy.onboarding.assistant import SetupAssistant, resolve_setup_assistant
+from benchy.onboarding.assistant import (
+    SetupAssistant,
+    redact_secrets,
+    resolve_setup_assistant,
+)
+from benchy.onboarding.classify import decide
 from benchy.onboarding.gates import GateOutcome, HarnessGateRunner
 from benchy.onboarding.scanner import detect_license, scan
 from benchy.states import AgentRunStatus, ManifestStatus
@@ -41,6 +47,74 @@ def status_for_gate_report(gate_report: dict[str, Any], *, passed: bool) -> Mani
     if classify_gate_report(gate_report) == INFRA:
         return ManifestStatus.PROPOSED
     return ManifestStatus.REJECTED
+
+
+def classify_out_of_loop_exit(
+    *,
+    outcome: AgentOutcome,
+    gate_report: dict[str, Any],
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """E2c §2.3: a gate-level assistant-fallback exit still carries one code.
+
+    When the setup assistant falls back, the record's manifest is the
+    deterministic baseline and the gates run here — once — **outside** the repair
+    loop, so ``decide()`` never ran and the refusal was recorded with
+    ``classification: {}`` although its gate evidence was real. §2.3 allows no
+    uncoded non-frozen exit on this path, so the table decides the bucket from
+    that evidence.
+
+    No repairer exists here — the assistant *is* what fell back — so the attempt
+    bound for this exit is one run (``max_attempts=1``): a repairable signature
+    takes the table's own exhaustion arm instead of a decision that implies a
+    repair will follow, and ``attempts_used``/``stop_reason`` keep that visible
+    in the evidence rather than letting the code claim attempts it never spent.
+
+    The deterministic scanner's own exit (no assistant configured) is not
+    classified here: it never promised a repair loop, and E1b's schema documents
+    ``{}`` for it.
+    """
+    assistant = (outcome.report or {}).get("assistant") or {}
+    fallback = str(assistant.get("fallback") or "")
+    if (
+        not fallback
+        or str(gate_report.get("verdict") or "") == "pass"
+        # #175: a run whose every independent failure is infra leaves the record
+        # `proposed` — it is not a disposition yet, so there is no code to emit;
+        # the later probe decides. The table has no INFRA row for `exit 137`.
+        or classify_gate_report(gate_report) == INFRA
+    ):
+        return {}
+    failures = [
+        {
+            "gate": str(check.get("id") or check.get("gate_id") or ""),
+            "detail": str(check.get("detail") or ""),
+        }
+        for check in gate_report.get("checks") or []
+        if str(check.get("status") or "") != "pass" and bool(check.get("required", True))
+    ]
+    if not failures:
+        return {}
+    attempts_used = len((outcome.report or {}).get("gate_attempts") or [])
+    decision = decide(
+        failures,
+        budget=budget_from_manifest(manifest).to_dict(),
+        attempt=attempts_used,
+        writes=0,
+        max_attempts=1,
+    )
+    classification = decision.as_dict()
+    classification["evidence"] = {
+        **classification["evidence"],
+        "last_failing_gates": [
+            {"name": failure["gate"], "detail": redact_secrets(failure["detail"])[:600]}
+            for failure in failures
+        ],
+        "attempts_used": attempts_used,
+        "stop_reason": "assistant_fallback",
+        "fallback": redact_secrets(fallback)[:600],
+    }
+    return classification
 
 
 class OnboardingService:
@@ -404,6 +478,21 @@ class OnboardingService:
             pass
         manifest_id = str(manifest.get("manifest_id") or new_id("harn"))
         gate_report = gates.to_report(manifest_id)
+        # E2c: the repair loop's verdict classification rides in the existing
+        # gate report object (no new bundle field); every non-frozen exit needs
+        # exactly one reason code. A gate run that happened outside the loop (the
+        # assistant fell back to the baseline) has no report classification yet,
+        # so the table decides from the evidence this run just produced.
+        classification = (outcome.report or {}).get("classification")
+        if not classification:
+            classification = classify_out_of_loop_exit(
+                outcome=outcome, gate_report=gate_report, manifest=manifest
+            )
+        if isinstance(classification, dict) and classification:
+            gate_report = dict(gate_report)
+            gate_report["classification"] = dict(classification)
+        # master's #175: an all-infra failure leaves the record `proposed` so a
+        # later probe still decides; only a manifest-shaped failure rejects.
         status = status_for_gate_report(gate_report, passed=gates.passed)
         confidence = float((outcome.proposal.confidence if outcome.proposal else 0.0) or 0.0)
         if status is ManifestStatus.REJECTED:

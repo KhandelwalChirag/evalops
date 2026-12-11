@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Test the watchdog's shared-.venv probe: it must detect a broken .venv and
-# never try to repair it. Runs inside WSL, needs no network and no real venv:
-# every root is a scratch dir under mktemp with a stub bin/python.
+# Test the watchdog's shared-.venv probe and its API service-root/start path: it
+# must detect a broken .venv, never repair it, and start the API only from a
+# named checkout that has an environment — including across the deployed
+# git-bash -> `wsl bash -lc` boundary, which kills whatever is still attached to
+# the session when the start snippet returns (case l).
+# Runs inside WSL, needs no network and no real venv: every root is a scratch
+# dir under mktemp with a stub bin/python.
 #   cd <repo> && wsl bash ops/bin/test-watchdog-venv
 #
 # The tested script is resolved from this file's own directory, so a worktree
@@ -37,7 +41,17 @@ check() {
 }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/wd-venv.XXXXXX")
-trap 'rm -rf "$T"' EXIT
+# Case l leaves a stub "server" running (that is the point: it must outlive the
+# modelled session). Reap whatever the stubs recorded before removing the tree.
+cleanup() {
+  local f p
+  for f in "$T"/*/server_pids; do
+    [ -f "$f" ] || continue
+    while read -r p; do [ -n "$p" ] && kill "$p" 2>/dev/null; done < "$f"
+  done
+  rm -rf "$T"
+}
+trap cleanup EXIT
 
 # a) pyvenv.cfg present, no bin/python — the 2026-12-02 17:10 shape.
 mkdir -p "$T/a/.venv"
@@ -66,51 +80,268 @@ check "b: interpreter that cannot import benchy -> broken line, rc!=0" "1|$BROKE
 probe "$T/c"
 check "c: interpreter that imports benchy -> silent, rc=0" "0|" "$RC|$OUT"
 
-# d/e) Benchy API health/restart block. watchdog.sh calls bare `wsl`, so a stub
-# earlier on PATH is enough: no real Docker, WSL venv, state file or live API is
-# touched. The stub answers `benchy health` from a call counter and records
-# `benchy up` invocations; `sleep` is stubbed so the 4 s settle wait is free.
+# d-i) Benchy API health/restart block (t_0657eb91). The API must start from a
+# NAMED service checkout, never from whatever tree the watchdog runs in: a
+# worktree has no .venv, so `.venv/bin/benchy up` died with ENOENT and the
+# watchdog blamed the API. venv_sh is forced to stay local (WSL_DISTRO_NAME) so
+# every scratch path is real, and `curl`/`sleep` are stubs earlier on PATH: no
+# live API is probed and the bounded health wait is free. The stub service
+# binaries record `up` invocations and the cwd they ran from.
 BIN="$T/bin"
 mkdir -p "$BIN"
 
-cat > "$BIN/wsl" <<'STUB'
+cat > "$BIN/curl" <<'STUB'
 #!/bin/sh
-# watchdog.sh invokes: wsl bash -lc '<snippet>' -> the snippet is $3.
-case "${3:-}" in
-  *"benchy health"*)
-    n=$(( $(cat "$STUB_STATE/health_calls" 2>/dev/null || echo 0) + 1 ))
-    echo "$n" > "$STUB_STATE/health_calls"
-    [ "$n" -ge "${STUB_HEALTHY_FROM:-1}" ] ;;
-  *"benchy up"*)
-    echo up >> "$STUB_STATE/up_calls" ;;
+# One health probe per call; healthy once the counter reaches the threshold.
+# STUB_STATE is exported to the snippet by the watchdog's caller.
+n=$(( $(cat "$STUB_STATE/health_calls" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$STUB_STATE/health_calls"
+[ "$n" -ge "${STUB_HEALTHY_FROM:-1}" ]
+STUB
+chmod +x "$BIN/curl"
+
+cat > "$BIN/sleep" <<'STUB'
+#!/bin/sh
+# The watchdog's bounded health wait; the curl stub decides, so do not wait --
+# unless a case models a cold start (STUB_SLEEP_REAL=1), where the timing is
+# the whole point.
+if [ "${STUB_SLEEP_REAL:-0}" = 1 ]; then exec /bin/sleep "$@"; fi
+exit 0
+STUB
+chmod +x "$BIN/sleep"
+
+# A service checkout that takes about a second to answer health: the window in
+# which the session teardown killed the child on the deployed path.
+mk_cold_service() {
+  mkdir -p "$1/.venv/bin"
+  cat > "$1/.venv/bin/benchy" <<'STUB'
+#!/bin/sh
+case "${1:-}" in
+  --version) exit 0 ;;
+  up)
+    printf '%s\n' "$$" >> "$STUB_STATE/server_pids"
+    sleep 1
+    : > "$STUB_STATE/healthy"
+    while :; do sleep 1; done
+    ;;
   *) exit 0 ;;
 esac
 STUB
-chmod +x "$BIN/wsl"
-printf '#!/bin/sh\nexit 0\n' > "$BIN/sleep"
-chmod +x "$BIN/sleep"
-
-run_api() { # $1 = scratch dir, $2 = health call number that first succeeds
-  mkdir -p "$1"
-  STUB_STATE="$1" STUB_HEALTHY_FROM="$2" \
-    PATH="$BIN:$PATH" WATCHDOG_STATE="$1/watchdog.state" \
-    bash "$WATCHDOG" --api-only 2>&1
+  chmod +x "$1/.venv/bin/benchy"
 }
 
-mkdir -p "$T/d" "$T/e"
+# Models `wsl bash -lc "<snippet>"`, the shape cron actually runs on: the
+# session ends when the snippet returns and takes down whatever is still tied
+# to it. A server that has not answered health by then is killed -- no log
+# beyond what the redirect made, no process, health 000. Once it HAS answered,
+# the child has detached and the teardown leaves it alone, which is exactly the
+# difference the in-snippet wait makes (t_0657eb91, qa round 2).
+mk_boundary_runner() {
+  cat > "$1" <<'STUB'
+#!/bin/bash
+bash -c "$1"; rc=$?
+if [ -f "$STUB_STATE/healthy" ]; then exit "$rc"; fi
+if [ -f "$STUB_STATE/server_pids" ]; then
+  while read -r p; do kill "$p" 2>/dev/null; done < "$STUB_STATE/server_pids"
+fi
+exit "$rc"
+STUB
+  chmod +x "$1"
+}
 
-OUT=$(run_api "$T/d" 2); RC=$?
-check "d: api-restart -> exactly one 'was down; started it'" \
-  "0|Benchy API was down; started it." "$RC|$OUT"
+# A service checkout that owns a venv: `.venv/bin/benchy --version` succeeds.
+mk_venv_service() {
+  mkdir -p "$1/.venv/bin"
+  cat > "$1/.venv/bin/benchy" <<'STUB'
+#!/bin/sh
+case "${1:-}" in
+  --version) exit 0 ;;
+  up) printf '%s|%s\n' "$PWD" "$*" >> "$STUB_STATE/up_calls" ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x "$1/.venv/bin/benchy"
+}
+
+# A checkout with no venv of its own, runnable by the ONE shared venv
+# (POLICY §Shared toolchain): the shared `python -m benchy.cli` imports the
+# checkout it is started from.
+mk_shared_venv() {
+  mkdir -p "$1/.venv/bin"
+  cat > "$1/.venv/bin/python" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *"import benchy"*) exit 0 ;;
+esac
+printf '%s|%s\n' "$PWD" "$*" >> "$STUB_STATE/up_calls"
+STUB
+  chmod +x "$1/.venv/bin/python"
+}
+
+mk_shared_service() {
+  mkdir -p "$1/benchy"
+  printf '\n' > "$1/benchy/__init__.py"
+}
+
+run_api() { # $1 state dir, $2 health call that first succeeds, $3 documented
+            # checkout, [$4 explicit BENCHY_SERVICE_ROOT], [$5 PATH]
+  local st=$1 from=$2 doc=$3 explicit=${4:-} path=${5:-$BIN:$PATH}
+  mkdir -p "$st"
+  local -a envs=(
+    WSL_DISTRO_NAME=test
+    "BENCHY_SERVICE_DIR=$doc"
+    "BENCHY_SHARED_CHECKOUT=$T/shared"
+    "BENCHY_SERVICE_PORT=8899"
+    "BENCHY_UP_LOG=$st/up.log"
+    "STUB_STATE=$st" "STUB_HEALTHY_FROM=$from"
+    "PATH=$path" "WATCHDOG_STATE=$st/watchdog.state"
+  )
+  [ -n "$explicit" ] && envs+=("BENCHY_SERVICE_ROOT=$explicit")
+  env -u BENCHY_SERVICE_ROOT -u BENCHY_SERVICE_DIR -u BENCHY_SHARED_CHECKOUT \
+    -u BENCHY_UP_LOG "${envs[@]}" bash "$WATCHDOG" --api-only 2>&1
+}
+
+up_calls() { # $1 state dir -> number of recorded `up` invocations
+  cat "$1/up_calls" 2>/dev/null | wc -l | tr -d ' '
+}
+
+# The backgrounded `up` runs after the watchdog's settle wait; poll briefly so
+# the assertion never races a slow fork instead of a real behaviour change.
+wait_file() {
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$1" ] && return 0; /bin/sleep 0.1; done
+  return 0
+}
+
+SVC="$T/svc-venv"
+mk_venv_service "$SVC"
+
+OUT=$(run_api "$T/d" 2 "$SVC"); RC=$?
+wait_file "$T/d/up_calls"
+check "d: api-restart -> one 'was down; started it from the service checkout'" \
+  "0|Benchy API was down; started it from $SVC." "$RC|$OUT"
 check "d: api-restart -> no 'is down' line" "0" "$(grep -c 'Benchy API is down' <<<"$OUT")"
-check "d: api-restart -> 'benchy up' invoked once" "1" \
-  "$(cat "$T/d/up_calls" 2>/dev/null | wc -l | tr -d ' ')"
+check "d: api-restart -> started from the service root with the configured port" \
+  "$SVC|up --host 127.0.0.1 --port 8899" "$(head -1 "$T/d/up_calls" 2>/dev/null)"
 
-OUT=$(run_api "$T/e" 999); RC=$?
-check "e: api-dead -> exactly one 'is down and did not start'" \
-  "0|Benchy API is down and did not start (see /tmp/benchy-up.log)." "$RC|$OUT"
+OUT=$(run_api "$T/e" 999 "$SVC"); RC=$?
+check "e: api-dead -> exactly one 'is down and did not start from <root>'" \
+  "0|Benchy API is down and did not start from $SVC (see $T/e/up.log)." "$RC|$OUT"
 check "e: api-dead -> no 'was down; started it' line" "0" \
   "$(grep -c 'Benchy API was down' <<<"$OUT")"
+
+# f) No named checkout has an environment: never start one, and never blame the
+# API for a binary that was never found (the 2026-12-09 16:46 message).
+OUT=$(run_api "$T/f" 999 "$T/no-such-checkout"); RC=$?
+check "f: no service env -> precise reason, rc=0" \
+  "0|Benchy API: no service checkout with an environment — API not started (tried $T/no-such-checkout; set BENCHY_SERVICE_ROOT or create that checkout's environment, see ops/SERVICE.md)" \
+  "$RC|$OUT"
+check "f: no service env -> never says 'did not start'" "0" \
+  "$(grep -c 'did not start' <<<"$OUT")"
+check "f: no service env -> no start attempt" "0" "$(up_calls "$T/f")"
+
+# g) Health is probed before any environment: an API that is already up stays
+# silent even when no service checkout exists at all.
+OUT=$(run_api "$T/g" 1 "$T/no-such-checkout"); RC=$?
+check "g: api already up -> silent, rc=0" "0|" "$RC|$OUT"
+check "g: api already up -> no start attempt" "0" "$(up_calls "$T/g")"
+
+# h) An explicit BENCHY_SERVICE_ROOT is authoritative: an unusable value is
+# reported, never silently replaced by the documented checkout below it.
+OUT=$(run_api "$T/h" 999 "$SVC" "$T/no-such-explicit"); RC=$?
+check "h: broken explicit root -> names BENCHY_SERVICE_ROOT" \
+  "0|Benchy API: no service checkout with an environment — API not started (BENCHY_SERVICE_ROOT=$T/no-such-explicit has no working .venv/bin/benchy and no shared-venv interpreter)" \
+  "$RC|$OUT"
+check "h: broken explicit root -> no fallback to the documented checkout" \
+  "0" "$(up_calls "$T/h")"
+
+# i) The documented checkout has no venv of its own, but the one shared venv is
+# available: start it with `python -m benchy.cli` from that checkout.
+SHARED_SVC="$T/svc-shared"
+mk_shared_venv "$T/shared"
+mk_shared_service "$SHARED_SVC"
+OUT=$(run_api "$T/i" 2 "$SHARED_SVC"); RC=$?
+wait_file "$T/i/up_calls"
+check "i: shared-venv service -> started it from the documented checkout" \
+  "0|Benchy API was down; started it from $SHARED_SVC." "$RC|$OUT"
+check "i: shared-venv service -> python -m benchy.cli up in that checkout" \
+  "$SHARED_SVC|-m benchy.cli up --host 127.0.0.1 --port 8899" "$(head -1 "$T/i/up_calls" 2>/dev/null)"
+
+# j) Acceptance shape: the tree the watchdog runs in was rebuilt with no venv
+# (the cron worktree), so the API path must not depend on it at all.
+OUT=$( export WATCHDOG_ROOT="$T/w-no-venv"; run_api "$T/j" 2 "$SVC" ); RC=$?
+check "j: venv-less worktree still starts the API from the named checkout" \
+  "0|Benchy API was down; started it from $SVC." "$RC|$OUT"
+
+# k) The full run must call api_check unconditionally. A venv gate here is the
+# original coupling: it turned a missing local interpreter into "the API is
+# down". Pin the code, with whole-line comments blanked first so a comment
+# cannot satisfy the check (t_248746ca).
+code_now=$(sed 's/^[[:space:]]*#.*$//' "$WATCHDOG")
+check "k: full run does not gate api_check on venv_ok" "0" \
+  "$(printf '%s\n' "$code_now" | grep -cF 'if [ "$venv_ok" = 1 ]; then api_check')"
+check "k: full run calls api_check" "1" \
+  "$(printf '%s\n' "$code_now" | grep -cx 'api_check')"
+
+# l) The deployed shape (qa round 2): cron runs watchdog.sh in git-bash, so the
+# start snippet crosses `wsl bash -lc` and that session ends the moment the
+# snippet returns. A snippet that only backgrounds the server and exits loses
+# the race -- the child dies before it opens its redirect, so there is no log,
+# no process, health 000, and a "did not start" that blames the API. This case
+# models the boundary (WATCHDOG_START_RUNNER) and a cold start (health answers
+# after ~1 s): only a snippet that waits inside its own session survives.
+COLD="$T/svc-cold"
+mk_cold_service "$COLD"
+BIN_COLD="$T/bin-cold"
+mkdir -p "$BIN_COLD"
+cat > "$BIN_COLD/curl" <<'STUB'
+#!/bin/sh
+[ -f "$STUB_STATE/healthy" ]
+STUB
+chmod +x "$BIN_COLD/curl"
+cat > "$BIN_COLD/sleep" <<'STUB'
+#!/bin/sh
+exec /bin/sleep "$@"
+STUB
+chmod +x "$BIN_COLD/sleep"
+BOUNDARY="$T/boundary-start"
+mk_boundary_runner "$BOUNDARY"
+
+OUT=$(WATCHDOG_START_RUNNER="$BOUNDARY" WATCHDOG_SERVICE_WAIT=5 \
+      STUB_SLEEP_REAL=1 run_api "$T/l" 999 "$COLD" "" "$BIN_COLD:$PATH"); RC=$?
+check "l: deployed boundary -> waits for health, the started server survives" \
+  "0|Benchy API was down; started it from $COLD." "$RC|$OUT"
+check "l: deployed boundary -> never says 'did not start'" "0" \
+  "$(grep -c 'did not start' <<<"$OUT")"
+
+# m) A start that never produced a log must say exactly that. Above is how a log
+# goes missing in production; here the log path itself is unwritable, so nothing
+# is launched at all. The message must not send the reader to a log that does
+# not exist, and must not claim the API "did not start" -- the same misdiagnosis
+# class this card exists to kill.
+mkdir -p "$T/m"
+OUT=$(env -u BENCHY_SERVICE_ROOT -u BENCHY_SERVICE_DIR -u BENCHY_SHARED_CHECKOUT \
+  WSL_DISTRO_NAME=test "BENCHY_SERVICE_DIR=$SVC" "BENCHY_SHARED_CHECKOUT=$T/shared" \
+  "BENCHY_SERVICE_PORT=8899" "BENCHY_UP_LOG=$T/m/missing/up.log" \
+  "STUB_STATE=$T/m" "STUB_HEALTHY_FROM=999" "PATH=$BIN:$PATH" \
+  "WATCHDOG_STATE=$T/m/watchdog.state" bash "$WATCHDOG" --api-only 2>&1); RC=$?
+check "m: no log produced -> names the log and says the start never ran" \
+  "0|Benchy API: the start command produced no log at $T/m/missing/up.log — it never ran, so the API was not started (root $SVC)." \
+  "$RC|$OUT"
+check "m: no log produced -> never says 'API is down and did not start'" "0" \
+  "$(grep -c 'API is down and did not start' <<<"$OUT")"
+
+# n) Pin the deployed shape by code as well as by behaviour: the snippet handed
+# to WSL must defer no shell variables to the far side (wsl.exe re-parses the
+# command line, so `\$i` arrives already expanded — the wait loop then exits on
+# its first test, which is exactly the bug this round fixed), the waiting logic
+# must live in the helper, and the start must go through start_sh.
+check "n: cross-boundary snippet defers no shell variables" "0" \
+  "$(printf '%s\n' "$code_now" | sed -n '/^api_start_snippet()/,/^}/p' | grep -cF '\$')"
+check "n: the start waits for health in ops/bin/benchy-api-start" "1" \
+  "$(grep -cF 'while [ "$i" -lt "$wait_s" ]' "$HERE/benchy-api-start")"
+check "n: the start is dispatched through start_sh" "1" \
+  "$(printf '%s\n' "$code_now" | grep -cF 'start_sh "$(api_start_snippet')"
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

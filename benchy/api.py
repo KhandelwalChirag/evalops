@@ -499,7 +499,24 @@ def _run_public(context: AppContext, run: Run) -> dict[str, Any]:
     return data
 
 
-def _harness_public(context: AppContext, harness: Any) -> dict[str, Any]:
+def _attempt_summary(attempt: dict[str, Any]) -> dict[str, Any]:
+    """The list projection of a gate attempt: no report body.
+
+    The attempt log is append-only, so a list route that served every report
+    grew without bound (45,643 bytes for a single harness with 22 attempts).
+    """
+    return {
+        "attempt_id": attempt["attempt_id"],
+        "status": attempt["status"],
+        "verdict": attempt["verdict"],
+        "failure_class": attempt["failure_class"],
+        "attempted_at": attempt["attempted_at"],
+    }
+
+
+def _harness_public(
+    context: AppContext, harness: Any, *, attempt_reports: bool = True
+) -> dict[str, Any]:
     data = harness.to_dict()
     try:
         source = context.store.get_source(harness.source_id)
@@ -509,7 +526,12 @@ def _harness_public(context: AppContext, harness: Any) -> dict[str, Any]:
     data["gates"] = (harness.gate_report or {}).get("checks", [])
     # The gate attempt log: the row above is the record of record, this is every
     # probe that ever ran against the same manifest content, re-probes included.
-    data["gate_attempts"] = context.store.list_harness_gate_attempts(harness.manifest_id)
+    # Only the single-harness routes carry the reports; the list route carries
+    # summaries so its payload stays flat as attempts accumulate.
+    attempts = context.store.list_harness_gate_attempts(harness.manifest_id)
+    data["gate_attempts"] = attempts if attempt_reports else [
+        _attempt_summary(attempt) for attempt in attempts
+    ]
     return data
 
 
@@ -1033,7 +1055,10 @@ def create_app(
     def list_harnesses(project_id: Optional[str] = None):
         pid = project_id_or_default(project_id)
         return {
-            "items": [_harness_public(ctx, h) for h in ctx.store.list_harnesses(pid)],
+            "items": [
+                _harness_public(ctx, h, attempt_reports=False)
+                for h in ctx.store.list_harnesses(pid)
+            ],
             "next_cursor": None,
         }
 
@@ -1753,9 +1778,10 @@ def create_app(
         limit: int = Query(500, ge=1, le=2000),
         kind: Optional[str] = None,
         trial_id: Optional[str] = None,
+        tail: bool = False,
     ):
         events = ctx.store.list_events(
-            run_id, after_seq=after_seq, limit=limit, kind=kind, trial_id=trial_id
+            run_id, after_seq=after_seq, limit=limit, kind=kind, trial_id=trial_id, tail=tail
         )
         return {
             "items": [event.to_dict() for event in events],
