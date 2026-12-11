@@ -41,6 +41,37 @@ SSE_BODY = "\n\n".join(
 ) + "\n\n"
 
 
+def _sse_body(deltas, *, usage=None, finish_reason="stop") -> bytes:
+    """Build an OpenAI-style SSE stream from explicit ``delta`` payloads."""
+    lines = [
+        "data: "
+        + json.dumps(
+            {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+        )
+        for delta in deltas
+    ]
+    final = {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
+    if usage is not None:
+        final["usage"] = usage
+    lines.append("data: " + json.dumps(final))
+    lines.append("data: [DONE]")
+    return ("\n\n".join(lines) + "\n\n").encode()
+
+
+# An extended-thinking model: every delta carries reasoning and no ``content``,
+# and the upstream ignores ``stream_options`` so no usage chunk arrives.
+REASONING_ONLY_SSE_BODY = _sse_body(
+    [
+        {"role": "assistant", "reasoning_content": "Step one: read the prompt. "},
+        {"reasoning_content": "Step two: count from one to twenty. "},
+        {"reasoning_content": "Step three: answer with the list. "},
+    ]
+)
+
+# A 200 response whose deltas carry neither content nor reasoning and no usage.
+EMPTY_SSE_BODY = _sse_body([{"role": "assistant"}, {}, {"content": ""}])
+
+
 class ScriptedTransport:
     """Routes calls by method/path and records exact requests."""
 
@@ -308,6 +339,172 @@ def test_latency_below_band_warns_but_does_not_fail(context):
     assert "TTFT 12000 ms" in result.reason
 
 
+# ---------------------------------------------------------------------------
+# Reasoning models, usage accounting, and unmeasurable samples (F4)
+# ---------------------------------------------------------------------------
+
+
+def test_reasoning_only_stream_is_measured_and_not_below_band(context):
+    """A thinking model fills ``reasoning_content``; that is generated output."""
+    model = _add_endpoint(context)
+
+    def handler(call):
+        if call["method"] == "GET":
+            return _catalog("vendor/model")
+        if call["body"].get("stream"):
+            return TransportResponse(
+                status=200,
+                body=REASONING_ONLY_SSE_BODY,
+                first_byte_s=0.5,
+                elapsed_s=2.5,
+            )
+        return _chat_ok()
+
+    transport = ScriptedTransport(handler)
+    result = ModelPreflight(
+        context.settings, context.store, transport=transport
+    ).probe(model, task_count=12)
+
+    assert result.verdict == "pass"
+    assert result.below_band is False
+    assert result.latency["measured"] is True
+    assert result.latency["tokens_per_second"] > 0
+    assert result.latency["band"]["ok"] is True
+    assert "below the testable band" not in result.reason
+    latency = next(check for check in result.checks if check.name == "latency")
+    assert latency.status == "pass"
+    assert "0.00 tok/s" not in latency.detail
+
+    # The probe asks for usage the same way the gateway does.
+    assert transport.calls[-1]["body"]["stream_options"] == {"include_usage": True}
+
+
+def test_stream_without_usage_or_countable_tokens_is_unmeasurable(context):
+    """A 200 with nothing to count is unmeasurable, never 0.00 tok/s."""
+    model = _add_endpoint(context)
+
+    def handler(call):
+        if call["method"] == "GET":
+            return _catalog("vendor/model")
+        if call["body"].get("stream"):
+            return TransportResponse(
+                status=200,
+                body=EMPTY_SSE_BODY,
+                first_byte_s=0.3,
+                elapsed_s=1.0,
+            )
+        return _chat_ok()
+
+    result = ModelPreflight(
+        context.settings, context.store, transport=ScriptedTransport(handler)
+    ).probe(model, task_count=12)
+
+    assert result.latency["measured"] is False
+    assert result.latency["unmeasurable"] is True
+    assert "unmeasurable" in result.latency["reason"]
+    assert result.latency.get("tokens_per_second") is None
+    assert result.below_band is False
+    assert "below the testable band" not in result.reason
+    assert "0.00 tok/s" not in result.reason
+    latency = next(check for check in result.checks if check.name == "latency")
+    assert latency.status == "skipped"
+    assert "unmeasurable" in latency.detail
+
+    stored = context.store.get_endpoint(model.endpoint_id)
+    assert stored.rate_limits["preflight"]["latency"]["unmeasurable"] is True
+
+
+def test_upstream_rejecting_stream_options_is_retried_once_as_a_stream(context):
+    """An upstream that predates ``stream_options`` is retried as a stream."""
+    model = _add_endpoint(context)
+    transport = ScriptedTransport(
+        lambda call: (
+            _catalog("vendor/model")
+            if call["method"] == "GET"
+            else (
+                _json_response(400, {"error": {"message": "unknown field stream_options"}})
+                if call["body"].get("stream") and "stream_options" in call["body"]
+                else (_latency_ok() if call["body"].get("stream") else _chat_ok())
+            )
+        )
+    )
+
+    result = ModelPreflight(
+        context.settings, context.store, transport=transport
+    ).probe(model, task_count=12)
+
+    assert result.verdict == "pass"
+    assert result.latency["streamed"] is True
+    assert result.latency["tokens_per_second"] == 8.0
+    assert result.latency["bounded"]["stream_options"] is False
+
+    stream_calls = [call for call in transport.calls if call["body"].get("stream")]
+    assert len(stream_calls) == 2
+    assert stream_calls[0]["body"]["stream_options"] == {"include_usage": True}
+    assert "stream_options" not in stream_calls[1]["body"]
+
+
+def test_buffered_fallback_reports_whole_request_throughput(context):
+    """A provider that rejects streaming still yields an honest throughput."""
+    model = _add_endpoint(context)
+
+    def handler(call):
+        if call["method"] == "GET":
+            return _catalog("vendor/model")
+        if call["body"].get("stream"):
+            return _json_response(400, {"error": {"message": "streaming unsupported"}})
+        if len(call["body"]["messages"][0]["content"]) > 3000:
+            return _json_response(
+                200,
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "1 2 3 4 5"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 900, "completion_tokens": 20},
+                },
+                first_byte_s=0.05,
+                elapsed_s=2.0,
+            )
+        return _chat_ok()
+
+    result = ModelPreflight(
+        context.settings, context.store, transport=ScriptedTransport(handler)
+    ).probe(model, task_count=12)
+
+    assert result.verdict == "pass"
+    assert result.latency["streamed"] is False
+    assert result.latency["ttft_estimated"] is True
+    assert result.latency["ttft_ms"] == 2000.0
+    assert result.latency["tokens_per_second"] == 10.0
+    assert result.latency["completion_tokens"] == 20
+
+
+def test_latency_probe_http_error_still_fails(context):
+    """A non-200 latency probe is unchanged: it fails, it is not unmeasurable."""
+    model = _add_endpoint(context)
+
+    def handler(call):
+        if call["method"] == "GET":
+            return _catalog("vendor/model")
+        if call["body"].get("stream"):
+            return _json_response(500, {"error": {"message": "upstream exploded"}})
+        return _chat_ok()
+
+    result = ModelPreflight(
+        context.settings, context.store, transport=ScriptedTransport(handler)
+    ).probe(model, task_count=12)
+
+    assert result.verdict == "fail"
+    assert result.failure_class == "provider_error"
+    latency = next(check for check in result.checks if check.name == "latency")
+    assert latency.status == "fail"
+    assert "unmeasurable" not in latency.detail
+
+
 def test_catalog_404_is_disclosed_and_chat_still_probed(context):
     model = _add_endpoint(context)
 
@@ -558,6 +755,46 @@ def test_below_band_warning_is_recorded_on_a_full_run(context, frozen_harness):
     assert started.recovery["preflight"][0]["verdict"] == "warn"
     assert started.recovery["preflight_warnings"]
     assert "below the testable band" in started.recovery["preflight_warnings"][0]
+
+
+def test_reasoning_model_full_run_is_not_warned_about_zero_tokens(
+    context, frozen_harness
+):
+    """The observed defect: a working thinking model must not warn at run start."""
+    version = _twelve_task_benchmark(context)
+    run = _create_preflight_run(
+        context, frozen_harness, version, task_ids=version.task_ids
+    )
+
+    def handler(call):
+        if call["method"] == "GET":
+            return _catalog("vendor/blocked")
+        if call["body"].get("stream"):
+            return TransportResponse(
+                status=200,
+                body=REASONING_ONLY_SSE_BODY,
+                first_byte_s=0.4,
+                elapsed_s=3.0,
+            )
+        return _chat_ok()
+
+    context.runs.preflight = ModelPreflight(
+        context.settings, context.store, transport=ScriptedTransport(handler)
+    )
+    started = context.runs.start(run.run_id, reason="reasoning model")
+
+    assert started.status is RunStatus.QUEUED
+    assert started.recovery["preflight_warnings"] == []
+    result = started.recovery["preflight"][0]
+    assert result["verdict"] == "pass"
+    assert result["below_band"] is False
+    assert result["latency"]["measured"] is True
+    assert result["latency"]["tokens_per_second"] > 0
+    assert "0.00 tok/s" not in result["reason"]
+
+    events = context.store.list_events(run.run_id, kind="run.preflight")
+    assert events[0].data["warnings"] == []
+    assert events[0].data["verdicts"][0]["verdict"] == "pass"
 
 
 # ---------------------------------------------------------------------------

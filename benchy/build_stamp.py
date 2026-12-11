@@ -50,6 +50,22 @@ def _git_stdout(root: Path, *args: str) -> str | None:
     return result.stdout.strip()
 
 
+def _is_repository_root(root: Path) -> bool:
+    """True only when ``root`` is itself the top level of a git repository.
+
+    ``git -C`` walks up to the nearest enclosing repository, so a source tree
+    that merely *sits inside* one — an sdist unpacked into a git-managed home, a
+    dotfiles repo, any checkout of something else — would be answered with that
+    repository's HEAD (t_3b03bbd4). The tree being built must be the repository
+    before git is allowed to speak for it; otherwise the build says "I do not
+    know" and the enclosing commit is never attributed to this code.
+    """
+    toplevel = _git_stdout(root, "rev-parse", "--show-toplevel")
+    if not toplevel:
+        return False
+    return Path(toplevel).resolve() == Path(root).resolve()
+
+
 def working_tree_dirty(root: Path) -> bool | None:
     """True when a tracked file differs from ``HEAD``; ``None`` if unknowable.
 
@@ -65,7 +81,13 @@ def working_tree_dirty(root: Path) -> bool | None:
     "Dirty" means a *tracked* file differs from ``HEAD`` — untracked files are
     ignored, matching ``git describe --dirty``: the answer names the commit's
     content, it does not fingerprint the build directory.
+
+    ``root`` must be the repository's own top level: inside a foreign one the
+    refresh-and-diff would describe *that* repository's index, which says
+    nothing about this tree (t_3b03bbd4), so the verdict is ``None``.
     """
+    if not _is_repository_root(root):
+        return None
     refresh = _git(root, "update-index", "-q", "--refresh")
     if refresh is None or refresh.returncode not in (0, 1):
         return None
@@ -82,10 +104,16 @@ def stamp_for(root: Path) -> dict[str, Any]:
     tree, an sdist unpacked without history) — the build then ships an explicit
     "I do not know" instead of inventing one, and ``build_info`` labels it
     ``unstamped``.
+
+    "Not a git checkout" includes a tree that merely *sits inside* a repository:
+    ``git -C`` walks up, so the enclosing repository's HEAD would otherwise be
+    attributed to code it does not contain (t_3b03bbd4).
     """
-    commit = _git_stdout(root, "rev-parse", "HEAD")
-    if not commit or len(commit) != _SHA_LEN:
-        commit = None
+    commit = None
+    if _is_repository_root(root):
+        commit = _git_stdout(root, "rev-parse", "HEAD")
+        if not commit or len(commit) != _SHA_LEN:
+            commit = None
 
     dirty: bool | None = None
     if commit is not None:

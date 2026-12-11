@@ -7,6 +7,9 @@ run starts Benchy proves three things against the configured provider:
 2. a minimal ``POST /chat/completions`` request succeeds;
 3. a bounded long request answers inside the testable latency band, with TTFT
    and tokens/second measured from a real (streamed when available) response.
+   A reasoning model's ``reasoning_content`` counts as generated output, and a
+   200 response with nothing countable is reported as ``unmeasurable`` rather
+   than as a slow model.
 
 Entitlement failures are recorded, never disguised as a benchmark result:
 ``401`` is ``unauthorized``, ``403`` is ``forbidden``, ``404`` is
@@ -306,9 +309,31 @@ def _latency_prompt() -> str:
     return text + "\nReply with a numbered list from 1 to 20."
 
 
-def _stream_content_and_usage(text: str) -> tuple[str, dict[str, Any]]:
-    """Parse an OpenAI-style SSE stream (or a plain JSON body)."""
+def _delta_text(delta: dict[str, Any]) -> tuple[str, str]:
+    """Split one delta/message into ``(content, reasoning)`` text.
+
+    Extended-thinking models spend the bounded completion budget in
+    ``reasoning_content`` (``reasoning`` on some providers) and emit little or
+    no ``content`` until they stop thinking. Counting only ``content`` would
+    report a working model as generating nothing.
+    """
+    raw_content = delta.get("content")
+    content = raw_content if isinstance(raw_content, str) else ""
+    reasoning = "".join(
+        piece
+        for piece in (delta.get("reasoning_content"), delta.get("reasoning"))
+        if isinstance(piece, str)
+    )
+    return content, reasoning
+
+
+def _stream_content_and_usage(text: str) -> tuple[str, str, dict[str, Any]]:
+    """Parse an OpenAI-style SSE stream (or a plain JSON body).
+
+    Returns ``(content, reasoning, usage)``.
+    """
     content: list[str] = []
+    reasoning: list[str] = []
     usage: dict[str, Any] = {}
     saw_event = False
     for line in text.splitlines():
@@ -331,9 +356,9 @@ def _stream_content_and_usage(text: str) -> tuple[str, dict[str, Any]]:
                 continue
             delta = choice.get("delta") or {}
             if isinstance(delta, dict):
-                piece = delta.get("content")
-                if isinstance(piece, str):
-                    content.append(piece)
+                piece, thinking = _delta_text(delta)
+                content.append(piece)
+                reasoning.append(thinking)
     if not saw_event:
         try:
             payload = json.loads(text)
@@ -345,28 +370,39 @@ def _stream_content_and_usage(text: str) -> tuple[str, dict[str, Any]]:
                 if not isinstance(choice, dict):
                     continue
                 message = choice.get("message") or {}
-                piece = message.get("content") if isinstance(message, dict) else ""
-                if isinstance(piece, str):
+                if isinstance(message, dict):
+                    piece, thinking = _delta_text(message)
                     content.append(piece)
-    return "".join(content), usage
+                    reasoning.append(thinking)
+    return "".join(content), "".join(reasoning), usage
 
 
-def _completion_tokens(usage: dict[str, Any], content: str) -> int:
+def _usage_completion_tokens(usage: dict[str, Any]) -> int:
     try:
-        tokens = int(usage.get("completion_tokens") or 0)
+        return max(0, int(usage.get("completion_tokens") or 0))
     except (TypeError, ValueError):
-        tokens = 0
-    if tokens <= 0 and content:
-        tokens = max(1, len(content) // 4)
-    return tokens
+        return 0
+
+
+def _completion_tokens(usage: dict[str, Any], content: str, reasoning: str = "") -> int:
+    tokens = _usage_completion_tokens(usage)
+    if tokens > 0:
+        return tokens
+    generated = content + reasoning
+    if generated:
+        return max(1, len(generated) // 4)
+    return 0
 
 
 def _bounded_payload(model_id: str) -> dict[str, Any]:
+    # Ask for usage the same way the gateway does (benchy/gateway.py): a
+    # streamed response only carries token accounting when the request opts in.
     return {
         "model": model_id,
         "messages": [{"role": "user", "content": _latency_prompt()}],
         "max_tokens": LATENCY_MAX_TOKENS,
         "stream": True,
+        "stream_options": {"include_usage": True},
         "temperature": 0,
     }
 
@@ -841,6 +877,7 @@ class ModelPreflight:
             "max_tokens": LATENCY_MAX_TOKENS,
             "prompt_chars": len(payload["messages"][0]["content"]),
             "timeout_s": self.latency_timeout_s,
+            "stream_options": True,
         }
         probe = self._request(
             "POST",
@@ -852,6 +889,27 @@ class ModelPreflight:
         )
         streamed = True
         response = probe.response
+        # An upstream that predates ``stream_options`` rejects it with a 400
+        # naming the field. Retry exactly once as a stream without it (the same
+        # discipline as the gateway): accounting then falls back to the deltas
+        # we can see, instead of turning a measurement into a 400.
+        if (
+            response is not None
+            and response.status == 400
+            and payload.get("stream_options")
+            and b"stream_options" in response.body
+        ):
+            payload = {k: v for k, v in payload.items() if k != "stream_options"}
+            bounded["stream_options"] = False
+            probe = self._request(
+                "POST",
+                base_url + "/chat/completions",
+                headers=headers,
+                body=json.dumps(payload).encode("utf-8"),
+                timeout=self.latency_timeout_s,
+                stream=True,
+            )
+            response = probe.response
         # A provider may reject streaming even though it answers chat. Retry
         # once without stream; TTFT is then an upper bound and disclosed.
         if (
@@ -860,6 +918,8 @@ class ModelPreflight:
         ):
             payload = dict(payload)
             payload["stream"] = False
+            # ``stream_options`` is only meaningful for a streamed request.
+            payload.pop("stream_options", None)
             probe = self._request(
                 "POST",
                 base_url + "/chat/completions",
@@ -899,8 +959,9 @@ class ModelPreflight:
                 ),
             )
 
-        content, usage = _stream_content_and_usage(response.text)
-        tokens = _completion_tokens(usage, content)
+        content, reasoning, usage = _stream_content_and_usage(response.text)
+        tokens = _completion_tokens(usage, content, reasoning)
+        token_source = "usage" if _usage_completion_tokens(usage) > 0 else "estimate"
         elapsed_s = float(
             response.elapsed_s
             if response.elapsed_s is not None
@@ -917,6 +978,37 @@ class ModelPreflight:
             estimated = True
         ttft_s = min(max(0.0, float(ttft_s)), elapsed_s)
         ttft_ms = ttft_s * 1000.0
+        if tokens <= 0:
+            # A 200 with nothing to count is not a slow model: the probe failed
+            # to observe generation (no usage chunk, no content, no reasoning).
+            # Say so; never report "0.00 tok/s < band" for a model that answered.
+            latency = {
+                "measured": False,
+                "unmeasurable": True,
+                "reason": (
+                    "unmeasurable: the 200 response carried no usage chunk and "
+                    "no content or reasoning tokens to count"
+                ),
+                "streamed": streamed,
+                "ttft_ms": round(ttft_ms, 1),
+                "elapsed_ms": round(elapsed_s * 1000.0, 1),
+                "ttft_estimated": estimated,
+                "bounded": bounded,
+            }
+            return latency, PreflightCheck(
+                "latency",
+                "skipped",
+                "latency throughput is "
+                + latency["reason"]
+                + "; the testable band was not applied and the model is not "
+                "called slow",
+                latency_ms=round(ttft_ms, 1),
+                metadata={
+                    "bounded": bounded,
+                    "unmeasurable": True,
+                    "ttft_estimated": estimated,
+                },
+            )
         if not streamed or estimated:
             # Buffered responses cannot separate wait time from generation time;
             # report whole-request throughput rather than a fantasy TTFT split.
@@ -931,6 +1023,7 @@ class ModelPreflight:
             "ttft_ms": round(ttft_ms, 1),
             "tokens_per_second": round(tps, 3),
             "completion_tokens": tokens,
+            "token_source": token_source,
             "elapsed_ms": round(elapsed_s * 1000.0, 1),
             "ttft_estimated": estimated,
             "bounded": bounded,
