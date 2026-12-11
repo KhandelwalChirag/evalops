@@ -107,10 +107,17 @@ def _dashboard_json(host: str, port: int, path: str, limit: int) -> Any:
         return None
 
 
-def dashboard_identity(host: str, port: int) -> bool:
-    """True only when the listener on host:port answers as a Benchy dashboard."""
+def dashboard_identity(host: str, port: int) -> dict[str, Any] | None:
+    """The health payload when host:port answers as a Benchy dashboard.
+
+    Returning the whole payload (not just a bool) lets the port check name the
+    checkout the *server* is executing -- the local cwd says nothing about the
+    process answering on the port (t_0657eb91).
+    """
     payload = _dashboard_json(host, port, DASHBOARD_IDENTITY_PATH, DASHBOARD_IDENTITY_BYTES)
-    return isinstance(payload, dict) and payload.get("product") == "benchy"
+    if isinstance(payload, dict) and payload.get("product") == "benchy":
+        return payload
+    return None
 
 
 def dashboard_served_home(host: str, port: int) -> str | None:
@@ -248,19 +255,39 @@ def _port_check(
     host: str,
     port: int,
     available: bool,
-    own_dashboard: bool = False,
+    own_dashboard: Any = False,
     served_home: str | None = None,
     expected_home: Path | None = None,
 ) -> dict[str, Any]:
     target = f"{host or '127.0.0.1'}:{port}"
     if available:
         return _check("dashboard_port", PASS, f"dashboard port {target} is available")
+    # The identity is the server's own /health payload, so the build facts below
+    # name the checkout the *server* runs, not the caller's (t_0657eb91). A
+    # legacy bool from an injected probe carries no build facts.
+    identity = own_dashboard if isinstance(own_dashboard, dict) else None
+    build_suffix = ""
+    if isinstance(identity, dict):
+        build = identity.get("build")
+        if isinstance(build, dict):
+            checkout = build.get("checkout") or "unknown"
+            commit = str(build.get("commit") or "")[:12] or "unknown"
+            build_suffix = f" (server checkout {checkout} at {commit}"
+            behind = build.get("behind_origin_master")
+            if isinstance(behind, int) and behind > 0:
+                build_suffix += f", {behind} commit(s) behind its origin/master"
+            if build.get("dirty") is True:
+                build_suffix += ", dirty tree"
+            build_suffix += ")"
+        else:
+            build_suffix = " (the server did not report its build checkout)"
     if own_dashboard and served_home:
         if expected_home is not None and _same_path(served_home, expected_home):
             return _check(
                 "dashboard_port",
                 PASS,
-                f"Benchy dashboard already running on {target} (home {served_home})",
+                f"Benchy dashboard already running on {target} (home {served_home})"
+                f"{build_suffix}",
             )
         if expected_home is not None:
             return _check(
@@ -268,7 +295,7 @@ def _port_check(
                 WARN,
                 f"{target} is in use by a Benchy dashboard serving another home "
                 f"({served_home}); this home is {expected_home}; stop that instance "
-                "or run `benchy up --port <other>`",
+                f"or run `benchy up --port <other>`{build_suffix}",
                 required=False,
             )
     if own_dashboard:
@@ -278,7 +305,8 @@ def _port_check(
         return _check(
             "dashboard_port",
             WARN,
-            f"{target} is in use by a Benchy dashboard that did not report its home{suffix}",
+            f"{target} is in use by a Benchy dashboard that did not report its home"
+            f"{suffix}{build_suffix}",
             required=False,
         )
     return _check(
@@ -409,7 +437,7 @@ def run_doctor(
     *,
     docker_probe: Callable[[], bool] | None = None,
     port_probe: Callable[[str, int], bool] | None = None,
-    identity_probe: Callable[[str, int], bool] | None = None,
+    identity_probe: Callable[[str, int], Any] | None = None,
     served_home_probe: Callable[[str, int], str | None] | None = None,
     home_probe: Callable[[Path], bool] | None = None,
     model_probe: Callable[[Settings], dict[str, Any]] | None = None,
@@ -428,14 +456,17 @@ def run_doctor(
     build_probe = build_probe or build_info.build_identity
 
     available = bool(port_probe(host, port))
-    own_dashboard = False if available else bool(identity_probe(host, port))
-    # Only ask *which* home it serves once the listener proved it is Benchy: an
-    # occupied port with a foreign listener costs one request, not two.
+    # Keep the payload, not just its truthiness: the port check names the
+    # server's build checkout from it (t_0657eb91). Only ask *which* home it
+    # serves once the listener proved it is Benchy: an occupied port with a
+    # foreign listener costs one request, not two.
+    identity = False if available else identity_probe(host, port)
+    own_dashboard = bool(identity)
     served_home = served_home_probe(host, port) if own_dashboard else None
     checks = [
         _python_check(),
         _docker_check(runtime, bool(docker_probe())),
-        _port_check(host, port, available, own_dashboard, served_home, settings.home),
+        _port_check(host, port, available, identity, served_home, settings.home),
         _home_check(settings.home, bool(home_probe(settings.home))),
         _models_check(model_probe(settings)),
         _stale_checkout_check(build_probe()),

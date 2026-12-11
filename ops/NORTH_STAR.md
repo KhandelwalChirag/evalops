@@ -11,10 +11,10 @@ change, and no two cards write the same numbers twice.
 | Verified trial | A trial with a bundle that `benchy verify` accepts | demo only (2026-12-02) | every scored trial |
 | Real-agent PASS | Scored PASS on a healthy task with a real model | 10 (handoff: 3 of 10) — 2026-12-09, ledger below (handoff bullets re-cited 2026-12-10, §Record correction) | 1, then 10 |
 | Zero-touch PASS | PASSes whose bundle came from `benchy handoff evaluate`, not from a hand-written `benchy run start` | 3 of 3 new PASSes (2026-12-09, `run_7274df5d63d23f47`); 0 of the 7 earlier PASSes backfilled | 100% of new PASSes |
-| Onboarding success | Unseen repos that reach a frozen manifest without a human fix | 0 of 10 unseen public repos (2026-12-09, §Measured 2026-12-09) | >70% |
-| Time to first trial | Repo URL → first completed trial | unmeasured for unseen repos (2026-12-09: 0 of 10 reached a run; every `time_to_first_trial_s` is `null`) | <15 min |
+| Onboarding success | Unseen repos that reach a frozen manifest without a human fix | 0 of 10 unseen public repos (2026-12-11, `5c9f2a4`, §Measured 2026-12-11) | >70% |
+| Time to first trial | Repo URL → first completed trial | unmeasured for unseen repos (2026-12-11: 0 of 10 reached a run; median `time_to_first_trial_s` is `null`) | <15 min |
 | Exclusion integrity | Exclusions with class + reason + evidence | enforced by tests | 100% |
-| External proof | Public repos onboarded / case studies with bundles | 0 of 10 attempted; 0 case studies (2026-12-09) | 3 / 1 |
+| External proof | Public repos onboarded / case studies with bundles | 0 of 10 attempted; 0 case studies (2026-12-11) | 3 / 1 |
 
 `produced_by: handoff` = verified bundle from `benchy handoff evaluate` with no
 human-authored `benchy run start`; `produced_by: manual` = hand-written
@@ -501,3 +501,61 @@ mention and installs a different product).
 
 Cost: `UNKNOWN` for every call in both parts (NIM exposes no price); the runs
 render `cost_status=UNKNOWN` and never `$0.00`.
+
+## Measured 2026-12-11 — onboarding rate on shipped master (0/10)
+
+Measured by `qa` on card `t_b8346527`, one attempt per repo, zero retries.
+Measurement tree: `/home/devstop/benchy-service` @
+`5c9f2a4ddb49cdf9136e4170af50dfdf648bc8f6`, `git status --porcelain` empty,
+`ops/bin/benchy-service status` = `SETTLED (server HEAD == origin/master)`,
+`benchy 2.1.0 (commit 5c9f2a4ddb49)`, Docker 29.7.2. The service was moved there
+by `benchy-service update` + `restart` before the sweep; the previous server was
+running the shared human checkout 88 commits behind.
+
+**Denominator unchanged:** E1d's 10 repos from
+`ops/reports/qa/2026-W50-E1-zero-touch.json` (sha256
+`62f6f69f56fff662d6553067d55e21a683fbd9ce3c2e17fc89807bad18b537a3`,
+recomputed). No substitution, addition or removal; no `benchy run start` in any
+of the 10 commands; no `fixture-model`; 0 run rows created.
+
+**Headline: `reached_frozen` 0 / 10, `verified_bundle` 0 / 10.**
+`time_to_first_trial`: **unmeasured** — none of the 10 repos produced a run, so
+`median time_to_first_trial_s` is `null` (0 numeric samples; a finding, not a
+formatting artifact). All 10 verdict artifacts were recomputed from disk and
+10/10 `sha256` matched.
+
+| # | repo @ commit | outcome | stage | gates |
+|---|---|---|---|---|
+| 1 | OpenHands @ `4788dd6` | BLOCKED | gates | 7/9 |
+| 2 | goose @ `fa09753` | UNSUPPORTED | scan | 0/0 |
+| 3 | kilocode @ `13c0268` | UNSUPPORTED | scan | 0/0 |
+| 4 | gemini-cli @ `8ba1fdb` | BLOCKED | gates | 7/9 |
+| 5 | qwen-code @ `498d0f7` | UNSUPPORTED | scan | 0/0 |
+| 6 | crush @ `5303294` | UNSUPPORTED | scan | 0/0 |
+| 7 | plandex @ `e2d7720` | UNSUPPORTED | scan | 0/0 |
+| 8 | Agentless @ `5ce5888` | UNSUPPORTED | scan | 0/0 |
+| 9 | smolagents @ `628ee5c` | UNSUPPORTED | repair | 4/9 |
+| 10 | moatless-tools @ `e47eab2` | UNSUPPORTED | scan | 0/0 |
+
+**Delta vs E1d (same denominator, same arm):** OpenHands 4/9 → 7/9 (install,
+build_reproducible and headless_boot now pass on the deterministic baseline);
+gemini-cli 7/9 → 7/9; smolagents 7/9 → 4/9 (F3); moatless-tools 6/9 → refused at
+scan. **The rate did not move.**
+
+Findings filed from the sweep, evidence only: `t_0f484298` (`one_task` runs an
+entrypoint binary the install gate never provides — exit 127 — the last gate for
+2 of 10 repos), `t_3cece770` (the assistant-fallback path bypasses the E2c
+classifier, so 2 of 10 gate-level BLOCKED rows report `classification {}`), and
+F3/F4 in the report (an assistant-authored install recipe can be worse than the
+baseline; an invalid-extra install failure misses R01).
+
+Real-agent PASS (`10 (handoff: 3 of 10)`) and Zero-touch PASS (`3 of 3`) do not
+move: this sweep produced no PASS and no bundle.
+
+Evidence: `ops/reports/qa/2026-W50-onboarding-rate.md` (sha256
+`00287690f944f6f19c8f5cd13194f57fff5a6796b3ccd76cfc104c099124940b`) and
+`ops/reports/qa/2026-W50-onboarding-rate.json` (sha256
+`bdc64b94835a45212c67fe4f1fed3b3d8dc21aa5a5d4835852497115b2e36076`), committed
+here. Cost: `UNKNOWN` for every call (NIM exposes no price); no `$0.00` is
+rendered.
+

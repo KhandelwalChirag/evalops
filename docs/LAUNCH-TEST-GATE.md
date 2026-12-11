@@ -21,7 +21,7 @@ recorded gap, not a pass.
 |---|---|---|---|
 | Full suite | `pytest -q` | CI `test` job (Python 3.11/3.12/3.13) | any test failure |
 | Docker integration | `pytest tests/test_docker_integration.py -q` | CI `docker` job on the runner daemon | daemon/container/verifier failure |
-| Browser E2E | `pytest tests/launch/test_browser_e2e.py -q` | CI `browser-e2e` job (Playwright + Chromium) | guided setup → run → evidence regression |
+| Browser E2E | `pytest tests/launch/test_browser_e2e.py -q` | CI `browser-e2e` job (Playwright + Chromium), and the `local-ci` pytest step on a gate host with the browser stack | guided setup → run → evidence regression |
 | Install matrix | `bash scripts/launch/install_matrix.sh` | CI `install-matrix` job (Linux + macOS × 3.11/3.12/3.13) | install/entry-point/doctor failure |
 | WSL parity | `python scripts/launch/install_matrix.py --check --platform wsl --json` | CI `install-wsl-parity` job | installer WSL contract drift |
 | Upgrade/migration | `pytest tests/launch/test_upgrade_v2_state.py -q` | CI `launch-gate` job | v2.0.0 state no longer opens/reports/verifies |
@@ -130,7 +130,15 @@ browser E2E needs a launchable Playwright browser: pip install -e '.[dev,e2e]' &
 A driver that cannot start is an unavailable browser, so it is a skip. Before
 2026-12-10 it was an **error** (`libatomic.so.1` missing on the WSL host), which
 made the nightly gate red for three tests that never ran (`t_f356483c`). These
-skips are gaps and are listed in section 8.
+skips are gaps and are listed in section 10.
+
+The merge-authorising `local-ci` gate installs `".[dev,e2e]"`, so it executes
+this arm instead of skipping it. Playwright and Chromium stay host prerequisites
+(the two commands above): the gate never downloads them. A gate host without the
+stack records the named skip in the gate log, which is a recorded gap rather than
+a pass. If the arm starts skipping after a Playwright bump, the repair is
+`playwright install --with-deps chromium` on the gate host — host state, never a
+repo change.
 
 ---
 
@@ -319,9 +327,13 @@ they are the launch claims that previously had no automated gate.
 
 ## 10. Honest gaps
 
-1. **Browser E2E is skipped locally in this workspace** because Playwright and a
-   Chromium binary are not installed and network installs are out of scope. CI
-   installs them; the gap is real until the CI job runs.
+1. **Browser E2E is skippable on a gate host without the browser stack.** This
+   host has had Playwright and Chromium since 2026-12-10 and `local-ci` installs
+   `".[dev,e2e]"`, so the merge-authorising gate runs the arm. The residual gap is
+   the host that lacks them: it records the named skip in the gate log while the
+   `local-ci` success description does not count skips, so the log's pytest
+   summary (e.g. `4 skipped`: the arm's three browser-driven tests plus the
+   by-design live-Modal case) is where a skip is visible.
 2. **WSL is a parity contract in CI, not a real WSL kernel.** A genuine WSL
    install remains a manual launch check.
 3. **macOS is tested in CI, not in this workspace.** The local environment is
