@@ -503,7 +503,11 @@ PY
         age=$(( $(date +%s) - $(date -d "$since" +%s 2>/dev/null || date +%s) ))
         [ "$age" -gt $((DELIVERY_STALE_MIN * 60)) ] || continue
         age_h=$((age / 3600)); age_m=$((age % 3600 / 60))
-        add "Stuck delivery queue: $name ($label) still carries a queued-delivery marker from $(humantime "$since") (${age_h}h ${age_m}m) - it never cleared, so the send's outcome cannot be read from the job record."
+        # No age in the text: the state dedupe compares the bare message, and an
+        # age that ticks every minute made every run look like a new alarm. The
+        # marker's `since` is the stable fact; the age is derived and added by the
+        # reader if wanted.
+        add "Stuck delivery queue: $name ($label) still carries a queued-delivery marker from $(humantime "$since") - it never cleared, so the send's outcome cannot be read from the job record."
       done <<<"${rows:-}"
     fi
   done
