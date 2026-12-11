@@ -340,6 +340,7 @@ elif ! run_gate "fireselftest" env -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAU
   FAILED="fireselftest"
 elif ! run_gate "hostselftest" env -u HOSTAVAIL_OPS_ROOT -u HOSTAVAIL_WEVTUTIL \
     -u HOSTAVAIL_MIN_GAP -u HOSTAVAIL_MAX_EVENTS -u WATCHDOG_HOSTAVAIL \
+    -u HOSTAVAIL_MIN_SCHED_GAP -u HOSTAVAIL_HERMES_HOME -u HOSTAVAIL_LOOKBACK_DAYS \
     -u WATCHDOG_HERMES_HOME -u WATCHDOG_DELIVERY_STALE_MIN \
     bash ops/bin/test-watchdog-host; then
   # ops/bin/test-watchdog-host is the acceptance suite for the host-availability
