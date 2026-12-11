@@ -60,6 +60,14 @@ now_ms() {
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/lc-test.XXXXXX")
 mkdir -p "$T/bin" "$T/home/.local/bin" "$T/root" "$T/log"
+
+# The consecutive-skip alarm (t_94e77611) keeps a durable counter and a marker
+# file. Every sweep invocation in this suite must keep them private: the real
+# cron reads /tmp/benchy-local-ci.skips and /tmp/benchy-local-ci.starved, and a
+# synthetic `host=test` skip moving either one would either fire a false WARNING
+# against the live gate or hide a real one. Same rule as the real sweep.log —
+# this file touches production state at no point.
+export LOCAL_CI_SKIP_STATE="$T/skips.count" LOCAL_CI_SKIP_MARKER="$T/starved"
 OLD=$(( $(date +%s) - 7200 ))   # older than the 45-minute default window
 
 # gh stub. The sweep prepends $HOME/.local/bin, where the real gh lives, so
@@ -388,8 +396,28 @@ case "$cmd" in
   "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
   "pr update-branch")
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
-    cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
-  "pr merge") exit 0 ;;
+    # The nth update of a pass may produce its own new head, so one case can
+    # drive two consecutive updates in a single pass (t_00d8fef7). Cases that
+    # only ever update once keep using view.updated.json.
+    n=$(cat "$FAKE_STATE/ub.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_STATE/ub.n"
+    if [ -f "$FAKE_STATE/view.updated$n.json" ]; then
+      cp "$FAKE_STATE/view.updated$n.json" "$FAKE_STATE/view.json"
+    else
+      cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1
+    fi ;;
+  "pr merge")
+    # merge.fail.once is GitHub refusing a merge whose head went out of date
+    # under `strict` protection; gh names the cause itself and the next attempt
+    # is accepted. merge.fail.notbase is a refusal that is NOT about the base (a
+    # review requirement, say): the pass must stop and surface it, never spend a
+    # second gate on it (lead review of #172).
+    if [ -f "$FAKE_STATE/merge.fail.notbase" ]; then
+      rm -f "$FAKE_STATE/merge.fail.notbase"
+      echo "X Pull request is not mergeable: the base branch policy prohibits the merge." >&2
+      exit 1
+    fi
+    if [ -f "$FAKE_STATE/merge.fail.once" ]; then rm -f "$FAKE_STATE/merge.fail.once"; echo "X Pull request is out of date with base branch master." >&2; exit 1; fi
+    exit 0 ;;
   # The hosted gate (t_cb33cb6e) asks for the `ci` run on the exact head SHA and
   # its jobs. This case is about BEHIND/stale handling, so an unseeded head gets
   # a green hosted run by default; the hosted-gate cases have their own stub.
@@ -429,7 +457,14 @@ printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
 if [ -d "$LOCAL_CI_LOCK" ]; then echo lock-present >> "$FAKE_LOCK_LOG"; else echo no-lock >> "$FAKE_LOCK_LOG"; fi
 sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "$FAKE_STATE/view.json" 2>/dev/null | head -1 >> "$FAKE_GATE_SHA_LOG"
 [ -f "$FAKE_STATE/gate.red" ] && exit 1
-if [ -f "$FAKE_STATE/view.after.json" ]; then cp "$FAKE_STATE/view.after.json" "$FAKE_STATE/view.json"; fi
+# The nth gate of a pass may leave a different merge state behind it, so one
+# case can stale the first gate and leave the second current (t_00d8fef7).
+n=$(cat "$FAKE_STATE/gate.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_STATE/gate.n"
+if [ -f "$FAKE_STATE/view.after$n.json" ]; then
+  cp "$FAKE_STATE/view.after$n.json" "$FAKE_STATE/view.json"
+elif [ -f "$FAKE_STATE/view.after.json" ]; then
+  cp "$FAKE_STATE/view.after.json" "$FAKE_STATE/view.json"
+fi
 exit 0
 GATESTUB
   chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/git" "$S/bin/gate"
@@ -441,6 +476,9 @@ GATESTUB
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" \
       FAKE_LOCK_LOG="$S/lock.state" bash "$SWEEP"
   }
+  # sweep2max <n>: the same pass with an explicit retry budget, so the bound
+  # itself can be asserted (t_00d8fef7).
+  sweep2max() { LOCAL_CI_MAX_ATTEMPTS="$1" sweep2; }
   reset2() {
     rm -rf "$ST" "$S/lock" "$S/sweep.log"
     mkdir -p "$ST"; : > "$S/gh.calls"; : > "$S/gate.calls"; : > "$S/gate.sha"; : > "$S/lock.state"
@@ -452,6 +490,8 @@ GATESTUB
   local H_BEHIND=4444444444444444444444444444444444444444
   local H_UPD=5555555555555555555555555555555555555555
   local H_RED=6666666666666666666666666666666666666666
+  local H_UPD2=7777777777777777777777777777777777777777
+  local H_GREEN2=8888888888888888888888888888888888888888
 
   echo "  a) a BEHIND head is updated first and only the new head is gated"
   # Two actionable PRs: the pass must gate the first and end, never start a
@@ -485,18 +525,100 @@ GATESTUB
   check_has green-merge "pr merge 102" "$(cat "$S/gh.calls")"
   check_has green-merge-match-head "--match-head-commit $H_GREEN" "$(cat "$S/gh.calls")"
 
-  echo "  c) a green whose head fell BEHIND during the gate is discarded, not merged"
+  echo "  c) a green staled by a base move is re-updated and re-gated in the same pass"
+  # The measured dead end (t_00d8fef7): a gate takes 15-23 min and master moves
+  # every ~20-30 min, so a head that was current when its gate started is BEHIND
+  # when it ends. The pass used to discard that green and end, and the next pass
+  # re-picked another PR -- the head that had just paid for a full suite lost its
+  # turn. It must instead update the branch again and re-gate the NEW head while
+  # it still holds the lock, and it must never merge the green that predates the
+  # update.
   reset2
   printf '[{"number":103,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
   printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_BEHIND" > "$ST/view.json"
-  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD" > "$ST/view.updated.json"
-  # A neighbouring merge lands while the gate runs: the gated head is BEHIND now.
-  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_UPD" > "$ST/view.after.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD" > "$ST/view.updated1.json"
+  # A neighbouring merge lands while the first gate runs: that head is BEHIND now.
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_UPD" > "$ST/view.after1.json"
+  # The retry's own update, and a second gate that ends on a current head.
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD2" > "$ST/view.updated2.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD2" > "$ST/view.after2.json"
   out=$(sweep2); rc=$?
   check stale-exit 0 "$rc"
   check_has stale-green-message "stale-green discarded $H_UPD" "$out"
   check_has stale-green-log "stale-green discarded $H_UPD" "$(cat "$S/sweep.log" 2>/dev/null)"
-  check stale-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has stale-retry-log "attempt 1/2 ended on a green that could not merge" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check stale-gated-twice 2 "$(grep -c . "$S/gate.calls")"
+  check stale-first-gate-head "$H_UPD" "$(sed -n 1p "$S/gate.sha")"
+  check stale-second-gate-head "$H_UPD2" "$(sed -n 2p "$S/gate.sha")"
+  check stale-updated-twice 2 "$(grep -c 'pr update-branch 103' "$S/gh.calls")"
+  # The safety property: the green measured before the update is never merged.
+  check stale-old-green-not-merged 0 "$(grep -c -- "--match-head-commit $H_UPD\$" "$S/gh.calls")"
+  check_has stale-retry-merge "--match-head-commit $H_UPD2" "$(cat "$S/gh.calls")"
+  check stale-behind-head-never-gated 0 "$(grep -c "$H_BEHIND" "$S/gh.calls")"
+  [ -d "$S/lock" ] && slk=present || slk=gone
+  check stale-lock-released gone "$slk"
+
+  echo "  f) a merge GitHub refuses on a green head is retried after the base update"
+  # The enum can say BLOCKED/CLEAN while the head is out of date (#166 read
+  # BLOCKED with an unmountably stale green), so the merge itself is the only
+  # honest signal. A refusal must fall into the update+gate path instead of
+  # being retried identically on every tick forever.
+  reset2
+  printf '[{"number":104,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_GREEN2" > "$ST/view.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_GREEN2.json"
+  : > "$ST/merge.fail.once"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD2" > "$ST/view.updated1.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD2" > "$ST/view.after1.json"
+  out=$(sweep2); rc=$?
+  check merge-refused-exit 0 "$rc"
+  check_has merge-refused-log "green unusable (merge rc=1)" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has merge-refused-updated "pr update-branch 104" "$(cat "$S/gh.calls")"
+  check merge-refused-gated-once 1 "$(grep -c . "$S/gate.calls")"
+  check merge-refused-gate-head "$H_UPD2" "$(sed -n 1p "$S/gate.sha")"
+  check_has merge-refused-final "--match-head-commit $H_UPD2" "$(cat "$S/gh.calls")"
+
+  echo "  f2) a refusal that is not about the base ends the pass: no second gate"
+  # The lead's change request on #172: exit 1 from `gh pr merge` is also a review
+  # requirement, a protection race, a rate limit or a network blip. Only gh's own
+  # base-moved words may spend a second gate; anything else must stop the pass
+  # with the message verbatim, so the refusal is visible instead of retried.
+  reset2
+  printf '[{"number":105,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_GREEN2" > "$ST/view.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_GREEN2.json"
+  : > "$ST/merge.fail.notbase"
+  out=$(sweep2); rc=$?
+  check merge-notbase-exit 0 "$rc"
+  check_has merge-notbase-log "not the base, not retrying" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has merge-notbase-words "base branch policy prohibits the merge" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check merge-notbase-no-update 0 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+  check merge-notbase-no-gate 0 "$(grep -c . "$S/gate.calls")"
+
+  echo "  g) the retry is bounded: LOCAL_CI_MAX_ATTEMPTS=1 keeps the old one-gate pass"
+  reset2
+  printf '[{"number":108,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_BEHIND" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD" > "$ST/view.updated1.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_UPD" > "$ST/view.after1.json"
+  out=$(sweep2max 1); rc=$?
+  check bounded-exit 0 "$rc"
+  check bounded-gate-once 1 "$(grep -c . "$S/gate.calls")"
+  check bounded-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has bounded-log "1 locked attempt(s) each ended on a head that could not merge" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  h) a head pushed during the gate is still a race, not a retry"
+  # #91: the author moved the head. Re-gating it in the same pass would spend a
+  # second suite on a branch nobody has reviewed at that SHA.
+  reset2
+  printf '[{"number":109,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_OLD" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD" > "$ST/view.after1.json"
+  out=$(sweep2); rc=$?
+  check moved-exit 0 "$rc"
+  check moved-gate-once 1 "$(grep -c . "$S/gate.calls")"
+  check moved-no-update 0 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+  check moved-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
 
   echo "  d) the gate never releases the pass lock"
   # The sweep hands its lock identity down instead of having the gate take it
@@ -531,6 +653,166 @@ GATESTUB
 }
 
 test_behind_head_is_updated_before_gating
+
+# ---------------------------------------------------------------------------
+# 20b) test-behind-by-ancestry
+# ---------------------------------------------------------------------------
+# "Is this head behind master?" must be answered by the object graph, never by
+# `mergeStateStatus`. On 2026-12-09 five reviewed PRs (#127 #119 #116 #115 #113)
+# sat at `mergeStateStatus: UNKNOWN` while every head was several commits behind
+# master: the BEHIND arm never fired, and their `local-ci: failure` -- a red that
+# master itself had already fixed -- is terminal, so nothing could move them for
+# nine hours (t_96bf89e5).
+#
+# The decision is exercised against REAL git and REAL commits, with a local bare
+# repo standing in for origin: a stub that answers "behind" proves nothing about
+# a sweep that never asks git at all. The checkout's own
+# refs/remotes/origin/master is deliberately rewound before case (a), so that
+# case only passes if the sweep decides on a freshly fetched base instead of on
+# whatever ref happened to be lying around.
+test-behind-by-ancestry() {
+  local S="$T/ancestry"
+  local ST="$S/state" REPO="$S/repo" ORIGIN="$S/origin.git"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$REPO"
+
+  # --- one real object graph: master is two commits ahead of the PR head ----
+  git init -q --bare "$ORIGIN"
+  git -C "$REPO" init -q
+  git -C "$REPO" symbolic-ref HEAD refs/heads/master
+  # `origin` is a local path: no network and no gh, but `git fetch` is real.
+  git -C "$REPO" config protocol.file.allow always
+  local i
+  for i in 1 2 3 4 5; do
+    printf 'c%s\n' "$i" > "$REPO/head.txt"
+    git -C "$REPO" add head.txt
+    git -C "$REPO" -c user.name=t -c user.email=t@example.invalid commit -q -m "c$i"
+  done
+  local C3 C5 H_NEW
+  C3=$(git -C "$REPO" rev-parse 'master~2')   # the PR head: two commits behind
+  C5=$(git -C "$REPO" rev-parse master)       # the base that head does not contain
+  H_NEW=2222222222222222222222222222222222222222
+  git -C "$REPO" remote add origin "$ORIGIN"
+  git -C "$REPO" push -q origin master:master
+  git -C "$REPO" fetch -q origin master
+  check anc-fixture-behind-by 2 "$(git -C "$REPO" rev-list --count "$C3..origin/master")"
+
+  # gh stub: the same shape as case 20's, plus `pr update-branch` recording that
+  # it was asked and installing the head GitHub creates.
+  cat > "$S/home/.local/bin/gh" <<'GHANC'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    case "$*" in
+      *"--json comments"*) printf '{"comments":[]}\n' ;;
+      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+    esac ;;
+  "pr update-branch")
+    [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
+    cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr merge") exit 0 ;;
+  "run list")
+    prev=""; f=""; hsha=""
+    for a in "$@"; do
+      case "$prev" in
+        --commit) hsha="$a" ;;
+        --branch) f="runs.master.json" ;;
+      esac
+      prev="$a"
+    done
+    if [ -n "$f" ]; then cat "$FAKE_STATE/$f" 2>/dev/null || printf '[]\n'
+    elif [ -n "$hsha" ]; then
+      printf '[{"databaseId":900,"status":"completed","conclusion":"success","headSha":"%s","createdAt":"2026-12-09T01:00:00Z"}]\n' "$hsha"
+    else printf '[]\n'; fi ;;
+  "run view")
+    printf '{"jobs":[{"name":"docker","conclusion":"success"},{"name":"test (3.13)","conclusion":"success"}]}\n' ;;
+  "api repos/"*)
+    sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
+    if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
+    printf '[]\n'; exit 0 ;;
+  *) exit 1 ;;
+esac
+GHANC
+  # Gate stub: records the PR and the head it was handed. No git stub anywhere in
+  # $S/home/.local/bin, so the sweep runs the real binary against $REPO.
+  cat > "$S/bin/gate" <<'GATEANC'
+#!/bin/sh
+printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
+sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "$FAKE_STATE/view.json" 2>/dev/null | head -1 >> "$FAKE_GATE_SHA_LOG"
+exit 0
+GATEANC
+  chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
+
+  sweeper() {
+    HOME="$S/home" LOCAL_CI_ROOT="$REPO" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
+      FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" bash "$SWEEP"
+  }
+  resetA() {
+    rm -rf "$ST" "$S/lock" "$S/sweep.log"; mkdir -p "$ST"
+    : > "$S/gh.calls"; : > "$S/gate.calls"; : > "$S/gate.sha"
+  }
+  # one_pr <number> <head> <merge state, as GitHub reports it>
+  one_pr() {
+    printf '[{"number":%s,"updatedAt":"2026-12-09T00:32:00Z","mergeStateStatus":"%s","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' \
+      "$1" "$3" > "$ST/prs.json"
+    printf '{"headRefOid":"%s","mergeStateStatus":"%s"}\n' "$2" "$3" > "$ST/view.json"
+  }
+
+  echo "  a) mergeStateStatus UNKNOWN + head two commits behind -> update-branch once, stale head not gated"
+  resetA
+  one_pr 127 "$C3" UNKNOWN
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_NEW" > "$ST/view.updated.json"
+  # Leave the checkout believing master is C3. Only a fetch before the decision
+  # can see the two commits the head lacks -- the online shape of #127.
+  git -C "$REPO" update-ref refs/remotes/origin/master "$C3"
+  out=$(sweeper 2>&1); rc=$?
+  check anc-unknown-exit 0 "$rc"
+  check anc-unknown-update-once 1 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+  check_has anc-unknown-update-cmd "pr update-branch 127" "$(cat "$S/gh.calls")"
+  # The stale head is not gated and its status is not even read: a verdict on a
+  # tree that can no longer merge is not information.
+  check anc-stale-not-gated 0 "$(grep -cF "$C3" "$S/gate.sha")"
+  check anc-stale-no-status-read 0 "$(grep -cF "commits/$C3" "$S/gh.calls")"
+  check anc-unknown-new-head-gated "$H_NEW" "$(head -1 "$S/gate.sha")"
+  check_has anc-unknown-log-reason "ancestry" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  b) the same PR with a head that contains master -> no update-branch call"
+  resetA
+  one_pr 128 "$C5" UNKNOWN
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_NEW" > "$ST/view.updated.json"
+  out=$(sweeper 2>&1); rc=$?
+  check anc-current-exit 0 "$rc"
+  check anc-current-no-update 0 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+  # Not "nothing happened": the current head still goes to the gate.
+  check anc-current-gated "$C5" "$(head -1 "$S/gate.sha" 2>/dev/null)"
+
+  echo "  c) an up-to-date head with local-ci: failure is still terminal"
+  resetA
+  one_pr 129 "$C5" UNKNOWN
+  printf '[{"context":"local-ci","state":"failure","created_at":"2026-12-09T00:32:00Z"}]\n' \
+    > "$ST/statuses.$C5.json"
+  out=$(sweeper 2>&1); rc=$?
+  check anc-red-exit 0 "$rc"
+  check anc-red-no-update 0 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+  check anc-red-not-gated 0 "$(grep -c . "$S/gate.calls")"
+  check_has anc-red-log "local-ci is failure; not gating" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  d) a head this checkout cannot resolve is 'cannot tell', never 'behind'"
+  # The safety half: git's 1 is "no" but 128 is "I do not know", and reading the
+  # latter as BEHIND would update-branch every PR in a checkout that cannot
+  # answer -- a host-time sink, not a gate.
+  resetA
+  one_pr 130 9999999999999999999999999999999999999999 UNKNOWN
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_NEW" > "$ST/view.updated.json"
+  out=$(sweeper 2>&1); rc=$?
+  check anc-unresolvable-exit 0 "$rc"
+  check anc-unresolvable-no-update 0 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+}
+
+test-behind-by-ancestry
 
 # ---------------------------------------------------------------------------
 # 21) test_gate_bound_and_signals
@@ -620,6 +902,9 @@ GITSTUB3
     # exactly the master-wide red that made `fireselftest` look like a timeout
     # misclassification (t_3e220b56).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the landing-order suite (t_94e77611) the gate runs before the
+    # sweep suite. Same reason: no stand-in is a 127 at that step.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
     # ... and the host-availability suite, which the gate now runs after
     # fireselftest (t_4d1721bc). Same 127 trap: without this line every case
     # below reds at hostselftest instead of at its own subject.
@@ -1129,6 +1414,7 @@ UVSWEEP
     # (t_7fa29503); without its stand-in the gate reds at fireselftest after
     # this case's subject has already gone green.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
     # ... and the host-availability suite the gate runs after it (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
@@ -1323,6 +1609,7 @@ UVSTUB6
   # ... and the cron-fire guard suite (t_7fa29503), or the gate dies at
   # fireselftest 127 before the pytest stub below can write its pid file.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
   # ... and the host-availability suite that now runs after it (t_4d1721bc),
   # which would otherwise be the 127 that ends the run.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
@@ -1537,6 +1824,7 @@ GITGUARD
     # ... and the cron-fire guard suite, which the gate runs after the guard
     # suite (t_7fa29503). Its 127 is what makes the green arm below exit 1.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
     # ... and the host-availability suite it now hands over to (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
@@ -1641,6 +1929,7 @@ UVWD
     # ... and the cron-fire guard suite (t_7fa29503), which the gate runs after
     # the worktree-sweep step under test; a missing stand-in reds the green arm.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
     # ... and the host-availability suite after it (t_4d1721bc), same reason.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
@@ -1814,6 +2103,7 @@ UVFIRE
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-shared-checkout-guard"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-worktrees"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-landing-pass"
     # The cron-fire suite stand-in records that it ran and returns the verdict
     # the case wants.
     cat > "$wt/ops/bin/test-cron-fire-guard" <<FIRESUITE
@@ -1978,6 +2268,221 @@ check remedy-green-exit 0 "$rc"
 check_has remedy-green-merge "pr merge 401" "$(cat "$S29/gh.calls")"
 check_has remedy-green-authorised "authorised by local-ci + hosted ci" "$(cat "$S29/sweep.log")"
 
+# ---------------------------------------------------------------------------
+# 31) test-lock-does-not-cover-hosted-wait
+# ---------------------------------------------------------------------------
+# The single-flight lock protects the local suite and nothing else. A landing
+# pass that takes it BEFORE the hosted-CI wait holds it for the hosted wait
+# (20-30 minutes on this host) plus the ~16-minute suite, so the 10-minute
+# `local-ci-sweep` cron -- the designated gate owner -- skips every tick: on
+# 2026-12-09, 15 ticks in a row logged `skipped - already running` against a
+# live holder and nothing was gated for four hours (t_94e77611).
+# `ops/bin/landing-pass.sh` is the only sanctioned sequence (hosted green
+# outside the lock, then lock -> re-check head/ancestry -> gate ->
+# `merge --match-head-commit` -> release). This case drives it against stubs
+# and proves both halves of the contract: the lock is FREE while the pass polls
+# hosted (taken here from the outside, which is exactly what the cron needs),
+# and HELD while the gate runs (still exactly one suite at a time).
+test_lock_does_not_cover_hosted_wait() {
+  local S="$T/landing"
+  local ST="$S/state"
+  local LP="$HERE/landing-pass.sh"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root/ops/reports/ci"
+  # A missing landing pass is the failure this case exists to prevent: the
+  # per-session `pass-*.sh` scripts are not in the repo, so the ordered
+  # sequence has to live in one reviewed file.
+  [ -f "$LP" ] || { echo "  FAIL landing-pass-exists -> missing $LP"; fail=$((fail+1)); return 0; }
+  bash -n "$LP" || { echo "  FAIL landing-pass-syntax -> $LP"; fail=$((fail+1)); return 0; }
+
+  local H=abababab11111111111111111111111111111111
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"state":"OPEN"}\n' "$H" > "$ST/view.json"
+  # gh stub. `pr view` serves the head; `pr merge` records itself (and whether
+  # the pass still held the lock, which it must); the status API decides
+  # whether the pass gates or merges a head the cron already gated.
+  cat > "$S/home/.local/bin/gh" <<'GHLAND'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr merge")
+    printf 'merge lock=%s %s\n' "$([ -d "$FAKE_LOCK" ] && echo present || echo no-lock)" "$*" >> "$FAKE_TRACE"
+    exit 0 ;;
+  "api repos/"*)
+    if [ -f "$FAKE_STATE/statuses.json" ]; then cat "$FAKE_STATE/statuses.json"; else printf '[]\n'; fi ;;
+  *) exit 0 ;;
+esac
+GHLAND
+  # The hosted half of POLICY rule 1, stubbed to be slow the way the real run
+  # is: three calls, `pending` then `pending` then `green`, each recording
+  # whether the pass held the lock AT THAT MOMENT. That record is the case.
+  cat > "$S/bin/hosted-stub.sh" <<'HOSTLAND'
+hosted_verdict() {
+  printf 'hosted lock=%s\n' "$([ -d "$LANDING_LOCK" ] && echo present || echo no-lock)" >> "$FAKE_TRACE"
+  sleep "${FAKE_HOSTED_SLEEP:-0}"
+  n=$(( $(cat "$FAKE_HOSTED_STATE" 2>/dev/null || echo 0) + 1 ))
+  printf '%s\n' "$n" > "$FAKE_HOSTED_STATE"
+  if [ "$n" -ge "${FAKE_HOSTED_GREEN_AT:-3}" ]; then echo green; else echo pending; fi
+}
+hcg_excused() { :; }
+hcg_unexcused() { :; }
+hcg_comment_refusal() { :; }
+HOSTLAND
+  # Gate stub: records that it ran and whether the pass held the lock for it.
+  cat > "$S/bin/gate" <<'GATELAND'
+#!/bin/sh
+printf 'gate lock=%s pr=%s\n' "$([ -d "$LOCAL_CI_LOCK" ] && echo present || echo no-lock)" "$1" >> "$FAKE_TRACE"
+exit 0
+GATELAND
+  chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
+  : > "$S/trace"; : > "$S/gh.calls"; : > "$S/hosted.state"
+
+  # landing_env <trace-file> <hosted-state-file> <sleep>: the pass's environment.
+  landing_env() {
+    printf '%s\n' \
+      HOME="$S/home" FAKE_STATE="$ST" FAKE_TRACE="$1" FAKE_GH_LOG="$S/gh.calls" \
+      FAKE_LOCK="$S/lock" FAKE_HOSTED_STATE="$2" FAKE_HOSTED_SLEEP="$3" \
+      LANDING_ROOT="$S/root" LANDING_LOCK="$S/lock" LANDING_GATE="$S/bin/gate" \
+      LANDING_HOSTED_LIB="$S/bin/hosted-stub.sh" LANDING_HOSTED_POLL=1 \
+      LANDING_LOG="$S/landing.log" LANDING_GH="$S/home/.local/bin/gh"
+  }
+
+  echo "  a) acceptance: the pass polls hosted with the lock free, then gates under it"
+  # shellcheck disable=SC2046
+  env $(landing_env "$S/trace" "$S/hosted.state" 2) bash "$LP" 901 >"$S/out" 2>&1 &
+  local lp=$!
+  # Wait until the pass is inside its hosted wait, then take the lock from the
+  # outside. Before the fix this acquire fails: the pass already owns it.
+  for _ in $(seq 1 200); do grep -q '^hosted' "$S/trace" 2>/dev/null && break; sleep 0.1; done
+  local took=no
+  if lc_acquire "$S/lock"; then took=yes; lc_release "$S/lock" "$LC_RUN" 2>/dev/null || true; fi
+  wait "$lp"; local rc=$?
+  check landing-lock-free-during-hosted-wait yes "$took"
+  check landing-exit 0 "$rc"
+  check landing-hosted-polled 1 "$([ "$(grep -c '^hosted' "$S/trace" 2>/dev/null)" -ge 2 ] && echo 1 || echo 0)"
+  check landing-hosted-never-locked 0 "$(grep -c '^hosted lock=present' "$S/trace" 2>/dev/null || true)"
+  check landing-gate-with-lock 1 "$(grep -c '^gate lock=present' "$S/trace" 2>/dev/null || true)"
+  check_has landing-gate-pr "pr=901" "$(grep '^gate' "$S/trace" 2>/dev/null)"
+  check landing-merge-with-lock 1 "$(grep -c '^merge lock=present' "$S/trace" 2>/dev/null || true)"
+  check_has landing-merge-match-head "--match-head-commit $H" "$(grep '^merge' "$S/trace" 2>/dev/null)"
+  local hosted_idx gate_idx
+  hosted_idx=$(grep -n '^hosted' "$S/trace" | tail -1 | cut -d: -f1)
+  gate_idx=$(grep -n '^gate' "$S/trace" | head -1 | cut -d: -f1)
+  check landing-order-hosted-before-gate yes \
+    "$([ -n "$hosted_idx" ] && [ -n "$gate_idx" ] && [ "$gate_idx" -gt "$hosted_idx" ] && echo yes || echo no)"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check landing-lock-released gone "$lk"
+  check_has landing-log-authorised "authorised by local-ci + hosted ci" "$(cat "$S/landing.log" 2>/dev/null)"
+
+  echo "  b) a head the cron already gated green is merged, not re-gated"
+  # Landing a head the cron gated must not spend another ~16 minutes of host
+  # time: that would starve the cron a second time for no measurement.
+  : > "$S/trace"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-09T01:00:00Z"}]\n' > "$ST/statuses.json"
+  # shellcheck disable=SC2046
+  env $(landing_env "$S/trace" "$S/hosted.state" 0) bash "$LP" 901 >"$S/out2" 2>&1
+  local rc2=$?
+  check landing-green-exit 0 "$rc2"
+  check landing-green-no-gate 0 "$(grep -c '^gate' "$S/trace" 2>/dev/null || true)"
+  check landing-green-merge 1 "$(grep -c '^merge' "$S/trace" 2>/dev/null || true)"
+  [ -d "$S/lock" ] && lk2=present || lk2=gone
+  check landing-green-lock-released gone "$lk2"
+}
+test_lock_does_not_cover_hosted_wait
+
+# ---------------------------------------------------------------------------
+# 32) test-consecutive-skip-alarm
+# ---------------------------------------------------------------------------
+# Silent skipping is how four hours disappeared: every 10 minutes the cron
+# logged `skipped - already running` against a live landing pass and nothing
+# said so out loud (t_94e77611). Three consecutive skips now print
+# `WARNING: N consecutive gate skips; holder pid=... age=...s`, write
+# /tmp/benchy-local-ci.starved, and keep counting; the first tick that gets the
+# lock clears both. The counter is durable across ticks, which is what makes a
+# *consecutive* run measurable at all.
+test_consecutive_skip_alarm() {
+  local S="$T/alarm"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root"
+
+  cat > "$S/home/.local/bin/gh" <<'GHALARM'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr merge") exit 0 ;;
+  "api repos/"*) printf '[]\n' ;;
+  *) exit 0 ;;
+esac
+GHALARM
+  printf '#!/bin/sh\nprintf "%%s\\n" "$1" >> "$FAKE_GATE_LOG"\nexit 0\n' > "$S/bin/gate"
+  chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
+  : > "$S/gh.calls"; : > "$S/gate.calls"
+
+  alarm_sweep() {
+    HOME="$S/home" FAKE_STATE="$ST" FAKE_GH_LOG="$S/gh.calls" \
+      FAKE_GATE_LOG="$S/gate.calls" \
+      LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_SKIP_MARKER="$S/starved" LOCAL_CI_SKIP_STATE="$S/skips" \
+      LOCAL_CI_SKIP_ALARM=3 bash "$SWEEP"
+  }
+  # hold <n>: a live holder (fresh heartbeat, pid not in this namespace -- the
+  # foreign-but-live shape the cron actually sees).
+  hold() {
+    mkdir -p "$S/lock"
+    printf 'pid=999999 run=alarm.%s since=%s beat=%s host=test\n' \
+      "$1" "$(date +%s)" "$(date +%s)" > "$S/lock/owner"
+  }
+  marker() { [ -f "$S/starved" ] && echo present || echo gone; }
+
+  echo "  a) the first two skips stay silent (an overlap is normal here)"
+  hold 1
+  out=$(alarm_sweep); local rc=$?
+  check alarm-skip1-exit 0 "$rc"
+  check alarm-skip1-silent "" "$out"
+  check alarm-skip1-count 1 "$(cat "$S/skips" 2>/dev/null)"
+  check alarm-skip1-no-marker gone "$(marker)"
+
+  echo "  b) the second consecutive skip is still silent"
+  hold 2
+  out=$(alarm_sweep)
+  check alarm-skip2-silent "" "$out"
+  check alarm-skip2-count 2 "$(cat "$S/skips" 2>/dev/null)"
+  check alarm-skip2-no-marker gone "$(marker)"
+
+  echo "  c) acceptance: the third consecutive skip warns and writes the marker"
+  hold 3
+  out=$(alarm_sweep); local rc3=$?
+  check alarm-skip3-exit 0 "$rc3"
+  check_has alarm-skip3-warning "WARNING: 3 consecutive gate skips; holder pid=999999 age=" "$out"
+  check alarm-skip3-age-numeric 1 "$(printf '%s' "$out" | grep -cE 'age=[0-9]+s')"
+  check_has alarm-skip3-logged "WARNING: 3 consecutive gate skips" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check alarm-skip3-marker present "$(marker)"
+  check_has alarm-skip3-marker-text "3 consecutive gate skips" "$(cat "$S/starved" 2>/dev/null)"
+
+  echo "  d) a fourth skip warns again, with its own count"
+  hold 4
+  out=$(alarm_sweep)
+  check_has alarm-skip4-warning "WARNING: 4 consecutive gate skips" "$out"
+
+  echo "  e) acceptance: the first tick that gets the lock clears the marker and count"
+  rm -rf "$S/lock"
+  printf '[{"number":902,"updatedAt":"2026-12-09T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"cccccccc11111111111111111111111111111111","mergeStateStatus":"CLEAN"}\n' > "$ST/view.json"
+  out=$(alarm_sweep); local rc5=$?
+  check alarm-clear-exit 0 "$rc5"
+  check alarm-clear-gate-ran 1 "$(grep -c . "$S/gate.calls" 2>/dev/null || true)"
+  check alarm-clear-marker-gone gone "$(marker)"
+  check alarm-clear-count 0 "$(cat "$S/skips" 2>/dev/null)"
+
+  echo "  f) the count restarts at 1 after the clear"
+  hold 5
+  out=$(alarm_sweep)
+  check alarm-reset-count 1 "$(cat "$S/skips" 2>/dev/null)"
+  check alarm-reset-silent "" "$out"
+}
+test_consecutive_skip_alarm
 
 # 31) test_gate_pins_a_distinct_test_port_and_home
 # ---------------------------------------------------------------------------
@@ -2020,9 +2525,12 @@ GHSTUB30
     "$SHA" "$pr" > "$S/pr.json"
   local wt="$S/root/.worktrees/ci-pr-$pr"
   mkdir -p "$wt/ops/bin"
+  # test-landing-pass is this branch's addition (t_94e77611): the merged gate runs
+  # it as a stage before sweepselftest, and a case that enumerates the stages but
+  # misses it dies at 127 -- the exact trap this file exists to keep out.
   for suite in test-local-ci-sweep test-lead-sweep test-hosted-ci-gate \
       test-watchdog-worktrees test-shared-checkout-guard test-cron-fire-guard \
-      test-watchdog-host test-evening-section; do
+      test-watchdog-host test-evening-section test-landing-pass; do
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/$suite"
   done
 
