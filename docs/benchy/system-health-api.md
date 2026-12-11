@@ -56,7 +56,12 @@ recorded:
   / `inspected   : <dir> …` lines), which reads `/proc/<pid>/cwd` — `/health`
   never carries it.
 - `source` says where the identity came from, and each value means one thing:
-  - `git` — the package sits inside a checkout and live git metadata answered.
+  - `git` — the package root *is* a checkout's top level (`benchy` sits
+    directly under the repository root), so live git metadata is this package's
+    own. A repository that merely **encloses** the package — a git-managed home,
+    a dotfiles repo with a `site-packages` inside it — is not a checkout of this
+    package: it answers `stamped` (with its own build stamp) or `unstamped`, and
+    never that enclosing repository's `HEAD`.
   - `stamped` — the package was installed into `site-packages` (`install.sh` →
     `uv tool` / `pipx` / `pip`) and carries the commit its **build** recorded
     (`benchy/_build_stamp.json`, written by `setup.py`'s `build_py`). `commit`
