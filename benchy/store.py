@@ -971,6 +971,10 @@ class Store:
 
     def delete_harness(self, manifest_id: str) -> None:
         with self._tx() as c:
+            # The attempt log is append-only within a harness's life, not after
+            # it: `retry_gates` renames a manifest id and deletes the old row,
+            # and rows left here would belong to no harness at all.
+            c.execute("DELETE FROM harness_gate_attempts WHERE manifest_id=?", (manifest_id,))
             c.execute("DELETE FROM harnesses WHERE manifest_id=?", (manifest_id,))
 
     # -- benchmarks -------------------------------------------------------
