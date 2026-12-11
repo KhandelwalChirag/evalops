@@ -1983,7 +1983,6 @@ WDSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" \
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
-      "$wt/ops/bin/test-cron-fire-guard" \
       "$wt/ops/bin/test-container-reap" \
       "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host" \
       "$wt/ops/bin/test-watchdog-worktrees"
