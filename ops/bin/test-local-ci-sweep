@@ -1446,10 +1446,8 @@ exit $suite_rc
 SWEEPSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" "$wt/ops/bin/test-lead-sweep" \
       "$wt/ops/bin/test-hosted-ci-gate" "$wt/ops/bin/test-shared-checkout-guard" \
-      "$wt/ops/bin/test-cron-fire-guard"
-    : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"; : > "$REAP_LOG"
       "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host"
-    : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"
+    : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"; : > "$REAP_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_SWEEP_LOG="$SWEEP_LOG" \
       FAKE_REAP_LOG="$REAP_LOG" \
       FAKE_PR_JSON="$S/pr-$pr.json" \
