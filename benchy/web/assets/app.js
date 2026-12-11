@@ -161,6 +161,52 @@ function badge(status) {
   return `<span class="badge ${esc(s)}">${esc(status || "unknown")}</span>`;
 }
 
+/* ------------------------------------------------------------------ */
+/* measurement provenance                                             */
+/* ------------------------------------------------------------------ */
+/*
+ * A fixture arm runs the whole pipeline against the deterministic local model.
+ * It is not a model measurement (ops/NORTH_STAR.md excludes it from every
+ * count), so it is badged and never presented as the latest measurement.
+ * Derived from the recorded arm provider, never from a task label or a run id;
+ * the API's derived `provenance` wins when the server already sent one.
+ */
+function isFixtureModel(model) {
+  const provider = String(model?.provider || "");
+  const endpoint = String(model?.endpoint_id || "");
+  const base = String(model?.base_url || "");
+  return provider === "benchy-fake" || endpoint === "mep_benchy_fake" || base.startsWith("fake://");
+}
+
+function runProvenance(run) {
+  const reported = run?.provenance;
+  if (reported && reported.kind) {
+    return { kind: String(reported.kind), measurement: reported.measurement !== false };
+  }
+  const metadata = run?.spec?.metadata || {};
+  const declared = String(metadata.kind || "").toLowerCase();
+  if (["fixture", "planted", "demo", "mixed"].includes(declared)) return { kind: declared, measurement: false };
+  if (metadata.demo === true) return { kind: "demo", measurement: false };
+  const arms = Array.isArray(run?.spec?.arms) ? run.spec.arms : [];
+  const fixtureArms = arms.filter((arm) => isFixtureModel(arm?.model));
+  if (fixtureArms.length && fixtureArms.length === arms.length) return { kind: "fixture", measurement: false };
+  if (fixtureArms.length) return { kind: "mixed", measurement: false };
+  return { kind: "model", measurement: true };
+}
+
+function provenanceBadge(run) {
+  const prov = runProvenance(run);
+  if (prov.measurement) return "";
+  return `<span class="badge warn" title="Not a benchmark measurement — excluded from every count.">${esc(prov.kind)}</span>`;
+}
+
+function defaultModelRefs(models) {
+  // Never default to the fixture arm: an empty selection falls back to the
+  // first real endpoint model, or stays empty so the arm is an explicit choice.
+  const real = (models || []).filter((model) => !isFixtureModel(model));
+  return real.length ? [real[0].ref] : [];
+}
+
 function trialClass(t) {
   if (t.excluded) return "excluded";
   if (t.verdict === "PASS") return "pass";
@@ -549,6 +595,9 @@ async function renderHome() {
   state.benchmarks = benchmarks.items;
   const activeRuns = runsData.items.filter((run) => RUN_ACTIVE.has(run.status));
   const focus = activeRuns[0] || runsData.items[0] || null;
+  // A fixture/demo/planted run is not a measurement: it may be the newest run,
+  // but the focus line must say so instead of citing it as the latest result.
+  const focusProvenance = focus ? runProvenance(focus) : null;
   let focusEvents = [];
   if (focus) {
     try {
@@ -607,11 +656,13 @@ async function renderHome() {
       <div class="panel panel-body command-now">
         <div class="flex between center wrap gap-8">
           <div><div class="kicker">What is happening now</div><div class="card-title">${focus ? esc(focus.run_id) : "No run yet"}</div></div>
-          ${focus ? badge(focus.status) : '<span class="badge plain">idle</span>'}
+          ${focus ? `${badge(focus.status)}${provenanceBadge(focus)}` : '<span class="badge plain">idle</span>'}
         </div>
         ${focus ? `
           <div class="now-line mt-12"><span class="pulse ${RUN_ACTIVE.has(focus.status) ? "live" : ""}"></span>${esc(latestEventText(focusEvents))}</div>
-          <div class="muted small mt-8">${esc(focus.harness?.name || "harness")} on ${esc(focus.benchmark ? `${focus.benchmark.benchmark_id.replace("bmk_", "")} @${focus.benchmark.version}` : "—")} · ${focus.totals?.passed ?? 0}/${focus.totals?.scored ?? 0} scored · ${fmtCost(focus.totals?.cost_usd, focus.totals?.cost_status, !(focus.totals?.unknown_price_calls))}</div>
+          ${focusProvenance && !focusProvenance.measurement
+            ? `<div class="muted small mt-8">No measurement yet — the newest run is a ${esc(focusProvenance.kind)} run, and a ${esc(focusProvenance.kind)} run is not a benchmark measurement.</div>`
+            : `<div class="muted small mt-8">${esc(focus.harness?.name || "harness")} on ${esc(focus.benchmark ? `${focus.benchmark.benchmark_id.replace("bmk_", "")} @${focus.benchmark.version}` : "—")} · ${focus.totals?.passed ?? 0}/${focus.totals?.scored ?? 0} scored · ${fmtCost(focus.totals?.cost_usd, focus.totals?.cost_status, !(focus.totals?.unknown_price_calls))}</div>`}
           <div class="flex gap-8 mt-12 wrap"><a class="btn btn-small btn-primary" href="#/runs/${encodeURIComponent(focus.run_id)}">${RUN_ACTIVE.has(focus.status) ? "Watch live run" : "Open run"}</a><a class="btn btn-small" href="#/runs">All runs</a></div>
         ` : `
           <div class="now-line mt-12"><span class="pulse"></span>Ready for the first evaluation. The wizard resolves the repo, runs onboarding gates, and starts a measured run.</div>
@@ -825,7 +876,7 @@ function runRow(run) {
   const known = !(run.totals?.unknown_price_calls ?? run.summary?.cost?.unknown_price_calls);
   return `<a class="run-row" href="#/runs/${encodeURIComponent(run.run_id)}">
     <div class="id">${esc(run.run_id)}</div>
-    <div class="what"><div class="name">${esc(harness)} <span class="faint">on</span> ${esc(bench)}</div><div class="meta">${esc(run.spec.task_ids.join(", "))}</div></div>
+    <div class="what"><div class="name">${esc(harness)} ${provenanceBadge(run)} <span class="faint">on</span> ${esc(bench)}</div><div class="meta">${esc(run.spec.task_ids.join(", "))}</div></div>
     <div class="score">${totals.passed ?? 0}<span class="den">/${totals.scored ?? 0}</span> scored <span class="faint">· ${totals.excluded ?? 0} excl</span></div>
     <div class="score">${fmtCost(totals.cost_usd, totals.cost_status, known)}</div>
     <div class="right">${badge(run.status)}</div>
@@ -1007,7 +1058,7 @@ function renderRunShell(gen = state.generation) {
     <div class="run-head">
       <div>
         <div class="eyebrow">Run command</div>
-        <div class="flex center gap-10 wrap"><h1 class="run-id">${esc(run.run_id)}</h1>${badge(run.status)}${run.bundle && run.bundle.verified ? '<span class="badge pass" data-run-verified>evidence verified</span>' : ""}</div>
+        <div class="flex center gap-10 wrap"><h1 class="run-id">${esc(run.run_id)}</h1>${badge(run.status)}${provenanceBadge(run)}${run.bundle && run.bundle.verified ? '<span class="badge pass" data-run-verified>evidence verified</span>' : ""}</div>
         <div class="run-meta">
           <span><span class="kicker">harness</span> ${esc(run.harness?.name || "—")} <span class="faint">${short(run.harness?.content_hash, 10)}</span></span>
           <span><span class="kicker">benchmark</span> ${(run.benchmarks && run.benchmarks.length > 1 ? run.benchmarks.map((b) => b.benchmark_id.replace("bmk_", "")).join(" + ") : (run.benchmark?.benchmark_id || "—"))} <span class="faint">${run.benchmarks && run.benchmarks.length > 1 ? `${run.benchmarks.length} versions` : "@" + esc(run.benchmark?.version || "")}</span></span>
@@ -2232,20 +2283,27 @@ function ensureSetupDefaults() {
   const providers = opts.providers || [];
   if (!form.provider || !providers.some((p) => p.id === form.provider)) {
     const configured = providers.filter((p) => p.model_count > 0);
-    const chosen = configured.find((p) => p.id === "benchy-fake") || configured[0]
+    // Prefer a provider that offers a real model. The fixture provider is only
+    // chosen when nothing else is configured, and its arm is still left empty
+    // below (the fixture is never pre-selected as the model under test).
+    const real = configured.filter((p) => (p.models || []).some((m) => !isFixtureModel(m)));
+    const chosen = real[0] || configured[0]
       || providers.find((p) => p.id === "openai-compatible") || providers[0];
     form.provider = chosen?.id || "";
   }
   const provider = providers.find((p) => p.id === form.provider);
   const models = provider?.models || [];
   if (!form.modelRef) {
-    const preferred = models.find((m) => m.model_id === "fixture-model") || models[0] || (opts.models || [])[0];
-    if (preferred) {
-      form.modelRef = preferred.ref || preferred.model_id;
-      form.modelMode = "configured";
-    } else {
-      form.modelMode = "custom";
-    }
+    // Never pre-select the fixture arm: on a fresh install it is the only
+    // model, and defaulting to it would let Continue start a fixture run
+    // without the operator choosing an arm. A real endpoint model may be
+    // offered; with none the arm stays empty and step 3 refuses with
+    // "A model id is required." until one is chosen explicitly (CLI parity).
+    const preferred = models.find((m) => !isFixtureModel(m));
+    if (preferred) form.modelRef = preferred.ref || preferred.model_id;
+    // Keep the configured-model branch when the provider has models, so the
+    // panel cannot silently flip to the free-text "Other model id" input.
+    form.modelMode = models.length ? "configured" : "custom";
   }
   if (!form.baseUrl) form.baseUrl = provider?.base_url || "";
   if (!form.apiKeyEnv) form.apiKeyEnv = provider?.api_key_env || "";
@@ -2439,6 +2497,7 @@ function setupWarnings() {
     if (version.health && version.health !== "healthy") warnings.push(`${version.benchmark_name} @${version.version} is marked ${version.health}; the planner may exclude tasks with evidence.`);
   });
   if (form.modelMode === "custom" || (model && model.provider !== form.provider)) warnings.push("A custom model endpoint is created for this session. If its price is not registered, cost is reported as unknown — never $0.00.");
+  if (model && isFixtureModel(model)) warnings.push("The selected fixture model is not a measurement: the run is badged a fixture, and its report says it is not a benchmark measurement.");
   return warnings;
 }
 
@@ -2647,9 +2706,10 @@ function setupModelView() {
       ${provider ? `<div class="hint">${esc(provider.selection_hint)}${provider.base_url ? ` · ${esc(provider.base_url)}` : ""}</div>` : ""}
     </div>
     ${models.length ? `<div class="flex between center wrap gap-8 mt-4"><div class="kicker">Model source</div><div class="seg" role="group" aria-label="Model source"><button type="button" data-setup-model-mode="configured" class="${f.modelMode === "configured" ? "active" : ""}">Configured model</button><button type="button" data-setup-model-mode="custom" class="${f.modelMode === "custom" ? "active" : ""}">Other model id</button></div></div>` : ""}
-    ${usesCustom ? `<div class="field mt-12"><label for="setup-model-input">Model id</label><input id="setup-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="vendor/model or fixture-model" value="${esc(f.modelRef)}" /><div class="hint">Sent as <code class="code">model_ref</code>. The provider and base URL are stored with this session.</div></div>` : `<div class="field mt-12"><label for="setup-model-select">Model</label><select id="setup-model-select">${models.map((m) => `<option value="${esc(m.ref)}" ${f.modelRef === m.ref ? "selected" : ""}>${esc(m.model_label || m.model_id)} · ${esc(m.model_id)} · ${costStatusLabel(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}</option>`).join("")}</select><div class="hint">${model ? `${esc(model.label || "")} · ${esc(model.base_url || "base URL from endpoint")} · ${costStatusLabel(model.cost_status ?? (model.price_known ? "KNOWN" : "UNKNOWN"))}` : "Configured endpoint model."}</div></div>`}
+    ${usesCustom ? `<div class="field mt-12"><label for="setup-model-input">Model id</label><input id="setup-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="vendor/model or fixture-model" value="${esc(f.modelRef)}" /><div class="hint">Sent as <code class="code">model_ref</code>. The provider and base URL are stored with this session.</div></div>` : `<div class="field mt-12"><label for="setup-model-select">Model</label><select id="setup-model-select"><option value="" ${f.modelRef ? "" : "selected"}>Choose a model — the fixture is not a measurement</option>${models.map((m) => `<option value="${esc(m.ref)}" ${f.modelRef === m.ref ? "selected" : ""}>${esc(m.model_label || m.model_id)} · ${esc(m.model_id)} · ${costStatusLabel(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}${isFixtureModel(m) ? " · fixture (not a measurement)" : ""}</option>`).join("")}</select><div class="hint">${model ? `${esc(model.label || "")} · ${esc(model.base_url || "base URL from endpoint")} · ${costStatusLabel(model.cost_status ?? (model.price_known ? "KNOWN" : "UNKNOWN"))}` : "Configured endpoint model."}</div></div>`}
     ${usesCustom || f.provider === "openai-compatible" || !provider?.base_url ? `<div class="field"><label for="setup-base-url">Base URL ${f.provider === "openai-compatible" || usesCustom ? "" : "(optional)"}</label><input id="setup-base-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1" value="${esc(f.baseUrl || provider?.base_url || "")}" /><div class="hint">Required for a new endpoint. Presets can fill this in when left empty.</div></div>` : ""}
     <div class="notice ${fake || configuredKey ? "ok" : "warn"} mt-8"><div><strong>${fake ? "No API key required." : configuredKey ? "A key is already configured for this provider." : "No API key detected for this provider."}</strong> ${fake ? "The fixture provider is deterministic and local." : configuredKey ? "Leave the key field blank to reuse it. Supplying a new key replaces the session-scoped reference." : "Enter a key for this session, or name an environment variable that the API host can read."}</div></div>
+    ${isFixtureModel(model) ? `<div class="notice warn mt-8"><div><strong>Fixture model.</strong> The deterministic local model is not a measurement: the run is badged a fixture, and its report header says it is not a benchmark measurement.</div></div>` : ""}
     <label class="check mt-12"><input type="checkbox" id="setup-use-env" ${f.useEnvKey ? "checked" : ""} /><span><span class="name">Use an environment variable instead of a pasted key</span><span class="meta">The API resolves the value at use time; nothing is written to disk.</span></span></label>
     ${f.useEnvKey
       ? `<div class="field mt-12"><label for="setup-api-key-env">API key environment variable</label><input id="setup-api-key-env" type="text" autocomplete="off" spellcheck="false" placeholder="OPENROUTER_API_KEY" value="${esc(f.apiKeyEnv)}" /><div class="hint">Name only — never the secret value.</div></div>`
@@ -2942,7 +3002,7 @@ function bindSetupStep(step) {
     const models = provider?.models || [];
     s.form.baseUrl = provider?.base_url || "";
     s.form.apiKeyEnv = provider?.api_key_env || "";
-    s.form.modelRef = models[0]?.ref || "";
+    s.form.modelRef = models.find((m) => !isFixtureModel(m))?.ref || "";
     s.form.modelMode = models.length ? "configured" : "custom";
     renderSetup(s.sessionId);
   });
@@ -2951,7 +3011,14 @@ function bindSetupStep(step) {
     s.formError = "";
     resetSetupTest();
     s.form.modelMode = button.dataset.setupModelMode;
-    if (s.form.modelMode === "configured") s.form.modelRef = setupProvider()?.models?.[0]?.ref || s.form.modelRef;
+    if (s.form.modelMode === "configured") {
+      // Keep an explicit arm choice; never let the mode toggle auto-pick the
+      // fixture just because it is first in the provider's model list.
+      const configured = setupProvider()?.models || [];
+      if (!configured.some((m) => m.ref === s.form.modelRef)) {
+        s.form.modelRef = configured.find((m) => !isFixtureModel(m))?.ref || "";
+      }
+    }
     renderSetup(s.sessionId);
   }));
   $("#setup-use-env")?.addEventListener("change", (event) => {
@@ -3573,8 +3640,10 @@ async function renderHandoff() {
     if (!h.taskOptions) h.taskOptions = selected?.tasks || [];
     if (!h.tasks.length) h.tasks = (h.taskOptions || []).map((t) => t.task_id);
     if (!h.models.length) {
-      const fixture = state.models.filter((m) => m.model_id === "fixture-model").map((m) => m.ref);
-      h.models = fixture.length ? fixture : (state.models[0] ? [state.models[0].ref] : []);
+      // Never pre-select the fixture arm: a handoff plan must name a real model
+      // or leave the arm empty for an explicit choice (the CLI already refuses
+      // to default to fixture-model).
+      h.models = defaultModelRefs(state.models);
     }
   }
   const app = pageHost(gen);
@@ -3800,6 +3869,10 @@ async function renderNewRun(query) {
   const [harnesses, benchmarks, models] = await Promise.all([api("/harnesses"), api("/benchmarks"), api("/models")]);
   const app = pageHost(gen);
   if (!app) return;
+  // No model is pre-selected on a fresh plan; the only default is the first
+  // real endpoint model (never the fixture arm), so a fixture run has to be an
+  // explicit choice.
+  const defaultModelRef = defaultModelRefs(models.items)[0] || "";
   const frozen = harnesses.items.filter((h) => h.status === "frozen");
   const bmvs = benchmarks.items.flatMap((b) => b.versions.map((v) => ({ ...v, benchmark: b.benchmark, tasks: b.latest?.version?.benchmark_version_id === v.benchmark_version_id ? b.latest.tasks : [] })));
   state.harnesses = frozen; state.benchmarks = benchmarks.items; state.models = models.items;
@@ -3823,7 +3896,7 @@ async function renderNewRun(query) {
         <div class="card mt-16">
           <div class="kicker">Models</div>
           <div class="card-sub mb-12">All model calls go through a per-trial gateway. Unknown price is explicit and token caps still enforce the budget.</div>
-          ${models.items.map((m) => `<label class="check mb-6"><input type="checkbox" name="model" value="${esc(m.ref)}" ${m.model_id === "fixture-model" ? "checked" : ""} /><span class="grow"><span class="name">${esc(m.model_label || m.model_id)}</span><span class="meta">${esc(m.model_id)} · ${esc(m.provider)} · ${costStatusOf(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN")) === "UNKNOWN" ? "price unknown" : `${m.pricing?.input_per_1m ?? m.input_per_1m ?? "?"}/${m.pricing?.output_per_1m ?? m.output_per_1m ?? "?"} per 1M`} · ${esc(m.pricing_source)}</span></span>${costBadge(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}</label>`).join("")}
+          ${models.items.map((m) => `<label class="check mb-6"><input type="checkbox" name="model" value="${esc(m.ref)}" ${m.ref === defaultModelRef ? "checked" : ""} /><span class="grow"><span class="name">${esc(m.model_label || m.model_id)}</span><span class="meta">${esc(m.model_id)} · ${esc(m.provider)} · ${costStatusOf(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN")) === "UNKNOWN" ? "price unknown" : `${m.pricing?.input_per_1m ?? m.input_per_1m ?? "?"}/${m.pricing?.output_per_1m ?? m.output_per_1m ?? "?"} per 1M`} · ${esc(m.pricing_source)}</span></span>${costBadge(m.cost_status ?? (m.price_known ? "KNOWN" : "UNKNOWN"))}</label>`).join("")}
         </div>
         <div class="card mt-16">
           <div class="kicker">Controls</div>

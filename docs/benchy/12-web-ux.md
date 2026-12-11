@@ -237,6 +237,10 @@ Confirmations show the blast radius and whether the measurement changes.
 
 ## 7. Report
 
+- **Measurement** header line: `yes — every arm is a real model`, or
+  `no — <fixture|demo|planted> … not a benchmark measurement, excluded from
+  every count`; derived from the recorded arm provider (`report.json`:
+  `run.measurement` + `run.provenance.kind`)
 - score with denominator integrity
 - per-task table
 - per-trial states
@@ -380,7 +384,12 @@ The landing page reads live state only:
   observation API (`/api/v1/system/health`, `/api/v1/system/capacity`) with the
   older `/api/v1/health` signal as a fallback.
 - **What is happening now** shows the newest meaningful non-log event from the
-  most relevant active run (or the newest run when idle).
+  most relevant active run (or the newest run when idle). A run that is not a
+  measurement — a fixture arm, the demo, or a planted self-test probe — carries
+  a `fixture` / `demo` / `planted` badge from `/api/v1/runs`' derived
+  `measurement` + `provenance`, and the focus line then reads **no measurement
+  yet** instead of citing its score; the same badge marks that run's row in
+  **Active and recent runs** and its run page header.
 - **Active and recent runs** separates active statuses from terminal runs.
 - **System health & issues** uses `/api/v1/system/health` and
   `/api/v1/system/issues?limit=200` when T6 is present. It shows the top-level
@@ -412,7 +421,11 @@ Five steps with Back/Next and a durable session:
    model id, base URL when needed, and an API key **password** field or an
    environment-variable name. The UI shows only `key_present` / provider key
    state. The key is cleared from client state after the session is created and
-   is never rendered back.
+   is never rendered back. No arm is pre-selected: a real endpoint model may be
+   offered, but on a fixture-only install the select starts empty and Continue
+   asks for an explicit choice (`A model id is required.`), exactly like the CLI.
+   The fixture option is labelled `fixture (not a measurement)` and explains that
+   the run it starts is not a benchmark measurement.
 4. **Assistant harness** — Claude Code / Codex / OpenCode / built-in, with
    honest `installed` status and `selection_hint` from the API. The step
    explains that the assistant explores the repository and helps with the

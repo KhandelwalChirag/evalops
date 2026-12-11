@@ -295,6 +295,11 @@ def test_guided_run_reaches_verified_evidence(live_server, page):
     # remaining panel in order. The last click lands on Review and start.
     _advance(page, "Repository")
     _advance(page, "Benchmark and scope")
+    # Step 3 must not pre-select the fixture arm: on this fixture-only host the
+    # model select starts empty, so Continue is refused until the operator
+    # chooses the fixture explicitly (card t_f93c3d33).
+    expect(page.locator("#setup-model-select")).to_have_value("")
+    page.locator("#setup-model-select").select_option("mep_benchy_fake::fixture-model")
     _advance(page, "Model and provider")
     _advance(page, "Assistant harness")
 

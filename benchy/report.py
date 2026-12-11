@@ -25,7 +25,7 @@ from benchy.costing import (
     display_cost,
     normalize_status,
 )
-from benchy.domain import Checkpoint, Run, Trial
+from benchy.domain import Checkpoint, Run, Trial, run_provenance
 from benchy.hashing import canonical_json, now, sha256_bytes, sha256_file, sha256_json
 from benchy.states import FailureClass, RunStatus, TrialState, Verdict
 from benchy.store import Store
@@ -332,11 +332,20 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         if not submitted_build
         else build_info.same_build(submitted_build, build) is True
     )
+    # Whether these numbers measure a model at all (a fixture arm, a planted
+    # probe, or the demo does not); derived from the frozen arm provider so it
+    # cannot be relabelled by a task, a card, or a run id.
+    provenance = run_provenance(run)
     sealed = {
         "run_id": run.run_id,
         "project_id": run.project_id,
         "status": run.status.value,
         "spec_hash": run.spec.spec_hash,
+        # Whether these numbers measure a model at all. False for a fixture arm,
+        # a planted probe, or the demo; derived from the frozen arm provider so
+        # it cannot be relabelled by a task, a card, or a run id.
+        "measurement": provenance["measurement"],
+        "provenance": provenance,
         "harness_manifest_id": run.spec.harness_manifest_id,
         "benchmark_version_id": run.spec.arms[0].benchmark_version_id if run.spec.arms else "",
         "benchmark_digest": benchmark.digest if benchmark else "",
@@ -829,6 +838,28 @@ def reproduce_command(run: Run) -> str:
     )
 
 
+_MEASUREMENT_LABELS = {
+    "fixture": "fixture arms, the deterministic local model",
+    "planted": "a planted self-test probe",
+    "demo": "the fixture demo",
+    "mixed": "mixed fixture and real-model arms",
+}
+
+
+def _measurement_header(run_block: dict[str, Any]) -> str:
+    """The report's first claim: is this a measurement, and of what?"""
+
+    provenance = run_block.get("provenance") or {}
+    kind = str(provenance.get("kind") or "")
+    if run_block.get("measurement", True):
+        return "**Measurement:** yes — every arm is a real model"
+    label = _MEASUREMENT_LABELS.get(kind, f"{kind or 'unnamed'} arms")
+    return (
+        f"**Measurement:** no — {label}; not a benchmark measurement, "
+        "excluded from every count"
+    )
+
+
 def render_markdown(summary: dict[str, Any], run: Run) -> str:
     d = summary["denominator"]
     cost = summary["cost"]
@@ -836,6 +867,7 @@ def render_markdown(summary: dict[str, Any], run: Run) -> str:
     lines.append(f"# Benchy report — {run.run_id}")
     lines.append("")
     lines.append(f"**Status:** {summary['run']['status']}  ")
+    lines.append(f"{_measurement_header(summary['run'])}  ")
     lines.append(f"**Harness:** `{summary['run']['harness_manifest_id']}`  ")
     lines.append(f"**Benchmark:** `{summary['run']['benchmark_version_id']}`  ")
     lines.append(f"**Runtime:** {summary['run']['runtime'] or 'unknown'}"

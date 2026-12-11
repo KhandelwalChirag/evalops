@@ -34,7 +34,12 @@ def test_web_has_handoff_route_and_entry():
     assert "benchmark_family" in APP
     assert "handoff/runs/" in APP
     # Model checkboxes submit endpoint refs (mep_...), never bare model ids.
-    assert 'state.models.filter((m) => m.model_id === "fixture-model").map((m) => m.ref)' in APP
+    # The handoff default is the shared `defaultModelRefs()` helper (t_f93c3d33:
+    # it must never pre-select the fixture arm, so the old fixture-first default
+    # that this line used to pin is gone), and it still yields endpoint refs.
+    assert "h.models = defaultModelRefs(state.models)" in APP
+    assert "function defaultModelRefs(models)" in APP
+    assert "return real.length ? [real[0].ref] : [];" in APP
 
 
 def test_web_exposes_checkpoints_and_repair():
