@@ -178,5 +178,21 @@ OUT=$(run_api "$T/g" 1 "$T/no-such-checkout"); RC=$?
 check "g: api already up -> silent, rc=0" "0|" "$RC|$OUT"
 check "g: api already up -> no start attempt" "0" "$(up_calls "$T/g")"
 
+# m) A start that never produced a log must say exactly that: the log path is
+# unwritable, so nothing was launched. The message must not send the reader to a
+# log that does not exist, and must not claim the API "did not start" — the same
+# misdiagnosis class this card exists to kill.
+mkdir -p "$T/m"
+OUT=$(env -u BENCHY_SERVICE_ROOT -u BENCHY_SERVICE_DIR -u BENCHY_SHARED_CHECKOUT \
+  WSL_DISTRO_NAME=test "BENCHY_SERVICE_DIR=$SVC" "BENCHY_SHARED_CHECKOUT=$T/shared" \
+  "BENCHY_SERVICE_PORT=8899" "BENCHY_UP_LOG=$T/m/missing/up.log" \
+  "STUB_STATE=$T/m" "STUB_HEALTHY_FROM=999" "PATH=$BIN:$PATH" \
+  "WATCHDOG_STATE=$T/m/watchdog.state" bash "$WATCHDOG" --api-only 2>&1); RC=$?
+check "m: no log produced -> names the log and says the start never ran" \
+  "0|Benchy API: the start command produced no log at $T/m/missing/up.log — it never ran, so the API was not started (root $SVC)." \
+  "$RC|$OUT"
+check "m: no log produced -> never says 'API is down and did not start'" "0" \
+  "$(grep -c 'API is down and did not start' <<<"$OUT")"
+
 echo "== pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
