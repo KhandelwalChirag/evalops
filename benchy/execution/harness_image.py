@@ -552,7 +552,7 @@ def render_harness_dockerfile(
     base_image: str,
     install: HarnessInstallPlan,
     base_user: str = "",
-    overlay_runs: Sequence[str] = (),
+    overlay_runs: Sequence[str] | None = None,
 ) -> str:
     """The derived recipe: base image + the install layer + the exec-user restore.
 
@@ -562,6 +562,12 @@ def render_harness_dockerfile(
     and the exec-user restore tail stay runtime-authored, so an overlay can
     neither drop the harness from the image nor escalate past the base image's
     user. The overlay's own ``FROM`` is not passed in — it is never re-emitted.
+
+    ``None`` means the overlay carries no ``Dockerfile``, so the generated
+    install ``RUN`` applies. An empty sequence means a ``Dockerfile`` is present
+    and the install slot is *empty*: the overlay owns the layer and installs
+    nothing, so the generated install ``RUN`` is not emitted — the recipe must
+    stay a pure function of the overlay bytes.
     """
     lines = [
         f"FROM {base_image}",
@@ -575,11 +581,13 @@ def render_harness_dockerfile(
                 "WORKDIR /opt/benchy-harness",
             ]
         )
-    overlay_runs = [str(run).strip() for run in overlay_runs if str(run).strip()]
-    if overlay_runs:
+    if overlay_runs is not None:
         # The overlay *is* the install layer; its runtime check (if any) is the
         # overlay author's, and the generated install command is not emitted.
-        lines.extend(f"RUN {run}" for run in overlay_runs)
+        # An empty list is a present-but-zero-RUN Dockerfile: the slot stays
+        # empty rather than falling back to the manifest's install.
+        runs = [str(run).strip() for run in overlay_runs if str(run).strip()]
+        lines.extend(f"RUN {run}" for run in runs)
     else:
         run = install.command
         if install.runtime_check:
@@ -640,8 +648,13 @@ def _materialise_overlay_build_root(
         ) from exc
 
 
-def _overlay_run_payloads(overlay_root: Path, base_image: str) -> list[str]:
+def _overlay_run_payloads(
+    overlay_root: Path, base_image: str
+) -> list[str] | None:
     """Validated ``RUN`` payloads of the overlay Dockerfile (§1.2, §1.5).
+
+    ``None`` = no ``Dockerfile`` (generated install applies); ``[]`` = a
+    ``Dockerfile`` is present with no ``RUN``, so the install slot is empty.
 
     A tree that fails the rules is a hard error carrying the §1.2 code: the
     build never falls back to the generated install layer for an overlay the
@@ -800,7 +813,9 @@ def prepare_harness_image(
         ) as tmp, tempfile.TemporaryDirectory(prefix="benchy-overlay-") as overlay_tmp:
             context = Path(tmp)
             overlay_root: Path | None = None
-            overlay_runs: list[str] = []
+            # None = no overlay Dockerfile (generated install applies); [] = a
+            # Dockerfile is present with no RUN, so the install slot is empty.
+            overlay_runs: list[str] | None = None
             if overlay_digest:
                 overlay_root = _materialise_overlay_build_root(
                     overlay_store, overlay, Path(overlay_tmp)

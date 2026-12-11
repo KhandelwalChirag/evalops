@@ -241,6 +241,79 @@ def test_overlay_dockerfile_takes_the_install_slot_and_sets_image_identity(tmp_p
     assert built["dockerfile"] == plain_dockerfile
 
 
+def test_from_only_overlay_dockerfile_empties_the_install_slot(tmp_path):
+    """§1.5: a present ``Dockerfile`` owns the slot even with zero ``RUN``s.
+
+    The rule keys on the file's presence, never on how many payloads survived
+    validation: an overlay that names no package installs nothing, and the
+    generated install ``RUN`` must not silently come back. Otherwise a repair
+    that deletes its last ``RUN`` falls back to the manifest's install layer
+    (typically the layer that was broken) while ``metadata.overlay.digest``
+    still claims the overlay is the setup identity.
+    """
+    root = tmp_path / "overlay"
+    write_overlay_file(root, "Dockerfile", f"FROM {BASE}\n", base_image=BASE)
+    block = overlay_metadata(root, base_image=BASE)
+    store = _BlobStore({block["artifact_sha256"]: overlay_artifact_bytes(root)})
+    manifest = _manifest(block)
+    install = plan_harness_install(manifest, source_available=True)
+    assert install is not None
+
+    # "present but empty" is distinguishable from "no Dockerfile at all".
+    runs = overlay_run_instructions(root, BASE)
+    assert runs is not None
+    assert runs == []
+
+    rendered = render_harness_dockerfile(BASE, install, overlay_runs=runs)
+    assert rendered.splitlines() == [
+        f"FROM {BASE}",
+        "USER root",
+        "ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1",
+        "COPY harness /opt/benchy-harness",
+        "WORKDIR /opt/benchy-harness",
+    ]
+    assert "RUN " not in rendered
+    assert "ensurepip" not in rendered
+    assert "command -v aider" not in rendered
+    assert rendered.count("FROM ") == 1
+
+    # The build path is where the bug lived: prepare_harness_image must pass the
+    # empty list through as "the overlay owns the slot", not collapse it into
+    # the absent-Dockerfile case.
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "pyproject.toml").write_text("[project]\nname = 'aider'\n", encoding="utf-8")
+    present: set[str] = set()
+    captured: dict[str, object] = {}
+
+    def build(plan, context: Path) -> None:
+        captured["dockerfile"] = plan.dockerfile
+        present.add(plan.tag)
+
+    prepared = prepare_harness_image(
+        base_image=BASE,
+        manifest=manifest,
+        content_hash=CONTENT_HASH,
+        source_path=source,
+        image_id=lambda _: BASE_IMAGE_ID,
+        image_user=lambda _: "",
+        image_exists=lambda tag: tag in present,
+        build=build,
+        overlay_store=store,
+    )
+    assert captured["dockerfile"] == rendered
+    assert "RUN " not in str(captured["dockerfile"])
+    assert prepared.to_dict()["install"]["needs_source"] is True
+    # The digest is still part of the identity: two overlays, two images.
+    assert prepared.tag == harness_image_tag(
+        base_image_id=BASE_IMAGE_ID,
+        manifest=manifest,
+        content_hash=CONTENT_HASH,
+        install=install,
+        overlay_digest=block["digest"],
+    )
+
+
 def test_overlay_that_fails_validation_is_a_hard_error(tmp_path):
     root = tmp_path / "overlay"
     write_overlay_file(
@@ -310,11 +383,13 @@ def test_overlay_without_a_dockerfile_keeps_the_generated_install_layer(tmp_path
     root = tmp_path / "overlay"
     write_overlay_file(root, "runtime/launch.conf", "HEADLESS=1\n", base_image=BASE)
     block = overlay_metadata(root, base_image=BASE)
-    assert overlay_run_instructions(root, BASE) == []
+    # No Dockerfile at all is the "no overlay install slot" sentinel: None, not
+    # the empty list a present-but-zero-RUN Dockerfile returns (§1.5).
+    assert overlay_run_instructions(root, BASE) is None
     manifest = _manifest(block)
     install = plan_harness_install(manifest, source_available=True)
     assert install is not None
-    rendered = render_harness_dockerfile(BASE, install, overlay_runs=[])
+    rendered = render_harness_dockerfile(BASE, install, overlay_runs=None)
     assert rendered == render_harness_dockerfile(BASE, install)
     # The digest still separates the cached image: a runtime-only overlay is a
     # different launch configuration even when the install layer is unchanged.
