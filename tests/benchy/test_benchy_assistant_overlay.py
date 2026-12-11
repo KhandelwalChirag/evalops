@@ -30,6 +30,7 @@ from benchy.onboarding.assistant import (
     AssistantRequest,
     AssistantResponse,
     SetupAssistant,
+    parse_setup_payload,
 )
 from benchy.onboarding.gates import GateOutcome
 from benchy.onboarding.overlay import overlay_files
@@ -83,6 +84,33 @@ def _agent(inventory, source, replies, probe_root: Path, *, gate_runner=None, ar
         gate_runner=gate_runner, artifacts=artifacts,
     )
     return agent, fake, probe_root / "overlay"
+
+
+class _UnparsableReply(SetupAssistant):
+    """A reply the setup parser cannot read: raw text, empty ``parsed``.
+
+    This is the shape a real adapter reports when ``parse_setup_payload``
+    returns ``None`` — a model that answered in prose, in a fenced block with a
+    syntax slip, or in a nearly-JSON envelope. ``AssistantResponse.parsed``
+    stays ``{}``, so there is no key for a shape mask to hang on.
+    """
+
+    kind = "fake-unparsable"
+
+    def __init__(self, text: str):
+        super().__init__(model="fake-model", limits=AssistantLimits())
+        self.text = text
+        self.requests: list[AssistantRequest] = []
+
+    def _invoke(self, request: AssistantRequest):  # pragma: no cover - overridden
+        raise AssertionError("_UnparsableReply overrides propose")
+
+    def propose(self, request: AssistantRequest) -> AssistantResponse:
+        self.requests.append(request)
+        return AssistantResponse(
+            status="invalid_output", text=self.text, parsed={}, error="no JSON",
+            prompt_tokens=1, completion_tokens=1,
+        )
 
 
 def _gate_outcome(
@@ -345,3 +373,114 @@ def test_assistant_overlay_refusal_never_puts_authored_bytes_in_the_trace(tmp_pa
     assert sha256_text(f"FROM {marker}-image\nRUN pip install x==1\n") in trace
     # ... and the assistant still sees the detail, or it cannot repair the round.
     assert marker in fake.requests[-1].prompt
+
+
+def test_assistant_overlay_excerpt_masks_a_non_list_overlay(tmp_path):
+    """The excerpt mask keys on the ``overlay`` key, not on the accepted shape.
+
+    Sending one object where the channel wants a one-element array is an
+    ordinary model shape error, and it is refused before anything is written.
+    The reply that carries it is still assistant-authored text, so the
+    ``*.propose`` step must no more quote it than it quotes a legal array.
+    """
+    inventory, source, baseline = _repo(tmp_path)
+    manifest = deepcopy(baseline["manifest"])
+    marker = "uniquely-authored-overlay-bytes-7b41"
+    refused = {
+        "manifest": deepcopy(manifest),
+        "overlay": {"path": "Dockerfile", "content": f"FROM {marker}-image\nRUN pip install x==1\n"},
+    }
+    replies = [{"manifest": deepcopy(manifest)}] + [
+        deepcopy(refused) for _ in range(MAX_REPAIR_ITERATIONS)
+    ]
+    gate_runner, gate_calls = _fails_then_passes()
+    agent, _, overlay_root = _agent(
+        inventory, source, replies, tmp_path / "probe", gate_runner=gate_runner
+    )
+    outcome = agent.run()
+
+    # The shape error is a refusal, not a write: the gates ran once and the run
+    # fell back to the deterministic manifest instead of guessing.
+    assert _written(overlay_root) == []
+    assert len(gate_calls) == 1
+    assert outcome.report["comparison"]["fallback_used"] is True
+    assert "overlay channel refused" in outcome.report["assistant"]["fallback"]
+    assert "overlay must be a list" in outcome.report["assistant"]["fallback"]
+
+    trace = _steps(outcome)
+    report = json.dumps(outcome.report, sort_keys=True, default=str)
+    assert marker not in trace
+    assert marker not in report
+    # The shape refusal is still evidence, and it names no authored byte.
+    assert "overlay must be a list of {path, content} objects" in trace
+
+
+def test_invalid_reply_excerpt_carries_no_authored_bytes(tmp_path):
+    """An unparsable reply has no ``overlay`` key, and it is still authored text.
+
+    ``parse_setup_payload`` returns ``None`` for a reply whose JSON is fenced
+    with a syntax slip, so ``AssistantResponse.parsed`` is ``{}`` and the
+    shape-keyed mask has nothing to mask. The raw reply is nevertheless the same
+    class of object the mask exists for — the model chose every byte of it —
+    and up to 4000 characters of it used to land in ``*.propose``. The step
+    keeps the digest and the length; the text stays out of the trace and the
+    report, and the run still falls back cleanly instead of crashing.
+    """
+    inventory, source, baseline = _repo(tmp_path)
+    marker = "uniquely-authored-invalid-reply-bytes-31fa"
+    text = (
+        "Sure, here is the harness setup:\n\n"
+        "```json\n"
+        '{"manifest": {"name": "x"},\n'
+        ' "overlay": [\n'
+        f'  {{"path": "Dockerfile", "content": "FROM {marker}-image\\nRUN pip install x==1\\n"}},\n'
+        " ]}\n"
+        "```\n"
+        "That trailing comma is harmless, right?\n"
+    )
+    # The reply really is unparsable; otherwise this test would exercise the
+    # overlay arm that is already masked and prove nothing about this one.
+    assert parse_setup_payload(text) is None
+
+    fake = _UnparsableReply(text)
+    spec = AgentSpec(budgets=AgentBudgets(max_steps=400, max_tool_calls=400))
+    gate_runner, gate_calls = _fails_then_passes()
+    agent = OnboardingAgent(
+        inventory=inventory, source=source, spec=spec, assistant=fake,
+        assistant_info=fake.describe(), probe_root=tmp_path / "probe",
+        gate_runner=gate_runner,
+    )
+    outcome = agent.run()
+
+    # An unparsable reply is a fallback, not a crash, and it never reaches the gates.
+    assert outcome.status is AgentRunStatus.SUCCEEDED, outcome.error
+    assert outcome.report["comparison"]["fallback_used"] is True
+    assert len(gate_calls) == 0
+
+    trace = _steps(outcome)
+    report = json.dumps(outcome.report, sort_keys=True, default=str)
+    assert marker not in trace
+    assert marker not in report
+    assert text not in trace
+    assert text not in report
+
+    # The reply is still evidence: its digest and length are traced, and the
+    # status that explains the fallback is traced too.
+    propose = [step for step in outcome.steps if step.kind == "assistant" and step.name.endswith(".propose")]
+    assert len(propose) == 1
+    recorded = propose[0].output
+    assert recorded["status"] == "invalid_output"
+    assert recorded["response_sha"] == sha256_text(text)
+    assert recorded["error"] == "no JSON"
+    excerpt = recorded["response_excerpt"]
+    # The excerpt is content-free by construction: two facts about the unread
+    # text, and nothing else.
+    assert json.loads(excerpt) == {
+        "unparsed_reply_chars": len(text),
+        "unparsed_reply_sha256": sha256_text(text),
+    }
+    assert marker not in excerpt
+    # ... and the assistant is not re-prompted with its own text: the fallback
+    # is terminal, so the trace is the only place this could have escaped.
+    assert len(fake.requests) == 1
+
