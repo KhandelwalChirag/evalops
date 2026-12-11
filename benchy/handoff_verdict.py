@@ -102,7 +102,12 @@ def failing_gate_entries(record: Any) -> list[dict[str, Any]]:
     return sorted(failing, key=lambda gate: gate_order(gate["name"]))
 
 
-def diagnosis_for(status: str, gates: list[dict[str, Any]]) -> str:
+def diagnosis_for(status: str, gates: list[dict[str, Any]], reason: str = "") -> str:
+    # An UNSUPPORTED record's own reason is the actionable sentence (which bin
+    # target is missing, which identity conflicted). Naming only "no required
+    # gate failures were recorded" hides it, and the caller has no gate to read.
+    if status == UNSUPPORTED and reason.strip():
+        return f"harness is {status.lower()}: {reason.strip()}"[:DIAGNOSIS_LIMIT]
     names = [gate["name"] for gate in gates if gate["required"]]
     detail = ", ".join(names) if names else "no required gate failures were recorded"
     return f"harness is {status.lower()}: {detail}"[:DIAGNOSIS_LIMIT]
@@ -186,7 +191,9 @@ def build_handoff_verdict(*, record: Any, at: float) -> HandoffVerdict:
         manifest_id=str(record.manifest_id),
         harness_status=str(getattr(record.status, "value", record.status)),
         failing_gates=tuple(gates),
-        diagnosis=diagnosis_for(status, gates),
+        diagnosis=diagnosis_for(
+            status, gates, str(getattr(record, "unsupported_reason", "") or "")
+        ),
         next_step=next_step,
         checks=len(checks),
         checks_passed=sum(1 for check in checks if check.get("status") == "pass"),

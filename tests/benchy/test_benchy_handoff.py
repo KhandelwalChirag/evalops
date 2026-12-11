@@ -234,6 +234,9 @@ def test_handoff_rejects_ungated_repo(context, tmp_path):
 
 BLOCKED_REPO_FILES = {
     "README.md": "# mytool\n\nA small CLI.\n",
+    # The declared bin target is checked in: a missing one is refused at scan
+    # time now, and this fixture exists to reach the gates.
+    "cli.js": "console.log('mytool');\n",
     "package.json": '{"name": "mytool", "version": "1.2.3", "bin": {"mytool": "cli.js"}}',
 }
 
@@ -294,6 +297,10 @@ def test_unsupported_handoff_verdict_status_is_unsupported(context, git_repo):
     assert verdict["status"] != "BLOCKED"
     assert verdict["harness_status"] == ManifestStatus.UNSUPPORTED.value
     assert verdict["failing_gates"] == []
+    # The refusal names why: an UNSUPPORTED record's own reason, not "no
+    # required gate failures were recorded" (there are no gates to read).
+    assert "no required gate failures" not in verdict["diagnosis"]
+    assert "headless" in verdict["diagnosis"].lower()
     assert verdict["next_step"] == (
         "the scanner found no runnable agent entrypoint; this repo is not onboardable "
         "without an overlay (see epic E2)"

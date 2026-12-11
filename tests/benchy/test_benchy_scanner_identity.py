@@ -70,8 +70,11 @@ def test_readme_mention_does_not_select_the_recipe(tmp_path):
     assert "opencode" not in install
     assert "1.49.0" not in install
     assert manifest["metadata"]["install_pin"]["kind"] == "source-commit"
-    # The repo's own declared bin is the entrypoint.
-    assert manifest["entrypoint"]["command_template"].startswith("agent-canvas ")
+    # The repo's own declared bin is the entrypoint, resolved to the script the
+    # checkout provides (`npm install` never links the package's own bin onto
+    # PATH — the name alone was the source of one_task's exit 127).
+    template = manifest["entrypoint"]["command_template"]
+    assert template.split("{instruction}")[0].strip() == "node bin/agent-canvas.mjs"
     # The prose mention is recorded as an unused hint, with the winning signal.
     detection = manifest["metadata"]["detection"]
     assert detection["signal"] == "none"  # no supported harness is declared
