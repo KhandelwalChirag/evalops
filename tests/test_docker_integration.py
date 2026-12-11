@@ -385,3 +385,101 @@ def test_apply_patch_rejects_garbage():
             sandbox.apply_patch("this is not a patch")
     finally:
         sandbox.destroy()
+
+
+def test_overlay_dockerfile_is_the_install_layer_and_keeps_the_harness(tmp_path):
+    """§1.5 end to end: the real ``docker build`` accepts the spliced recipe.
+
+    The overlay's ``RUN`` replaces the generated install command, so the image
+    must carry the overlay's package *and* the runtime-authored harness copy —
+    the two things the fake-provider suite asserts only as text.
+    """
+    from benchy.artifacts import ArtifactStore
+    from benchy.config import Settings
+    from benchy.execution.harness_image import (
+        build_docker_harness_image,
+        docker_image_exists,
+        docker_image_id,
+        docker_image_user,
+        prepare_harness_image,
+    )
+    from benchy.onboarding.overlay import (
+        overlay_metadata,
+        store_overlay,
+        write_overlay_file,
+    )
+
+    base = "python:3.12-slim"
+    ensure_local_image(base)
+    overlay_root = tmp_path / "overlay"
+    write_overlay_file(
+        overlay_root,
+        "Dockerfile",
+        f"FROM {base}\nRUN pip install --quiet --no-cache-dir six\n",
+        base_image=base,
+    )
+    block = overlay_metadata(overlay_root, base_image=base)
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "pyproject.toml").write_text(
+        "[project]\nname = 'overlay-proof'\nversion = '0.0.0'\n", encoding="utf-8"
+    )
+    manifest = {
+        "name": "overlay-proof",
+        "version": "0.0.0",
+        "source": {"repo_url": "https://example.test/overlay-proof", "commit": "b" * 40},
+        "install": {"kind": "pip", "command": "python -m pip install --no-cache-dir ."},
+        "entrypoint": {"command_template": "overlay-proof {instruction}"},
+        "metadata": {
+            "harness_family": "overlay-proof",
+            "install_pin": {
+                "kind": "source-commit",
+                "version": "0.0.0",
+                "source_commit": "b" * 40,
+            },
+            "overlay": block,
+        },
+    }
+    settings = Settings.load(tmp_path / "home")
+    store = ArtifactStore(settings)
+    assert store_overlay(store, overlay_root) == block["artifact_sha256"]
+
+    prepared = prepare_harness_image(
+        base_image=base,
+        manifest=manifest,
+        content_hash="c" * 64,
+        source_path=source,
+        image_id=docker_image_id,
+        image_user=docker_image_user,
+        image_exists=docker_image_exists,
+        build=lambda plan, context: build_docker_harness_image(
+            plan, context, timeout_s=900
+        ),
+        overlay_store=store,
+    )
+    try:
+        assert prepared.preinstalled is True and prepared.cache_hit is False
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["docker", "run", "--rm", prepared.tag, *args],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
+        overlay_pkg = run("python", "-c", "import six; print(six.__version__)")
+        assert overlay_pkg.returncode == 0, (overlay_pkg.stdout + overlay_pkg.stderr)[-2000:]
+        # The source COPY/WORKDIR pair is runtime-authored and must survive.
+        copied = run("test", "-f", "/opt/benchy-harness/pyproject.toml")
+        assert copied.returncode == 0, (copied.stdout + copied.stderr)[-2000:]
+        # The generated install command was replaced, not appended to.
+        replaced = run("sh", "-c", "python -m pip show overlay-proof")
+        assert replaced.returncode != 0
+    finally:
+        subprocess.run(
+            ["docker", "rmi", "-f", prepared.tag],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )

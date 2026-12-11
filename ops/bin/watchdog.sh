@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Benchy watchdog: silent when healthy, prints only state changes.
-# Acceptance tests: ops/bin/test-watchdog-venv (venv + API probes) and
-# ops/bin/test-watchdog-worktrees (the orphan sweep) — both drive this file
-# through their own --*-only entrypoint and touch no live state.
+# Acceptance tests: ops/bin/test-watchdog-venv (venv probe, API service-root
+# resolution and restart) and ops/bin/test-watchdog-worktrees (the orphan
+# sweep) — both drive this file through their own --*-only entrypoint and touch
+# no live state.
 set -uo pipefail
 
 # The shared toolchain lives at the repo root; WATCHDOG_ROOT is overridable so
@@ -14,7 +15,28 @@ VENV_BROKEN='Shared .venv is broken (no working .venv/bin/python); rebuild it on
 # boundary this script was started from: cron runs it in git-bash, where the
 # Linux interpreter has to be reached through wsl.
 venv_sh() {
+  # Detect the shell, do not infer it from a path. `/mnt/c` can EXIST in
+  # git-bash on Windows (a bare /mnt directory) while `/mnt/c/...` still does
+  # not resolve to the C: drive, so `[ -d /mnt/c ]` says "we are in WSL" from a
+  # shell where the Linux interpreter is unreachable. That produced a
+  # permanent false "shared .venv is broken" alarm on 2026-12-10.
+  case "$(uname -s 2>/dev/null)" in
+    MSYS*|MINGW*|CYGWIN*) wsl bash -lc "$1"; return $? ;;
+  esac
   if [ -n "${WSL_DISTRO_NAME:-}" ] || [ -d /mnt/c ]; then bash -c "$1"
+  else wsl bash -lc "$1"; fi
+}
+
+# Run the API START snippet across that same boundary. It differs from venv_sh
+# on purpose: `wsl bash -lc` returns the moment the snippet returns and then
+# tears its session down, so a snippet that only backgrounds the server and
+# exits is a no-op (no log, no process, health 000 — t_0657eb91, qa round 2).
+# The snippet therefore waits for health in its own session (api_start_snippet).
+# WATCHDOG_START_RUNNER substitutes a runner that models that teardown, so the
+# acceptance suite can pin the deployed shape without a real git-bash host.
+start_sh() {
+  if [ -n "${WATCHDOG_START_RUNNER:-}" ]; then "$WATCHDOG_START_RUNNER" "$1"
+  elif [ -n "${WSL_DISTRO_NAME:-}" ] || [ -d /mnt/c ]; then bash -c "$1"
   else wsl bash -lc "$1"; fi
 }
 
@@ -533,22 +555,125 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
 # Benchy API/worker: start it after a reboot or crash. Health is cheap; the
 # nohup/setsid child must outlive this WSL invocation.
-api_check() {
-  if ! wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && .venv/bin/benchy health --json >/dev/null 2>&1'; then
-    wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && setsid nohup .venv/bin/benchy up >/tmp/benchy-up.log 2>&1 < /dev/null &' >/dev/null 2>&1
-    sleep 4
-    if wsl bash -lc 'cd /mnt/c/Users/hkhan/evalops && .venv/bin/benchy health --json >/dev/null 2>&1'; then
-      add "Benchy API was down; started it."
-    else
-      add "Benchy API is down and did not start (see /tmp/benchy-up.log)."
-    fi
+#
+# The API has ONE named home. Starting it from "whatever tree this script
+# happens to run in" produced the 2026-12-09 16:46 report: a cron/worktree
+# checkout has no .venv, `.venv/bin/benchy up` died with ENOENT, and the
+# watchdog blamed the API for its own missing binary (t_0657eb91). Resolution:
+#   1. $BENCHY_SERVICE_ROOT when set -- if it is unusable, report that and stop
+#      (an explicit override must never be silently bypassed);
+#   2. the documented service checkout (ops/SERVICE.md), when it has an
+#      environment: its own .venv/bin/benchy, or the one shared venv running
+#      that checkout with `python -m benchy.cli` (POLICY §Shared toolchain);
+#   3. nothing -- do not start, and name the missing environment.
+SHARED_ROOT=${BENCHY_SHARED_CHECKOUT:-/mnt/c/Users/hkhan/evalops}
+SERVICE_CHECKOUT=${BENCHY_SERVICE_DIR:-/home/devstop/benchy-service}
+SERVICE_HOST=${BENCHY_SERVICE_HOST:-127.0.0.1}
+SERVICE_PORT=${BENCHY_SERVICE_PORT:-8787}
+UP_LOG=${BENCHY_UP_LOG:-/tmp/benchy-up.log}
+# The Linux-side helpers this script ships with (ops/bin/...). The snippet handed
+# to WSL must name them in WSL spelling: cron runs this script from git-bash,
+# where its own directory is /c/Users/... and WSL cannot resolve that.
+SELF_BIN=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+case "$SELF_BIN" in
+  /[A-Za-z]/*) SELF_BIN="/mnt/${SELF_BIN:1:1}${SELF_BIN:2}" ;;
+esac
+# Seconds a freshly started server gets to answer health. The wait runs INSIDE
+# the start snippet, not in this caller (see api_start_snippet).
+SERVICE_WAIT=${WATCHDOG_SERVICE_WAIT:-60}
+SERVICE_MODE=''
+SERVICE_ROOT=''
+SERVICE_WHY=''
+
+# Succeed when $1 is a benchy checkout with a working environment; set
+# SERVICE_MODE. Both probes go through venv_sh: these are WSL paths, while cron
+# runs this script from git-bash as well as from inside WSL.
+service_env() {
+  local root=$1
+  SERVICE_MODE=''
+  [ -n "$root" ] || return 1
+  if venv_sh "test -x '$root/.venv/bin/benchy' && '$root/.venv/bin/benchy' --version" >/dev/null 2>&1; then
+    SERVICE_MODE=venv
+    return 0
   fi
+  if venv_sh "cd '$root' 2>/dev/null && test -f benchy/__init__.py && test -x '$SHARED_ROOT/.venv/bin/python' && '$SHARED_ROOT/.venv/bin/python' -c 'import benchy'" >/dev/null 2>&1; then
+    SERVICE_MODE=shared
+    return 0
+  fi
+  return 1
+}
+
+# Resolve into SERVICE_ROOT; on failure return 1 and set SERVICE_WHY. It sets
+# globals rather than echoing: `x=$(fn)` would run in a subshell and drop the
+# reason and the mode.
+resolve_service_root() {
+  SERVICE_ROOT=''
+  SERVICE_WHY=''
+  if [ -n "${BENCHY_SERVICE_ROOT:-}" ]; then
+    if service_env "$BENCHY_SERVICE_ROOT"; then SERVICE_ROOT=$BENCHY_SERVICE_ROOT; return 0; fi
+    SERVICE_WHY="no service checkout with an environment — API not started (BENCHY_SERVICE_ROOT=$BENCHY_SERVICE_ROOT has no working .venv/bin/benchy and no shared-venv interpreter)"
+    return 1
+  fi
+  if service_env "$SERVICE_CHECKOUT"; then SERVICE_ROOT=$SERVICE_CHECKOUT; return 0; fi
+  SERVICE_WHY="no service checkout with an environment — API not started (tried $SERVICE_CHECKOUT; set BENCHY_SERVICE_ROOT or create that checkout's environment, see ops/SERVICE.md)"
+  return 1
+}
+
+api_healthy() {
+  venv_sh "curl -fsS 'http://$SERVICE_HOST:$SERVICE_PORT/api/v1/health' >/dev/null 2>&1"
+}
+
+# Launch on the Linux side. The snippet carries NO shell variables on purpose:
+# `wsl.exe` re-parses the command line, so `$i` / `$(…)` written here would be
+# expanded by an intermediate shell before the Linux bash ran them (observed:
+# the wait loop exited on its first test because `$i` arrived empty). Every
+# value is substituted at build time and the waiting logic lives in
+# ops/bin/benchy-api-start — a real file, directly testable, and the thing that
+# keeps the session open until health answers. Not `benchy-service start`: that
+# one always uses the shared interpreter and its own home/log, while this path
+# stays mode-aware (per-checkout venv or the shared venv) and honours
+# BENCHY_UP_LOG / BENCHY_SERVICE_PORT / BENCHY_HOST.
+api_start_snippet() {
+  # $1 = service root, $2 = venv|shared, $3 = shared checkout
+  printf "bash '%s' '%s' '%s' '%s' '%s' '%s' '%s' '%s'\n" \
+    "$SELF_BIN/benchy-api-start" "$1" "$2" "$3" "$SERVICE_HOST" "$SERVICE_PORT" "$UP_LOG" "$SERVICE_WAIT"
+}
+
+api_check() {
+  local root rc
+  # Health first, and independent of any venv: when the API is up there is
+  # nothing to start, so a missing local environment must stay silent.
+  api_healthy && return 0
+  if ! resolve_service_root; then
+    add "Benchy API: $SERVICE_WHY"
+    return 0
+  fi
+  root=$SERVICE_ROOT
+  rc=0
+  # The helper owns the bounded wait, so it must run in the foreground here:
+  # returning early is what killed the server on the deployed path.
+  start_sh "$(api_start_snippet "$root" "$SERVICE_MODE" "$SHARED_ROOT")" >/dev/null 2>&1 || rc=$?
+  # rc=0 means the snippet itself saw health; re-probe once anyway, because a
+  # server can come up just after the window or die in between.
+  if api_healthy; then
+    add "Benchy API was down; started it from $root."
+    return 0
+  fi
+  # Report what actually happened. "did not start" is only honest for rc=4,
+  # where the binary really did run and the server really did fail to answer.
+  case "$rc" in
+    3) add "Benchy API: cannot start from $root — not a usable checkout (no benchy/__init__.py or no interpreter)." ;;
+    5) add "Benchy API: the start command produced no log at $UP_LOG — it never ran, so the API was not started (root $root)." ;;
+    4) add "Benchy API is down and did not start from $root (see $UP_LOG)." ;;
+    *) add "Benchy API: the start command did not complete from $root — API not started (rc=$rc; the fault is the start path, not the API — see ops/SERVICE.md)." ;;
+  esac
 }
 
 # `--api-only` runs just the API check and prints the messages it would add;
-# ops/bin/test-watchdog-venv drives it with a stub `wsl` earlier on PATH, so the
-# suite touches no real Docker, WSL venv, state file or live API. It sits above
-# the git-bash `cd` so the suite can drive it from inside WSL.
+# ops/bin/test-watchdog-venv drives it with WSL_DISTRO_NAME forced (so venv_sh
+# stays local) and stubs for `curl` and `sleep` earlier on PATH, so the suite
+# touches no real Docker, WSL venv, state file or live API. It sits above the
+# git-bash `cd` so the suite can drive it from inside WSL.
 if [ "${1:-}" = "--api-only" ]; then
   api_check
   printf '%s' "$msg"
@@ -577,9 +702,11 @@ if [ "$venv_ok" = 1 ] && ! wsl bash -lc 'docker version >/dev/null 2>&1'; then
   if [ "$ok" = 1 ]; then add "Docker was down; started it."; else add "Docker is down and did not start within 90s."; fi
 fi
 
-# Benchy API/worker. Skipped while the venv is broken: a missing interpreter
-# used to surface as "Benchy API is down", which is misleading.
-if [ "$venv_ok" = 1 ]; then api_check; fi
+# Benchy API/worker. NOT gated on the shared venv: the API start path resolves
+# its own environment from the service checkout (see api_check), so a broken
+# venv in THIS tree must not become "the API is down". That coupling is exactly
+# what blamed the API for a missing binary on 2026-12-09 (t_0657eb91).
+api_check
 
 # Latest master CI, distinguished three ways: not run yet, cannot run (billing or
 # workflow startup), or a real failure. Reporting all three as "red" sent the chief
