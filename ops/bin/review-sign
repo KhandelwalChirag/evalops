@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# review-sign — post the review of record for a PR head (POLICY merge rules 2/3).
+#
+# Why this exists (t_fa41aa62). GitHub refuses a formal review verdict on a PR
+# the authenticated account authored:
+#
+#   $ gh pr review 169 --approve
+#   failed to create review: GraphQL: Review Can not approve your own pull request
+#
+# `--request-changes` fails the same way. Every PR in this repo is authored by
+# the one account the fleet authenticates as, so a reviewer sent to
+# `gh pr review ... --approve` is sent to a command that cannot succeed, and
+# `reviewDecision` can never say a review exists. This script does not try: it
+# posts a review COMMENT whose body ends with the marker that
+# `ops/bin/review-evidence.py` reads, naming the reviewer role, the verdict and
+# the exact head SHA the reviewer saw. `--approve` is refused here with that
+# reason instead of failing at the GraphQL layer.
+#
+# Usage:
+#   ops/bin/review-sign <pr> --reviewer <role> --verdict <approve|changes-requested> \
+#       --body-file <path|-> [--dry-run]
+#
+#   <role> is one of: lead qa dev1 dev2 chief
+#   '--body-file -' reads the review from stdin.
+#   --dry-run prints the review it would post and posts nothing.
+#
+# The head is read first, embedded in the marker, and re-read after the post:
+# a marker never claims a head the review did not see, and the script exits
+# non-zero if the head moved while it was posting (re-sign the new head).
+#
+# Exit: 0 recorded and verified; 1 refused or the post failed; 2 usage.
+#
+# Knobs: REVIEW_SIGN_GH (gh binary, default gh).
+set -uo pipefail
+GH_BIN="${REVIEW_SIGN_GH:-gh}"
+ROLE_OK=" lead qa dev1 dev2 chief "
+
+usage() {
+  sed -n '2,/^# Exit:/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+[ $# -ge 1 ] || usage
+PR="$1"; shift
+ROLE=""; VERDICT=""; BODY_FILE=""; DRY_RUN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --reviewer) shift; ROLE="${1:-}" ;;
+    --verdict)  shift; VERDICT="${1:-}" ;;
+    --body-file) shift; BODY_FILE="${1:-}" ;;
+    --dry-run)  DRY_RUN=1 ;;
+    --approve|--request-changes)
+      echo "review-sign: '$1' cannot work on this repo: GitHub answers \"Review Can not approve your own pull request\" because every PR is authored by the account the fleet authenticates as (t_fa41aa62). Use --verdict ${1#--}." >&2
+      exit 1 ;;
+    *) echo "review-sign: unknown argument: $1" >&2; usage ;;
+  esac
+  shift
+done
+case "$PR" in ''|*[!0-9]*) echo "review-sign: PR number required" >&2; usage ;; esac
+case "$ROLE_OK" in *" $ROLE "*) : ;; *) echo "review-sign: --reviewer must be one of:$ROLE_OK(got '${ROLE:-}')" >&2; usage ;; esac
+case "$VERDICT" in approve|changes-requested) : ;; *) echo "review-sign: --verdict must be approve or changes-requested (got '${VERDICT:-}')" >&2; usage ;; esac
+[ -n "$BODY_FILE" ] || { echo "review-sign: --body-file is required (or - for stdin)" >&2; usage; }
+
+SHA=$("$GH_BIN" pr view "$PR" --json headRefOid -q .headRefOid 2>/dev/null)
+STATE=$("$GH_BIN" pr view "$PR" --json state -q .state 2>/dev/null)
+case "$SHA" in ''|*[!0-9a-f]*) echo "review-sign: cannot read the head of PR #$PR" >&2; exit 1 ;; esac
+[ "$STATE" = OPEN ] || { echo "review-sign: PR #$PR is ${STATE:-unknown}, not open; nothing to sign" >&2; exit 1; }
+
+TMP=$(mktemp "${TMPDIR:-/tmp}/review-sign.XXXXXX") || exit 1
+trap 'rm -f "$TMP"' EXIT
+if [ "$BODY_FILE" = - ]; then
+  cat >"$TMP"
+else
+  [ -f "$BODY_FILE" ] || { echo "review-sign: no such file: $BODY_FILE" >&2; exit 2; }
+  cat "$BODY_FILE" >"$TMP"
+fi
+# The marker sits on its own line after a blank one, so a reviewer's last
+# sentence never swallows it and `review-evidence.py` reads it verbatim.
+{
+  printf '\n\n'
+  printf 'review-verdict: reviewer=%s verdict=%s head=%s\n' "$ROLE" "$VERDICT" "$SHA"
+} >>"$TMP"
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "would post on PR #$PR at ${SHA:0:12} (reviewer=$ROLE verdict=$VERDICT):"
+  cat "$TMP"
+  exit 0
+fi
+
+if ! err=$("$GH_BIN" pr review "$PR" --comment --body-file "$TMP" 2>&1 >/dev/null); then
+  printf 'review-sign: gh pr review refused: %s\n' "$(printf '%s' "$err" | tr '\n' ' ')" >&2
+  exit 1
+fi
+
+# Read the record back instead of trusting the post: the marker, on this head,
+# by this role, is what a merge path will read.
+if ! "$GH_BIN" pr view "$PR" --json reviews 2>/dev/null \
+     | grep -qF "review-verdict: reviewer=$ROLE verdict=$VERDICT head=$SHA"; then
+  echo "review-sign: the review was posted but the marker is not on PR #$PR at ${SHA:0:12}; not claiming a record" >&2
+  exit 1
+fi
+echo "review recorded: PR #$PR at ${SHA:0:12} (reviewer=$ROLE verdict=$VERDICT)"

@@ -32,6 +32,10 @@ routing layer; the repo is the record.
 
 - No agent approves its own work. A dev's PR is reviewed by `lead`; `lead`'s own
   changes are reviewed by `qa`.
+- A review is recorded with `ops/bin/review-sign` (a verdict comment naming the
+  head), because GitHub refuses a formal approval on the author's own PR and the
+  whole fleet shares one account — see `ops/POLICY.md`. Never instruct a
+  reviewer to run `gh pr review --approve`; it cannot succeed.
 - `qa` never fixes the bug it found; it files the card and verifies the fix.
 - `vision` proposes at most three epics per week; `chief` decides what enters the
   queue.

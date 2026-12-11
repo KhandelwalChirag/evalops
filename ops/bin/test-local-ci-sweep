@@ -1214,7 +1214,8 @@ Acceptance criteria checked."
            tests/benchy/test_benchy_evidence.py tests/benchy/test_benchy_gateway.py \
            tests/benchy/test_benchy_hashing.py tests/test_gateway.py tests/test_trust.py \
            ops/POLICY.md ops/bin/local-ci-lock.sh ops/bin/local-ci-sweep.sh \
-           ops/bin/review-evidence.py ops/bin/test-local-ci-sweep; do
+           ops/bin/landing-pass.sh ops/bin/lead-sweep ops/bin/review-gate.sh \
+           ops/bin/review-sign ops/bin/review-evidence.py ops/bin/test-local-ci-sweep; do
     ask "$H" "$(prjson '[t_3eec0012] x' "[{\"path\":\"$v\"}]" '[]')"
     check "trust-path $v" "missing-qa" "$(verdict_of "$OUT")"
   done
@@ -1355,6 +1356,83 @@ Acceptance criteria checked one by one."
 Acceptance criteria checked one by one."
   ask "$H" "$(prjson '[t_3eec0028] x' '[]' '[]')"
   check_has helper-rule-prose-does-not-veto "$(printf 'ok\tcard note t_3eec0028/')" "$OUT"
+
+  # t_fa41aa62. A formal APPROVED review cannot exist here: GitHub refuses it on
+  # a PR the authenticated account authored, and the whole fleet shares one
+  # account. The review of record is a verdict COMMENT whose body names the role,
+  # the verdict and the head. These cases pin what that marker authorises.
+  echo "  aa) a verdict comment on this head is the review of record"
+  ask "$H" "$(prjson '[t_3eec0030] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"## qa delta sign\n\nreview-verdict: reviewer=qa verdict=approve head=$H\"}]")"
+  check_has helper-marker-approve "$(printf 'ok\treview verdict comment by qa at %s' "${H:0:12}")" "$OUT"
+  check helper-marker-approve-rc 0 "$RC"
+
+  echo "  ab) a marker naming an earlier head authorises nothing here"
+  ask "$H" "$(prjson '[t_3eec0031] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=qa verdict=approve head=$X\"}]")"
+  check_missing helper-marker-stale-head
+  check helper-marker-stale-head-rc 1 "$RC"
+
+  echo "  ac) a later changes-requested on the same head revokes the approve"
+  ask "$H" "$(prjson '[t_3eec0032] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=approve head=$H\"},{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=changes-requested head=$H\"}]")"
+  check_missing helper-marker-revoked
+  check_has helper-marker-revoked-reason "requests changes" "$OUT"
+
+  echo "  ad) the approve posted after that refusal is the rework sign-off"
+  ask "$H" "$(prjson '[t_3eec0033] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=changes-requested head=$H\"},{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=approve head=$H\"}]")"
+  check_has helper-marker-rework "$(printf 'ok\treview verdict comment by lead at')" "$OUT"
+  check helper-marker-rework-rc 0 "$RC"
+
+  echo "  ae) a trust-sensitive path needs qa's marker: lead alone is missing-qa"
+  ask "$H" "$(prjson '[t_3eec0034] x' '[{"path":"benchy/verification.py"}]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=approve head=$H\"}]")"
+  check "helper-marker-trust-lead" "$(printf 'missing-qa\tbenchy/verification.py')" "$OUT"
+  check helper-marker-trust-lead-rc 2 "$RC"
+
+  echo "  af) qa's marker authorises it, and the sign-off is named"
+  ask "$H" "$(prjson '[t_3eec0035] x' '[{"path":"benchy/verification.py"}]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=qa verdict=approve head=$H\"}]")"
+  check_has helper-marker-trust-qa "$(printf 'ok\tqa sign-off: review verdict comment by qa at')" "$OUT"
+  check helper-marker-trust-qa-rc 0 "$RC"
+
+  echo "  ag) qa's changes-requested is a refusal even under a later lead approve"
+  ask "$H" "$(prjson '[t_3eec0036] x' '[{"path":"benchy/verification.py"}]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=qa verdict=changes-requested head=$H\"},{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=lead verdict=approve head=$H\"}]")"
+  check "helper-marker-qa-veto" "missing-qa	benchy/verification.py" "$OUT"
+
+  echo "  ah) a marker written by a non-reviewer role is not evidence"
+  ask "$H" "$(prjson '[t_3eec0037] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"review-verdict: reviewer=marketeer verdict=approve head=$H\"}]")"
+  check_missing helper-marker-non-reviewer
+  check helper-marker-non-reviewer-rc 1 "$RC"
+
+  echo "  ai) the heading qa already used ('qa delta sign — verdict APPROVE at head') counts"
+  ask "$H" "$(prjson '[t_3eec0038] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"## qa delta sign — verdict APPROVE at head \`$H\`\n\nAcceptance criteria checked one by one.\"}]")"
+  check_has helper-legacy-heading "$(printf 'ok\treview verdict comment by qa at')" "$OUT"
+  check helper-legacy-heading-rc 0 "$RC"
+
+  echo "  aj) a marker quoted inside a code block is not a verdict on this head"
+  ask "$H" "$(prjson '[t_3eec0039] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"The reviewer wrote:\n\n\`\`\`\nreview-verdict: reviewer=qa verdict=approve head=$H\n\`\`\`\n\nPushed the fix.\"}]")"
+  check_missing helper-marker-fenced
+
+  # A card note is not bound to a revision. Read before the head's own verdict,
+  # round 1's "request changes: rebase" vetoed every rebased head after it and no
+  # marker could clear it -- PR #169's state (t_fa41aa62).
+  echo "  ak) a stale card-note refusal does not veto a verdict on this head"
+  note t_3eec0040 lead "## Review of the previous head: changes requested — rebase
+
+Acceptance criteria checked; the conflict is the only change I need."
+  ask "$H" "$(prjson '[t_3eec0040] x' '[]' \
+    "[{\"state\":\"COMMENTED\",\"author\":{\"login\":\"KhandelwalChirag\"},\"body\":\"## qa delta sign — verdict APPROVE at head \`$H\`\"}]")"
+  check_has helper-note-does-not-veto "$(printf 'ok\treview verdict comment by qa at')" "$OUT"
+  check helper-note-does-not-veto-rc 0 "$RC"
+  echo "  al) with no verdict on the head, that refusal still governs"
+  ask "$H" "$(prjson '[t_3eec0040] x' '[]' '[]')"
+  check_missing helper-note-still-governs
 }
 
 test_gate_bound_and_signals

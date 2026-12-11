@@ -56,6 +56,56 @@ A PR may merge only when all of the following are true:
 4. No `needs-human` label and no open blocking comment.
 5. The PR is small enough to review: under ~400 changed lines, one concern.
 
+### Rule 2/3's evidence is a verdict comment, because a formal approval cannot exist here
+
+Every PR in this repo is authored by the one GitHub account the fleet
+authenticates as, so GitHub refuses a review verdict from that same account:
+
+```
+$ gh pr review 169 --approve
+failed to create review: GraphQL: Review Can not approve your own pull request
+```
+
+`--request-changes` fails the same way. `reviewDecision` is therefore
+permanently `""` and is **never evidence** — no gate, script, prompt or report
+may read it, and no reviewer is told to run `--approve`. The earlier records
+that said `qa APPROVED #205 / #210` were review *comments*; they are real
+reviews, but not formal approvals.
+
+The review of record is a **verdict comment**: a review whose body carries this
+line, naming the reviewer role, the verdict and the exact head SHA the reviewer
+read.
+
+```
+review-verdict: reviewer=qa verdict=approve head=<40-hex>
+```
+
+- `verdict` is `approve` or `changes-requested`; `reviewer` is one of `lead`,
+  `qa`, `dev1`, `dev2`, `chief`. A marker naming another head reviewed *that*
+  revision and authorises nothing here, so a push after the review needs a new
+  sign-off.
+- The **newest** verdict on a head governs: a `changes-requested` posted after
+  an `approve` revokes it, and an `approve` after one is the rework sign-off.
+- A card note is not bound to a revision, so it decides only when the head
+  carries no verdict comment of its own: a rebased head does not inherit round
+  1's "request changes — rebase", which no marker could ever clear.
+- Rule 3's trust-sensitive paths need `qa`'s newest verdict on the head, marker
+  included: a `lead` marker alone is `missing-qa`, and qa's newest
+  `changes-requested` is a refusal whatever anyone else posted.
+- `ops/bin/review-sign <pr> --reviewer <role> --verdict <approve|changes-requested>
+  --body-file <file>` posts it (`gh pr review --comment`, never `--approve`) and
+  refuses a head that moved while posting. `ops/bin/review-evidence.py <head-sha>
+  <board-db>` reads the marker (plus an `APPROVED` review, if a separate reviewer
+  credential ever exists, and an approving card note) and prints the verdict and
+  the reason, so rules 2 and 3 are a machine-checkable record instead of prose an
+  auditor has to believe.
+- A **dedicated reviewer credential** (a separate bot account, or a fine-grained
+  PAT for one) would make a formal `APPROVED` review possible and would be the
+  record's long-term shape. It is a credentials decision, which is the human's
+  (Escalation), so it is an upgrade to make deliberately — not a precondition
+  for rules 2/3, and never a reason to leave a reviewer's instruction
+  unsatisfiable in the meantime.
+
 If `local-ci` cannot run because the host is unavailable, the card uses a
 `local-only` contract and `lead` must run the equivalent gates locally and
 record the commands in the PR. That contract covers the host, not the hosted
