@@ -213,6 +213,86 @@ def test_overlay_write_is_confined_and_digest_is_manifest_identity(tmp_path, set
             "overlay.dockerfile_instruction_denied",
             f"FROM {base_image}\nRUN python -c 'print(1)'\n",
         ),
+        # v1.3 decides the payload after an allowlisted prefix too: a shell chain
+        # is the COPY instruction's equivalent and must be unexpressible, because
+        # a build-time write into /opt/benchy-harness lands inside E2b's bracket.
+        # One row per metacharacter family, each with an allowlisted leading
+        # token so the refusal is the payload rule and not a prefix mismatch.
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install foo && cp /evil /opt/benchy-harness/x\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install foo || true\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN apt-get update | sh\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install foo; rm -rf /opt/benchy-harness\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install foo > /opt/benchy-harness/x\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install foo >> /usr/local/bin/python3\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install foo < /etc/passwd\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install `id`\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install $(id)\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install ${{HOME}}\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install foo &\n",
+        ),
+        # Step (a): a continuation is refused outright even when the joined
+        # payload carries no metacharacter, so it cannot be only step (b) doing
+        # the work and no parse differential can exist with the builder.
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install foo \\\n    && sh -c id\n",
+        ),
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f"FROM {base_image}\nRUN pip install \\\n    aider-chat\n",
+        ),
+        # Exec/JSON form runs no shell, so a metacharacter element is refusal by
+        # defence in depth rather than the only barrier.
+        (
+            "Dockerfile",
+            "overlay.dockerfile_instruction_denied",
+            f'FROM {base_image}\nRUN ["pip", "install", "aider-chat;id"]\n',
+        ),
         # §1.2 rules 3/4 are decided on the path the write *lands on*, not the raw
         # text: a '..' segment can step out of a zone, and a trailing excluded
         # name is the segment that ends up in the tree.
@@ -282,6 +362,11 @@ def test_overlay_write_is_confined_and_digest_is_manifest_identity(tmp_path, set
         f"FROM {base_image}\nRUN npm install -g aider-chat@0.86.2\n",
         f"FROM {base_image}\nRUN apt-get update\n",
         f"FROM {base_image}\nRUN uv pip install aider-chat\n",
+        # v1.3's two non-regression rows, plus the exec/JSON form of the same
+        # single command: every element is part of the allowlisted argv.
+        f"FROM {base_image}\nRUN pip install -e .\n",
+        f"FROM {base_image}\nRUN apt-get update\n",
+        f'FROM {base_image}\nRUN ["pip", "install", "aider-chat"]\n',
     ):
         assert agent.call("fs.write", path="Dockerfile", content=legal)["path"] == "Dockerfile"
 
