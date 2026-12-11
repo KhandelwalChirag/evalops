@@ -623,7 +623,13 @@ def test_assistant_denied_command_falls_back_to_deterministic(tmp_path):
     assert tool_steps and tool_steps[0].status == "error"
 
 
-def _fallback_scan(context, monkeypatch, gates: GateOutcome):
+def _fallback_scan(
+    context,
+    monkeypatch,
+    gates: GateOutcome,
+    *,
+    error: str = "AssistantUnavailable: endpoint unreachable",
+):
     """``start_scan`` with an unavailable assistant and one fabricated gate run.
 
     The agent never proposes, so the fallback's baseline is gated once by the
@@ -640,13 +646,26 @@ def _fallback_scan(context, monkeypatch, gates: GateOutcome):
     source = context.onboarding.resolve_source(
         project_id=context.project.project_id, repo_url="fixture://demo-harness"
     )
-    fake = FakeAssistant(
-        [AssistantResponse(status="unavailable", error="AssistantUnavailable: endpoint unreachable")]
-    )
+    fake = FakeAssistant([AssistantResponse(status="unavailable", error=error)])
     agent_run, record = context.onboarding.start_scan(
         source_id=source.source_id, assistant=fake
     )
     return calls, agent_run, record
+
+
+# The fallback exit spends no attempt and writes no ``overlay-repair-log.json``
+# (that file only comes from the agent's in-loop persist paths), so the verdict
+# of record may not claim either.
+FALLBACK_NEXT_STEP_FORBIDDEN = ("overlay-repair-log", "attempt trail", "repair budget")
+
+
+def _assert_fallback_next_step(next_step: str) -> None:
+    """The refusal's next step must describe the fallback, not a spent repair loop."""
+    lowered = str(next_step).lower()
+    assert "fallback" in lowered, next_step
+    assert "baseline" in lowered, next_step
+    for forbidden in FALLBACK_NEXT_STEP_FORBIDDEN:
+        assert forbidden not in lowered, next_step
 
 
 def test_assistant_fallback_gate_refusal_is_classified_by_the_table(context, monkeypatch):
@@ -679,6 +698,12 @@ def test_assistant_fallback_gate_refusal_is_classified_by_the_table(context, mon
     verdict = context.handoff()._blocked_verdict(record).verdict
     assert verdict["classification"] == classification
     assert verdict["status"] == "UNSUPPORTED"
+    # The exhaustion arm's next step names the attempt trail in
+    # overlay-repair-log.json; this path writes no such file, so the verdict of
+    # record must describe the fallback and the single gated baseline instead.
+    _assert_fallback_next_step(verdict["next_step"])
+    body = json.loads(Path(verdict["artifact"]["path"]).read_text())
+    assert body["next_step"] == verdict["next_step"]
 
 
 def test_assistant_fallback_unmatched_gate_evidence_is_an_honest_gap(context, monkeypatch):
@@ -1087,6 +1112,37 @@ def test_fallback_gate_refusal_reaches_the_verdict_with_exactly_one_code(context
     assert verdict["status"] in {"BLOCKED", "UNSUPPORTED"}
     body = json.loads(Path(verdict["artifact"]["path"]).read_text())
     assert body["classification"] == verdict["classification"]
+    # The persisted refusal is what a human reads: it carries the fallback's own
+    # next step, never the in-loop exhaustion wording.
+    assert body["next_step"] == verdict["next_step"]
+    _assert_fallback_next_step(body["next_step"])
+
+
+def test_fallback_gate_refusal_redacts_secrets_in_its_evidence(context, monkeypatch):
+    """Free text copied onto the fallback exit is scrubbed as it is copied.
+
+    The arm is the one place this path copies a failing gate's detail and the
+    assistant's error onto the record, so a credential in either must not reach
+    the classification evidence or the verdict that repeats it.
+    """
+    secret = "sk-" + "probe" * 4  # matches _SECRET_VALUE_PATTERNS, not a real key
+    gates = _gate_outcome(
+        False,
+        fail_gate="install",
+        detail=f"install exited 1: 401 for {secret}",
+    )
+    _calls, _agent_run, record = _fallback_scan(
+        context, monkeypatch, gates, error=f"AssistantUnavailable: token {secret} rejected"
+    )
+
+    classification = record.gate_report["classification"]
+    evidence = classification["evidence"]
+    assert evidence["fallback"].count(secret) == 0
+    assert "<redacted>" in evidence["fallback"]
+    assert evidence["detail"].count(secret) == 0
+    assert "<redacted>" in evidence["detail"]
+    assert [gate["detail"].count(secret) for gate in evidence["last_failing_gates"]] == [0]
+    assert secret not in json.dumps(classification)
 
 
 def test_start_scan_defaults_to_deterministic_even_with_assistant_env(context, monkeypatch):
