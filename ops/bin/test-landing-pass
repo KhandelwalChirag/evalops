@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Acceptance suite for ops/bin/landing-pass.sh -- the sanctioned landing order
+# (t_94e77611). The reordering and the skip alarm are pinned by
+# ops/bin/test-local-ci-sweep cases 31/32; this file exists so landing cases
+# stop accreting as hand-numbered blocks in that shared suite.
+#
+# Case 1 (`test-pending-staleness`) pins the rule the pass got wrong in review:
+# a `local-ci` status of `pending` is only "a suite is running" while it is
+# FRESH. A `pending` left behind by an abandoned run (killed cron, timeout --
+# the repo has recorded exactly this, t_34f22cb3 / t_ae7736eb) must be treated
+# as `none` and gated under the lock. Before the fix the pass declined that PR
+# forever, logged a false reason ("a local suite is already running") and
+# exited 0, so nothing was alarmed. It also pins the sweep's two-`error` loop
+# bound: a crash is not a measurement (VERIFIER_UNSTABLE principle), but two
+# crashes on one SHA must stop the retry, not loop it.
+#
+# Every case stubs `gh`, the hosted gate and the local gate: no network, no
+# pytest, no lock outside this suite's private mktemp root.
+#   cd <repo> && wsl bash ops/bin/test-landing-pass
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+LP="$HERE/landing-pass.sh"
+LIB="$HERE/local-ci-lock.sh"
+for f in "$LP" "$LIB"; do
+  [ -f "$f" ] || { echo "FAIL: missing $f"; exit 1; }
+  bash -n "$f" || { echo "FAIL: syntax error in $f"; exit 1; }
+done
+
+pass=0; fail=0
+check() {
+  if [ "$2" = "$3" ]; then echo "  ok   $1 -> $3"; pass=$((pass+1));
+  else echo "  FAIL $1 -> expected [$2] got [$3]"; fail=$((fail+1)); fi
+}
+check_has() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then echo "  ok   $1 contains [$2]"; pass=$((pass+1));
+  else echo "  FAIL $1 -> [$3] does not contain [$2]"; fail=$((fail+1)); fi
+}
+check_lacks() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then echo "  FAIL $1 -> must not contain [$2]"; fail=$((fail+1));
+  else echo "  ok   $1 lacks [$2]"; pass=$((pass+1)); fi
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/lp-test.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+S="$T/s"
+ST="$S/state"
+mkdir -p "$ST" "$S/bin" "$S/home/.local/bin" "$S/root/ops/reports/ci"
+
+H=abababab11111111111111111111111111111111
+printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"state":"OPEN"}\n' \
+  "$H" > "$ST/view.json"
+
+# gh stub. `pr view` serves the head; `pr merge` records itself and whether the
+# pass still held the lock while merging (it must); the status API serves
+# whichever `local-ci` rows the case wrote.
+cat > "$S/home/.local/bin/gh" <<'GHLAND'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr merge")
+    printf 'merge lock=%s %s\n' \
+      "$([ -d "$FAKE_LOCK" ] && echo present || echo no-lock)" "$*" >> "$FAKE_TRACE"
+    exit 0 ;;
+  "api repos/"*)
+    if [ -f "$FAKE_STATE/statuses.json" ]; then cat "$FAKE_STATE/statuses.json";
+    else printf '[]\n'; fi ;;
+  *) exit 0 ;;
+esac
+GHLAND
+# Hosted half of POLICY rule 1: green immediately. This suite is about the
+# local status rule, not about the wait (case 31 pins the wait).
+cat > "$S/bin/hosted-stub.sh" <<'HOSTLAND'
+hosted_verdict() { echo green; }
+hcg_excused() { :; }
+hcg_unexcused() { :; }
+hcg_comment_refusal() { :; }
+HOSTLAND
+# Gate stub: records that it ran and whether the pass held the lock for it.
+cat > "$S/bin/gate" <<'GATELAND'
+#!/bin/sh
+printf 'gate lock=%s pr=%s\n' \
+  "$([ -d "$LOCAL_CI_LOCK" ] && echo present || echo no-lock)" "$1" >> "$FAKE_TRACE"
+exit 0
+GATELAND
+chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
+
+: > "$S/gh.calls"; : > "$S/trace"; : > "$S/landing.log"
+
+# iso_ago <minutes>: a `created_at` that age in the past, in the format GitHub
+# uses. Computed in python so the suite does not depend on GNU `date -d`.
+iso_ago() {
+  python3 -c 'import datetime, sys
+print((datetime.datetime.now(datetime.timezone.utc)
+       - datetime.timedelta(minutes=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"
+}
+# statuses <state> <minutes-old> [<state> <minutes-old> ...]: oldest first, the
+# order the API returns them in after local_ci_state sorts by created_at.
+statuses() {
+  local out="" state age row
+  while [ $# -ge 2 ]; do
+    state="$1"; age="$2"; shift 2
+    row=$(printf '{"context":"local-ci","state":"%s","created_at":"%s"}' "$state" "$(iso_ago "$age")")
+    [ -z "$out" ] || out="$out,"
+    out="$out$row"
+  done
+  printf '[%s]\n' "$out" > "$ST/statuses.json"
+}
+
+# land [extra env...]: run the pass against the stubs. Prints the exit code in
+# $rc (no subshell), and leaves output in $S/out.
+land() {
+  env HOME="$S/home" FAKE_STATE="$ST" FAKE_TRACE="$S/trace" \
+    FAKE_GH_LOG="$S/gh.calls" FAKE_LOCK="$S/lock" \
+    LANDING_ROOT="$S/root" LANDING_LOCK="$S/lock" LANDING_GATE="$S/bin/gate" \
+    LANDING_HOSTED_LIB="$S/bin/hosted-stub.sh" LANDING_HOSTED_POLL=1 \
+    LANDING_LOG="$S/landing.log" LANDING_GH="$S/home/.local/bin/gh" \
+    "$@" bash "$LP" 901 > "$S/out" 2>&1
+}
+gates() { grep -c '^gate' "$S/trace" 2>/dev/null || true; }
+merges() { grep -c '^merge' "$S/trace" 2>/dev/null || true; }
+reset_case() {
+  : > "$S/trace"; : > "$S/gh.calls"; : > "$S/landing.log"
+  rm -rf "$S/lock"
+}
+
+# ---------------------------------------------------------------------------
+# 1) test-pending-staleness
+# ---------------------------------------------------------------------------
+test_pending_staleness() {
+  local rc lk
+
+  echo "  a) acceptance: a FRESH pending declines the pass (a suite is running)"
+  reset_case
+  statuses pending 2
+  land; rc=$?
+  check fresh-exit 0 "$rc"
+  check fresh-no-gate 0 "$(gates)"
+  check fresh-no-merge 0 "$(merges)"
+  check_has fresh-log "local-ci is pending" "$(cat "$S/landing.log")"
+  check_has fresh-reason "local-ci is pending (fresh: a suite is running)" "$(cat "$S/landing.log")"
+
+  echo "  b) acceptance: a STALE pending is re-gateable -- gate, then merge"
+  reset_case
+  statuses pending 45
+  land; rc=$?
+  check stale-exit 0 "$rc"
+  check stale-gate 1 "$(gates)"
+  check stale-merge 1 "$(merges)"
+  check_has stale-log-none "local-ci is none" "$(cat "$S/landing.log")"
+  check_lacks stale-false-reason "already running" "$(cat "$S/landing.log")"
+  check_has stale-gate-under-lock "gate lock=present" "$(cat "$S/trace")"
+  check_has stale-merge-match-head "--match-head-commit $H" "$(cat "$S/trace")"
+  [ -d "$S/lock" ] && lk=present || lk=gone
+  check stale-lock-released gone "$lk"
+
+  echo "  c) the staleness window is the sweep's knob (LOCAL_CI_PENDING_STALE_MINUTES)"
+  reset_case
+  statuses pending 5
+  land LOCAL_CI_PENDING_STALE_MINUTES=2; rc=$?
+  check knob-exit 0 "$rc"
+  check knob-gate 1 "$(gates)"
+  check knob-merge 1 "$(merges)"
+
+  echo "  d) a fresh pending inside a wider window still declines"
+  reset_case
+  statuses pending 5
+  land LOCAL_CI_PENDING_STALE_MINUTES=20; rc=$?
+  check wide-exit 0 "$rc"
+  check wide-no-gate 0 "$(gates)"
+  check wide-no-merge 0 "$(merges)"
+
+  echo "  e) a terminal failure stays terminal (a red suite is a result)"
+  reset_case
+  statuses failure 30
+  land; rc=$?
+  check failure-exit 1 "$rc"
+  check failure-no-gate 0 "$(gates)"
+  check failure-no-merge 0 "$(merges)"
+
+  echo "  f) one error is re-gateable; two consecutive are a loop, not a retry"
+  reset_case
+  statuses error 30
+  land; rc=$?
+  check error1-exit 0 "$rc"
+  check error1-gate 1 "$(gates)"
+
+  reset_case
+  statuses error 50 error 30
+  land; rc=$?
+  check error2-exit 0 "$rc"
+  check error2-no-gate 0 "$(gates)"
+  check error2-no-merge 0 "$(merges)"
+  check_has error2-log "gate-error-loop" "$(cat "$S/landing.log")"
+}
+test_pending_staleness
+
+echo "== pass=$pass fail=$fail"
+[ "$fail" = 0 ]

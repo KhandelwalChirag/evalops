@@ -1,12 +1,35 @@
 # E2 — Additive overlay authority + repair-first
 
-**Status:** FROZEN · v1.3 · 2026-12-09
+**Status:** FROZEN · v1.4 · 2026-12-09
 **Owner:** `lead` · Epic: `t_d2d0c79b` · Spec card: `t_085693e8`
 **Code base for every line reference in this document:** `06d5440` (`origin/master`, 2026-12-05)
 
 This document is the contract for E2. It closes every question a worker would
 otherwise improvise on. If a worker needs a decision that is not written here,
 the card is blocked with the missing decision named — the worker does not choose.
+
+**Change log — v1.3 → v1.4** (2026-12-09, card `t_de335403`, PR #163, `lead`;
+the version bump and this entry answer `qa`'s change request on head `d862621` —
+docs plus one bounded code + test change, §1.5 only). v1.3 left one case silent:
+what a **present** `overlay/Dockerfile` with **zero `RUN`s** means for the install
+slot. §1.5 now decides it as **arm (a)**: the install slot is the overlay's iff
+the overlay carries a `Dockerfile` file. An absent `Dockerfile`
+(launch-config-only overlay, `runtime/**` only) keeps the generated install
+`RUN`; a present `Dockerfile` with no `RUN` (rule 10's `FROM` alone) leaves the
+slot **empty**, even though the overlay names no package. The rule keys on the
+file's presence, never on whether a `RUN` survived validation, so the composed
+recipe stays a pure function of the overlay bytes and a repair that deletes its
+last `RUN` cannot silently fall back to the manifest's install layer. The splice
+previously keyed on `if overlay_runs:`, which could not distinguish "no
+`Dockerfile`" from "`Dockerfile` with no `RUN`"; `overlay_run_instructions` now
+returns `None` for an absent `Dockerfile` and `[]` for a present one with no
+`RUN`, and `render_harness_dockerfile` omits the generated install `RUN`
+whenever `overlay_runs is not None` (the default stays `None`, so the no-overlay
+golden is byte-identical). One new test row drives a FROM-only overlay through
+`prepare_harness_image` and asserts the recipe is the runtime lines only — RED at
+`36f2393`, green at `d862621` — and the no-Dockerfile row now asserts the `None`
+sentinel. Rules 10–12, the twelve codes, the four-card cut and every other
+§1/§2/§3 decision are unchanged; the §1.5 paragraph is the only text added.
 
 **Change log — v1.2 → v1.3** (2026-12-09, card `t_f89fc34d`, PR #161, `lead` +
 `qa` sign-off; docs only — no code, no test, no fixture, no ops script). One
@@ -566,6 +589,21 @@ touches).
     and rule 12's promise (nothing but `FROM` + package `RUN` is expressible) holds
     for the whole composed recipe because the retained lines are runtime-authored,
     not agent-authored;
+  - **The install slot is the overlay's iff the overlay carries a `Dockerfile`
+    file.** No `Dockerfile` — an overlay that contributes launch config only
+    (`runtime/**`) — keeps the generated install `RUN`, exactly as with no
+    overlay at all. A present `Dockerfile` with zero `RUN`s (rule 10's `FROM`
+    alone) makes the slot **empty**: the composed recipe is the runtime lines
+    only and the generated install `RUN` is not emitted, even though the overlay
+    names no package. The rule keys on the file's presence, never on whether any
+    `RUN` survived validation, so the composed recipe is a pure function of the
+    overlay bytes: a repair that deletes its last `RUN` cannot silently fall back
+    to the manifest's install layer, which would run a recipe the overlay bytes
+    do not describe and attribute the failure to `install` instead of to the
+    overlay. `overlay_run_instructions` (`benchy/onboarding/overlay.py:409`)
+    returns `None` for an absent `Dockerfile` and `[]` for a present one with no
+    `RUN`; `render_harness_dockerfile` (`benchy/execution/harness_image.py:551`)
+    reads only `None` as "use the generated install";
   - `overlay/context/**` is copied to `context/overlay/**` so the layout is ready
     for a v2 that permits a destination-restricted `COPY`; under rule 12 nothing
     in it reaches the image (§1.1);

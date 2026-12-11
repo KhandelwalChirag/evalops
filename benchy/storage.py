@@ -7,12 +7,19 @@ not change the ``store.py`` schema; it defines the *protocols* a future
 Postgres/S3 deployment must satisfy and the factory that selects a
 backend from environment flags:
 
-- ``BENCHY_DATABASE_URL`` — empty → SQLite. ``postgres://…`` → Postgres
-  adapter (requires ``psycopg``; raises honestly without it).
-- ``BENCHY_ARTIFACT_S3`` — empty → filesystem. ``s3://bucket/prefix`` →
-  S3 adapter (requires ``boto3``; raises honestly without it).
+- ``BENCHY_DATABASE_URL`` — empty → SQLite. ``postgres://…`` → the Postgres
+  *seam*: fail closed with a named error (see below), never a fake store.
+- ``BENCHY_ARTIFACT_S3`` — empty → filesystem. ``s3://bucket/prefix`` → the
+  S3 *seam*: fail closed with a named error.
 - ``BENCHY_DATABASE_BACKEND`` / ``BENCHY_ARTIFACT_BACKEND`` — explicit
   override (``sqlite|postgres`` / ``fs|s3`` / ``auto``).
+
+SQLite + filesystem is the **only shipped backend**. The cloud classes below
+exist to name the seam and its contract, not to work: selecting one raises
+``NotImplementedError`` at construction whether or not the driver imports, so
+no caller can receive a half-working object whose first method call is an
+``AttributeError``. A missing driver keeps its own, more specific
+``RuntimeError``.
 
 Queue claim semantics (documented, mirroring ``Store.claim_next_trial``):
 
@@ -24,9 +31,8 @@ Queue claim semantics (documented, mirroring ``Store.claim_next_trial``):
   means two workers never block on each other's row; the loser moves to
   the next queued trial. Lease fencing (``lease_fence``) is unchanged.
 
-No cloud infrastructure is required to run the local tests; cloud adapters
-are exercised only when their DSN/bucket env vars and drivers are present,
-and are honestly skipped otherwise.
+No cloud infrastructure is required to run the local tests; the cloud seam is
+exercised only as the named error it is.
 """
 
 from __future__ import annotations
@@ -135,17 +141,21 @@ class LocalArtifactAdapter:
 
 
 # ---------------------------------------------------------------------------
-# Cloud adapters (honest stubs — driver/infra missing → explicit error)
+# Cloud adapters — named seams; selecting one fails closed with an explicit
+# error (missing driver → RuntimeError, driver present → NotImplementedError).
 # ---------------------------------------------------------------------------
 
 
 class PostgresStore:
-    """Postgres StoreProtocol stub (requires ``BENCHY_DATABASE_URL`` + psycopg).
+    """Postgres StoreProtocol seam (not implemented in v1 — fails closed).
 
     Schema mirrors the SQLite schema 1:1 (same tables; Postgres -specific
-    types differ, claim uses :data:`POSTGRES_CLAIM_SQL`). Without a DSN or
-    without the ``psycopg`` driver this raises :class:`RuntimeError`
-    describing exactly what is missing — never a fake connection.
+    types differ, claim uses :data:`POSTGRES_CLAIM_SQL`). Three distinct
+    errors, in this order: no DSN → ``RuntimeError`` naming
+    ``BENCHY_DATABASE_URL``; DSN without the ``psycopg`` driver →
+    ``RuntimeError`` naming the driver; DSN **with** the driver →
+    ``NotImplementedError`` naming the seam. Construction never yields an
+    object whose first method call would be an ``AttributeError``.
     """
 
     def __init__(self, dsn: str = "", *, pool_size: int = 5):
@@ -161,20 +171,36 @@ class PostgresStore:
                 "Postgres backend requires the 'psycopg' driver (pip install 'psycopg[binary]'); "
                 "it is not installed in this environment"
             ) from exc
-        # Connection is established lazily by the real adapter; this stub
-        # intentionally does not open one here so imports stay side-effect free.
-        self.dsn = dsn  # scrubbed in repr
-        self._driver = "psycopg"
+        raise NotImplementedError(
+            "Postgres backend is an adapter seam, not implemented in v1: "
+            "BENCHY_DATABASE_URL selected it and it fails closed here (the psycopg "
+            "driver is installed, but no Postgres adapter ships in this line). "
+            "SQLite is the only shipped store: unset BENCHY_DATABASE_URL or set "
+            "BENCHY_DATABASE_BACKEND=sqlite."
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        # Guard for any instance created without __init__ (or a future lazy
+        # variant): a protocol method must never read as AttributeError.
+        if name.startswith("__") or name == "_driver":
+            raise AttributeError(name)
+        raise NotImplementedError(
+            "Postgres backend is an adapter seam; not implemented in this line "
+            "— use SQLite/FS"
+        )
 
     def __repr__(self) -> str:  # pragma: no cover - trivial
         return "PostgresStore(dsn=<redacted>)"
 
 
 class S3ArtifactStore:
-    """S3 ArtifactStoreProtocol stub (requires ``BENCHY_ARTIFACT_S3`` + boto3).
+    """S3 ArtifactStoreProtocol seam (not implemented in v1 — fails closed).
 
-    Keys are ``{prefix}/blobs/{sha[0:2]}/{sha}`` mirroring the filesystem
-    layout, so a bundle exported locally can be migrated by prefix copy.
+    Keys are documented as ``{prefix}/blobs/{sha[0:2]}/{sha}`` mirroring the
+    filesystem layout, so a bundle exported locally can be migrated by prefix
+    copy. No bucket/driver combination produces a working object: a missing
+    driver raises ``RuntimeError`` naming it, and a present driver raises
+    ``NotImplementedError`` naming the seam.
     """
 
     def __init__(self, bucket: str = "", *, prefix: str = "benchy"):
@@ -192,11 +218,24 @@ class S3ArtifactStore:
                 "S3 backend requires the 'boto3' driver (pip install boto3); "
                 "it is not installed in this environment"
             ) from exc
-        self.bucket_uri = raw
-        self._driver = "boto3"
+        raise NotImplementedError(
+            "S3 artifact backend is an adapter seam, not implemented in v1: "
+            "BENCHY_ARTIFACT_S3 selected it and it fails closed here (the boto3 "
+            "driver is installed, but no S3 adapter ships in this line). The "
+            "filesystem artifact store is the only shipped backend: unset "
+            "BENCHY_ARTIFACT_S3 or set BENCHY_ARTIFACT_BACKEND=fs."
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name == "_driver":
+            raise AttributeError(name)
+        raise NotImplementedError(
+            "S3 artifact backend is an adapter seam; not implemented in this line "
+            "— use SQLite/FS"
+        )
 
     def __repr__(self) -> str:  # pragma: no cover - trivial
-        return f"S3ArtifactStore(bucket={self.bucket_uri!r})"
+        return "S3ArtifactStore(bucket=<redacted>)"
 
 
 # ---------------------------------------------------------------------------
@@ -226,9 +265,10 @@ def backend_description(env: Mapping[str, str] | None = None) -> dict[str, str]:
 def get_store(settings: Settings | None = None, *, env: Mapping[str, str] | None = None) -> Any:
     """Return the configured store (SQLite by default).
 
-    Postgres is returned only when ``BENCHY_DATABASE_URL`` names one *and*
-    the driver imports; otherwise a :class:`RuntimeError` states what to
-    install/configure. No connection is made by the stub constructors.
+    SQLite is the only shipped backend. A ``BENCHY_DATABASE_URL`` naming
+    Postgres selects the seam and raises: ``RuntimeError`` naming the missing
+    ``psycopg`` driver, or ``NotImplementedError`` naming the seam when the
+    driver is present. Nothing half-constructed is ever returned.
     """
     desc = backend_description(env)
     if desc["database"] == "postgres":
@@ -239,7 +279,12 @@ def get_store(settings: Settings | None = None, *, env: Mapping[str, str] | None
 
 
 def get_artifact_store(settings: Settings | None = None, *, env: Mapping[str, str] | None = None) -> Any:
-    """Return the configured artifact store (filesystem by default)."""
+    """Return the configured artifact store (filesystem by default).
+
+    The filesystem store is the only shipped backend. ``BENCHY_ARTIFACT_S3``
+    selects the seam and raises ``RuntimeError`` (driver absent) or
+    ``NotImplementedError`` (driver present) — never a half-working object.
+    """
     desc = backend_description(env)
     if desc["artifacts"] == "s3":
         raw = ((env or os.environ).get("BENCHY_ARTIFACT_S3", "") if env is not None
