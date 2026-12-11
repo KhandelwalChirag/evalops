@@ -1,0 +1,10 @@
+2026-12-10T16:30:46Z fire start
+2026-12-10T16:53:31Z note=shared-checkout HEAD=3e46e21 is 38 behind origin/master; first unit run (unit.log 52% at 20m) killed as off-target; gates below run on origin/master worktree /home/devstop/qa-master-0367571 (0367571, LF, clean)
+2026-12-10T16:53:31Z gate=unit rc=killed secs=1232 | OFF-TARGET TREE (shared checkout 3e46e21, 38 behind); rerun on 0367571
+2026-12-10T17:23:49Z gate=unit rc=1 secs=1204 tree=0367571 | 1141 passed, 1 skipped, 1 warning, 3 errors in 1128.27s (0:18:48)
+2026-12-10T17:26:18Z gate=docker rc=0 secs=135 tree=0367571 | 10 passed in 124.98s (0:02:04)
+2026-12-10T17:27:07Z gate=demo rc=0 secs=22 tree=0367571 | ```  _Reproduction uses the same frozen manifest, benchmark digest, model id, and verifier contract. Model output is not expected to be byte-identical._  
+2026-12-10T17:27:16Z gate=verify rc=0 secs=0 tree=0367571 | OK  /home/devstop/.benchy-qa-demo-0367571/runs/run_4387dc063a7fe82f/bundle     artifacts checked: 18     manifest digest:   cd4369fd083ea92c09e410712e743488fe34d7a91b47887e9575c82050a2377b 
+2026-12-10T17:27:24Z gate=doctor rc=0 secs=1 tree=0367571 | [pass] dashboard_port Benchy dashboard already running on 127.0.0.1:8787 [pass] benchy_home    BENCHY_HOME is writable: /home/devstop/.benchy [pass] models         4 external model endpoint(s) and 4 model(s) configured; 
+2026-12-10T17:27:34Z gate=launch rc=2 secs=0 tree=0367571 | make: .venv/bin/python: No such file or directory make: *** [Makefile:55: launch-gate] Error 127 
+2026-12-10T17:28:25Z gate=launch rc=0 secs=18 tree=0367571 | 28 passed, 1 warning in 16.42s
