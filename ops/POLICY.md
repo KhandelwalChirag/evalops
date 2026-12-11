@@ -10,8 +10,10 @@ reviewer on the critical path.
 
 A PR may merge only when all of the following are true:
 
-1. `local-ci` is **success** on the exact head SHA, **and** the hosted `ci`
-   workflow is **success** on that same SHA. `local-ci` stays the merge gate: it
+1. `local-ci` is **success** on the exact head SHA — measured there, or (only for
+   a prose diff, see the last bullet) carried from the gated head that the same
+   branch update was built on — **and** the hosted `ci` workflow is **success**
+   on that same SHA. `local-ci` stays the merge gate: it
    is fast, deterministic and runnable offline. The hosted run is the independent
    second opinion and the only one that covers macOS and the install matrix,
    which the host cannot. (The repo went public on 2026-12-08, and standard
@@ -41,6 +43,23 @@ A PR may merge only when all of the following are true:
    - Branch protection enforces `local-ci` only, so the hosted gate is the
      merge path's job, not GitHub's; nothing green about `local-ci` stands in
      for it.
+   - **A green on a moved base** (`LOCAL_CI_STALE_RULE`, t_3df12f39). Protection
+     also requires the branch to be up to date, so a green measured before
+     `master` advanced cannot merge as it stands. The sweep does not re-run the
+     suite for that: it updates the branch, proves the new head is the gated head
+     plus exactly that one base merge, and records the *same* measurement against
+     it. The status description names the SHA that was actually measured, so a
+     reader of the new head can tell a carried green from a suite that ran
+     there. The carry is limited to a PR whose own diff is prose — `docs/**`,
+     root `*.md`, `ops/*.md`, `ops/reports/**`, `ops/marketing/**`. Everything
+     that can change a measurement or a gate (`evalops/`, `benchy/`, `tests/`,
+     `scripts/`, `ops/bin/`, `ops/git-hooks/`, `ops/prompts/`, `.github/`) is
+     re-gated: a docs PR has not become unsafe because a POLICY file merged, a
+     verifier PR has. The hosted `ci` run on the new head is required exactly as
+     for any other merge, so a carried `local-ci` green never merges alone.
+     `LOCAL_CI_STALE_RULE=strict` restores the old always-re-gate behaviour and
+     is the switch to reach for if the scoped rule is ever in doubt; `batch`
+     carries any diff and is only defensible while the queue is prose.
 2. `lead` reviewed the diff against the card's acceptance criteria.
 3. For trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox),
    `qa` also reviewed and a test proves the invariant.

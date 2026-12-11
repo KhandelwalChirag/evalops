@@ -12,15 +12,43 @@
 # One pass is one atomic step:
 #   1. pick one candidate: oldest updatedAt, not draft, DIRTY, `needs-human`,
 #      or from a fork;
-#   2. if its head is BEHIND, `gh pr update-branch` and treat the NEW head as
-#      the candidate -- never gate a head that is already BEHIND;
-#   3. gate that head while this pass holds the lock;
-#   4. on green, merge immediately and end the pass: a second gate in the same
+#   2. read the `local-ci` verdict on its head *before* touching the branch. A
+#      green is decided here: merge it when the head is up to date, carry it
+#      onto a base-only update when only the base moved and the rule allows it,
+#      re-gate it otherwise (t_3df12f39);
+#   3. otherwise, if its head is BEHIND, `gh pr update-branch` and gate the NEW
+#      head -- never gate a head that is already BEHIND;
+#   4. gate that head while this pass holds the lock;
+#   5. on green, merge immediately and end the pass: a second gate in the same
 #      pass would be staled by the first green's own merge;
-#   5. if the head falls BEHIND between gate start and green, discard the result
-#      (`stale-green discarded <sha>`), do not merge, and re-pick next pass.
-#      A staled green is never reported as "waiting on CI" -- that is what hid
-#      the deadlock.
+#   6. if the base moved between gate start and green, the green goes through
+#      the same rule as step 2 (`stale-green discarded <sha> (rule ...)`), not
+#      an automatic discard. A green is never reported as "waiting on CI" --
+#      that is what hid the deadlock.
+#
+# The rule (LOCAL_CI_STALE_RULE, t_3df12f39). "stale-green" originally meant a
+# head that moved mid-gate (PR #91). It was also firing for a green whose head
+# never moved and whose *base* moved, and discarding that is what capped the
+# queue at one merge per full pass: every merge re-stales every other green, and
+# with 20 open PRs (17 of them never gated at all) the drain rate was the pass
+# time, not the review rate. A `local-ci` green is a measurement of one commit;
+# when only the base moved the measurement still covers the PR's own diff:
+#   scoped (default) -- carry the green onto the base-only update only when the
+#        PR's own diff is prose: `docs/**`, root `*.md`, `ops/*.md`,
+#        `ops/reports/**`, `ops/marketing/**`. Everything else -- verifier,
+#        tests, product code, the gates themselves, prompts -- is re-gated. A
+#        docs PR has not become unsafe because a POLICY file merged; a verifier
+#        PR has.
+#   batch  -- carry it for any diff. Only defensible while the whole queue is
+#        prose, and it trusts GitHub's mergeability check alone.
+#   strict -- discard every green whose base moved (the pre-t_3df12f39 rule).
+# A carry is never a blind re-post. The branch is updated first, and the new
+# head must be the gated head plus exactly that base merge (the new commit lists
+# the gated SHA as a parent) or nothing is carried; the carried status names the
+# SHA that was measured; and POLICY rule 1 still has to be satisfied on the head
+# that is merged, so a hosted `ci` run is required for the new head too. A head
+# that moved is refused under every rule: there is no green for a head nobody
+# measured.
 #
 # The suite takes ~15 min, longer than this 10-min cron, so an overlapping tick
 # is normal and must be a silent no-op: the cron wrapper reports any non-zero
@@ -39,6 +67,8 @@
 #   LOCAL_CI_SWEEP_LOG               skip/merge/stale log (default <root>/ops/reports/ci/sweep.log)
 #   LOCAL_CI_GATE                    gate to run (default <root>/ops/bin/local-ci.sh)
 #   LOCAL_CI_LOCK_LIB                lock helpers (default: sibling local-ci-lock.sh)
+#   LOCAL_CI_STALE_RULE              what a green on a moved base is worth:
+#                                    scoped (default) | batch | strict
 #   LOCAL_CI_HOSTED_EXCEPTIONS       bootstrap exception file for the hosted gate
 #                                    (default: sibling ../ci/hosted-gate-exceptions)
 set -uo pipefail
@@ -53,6 +83,13 @@ PENDING_STALE_MIN="${LOCAL_CI_PENDING_STALE_MINUTES:-20}"
 HEARTBEAT_SECONDS="${LOCAL_CI_HEARTBEAT_SECONDS:-60}"
 SWEEP_LOG="${LOCAL_CI_SWEEP_LOG:-$ROOT/ops/reports/ci/sweep.log}"
 GATE="${LOCAL_CI_GATE:-$ROOT/ops/bin/local-ci.sh}"
+# Fail closed: an unknown value behaves like the strictest rule, never like a
+# permissive one, and says so once in the sweep log rather than silently.
+STALE_RULE="${LOCAL_CI_STALE_RULE:-scoped}"
+case "$STALE_RULE" in
+  scoped|batch|strict) ;;
+  *) STALE_RULE=strict ;;
+esac
 MODE=run
 [ "${1:-}" = "--probe" ] && MODE=probe
 
@@ -207,24 +244,153 @@ else:
     print(state)' "$PENDING_STALE_MIN" 2>/dev/null
 }
 
-# merge_pr <pr> <gated-sha>: merge only a green that is still the head, not
-# BEHIND, and green on **both** gates. --match-head-commit closes the last
-# microsecond of the head race; hosted_authorises closes the one that mattered
-# (t_cb33cb6e: PR #95 merged on `local-ci` alone while its hosted `docker` job
-# was red, which ops/POLICY.md rule 1 has forbidden since t_6764707c).
+# path_class <pr>: `docs-ops` when every file the PR changes is prose, else
+# `strict`. The allowlist is deliberately a list of what is PROVEN safe to carry
+# a measurement across a base move, not a list of what is dangerous: docs/**,
+# root-level *.md, ops/*.md, ops/reports/**, ops/marketing/**. Anything else --
+# evalops/ (verifier, gold, exclusions), benchy/ (gateway, auth, cost, sandbox),
+# tests/, scripts/, ops/bin/ (these gates), ops/git-hooks/, ops/prompts/,
+# .github/ -- is trust-sensitive and re-gated.
+#
+# Fail closed on anything unprovable: a failed or empty read, or a file list at
+# the API's 100-file page cap (a sample is not the diff), is `strict`.
+DOCS_OPS_RE='^(docs/|ops/(reports|marketing)/|ops/[^/]+\.md$|[^/]+\.md$)'
+path_class() {
+  local pr="$1" files n
+  files=$(gh pr view "$pr" --json files --jq '.files[].path' 2>/dev/null) || { echo strict; return 0; }
+  n=$(printf '%s\n' "$files" | grep -c .)
+  if [ "$n" -eq 0 ] || [ "$n" -gt 99 ]; then echo strict; return 0; fi
+  if printf '%s\n' "$files" | grep -qvE "$DOCS_OPS_RE"; then
+    echo strict
+  else
+    echo docs-ops
+  fi
+}
+
+# merge_rule <pr>: what a green measured on a head whose BASE moved is worth.
+# Prints "<allow|refuse> <label>"; the label is what the sweep log records per
+# merge, so a merge on a carried green is never indistinguishable from one on a
+# green measured against the current base.
+merge_rule() {
+  local pr="$1" cls
+  case "$STALE_RULE" in
+    strict) printf 'refuse strict\n'; return 0 ;;
+    batch)  printf 'allow batch-base-only\n'; return 0 ;;
+  esac
+  cls=$(path_class "$pr")
+  if [ "$cls" = docs-ops ]; then
+    printf 'allow %s\n' "scoped:docs-ops"
+  else
+    printf 'refuse %s\n' "scoped:strict"
+  fi
+}
+
+# carry_green <pr> <gated-sha> <label>: update the branch and carry the measured
+# green onto the head GitHub creates, but only after proving that head is the
+# gated head plus exactly that one base merge. Returns 0 with CARRY_SHA set to
+# the new head (a global, not stdout: `log` tees to stdout and would poison a
+# `$( )` caller), 1 on refusal, with the reason in the sweep log.
+#
+# The proof is the new commit's parent list: `gh pr update-branch` merges the
+# base into the PR branch, so the merge commit names the gated head as a parent
+# (verified on a real update, PR #134 -> b303f11: parents = [caa6e70, 2f30b01]).
+# A force-push or a new commit on the branch does not contain that parent, and
+# the measurement no longer covers the head -- so it is not carried.
+#
+# The status is posted with the measured SHA in its description: a reader of the
+# new head's checks sees where the green came from. It does not replace POLICY
+# rule 1 -- merge_pr still requires a green hosted `ci` run for the new head,
+# which GitHub starts on its own for the updated branch.
+carry_green() {
+  local pr="$1" old="$2" label="$3" view new nstate parents
+  CARRY_SHA=""
+  if ! gh pr update-branch "$pr" >/dev/null 2>&1; then
+    log "PR #$pr ${old:0:12}: update-branch failed; green not carried (rule $label)"
+    return 1
+  fi
+  # update-branch is queued server-side; wait for the head it creates instead of
+  # reading the old one again.
+  new=""
+  for _ in $(seq 1 30); do
+    view=$(view_pr "$pr"); new=${view%% *}
+    [ -n "$new" ] && [ "$new" != "$old" ] && break
+    new=""; sleep 1
+  done
+  if [ -z "$new" ]; then
+    log "PR #$pr ${old:0:12}: update-branch produced no new head; green not carried (rule $label)"
+    return 1
+  fi
+  nstate=${view#* }
+  case "$nstate" in
+    DIRTY|CONFLICTING)
+      log "PR #$pr ${new:0:12}: base-only update is $nstate; green not carried (rule $label: a conflict is not a pass)"
+      return 1 ;;
+  esac
+  parents=$(gh api "repos/$REPO/commits/$new" --jq '.parents|map(.sha)|join(" ")' 2>/dev/null) || parents=""
+  case " $parents " in
+    *" $old "*) ;;
+    *) log "PR #$pr ${new:0:12}: new head is not ${old:0:12} plus the base merge; green not carried (rule $label)"
+       return 1 ;;
+  esac
+  if ! gh api -X POST "repos/$REPO/statuses/$new" \
+      -f state=success -f context=local-ci \
+      -f description="carried green from ${old:0:12}; diff unchanged, base moved (rule $label)" \
+      -f target_url="https://github.com/$REPO/pull/$pr" >/dev/null 2>&1; then
+    log "PR #$pr ${new:0:12}: could not record the carried green; not merging (rule $label)"
+    return 1
+  fi
+  log "PR #$pr ${new:0:12}: carried the green measured on ${old:0:12} (rule $label)"
+  CARRY_SHA="$new"
+  return 0
+}
+
+# merge_pr <pr> <gated-sha>: merge only a green that is green on **both** gates
+# and for which the head/base race is settled by the rule.
+#
+# Returns 0 when the pass is done with this PR (merged, or nothing safe to do
+# now) and 1 only when the rule refused a green whose base moved and the caller
+# can re-gate the current head in this same pass. --match-head-commit closes the
+# last microsecond of the head race; hosted_authorises closes the one that
+# mattered (t_cb33cb6e: PR #95 merged on `local-ci` alone while its hosted
+# `docker` job was red, which ops/POLICY.md rule 1 has forbidden since
+# t_6764707c).
 merge_pr() {
-  local pr="$1" sha="$2" view got gstate
+  local pr="$1" sha="$2" view got gstate decision verdict label
+  label=strict
   view=$(view_pr "$pr"); got=${view%% *}; gstate=${view#* }
-  if [ "$got" != "$sha" ] || [ "$gstate" = BEHIND ] || [ "$gstate" = DIRTY ]; then
-    log "stale-green discarded $sha"
+  # A head that moved has no measurement at all: this is the race #91 built the
+  # discard for, and no rule relaxes it.
+  if [ "$got" != "$sha" ]; then
+    log "stale-green discarded $sha (rule strict: head moved to ${got:0:12})"
     return 0
   fi
+  case "$gstate" in
+    DIRTY|CONFLICTING)
+      log "stale-green discarded $sha (rule strict: merge state $gstate)"
+      return 0 ;;
+    BEHIND)
+      decision=$(merge_rule "$pr"); verdict=${decision%% *}; label=${decision#* }
+      if [ "$verdict" = refuse ]; then
+        log "stale-green discarded $sha (rule $label: base moved, the diff is not prose)"
+        # `strict` is option A: discard and end the pass (the next one updates
+        # and re-gates). The scoped refusal re-gates now, because the head is
+        # still the reviewed one and only the base has to catch up.
+        [ "$label" = strict ] && return 0
+        return 1
+      fi
+      if ! carry_green "$pr" "$sha" "$label"; then
+        log "stale-green discarded $sha (rule $label: carry refused)"
+        return 0
+      fi
+      sha=$CARRY_SHA ;;
+  esac
   if ! hosted_authorises "$pr" "$sha"; then return 0; fi
   if gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then
-    log "merged PR #$pr at ${sha:0:12} -- authorised by $HOSTED_WHY"
+    log "merged PR #$pr at ${sha:0:12} (rule $label) -- authorised by $HOSTED_WHY"
   else
-    log "merge failed for PR #$pr at ${sha:0:12}; re-pick next pass"
+    log "merge failed for PR #$pr at ${sha:0:12} (rule $label); re-pick next pass"
   fi
+  return 0
 }
 
 # hosted_refusal <pr> <sha> <jobs> <verb>: the refusal POLICY rule 1 owes, and
@@ -321,7 +487,38 @@ for PR in $PICKS; do
   # Empty or malformed answer: do not guess a SHA.
   if [ -z "$SHA" ] || [ "$SHA" = "$VIEW" ]; then continue; fi
 
-  # Step 2: never gate a BEHIND head -- its green dies the moment anything
+  STATE=$(status_of "$SHA")
+  case "$STATE" in
+    # A red head is waiting on its author and a live pending is already being
+    # gated, so neither is ours to act on now. A read failure is not a result
+    # either. Skipping them (rather than ending the pass) keeps the queue
+    # draining behind them. `error` is deliberately absent: a killed/crashed
+    # run is not a measurement, so that head falls through and is re-gated.
+    pending|failure|'?')
+      log "PR #$PR head ${SHA:0:12}: local-ci is $STATE; not gating"
+      continue ;;
+    # Two `error` runs on one SHA means re-gating loops: stop retrying and
+    # leave the head for a human/agent (t_33fbea74).
+    gate-error-loop)
+      log "PR #$PR head ${SHA:0:12} gate-error-loop: 2 consecutive errors; not gating"
+      continue ;;
+  esac
+
+  # A green is a result measured on THIS head, so it is decided before the
+  # branch is touched (t_3df12f39). Updating first -- which is what this loop
+  # used to do -- threw the measurement away and paid the whole ~15-minute suite
+  # again, so every merge re-staled every other green and the queue could not
+  # drain faster than one PR per pass.
+  if [ "$STATE" = success ]; then
+    log "PR #$PR head ${SHA:0:12} already green ($MSTATE); deciding the merge"
+    if merge_pr "$PR" "$SHA"; then exit 0; fi
+    # The rule refused a base-only carry: the green stops covering the head once
+    # the base catches up, so the suite has to run again on the updated head.
+    log "PR #$PR green on ${SHA:0:12} refused for a base move; re-gating the current head"
+    STATE=none
+  fi
+
+  # Step 3: never gate a BEHIND head -- its green dies the moment anything
   # merges. Update first, then gate the head GitHub made.
   if [ "$MSTATE" = BEHIND ]; then
     log "PR #$PR head ${SHA:0:12} is BEHIND; update-branch first"
@@ -344,29 +541,6 @@ for PR in $PICKS; do
     fi
     log "PR #$PR updated ${SHA:0:12} -> ${NEWSHA:0:12}"
     SHA=$NEWSHA; MSTATE=${NEW#* }
-  fi
-
-  STATE=$(status_of "$SHA")
-  case "$STATE" in
-    # A red head is waiting on its author and a live pending is already being
-    # gated, so neither is ours to act on now. A read failure is not a result
-    # either. Skipping them (rather than ending the pass) keeps the queue
-    # draining behind them. `error` is deliberately absent: a killed/crashed
-    # run is not a measurement, so that head falls through and is re-gated.
-    pending|failure|'?')
-      log "PR #$PR head ${SHA:0:12}: local-ci is $STATE; not gating"
-      continue ;;
-    # Two `error` runs on one SHA means re-gating loops: stop retrying and
-    # leave the head for a human/agent (t_33fbea74).
-    gate-error-loop)
-      log "PR #$PR head ${SHA:0:12} gate-error-loop: 2 consecutive errors; not gating"
-      continue ;;
-  esac
-
-  if [ "$STATE" = success ]; then
-    log "PR #$PR head ${SHA:0:12} already green; merging"
-    merge_pr "$PR" "$SHA"
-    exit 0
   fi
 
   # A head whose hosted run is red in a way the exception does not cover cannot
@@ -408,14 +582,18 @@ for PR in $PICKS; do
     log "PR #$PR gate failed (rc=$rc); not merging"
     exit "$rc"
   fi
-  # Step 5: the green is only usable if the head did not move and is not BEHIND
-  # now -- another actor's merge re-stales it while the gate runs.
-  VIEW=$(view_pr "$PR"); GOT=${VIEW%% *}; GSTATE=${VIEW#* }
-  if [ "$GOT" != "$SHA" ] || [ "$GSTATE" = BEHIND ]; then
-    log "stale-green discarded $SHA"
+  # Step 6: the green is only usable if the head did not move. The base moving
+  # while the suite ran is not a discard (t_3df12f39): merge_pr applies the rule,
+  # carrying this measurement onto the base-only update when the diff is prose
+  # and refusing (re-gate next pass) when it is not.
+  VIEW=$(view_pr "$PR"); GOT=${VIEW%% *}
+  if [ "$GOT" != "$SHA" ]; then
+    log "stale-green discarded $SHA (rule strict: head moved during the gate to ${GOT:0:12})"
     exit 0
   fi
-  merge_pr "$PR" "$SHA"
+  if ! merge_pr "$PR" "$SHA"; then
+    log "PR #$PR green on ${SHA:0:12} refused for a base move; re-gated next pass"
+  fi
   exit 0
 done
   # Idle ticks are the common case (drafts only, or everything freshly gated).

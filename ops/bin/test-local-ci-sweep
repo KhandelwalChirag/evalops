@@ -385,11 +385,21 @@ printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 cmd="${1:-} ${2:-}"
 case "$cmd" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    # `--json files` is the rule's diff classification (t_3df12f39): the file
+    # list the sweep reads to decide whether a green may be carried across a
+    # base move. An unseeded PR has no list, which must read as `strict`.
+    case "$*" in
+      *"--json files"*) cat "$FAKE_STATE/files.$3" 2>/dev/null || printf '\n' ;;
+      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+    esac ;;
   "pr update-branch")
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
     cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
   "pr merge") exit 0 ;;
+  # The carried-green status (t_3df12f39). Recorded by the log every stub call
+  # already writes; 0 so the sweep goes on to the hosted check and the merge.
+  "api -X"*) exit 0 ;;
   # The hosted gate (t_cb33cb6e) asks for the `ci` run on the exact head SHA and
   # its jobs. This case is about BEHIND/stale handling, so an unseeded head gets
   # a green hosted run by default; the hosted-gate cases have their own stub.
@@ -410,9 +420,19 @@ case "$cmd" in
     if [ -f "$FAKE_STATE/jobs.$3.json" ]; then cat "$FAKE_STATE/jobs.$3.json"
     else printf '{"jobs":[{"name":"docker","conclusion":"success"},{"name":"test (3.13)","conclusion":"success"}]}\n'; fi ;;
   "api repos/"*)
+    # statuses: the local-ci verdict rows. commits/<sha>: the parent list the
+    # carry proof reads (`--jq '.parents|map(.sha)|join(" ")'`, which the stub
+    # serves pre-joined from parents.<sha>). No file means no proof, and the
+    # sweep then refuses to carry instead of assuming ancestry.
     sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
-    if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
-    printf '[]\n'; exit 0 ;;
+    case "$2" in
+      */statuses*)
+        if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
+        printf '[]\n'; exit 0 ;;
+      *)
+        if [ -f "$FAKE_STATE/parents.$sha" ]; then cat "$FAKE_STATE/parents.$sha"; exit 0; fi
+        exit 1 ;;
+    esac ;;
   *) exit 1 ;;
 esac
 GHSTUB2
@@ -434,13 +454,15 @@ exit 0
 GATESTUB
   chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/git" "$S/bin/gate"
 
-  sweep2() {
+  sweep2_rule() {  # sweep2_rule <scoped|batch|strict>
     HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_STALE_RULE="$1" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" \
       FAKE_LOCK_LOG="$S/lock.state" bash "$SWEEP"
   }
+  sweep2() { sweep2_rule scoped; }
   reset2() {
     rm -rf "$ST" "$S/lock" "$S/sweep.log"
     mkdir -p "$ST"; : > "$S/gh.calls"; : > "$S/gate.calls"; : > "$S/gate.sha"; : > "$S/lock.state"
@@ -452,6 +474,19 @@ GATESTUB
   local H_BEHIND=4444444444444444444444444444444444444444
   local H_UPD=5555555555555555555555555555555555555555
   local H_RED=6666666666666666666666666666666666666666
+  # The rule's own heads (t_3df12f39): a green measured on 7/9/77/b/c/d/e, and
+  # the head `gh pr update-branch` creates for each (its merge commit).
+  local H_BASE=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  local H_DOCS=7777777777777777777777777777777777777777
+  local H_DOCS_NEW=8888888888888888888888888888888888888888
+  local H_VER=9999999999999999999999999999999999999999
+  local H_VER_NEW=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  local H_DOCS2=cccccccccccccccccccccccccccccccccccccccc
+  local H_DOCS2_NEW=dddddddddddddddddddddddddddddddddddddddd
+  local H_STRICT=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  local H_STRICT_NEW=ffffffffffffffffffffffffffffffffffffffff
+  local H_BATCH=1212121212121212121212121212121212121212
+  local H_BATCH_NEW=3434343434343434343434343434343434343434
 
   echo "  a) a BEHIND head is updated first and only the new head is gated"
   # Two actionable PRs: the pass must gate the first and end, never start a
@@ -465,8 +500,12 @@ GATESTUB
   check_has behind-update-branch "pr update-branch 101" "$(cat "$S/gh.calls")"
   check behind-gate-once 1 "$(grep -c . "$S/gate.calls")"
   check behind-gated-head "$H_NEW" "$(head -1 "$S/gate.sha")"
-  # The stale head is never gated, merged, or even read a status for.
-  check behind-stale-sha-untouched 0 "$(grep -c "$H_OLD" "$S/gh.calls")"
+  # The stale head is never gated or merged. Its status IS read now (t_3df12f39):
+  # that read is what tells the pass whether a green can be carried, and case f
+  # is the positive half of it. What must stay impossible is a write to, or a
+  # merge of, a head nobody gated in this pass.
+  check behind-stale-sha-no-write 0 "$(grep -cE "POST.*$H_OLD" "$S/gh.calls" || true)"
+  check behind-stale-sha-not-merged 0 "$(grep -cF -- "--match-head-commit $H_OLD" "$S/gh.calls" || true)"
   check behind-gate-lock-held "lock-present" "$(head -1 "$S/lock.state")"
   check_has behind-merge "pr merge 101" "$(cat "$S/gh.calls")"
   check_has behind-merge-match-head "--match-head-commit $H_NEW" "$(cat "$S/gh.calls")"
@@ -528,6 +567,139 @@ GATESTUB
   check red-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
   [ -d "$S/lock" ] && rlk=present || rlk=gone
   check red-lock-released gone "$rlk"
+
+  echo "  f) acceptance: green + base moved + docs-only diff -> carried, merged, no gate"
+  # t_3df12f39 / rule C. master advanced under a head that never moved, so the
+  # green is still a measurement of this head's diff. The diff is prose, so the
+  # ~15-minute suite does not have to run again: update the branch, prove the
+  # new head is the gated head plus exactly that base merge (its parent list
+  # names the gated SHA), record the measured green against it, merge it. A gate
+  # in this pass would be the old behaviour, which is the live-lock itself.
+  reset2
+  printf '[{"number":107,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_DOCS" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_DOCS_NEW" > "$ST/view.updated.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_DOCS.json"
+  printf 'docs/QUICKSTART.md\nops/POLICY.md\n' > "$ST/files.107"
+  printf '%s %s\n' "$H_DOCS" "$H_BASE" > "$ST/parents.$H_DOCS_NEW"
+  out=$(sweep2); rc=$?
+  check docs-exit 0 "$rc"
+  check docs-no-gate 0 "$(grep -c . "$S/gate.calls")"
+  check_has docs-update-branch "pr update-branch 107" "$(cat "$S/gh.calls")"
+  check docs-carried-status 1 "$(grep -c "statuses/$H_DOCS_NEW.*state=success" "$S/gh.calls")"
+  # The carried status has to name the SHA that was measured, or a reader of the
+  # new head cannot tell it from a suite that ran there.
+  check_has docs-carry-names-source "${H_DOCS:0:12}" \
+    "$(grep -F "statuses/$H_DOCS_NEW" "$S/gh.calls" | head -1)"
+  check_has docs-merge "pr merge 107" "$(cat "$S/gh.calls")"
+  check_has docs-merge-head "--match-head-commit $H_DOCS_NEW" "$(cat "$S/gh.calls")"
+  check_has docs-rule-log "rule scoped:docs-ops" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check docs-no-discard 0 "$(grep -c 'stale-green discarded' "$S/sweep.log" 2>/dev/null || true)"
+
+  echo "  g) acceptance: green + base moved + trust-sensitive diff -> refused, then re-gated"
+  # The other half of the acceptance: the gateway (verifier/evidence/auth/cost/
+  # sandbox are the same class) is not prose. The green stops covering the head
+  # once the base catches up, so the suite runs again on the updated head -- and
+  # only that new head may merge.
+  reset2
+  printf '[{"number":108,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_VER" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_VER_NEW" > "$ST/view.updated.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_VER.json"
+  printf 'evalops/gateway/proxy.py\nevalops/gateway/pricing.py\n' > "$ST/files.108"
+  printf '%s %s\n' "$H_VER" "$H_BASE" > "$ST/parents.$H_VER_NEW"
+  out=$(sweep2); rc=$?
+  check verifier-exit 0 "$rc"
+  # No carry: not a status on the new head, and the refusal is logged with the
+  # rule that made it.
+  check verifier-no-carry 0 "$(grep -c "statuses/$H_VER_NEW" "$S/gh.calls")"
+  check_has verifier-refused-log "stale-green discarded $H_VER (rule scoped:strict" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has verifier-regate-log "re-gating the current head" "$(cat "$S/sweep.log" 2>/dev/null)"
+  # Re-gated: the updated head, under this pass's lock.
+  check verifier-gate-once 1 "$(grep -c . "$S/gate.calls")"
+  check verifier-gated-head "$H_VER_NEW" "$(head -1 "$S/gate.sha")"
+  check_has verifier-merge-new-head "--match-head-commit $H_VER_NEW" "$(cat "$S/gh.calls")"
+
+  echo "  h) a carried green still waits for the hosted run on the new head"
+  # POLICY rule 1 is not carried: the merge needs a hosted `ci` green on the head
+  # it merges. GitHub starts that run for the updated branch, so the pass after
+  # the carry merges without the suite -- one measurement, still two gates.
+  reset2
+  printf '[{"number":109,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_DOCS2" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_DOCS2_NEW" > "$ST/view.updated.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_DOCS2.json"
+  printf 'docs/TRUST.md\nAGENTS.md\n' > "$ST/files.109"
+  printf '%s %s\n' "$H_DOCS2" "$H_BASE" > "$ST/parents.$H_DOCS2_NEW"
+  printf '[{"databaseId":901,"status":"in_progress","conclusion":null,"headSha":"%s","createdAt":"2026-12-08T01:00:00Z"}]\n' \
+    "$H_DOCS2_NEW" > "$ST/runs.$H_DOCS2_NEW.json"
+  out=$(sweep2); rc=$?
+  check hosted-wait-exit 0 "$rc"
+  check hosted-wait-carried 1 "$(grep -c "statuses/$H_DOCS2_NEW.*state=success" "$S/gh.calls")"
+  check hosted-wait-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check_has hosted-wait-log "hosted ci is pending" "$(cat "$S/sweep.log" 2>/dev/null)"
+  # Next pass: the hosted run has finished and the carried local-ci status is on
+  # the head, so the merge needs neither the suite nor another branch update.
+  printf '[{"databaseId":901,"status":"completed","conclusion":"success","headSha":"%s","createdAt":"2026-12-08T01:00:00Z"}]\n' \
+    "$H_DOCS2_NEW" > "$ST/runs.$H_DOCS2_NEW.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-08T01:02:00Z"}]\n' > "$ST/statuses.$H_DOCS2_NEW.json"
+  : > "$S/gate.calls"
+  out=$(sweep2); rc=$?
+  check hosted-next-exit 0 "$rc"
+  check hosted-next-no-gate 0 "$(grep -c . "$S/gate.calls")"
+  check_has hosted-next-merge "pr merge 109" "$(cat "$S/gh.calls")"
+  check_has hosted-next-merge-head "--match-head-commit $H_DOCS2_NEW" "$(cat "$S/gh.calls")"
+
+  echo "  i) batch: any diff is carried, and the log names that rule"
+  reset2
+  printf '[{"number":111,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_BATCH" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_BATCH_NEW" > "$ST/view.updated.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_BATCH.json"
+  printf 'benchy/api.py\n' > "$ST/files.111"
+  printf '%s %s\n' "$H_BATCH" "$H_BASE" > "$ST/parents.$H_BATCH_NEW"
+  out=$(sweep2_rule batch); rc=$?
+  check batch-exit 0 "$rc"
+  check batch-no-gate 0 "$(grep -c . "$S/gate.calls")"
+  check_has batch-rule-log "rule batch-base-only" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has batch-merge-head "--match-head-commit $H_BATCH_NEW" "$(cat "$S/gh.calls")"
+
+  echo "  j) strict: the pre-rule behaviour, still one env var away"
+  # Option A: discard every green whose base moved, end the pass, let the next
+  # tick update and re-gate. Reversibility is part of the rule, not a nice-to-
+  # have: an unknown or unavailable scoped decision must never be the only path.
+  reset2
+  printf '[{"number":110,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_STRICT" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_STRICT_NEW" > "$ST/view.updated.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_STRICT.json"
+  printf 'docs/TRUST.md\n' > "$ST/files.110"
+  printf '%s %s\n' "$H_STRICT" "$H_BASE" > "$ST/parents.$H_STRICT_NEW"
+  out=$(sweep2_rule strict); rc=$?
+  check strict-exit 0 "$rc"
+  check strict-no-update-branch 0 "$(grep -c 'pr update-branch' "$S/gh.calls" || true)"
+  check strict-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check strict-no-gate 0 "$(grep -c . "$S/gate.calls")"
+  check_has strict-log "stale-green discarded $H_STRICT (rule strict" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  k) the carry proof fails closed when the new head is not the gated head"
+  # Same docs diff, but the head that update-branch produced does not list the
+  # gated SHA as a parent (a force-push, or a new commit on the branch). Nothing
+  # proves the measurement covers it, so nothing is carried and nothing merges.
+  reset2
+  printf '[{"number":112,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_DOCS" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_DOCS_NEW" > "$ST/view.updated.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_DOCS.json"
+  printf 'docs/QUICKSTART.md\n' > "$ST/files.112"
+  # No parents.<H_DOCS_NEW>: the API answers "no proof".
+  out=$(sweep2); rc=$?
+  check proof-exit 0 "$rc"
+  check proof-no-carry 0 "$(grep -c "statuses/$H_DOCS_NEW.*state=success" "$S/gh.calls" || true)"
+  check proof-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" || true)"
+  check proof-no-gate 0 "$(grep -c . "$S/gate.calls")"
+  check_has proof-log "green not carried" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has proof-rule-log "rule scoped:docs-ops" "$(cat "$S/sweep.log" 2>/dev/null)"
 }
 
 test_behind_head_is_updated_before_gating
