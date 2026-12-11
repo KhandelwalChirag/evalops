@@ -23,13 +23,24 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from benchy.domain import AgentStep, Proposal
-from benchy.hashing import canonical_json, hash_tree, now, sha256_json, sha256_text
+from benchy.harness_budget import budget_from_manifest, derive_budget
+from benchy.hashing import canonical_json, file_digest, hash_tree, now, sha256_json, sha256_text
 from benchy.ids import new_id
+from benchy.onboarding.classify import (
+    ATTEMPT_TIMEOUT_S,
+    MAX_ATTEMPTS,
+    MAX_OVERLAY_WRITES,
+    RAISE_APPLIED_BUDGET,
+    SETUP_FIXABLE,
+    SETUP_PHASE_TIMEOUT_S,
+    RepairDecision,
+    decide,
+)
 from benchy.onboarding.assistant import (
     AssistantBudgetExceeded,
     AssistantRequest,
@@ -38,8 +49,17 @@ from benchy.onboarding.assistant import (
     redact_secrets,
     redact_url,
 )
+from benchy.onboarding.overlay import (
+    OverlayPolicyError,
+    overlay_digest,
+    overlay_files,
+    overlay_metadata,
+    resolve_overlay_path,
+    store_overlay,
+    write_overlay_file,
+)
 from benchy.onboarding.rules import benchmark_rules, harness_rules, rules_context
-from benchy.onboarding.scanner import Inventory, propose_manifest
+from benchy.onboarding.scanner import Inventory, probe_base_image, propose_manifest
 from benchy.states import AgentRunStatus
 
 
@@ -48,6 +68,7 @@ ALLOWED_TOOLS = frozenset(
         "fs.list",
         "fs.read",
         "fs.stat",
+        "fs.write",
         "shell.run",
         "git.clone",
         "git.diff",
@@ -59,7 +80,6 @@ ALLOWED_TOOLS = frozenset(
 
 DENIED_TOOLS = frozenset(
     {
-        "fs.write",
         "task.edit",
         "test.edit",
         "verifier.edit",
@@ -152,6 +172,15 @@ HTTP_ALLOWLIST = (
 MAX_COMMAND_ROUNDS = 1
 MAX_COMMANDS_PER_ROUND = 5
 MAX_REPAIR_ITERATIONS = 2
+# E2c: one log entry quotes a failure detail; the classifier already redacts
+# and bounds what it stores, so the audit trail quotes a shorter excerpt.
+_REPAIR_DETAIL_LIMIT = 600
+
+# §3.1 bounds on one assistant-authored overlay response. The hard per-file and
+# per-tree limits stay in ``overlay.py``; these bound what one completion may
+# carry so the bytes fit the 8000-token completion budget.
+MAX_OVERLAY_FILES_PER_RESPONSE = 8
+MAX_OVERLAY_BYTES_PER_RESPONSE = 12 * 1024
 
 # High-signal manifest fields compared between the assistant proposal and the
 # deterministic baseline. Identity/status/source are intentionally excluded
@@ -204,7 +233,12 @@ _SECRET_VALUE_PATTERNS = (
 
 
 class ToolPolicyError(RuntimeError):
-    pass
+    """A refused tool call. ``code`` is the stable machine-readable reason."""
+
+    def __init__(self, message: str = "", *, code: str = "", path: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.path = path
 
 
 class BudgetExhausted(RuntimeError):
@@ -234,6 +268,8 @@ class AgentSpec:
     network: str = "allowlist"
     repo_write: bool = False
     write_paths: tuple[str, ...] = ("/proposal/**",)
+    # E2a: the only writable tree. None means "no write channel" (§1.2 guard).
+    overlay_root: Optional[Path] = None
     output_schema: str = "HarnessManifestDraft"
     stop_conditions: tuple[str, ...] = (
         "schema_valid",
@@ -262,6 +298,7 @@ class AgentSpec:
                 "secrets": "none",
                 "repo_write": self.repo_write,
                 "write_paths": list(self.write_paths),
+                "overlay_root": str(self.overlay_root) if self.overlay_root else "",
             },
             "output_schema": self.output_schema,
             "stop_conditions": list(self.stop_conditions),
@@ -279,15 +316,27 @@ class AgentOutcome:
     completion_tokens: int = 0
     cost_usd: float = 0.0
     gate_outcome: Optional[Any] = None
+    # E2c: {bucket, rule_id, reason_code, evidence} for a non-frozen exit.
+    classification: dict[str, Any] = field(default_factory=dict)
 
 
 class ProbeTools:
     """Typed tools. The absence of a verb is a security boundary."""
 
-    def __init__(self, root: Path, proposal_dir: Path, *, max_output: int = 20000):
+    def __init__(
+        self,
+        root: Path,
+        proposal_dir: Path,
+        *,
+        max_output: int = 20000,
+        overlay_root: Optional[Path] = None,
+    ):
         self.root = root.resolve()
         self.proposal_dir = proposal_dir.resolve()
         self.max_output = max_output
+        self.overlay_root = Path(overlay_root).resolve() if overlay_root else None
+        self.overlay_base_image = ""
+        self.overlay_writes = 0
 
     def _confine(self, path: str, *, allow_proposal: bool = False) -> Path:
         candidate = (self.root / path.lstrip("/")).resolve()
@@ -295,6 +344,34 @@ class ProbeTools:
         if allowed_root not in candidate.parents and candidate != allowed_root:
             raise ToolPolicyError(f"path escapes the probe root: {path!r}")
         return candidate
+
+    def _confine_overlay(self, path: str) -> Path:
+        """Resolve a write target inside the overlay zones (§1.2), never the repo."""
+        if self.overlay_root is None:
+            raise ToolPolicyError(
+                "fs.write requires a configured overlay root", code="overlay.zone", path=str(path)
+            )
+        try:
+            return resolve_overlay_path(self.overlay_root, path)
+        except OverlayPolicyError as exc:
+            raise ToolPolicyError(str(exc), code=exc.code, path=str(path)) from exc
+
+    def write(self, path: str, content: str) -> dict[str, Any]:
+        """Add one file to the overlay. The probe repo is never writable."""
+        self._confine_overlay(path)
+        assert self.overlay_root is not None
+        try:
+            record = write_overlay_file(
+                self.overlay_root,
+                path,
+                content,
+                base_image=self.overlay_base_image,
+                writes_used=self.overlay_writes,
+            )
+        except OverlayPolicyError as exc:
+            raise ToolPolicyError(str(exc), code=exc.code, path=str(path)) from exc
+        self.overlay_writes += 1
+        return record
 
     def list(self, path: str = ".") -> dict[str, Any]:
         target = self._confine(path)
@@ -428,6 +505,7 @@ class OnboardingAgent:
         assistant_info: Optional[dict[str, Any]] = None,
         probe_root: Optional[Path] = None,
         gate_runner: Optional[Callable[[dict[str, Any]], Any]] = None,
+        artifacts: Any = None,
     ):
         self.inventory = inventory
         self.source = dict(source)
@@ -441,7 +519,21 @@ class OnboardingAgent:
         self.gate_runner = gate_runner
         self.probe_root = Path(probe_root) if probe_root else Path(inventory.root).parent / ".benchy-probe"
         self.probe_root.mkdir(parents=True, exist_ok=True)
-        self.tools = ProbeTools(Path(inventory.root), self.probe_root / "proposal")
+        # §1.1: the overlay root is a sibling of the probe repo, never inside it.
+        overlay_root = (
+            Path(self.spec.overlay_root)
+            if self.spec.overlay_root is not None
+            else self.probe_root / "overlay"
+        ).resolve()
+        assert not overlay_root.is_relative_to(
+            Path(inventory.root).resolve()
+        ), "overlay_root must not live inside the harness clone"
+        self.spec = replace(self.spec, overlay_root=overlay_root)
+        self.artifacts = artifacts
+        self.tools = ProbeTools(
+            Path(inventory.root), self.probe_root / "proposal", overlay_root=overlay_root
+        )
+        self.tools.overlay_base_image = probe_base_image(self.inventory)
         self.assistant_dir = self.probe_root / "assistant"
         self.steps: list[AgentStep] = []
         self._seen: dict[str, int] = {}
@@ -458,6 +550,17 @@ class OnboardingAgent:
         self._assistant_trace: list[dict[str, Any]] = []
         self._gate_attempts: list[dict[str, Any]] = []
         self._command_rounds = 0
+        # E2c: the bounded repair loop's state (§3.1/§3.4).
+        self._repair_log: list[dict[str, Any]] = []
+        self._last_failures: list[dict[str, Any]] = []
+        self._setup_started = now()
+        # E2-writer: path -> sha256 of the bytes last written for it, so a
+        # repeated repair round never burns a second write or trips the
+        # repeated-call stop.
+        self._overlay_written: dict[str, str] = {}
+        # Content-free form of the last overlay refusal set, for the fallback
+        # reason: the detailed messages stay in the prompt, never in the trace.
+        self._overlay_trace_errors: list[str] = []
 
     # -- trace ------------------------------------------------------------
 
@@ -514,6 +617,11 @@ class OnboardingAgent:
             raise ToolPolicyError(f"tool is not in the spec: {tool}")
         if tool not in self.spec.tools or tool not in ALLOWED_TOOLS:
             raise ToolPolicyError(f"tool is not in the spec: {tool}")
+        if tool == "fs.write" and self.spec.overlay_root is None:
+            # Defence in depth (§1.2 layer 1): no overlay root, no write tool.
+            raise ToolPolicyError(
+                "fs.write requires an overlay root", code="overlay.zone", path=str(payload.get("path", ""))
+            )
         if len(self.steps) >= self.spec.budgets.max_steps:
             raise BudgetExhausted("max_steps reached")
         if self._tool_calls >= self.spec.budgets.max_tool_calls:
@@ -533,6 +641,9 @@ class OnboardingAgent:
             "fs.list": lambda: self.tools.list(kwargs.get("path", ".")),
             "fs.read": lambda: self.tools.read(kwargs.get("path", "README.md")),
             "fs.stat": lambda: self.tools.stat(kwargs.get("path", ".")),
+            "fs.write": lambda: self.tools.write(
+                str(kwargs.get("path", "")), kwargs.get("content", "")
+            ),
             "shell.run": lambda: self.tools.shell(kwargs.get("command", ""), int(kwargs.get("timeout", 30))),
             "git.clone": lambda: self.tools.git_clone(kwargs.get("url", ""), kwargs.get("commit", "")),
             "git.diff": lambda: self.tools.git_diff(),
@@ -546,20 +657,42 @@ class OnboardingAgent:
         except Exception as exc:
             result = {"error": str(exc)}
             status = "error"
+            # Trust invariant 5: a refusal on a content-bearing call comes back at
+            # us as an exception that may echo the authored bytes (rule 10 names
+            # the first instruction it read). The trace keeps the code, the length
+            # and a hash — never the text.
+            failure: dict[str, Any] = {"error": str(exc)[:400]}
+            if "content" in kwargs:
+                failure = {
+                    "error_code": str(getattr(exc, "code", "") or type(exc).__name__),
+                    "error_chars": len(str(exc)),
+                    "error_sha256": sha256_text(str(exc)),
+                }
             self._record(
                 "tool",
                 tool,
-                input={k: v for k, v in kwargs.items() if k != "command"},
-                output={"error": str(exc)[:400]},
+                input={k: v for k, v in kwargs.items() if k not in {"command", "content"}},
+                output=failure,
                 status=bounded_status(status),
                 duration_s=time.time() - started,
             )
             raise
+        # Trust invariant 5: caller-supplied bytes never land in the trace. Only
+        # their hash and length are evidence, whether they are a shell command or
+        # an assistant-authored overlay file.
+        output: dict[str, Any] = {"bytes": len(canonical_json(result)), "status": status}
+        if "content" in kwargs:
+            content = str(kwargs.get("content") or "")
+            output["content_sha256"] = sha256_text(content)
+            output["content_bytes"] = len(content.encode("utf-8"))
         self._record(
             "tool",
             tool,
-            input={k: (v if k != "command" else "<command>") for k, v in kwargs.items()},
-            output={"bytes": len(canonical_json(result)), "status": status},
+            input={
+                k: ("<command>" if k == "command" else "<content>" if k == "content" else v)
+                for k, v in kwargs.items()
+            },
+            output=output,
             status="ok",
             duration_s=time.time() - started,
         )
@@ -587,6 +720,8 @@ class OnboardingAgent:
                 except Exception:
                     pass
             baseline = propose_manifest(self.inventory, self.source)
+            probe_metadata = ((baseline.get("manifest") or {}).get("metadata") or {}).get("probe") or {}
+            self.tools.overlay_base_image = str(probe_metadata.get("base_image") or "")
             self._record(
                 "decision",
                 "rules",
@@ -780,6 +915,30 @@ class OnboardingAgent:
                 )
                 continue
 
+            # Assistant-authored overlay files are applied *before* the manifest
+            # is normalized, so ``_bind_overlay`` sees them and derives the digest
+            # in the same round as the gate run.
+            overlay_errors = self._apply_assistant_overlay(parsed, repair=repairs > 0)
+            if overlay_errors:
+                if repairs >= MAX_REPAIR_ITERATIONS:
+                    # The fallback reason is traced and lands in the report, so it
+                    # names the refusal codes, never the refused bytes.
+                    return self._fallback(
+                        baseline,
+                        "overlay channel refused: "
+                        + "; ".join(self._overlay_trace_errors[:5] or ["see the repair log"]),
+                    )
+                repairs += 1
+                prompt = self._assistant_prompt(
+                    baseline=baseline,
+                    attempt=repairs,
+                    prior_manifest=None,
+                    failures=[],
+                    validation_errors=overlay_errors,
+                    observations=observations,
+                )
+                continue
+
             manifest, errors = self._normalize_manifest(parsed.get("manifest"), baseline)
             if errors:
                 self._record(
@@ -816,10 +975,13 @@ class OnboardingAgent:
                     passed=None,
                     repairs=repairs,
                 )
+            gate_started = time.time()
             gate_outcome = self._run_gates(manifest, attempt=repairs)
+            attempt = len(self._gate_attempts) - 1
             passed = _gate_passed(gate_outcome)
             failures = _gate_failures(gate_outcome)
             if passed:
+                self._last_failures = []
                 return self._proposal_outcome(
                     manifest=manifest,
                     parsed=parsed,
@@ -828,15 +990,33 @@ class OnboardingAgent:
                     passed=True,
                     repairs=repairs,
                 )
-            if repairs >= MAX_REPAIR_ITERATIONS:
-                return self._proposal_outcome(
+            # §3.1/§3.3: the table decides; the counter increments on this gate
+            # run, so a classification that stops the loop never burns one.
+            decision = decide(
+                failures,
+                budget=self._budget(manifest),
+                attempt=attempt,
+                writes=self.tools.overlay_writes,
+                elapsed_s=now() - self._setup_started,
+                attempt_s=time.time() - gate_started,
+            )
+            self._log_repair_attempt(
+                attempt=attempt,
+                decision=decision,
+                gate_runs=len(self._gate_attempts),
+                failing_after=failures,
+            )
+            if decision.stop:
+                return self._classification_outcome(
                     manifest=manifest,
+                    gates=gate_outcome,
+                    decision=decision,
                     parsed=parsed,
                     baseline=baseline,
-                    gates=gate_outcome,
-                    passed=False,
                     repairs=repairs,
                 )
+            if decision.classification.action == RAISE_APPLIED_BUDGET:
+                manifest = _raise_applied_budget(manifest or {})
             repairs += 1
             prior_manifest = manifest
             validation_errors = []
@@ -899,6 +1079,46 @@ class OnboardingAgent:
             raise BudgetExhausted("assistant token budget reached")
         if self._assistant_cost > self.spec.budgets.max_cost_usd:
             raise BudgetExhausted("assistant cost budget reached")
+        # Trust invariant 5: assistant-authored overlay bytes never land in the
+        # trace. The excerpt drops them and keeps their hashes as the evidence.
+        # The mask keys on the *key*, not on the shape the channel accepts: a
+        # reply that sends one object where the array belongs is refused before
+        # a byte is written, but it is still an assistant-authored reply and an
+        # unmasked excerpt would hand its text to the step.
+        #
+        # The excerpt is derived from ``parsed``, never sliced from the reply
+        # text. A reply that parses is not necessarily a JSON reply:
+        # ``parse_setup_payload`` decodes the first object it finds, so prose
+        # around that object is reply text the parser never read. Slicing the
+        # text would carry it into the step; ``response_sha`` still carries the
+        # raw reply's identity, so nothing diagnostic is lost.
+        parsed = response.parsed or {}
+        if not response.text:
+            # Nothing was answered; the failure arms keep an empty excerpt.
+            excerpt_text = ""
+        elif not parsed:
+            # An unparsable reply has no key to mask and no shape to check, and
+            # its raw text is exactly what the mask exists to withhold: the
+            # model chose every byte of it. Keep a content-free record instead.
+            # The step already carries ``response_sha`` and ``error``; a hash
+            # and a length are all an excerpt of unread text can honestly add.
+            excerpt_text = canonical_json(
+                {
+                    "unparsed_reply_chars": len(response.text),
+                    "unparsed_reply_sha256": sha256_text(response.text),
+                }
+            )
+        elif "overlay" in parsed:
+            excerpt_text = canonical_json(
+                {
+                    **{k: v for k, v in parsed.items() if k != "overlay"},
+                    "overlay": _masked_overlay(parsed["overlay"]),
+                }
+            )[:4000]
+        else:
+            # Only the bytes the parser read: the proposal the run actually
+            # used, and none of the reply's prose around it.
+            excerpt_text = canonical_json(parsed)[:4000]
         output = {
             "status": response.status,
             "error": redact_secrets(response.error)[:600],
@@ -906,7 +1126,7 @@ class OnboardingAgent:
             "completion_tokens": response.completion_tokens,
             "cost_usd": response.cost_usd,
             "response_sha": sha256_text(response.text) if response.text else "",
-            "response_excerpt": redact_secrets(response.text[:4000]),
+            "response_excerpt": redact_secrets(excerpt_text),
             "manifest_name": ((response.parsed or {}).get("manifest") or {}).get("name", ""),
             "unsupported": bool((response.parsed or {}).get("unsupported")),
         }
@@ -994,21 +1214,47 @@ class OnboardingAgent:
             "  {workdir}, {task_dir} in entrypoint.command_template.",
             "- Pin installs to an exact version or the checked-in source commit; never latest/main.",
             "",
-            "BENCHMARK RULES",
-            context["benchmark_prompt"],
-            "",
-            "HARNESS FAMILY RULES",
-            context["harness_prompt"],
-            "",
-            "REPOSITORY CONTEXT (trusted source identity; never invent or change it)",
-            json.dumps(context_payload, indent=2, sort_keys=True, default=str)[:60000],
-            "",
-            'Return exactly one JSON object of the form {"manifest": {...}, "confidence": 0-1,',
-            '"unresolved": [...], "rationale": "..."} or {"unsupported": true, "reason": "..."}.',
-            'You may return {"commands": ["safe read-only command", ...]} once before the manifest.',
-            "Do not include markdown fences, commentary, or a manifest id/content hash/status;",
-            "Benchy assigns identity and only gates/freeze can set status.",
         ]
+        if self.spec.overlay_root is not None:
+            lines.extend(
+                [
+                    "OVERLAY WRITE (repair rounds only)",
+                    '- "overlay" is accepted only on a repair round, after a gate run has failed; on the',
+                    "  first attempt the manifest is evaluated alone and any overlay is ignored.",
+                    "- Three zones only: \"Dockerfile\", \"context/**\" (recorded in the overlay digest,",
+                    "  no image effect in v1) and \"runtime/**\" (mounted read-only at",
+                    "  /opt/benchy-overlay and exported as BENCHY_OVERLAY_DIR).",
+                    "- \"Dockerfile\" must be exactly 'FROM <manifest.metadata.probe.base_image>' followed by",
+                    "  at most one package-manager RUN (pip, pip3, python -m pip, npm, npx, apt-get, apk,",
+                    "  uv, go, cargo, bundle). No shell metacharacters, chaining, redirection or",
+                    "  substitution inside that RUN.",
+                    "- At most 8 files and 12 KiB of content per response; no secret-bearing file names.",
+                    "- Never send metadata.overlay or a digest: the runtime computes it from the files.",
+                    "- When gate_failures name a setup defect (missing module/binary, unusable entrypoint,",
+                    "  non-reproducible build), repair it with overlay files.",
+                    "",
+                ]
+            )
+        lines.extend(
+            [
+                "BENCHMARK RULES",
+                context["benchmark_prompt"],
+                "",
+                "HARNESS FAMILY RULES",
+                context["harness_prompt"],
+                "",
+                "REPOSITORY CONTEXT (trusted source identity; never invent or change it)",
+                json.dumps(context_payload, indent=2, sort_keys=True, default=str)[:60000],
+                "",
+                'Return exactly one JSON object of the form {"manifest": {...}, "confidence": 0-1,',
+                '"unresolved": [...], "rationale": "..."} or {"unsupported": true, "reason": "..."}.',
+                'You may return {"commands": ["safe read-only command", ...]} once before the manifest.',
+                'On a repair round you may also return "overlay": [{"path": "...", "content": "..."}]',
+                "to repair a setup defect.",
+                "Do not include markdown fences, commentary, or a manifest id/content hash/status;",
+                "Benchy assigns identity and only gates/freeze can set status.",
+            ]
+        )
         if attempt:
             lines.extend(
                 [
@@ -1084,7 +1330,189 @@ class OnboardingAgent:
         )
         return outcome
 
+    # -- bounded repair loop (§3) ------------------------------------------
+
+    def _budget(self, manifest: Mapping[str, Any] | None) -> dict[str, Any]:
+        return budget_from_manifest(manifest or {}).to_dict()
+
+    def _log_repair_attempt(
+        self,
+        *,
+        attempt: int,
+        decision: RepairDecision,
+        gate_runs: int,
+        failing_after: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        entry = _repair_log_entry(
+            attempt=attempt,
+            decision=decision,
+            gate_runs=gate_runs,
+            failing_before=self._last_failures,
+            failing_after=failing_after,
+            overlay_root=self.tools.overlay_root,
+        )
+        self._repair_log.append(entry)
+        self._last_failures = list(failing_after)
+        return entry
+
+    def _persist_repair_log(self) -> None:
+        if self.artifacts is None or not self._repair_log:
+            return
+        try:
+            self.artifacts.put_json(
+                [dict(entry) for entry in self._repair_log],
+                name="overlay-repair-log.json",
+            )
+        except Exception as exc:  # noqa: BLE001 - evidence failure is recorded
+            self._record(
+                "error",
+                "repair.log_persist",
+                output={"reason": redact_secrets(str(exc))[:600]},
+                status="error",
+            )
+
+    def _classification_outcome(
+        self,
+        *,
+        manifest: Mapping[str, Any] | None,
+        gates: Any,
+        decision: RepairDecision,
+        parsed: dict[str, Any],
+        baseline: dict[str, Any],
+        repairs: int,
+    ) -> AgentOutcome:
+        outcome = self._proposal_outcome(
+            manifest=dict(manifest or {}),
+            parsed=parsed,
+            baseline=baseline,
+            gates=gates,
+            passed=False,
+            repairs=repairs,
+        )
+        classification = decision.as_dict()
+        classification["evidence"] = {
+            **classification["evidence"],
+            "last_failing_gates": _failure_pairs(_gate_failures(gates)),
+        }
+        outcome.report["classification"] = classification
+        outcome.report["repair_log"] = [dict(entry) for entry in self._repair_log]
+        outcome.report["status"] = (
+            "unsupported" if decision.status == "UNSUPPORTED" else "blocked"
+        )
+        outcome.classification = classification
+        self._persist_repair_log()
+        return outcome
+
     # -- proposal construction -------------------------------------------
+
+    def _apply_assistant_overlay(self, parsed: dict[str, Any], *, repair: bool) -> list[str]:
+        """Write one bounded assistant-authored overlay through ``fs.write``.
+
+        ``repair`` is ``repairs > 0`` at the call site: attempt 0 stays
+        manifest-only (§3.1). A shape or size violation is returned as prompt
+        text, never raised as a policy breach; a ``ToolPolicyError`` from one file
+        is collected and the remaining files are still attempted. Only
+        ``BudgetExhausted`` keeps its hard-stop semantics.
+        """
+        raw = parsed.get("overlay")
+        self._overlay_trace_errors = []
+        if raw is None or raw == []:
+            return []
+        if not repair:
+            entries = raw if isinstance(raw, list) else []
+            self._record(
+                "decision",
+                "overlay.ignored",
+                output={
+                    "reason": "an overlay is accepted only on a repair round; attempt 0 is manifest-only",
+                    "files": [
+                        {"path": str(item.get("path")), "sha256": sha256_text(str(item.get("content") or ""))}
+                        for item in entries[:MAX_OVERLAY_FILES_PER_RESPONSE]
+                        if isinstance(item, dict)
+                    ],
+                },
+            )
+            return []
+
+        entries, errors = self._overlay_entries(raw)
+        # ``errors`` is prompt feedback: the assistant must see why its bytes were
+        # refused so the repair round can fix them, and a prompt is never traced.
+        # ``trace_errors`` is what lands in the step: the code and the path only.
+        trace_errors: list[str] = list(errors)
+        self._overlay_trace_errors = trace_errors
+        files: list[dict[str, Any]] = []
+        if not errors:
+            for entry in entries:
+                path, content = entry["path"], entry["content"]
+                digest = sha256_text(content)
+                if self._overlay_written.get(path) == digest:
+                    files.append(
+                        {"path": path, "sha256": digest, "bytes": len(content.encode("utf-8")), "status": "unchanged"}
+                    )
+                    continue
+                try:
+                    record = self.call("fs.write", path=path, content=content)
+                except BudgetExhausted:
+                    raise  # a hard stop keeps its semantics
+                except ToolPolicyError as exc:
+                    # The exception message may quote the authored bytes (rule 10
+                    # names the first instruction it read), so it goes to the
+                    # prompt and never to the trace.
+                    code = str(getattr(exc, "code", "") or "overlay.refused")
+                    errors.append(f"{path}: {code}: {exc}")
+                    trace_errors.append(f"{path}: {code}")
+                    files.append(
+                        {
+                            "path": path,
+                            "sha256": digest,
+                            "bytes": len(content.encode("utf-8")),
+                            "status": "refused",
+                            "error_code": code,
+                        }
+                    )
+                    continue
+                written = str(record.get("path") or path)
+                written_digest = str(record.get("sha256") or digest)
+                self._overlay_written[path] = written_digest
+                files.append(
+                    {
+                        "path": written,
+                        "sha256": written_digest,
+                        "bytes": int(record.get("bytes") or len(content.encode("utf-8"))),
+                        "status": "written",
+                    }
+                )
+        self._record(
+            "decision",
+            "overlay.apply",
+            output={"files": files, "writes": self.tools.overlay_writes, "errors": trace_errors[:10]},
+            status="ok" if not errors else "error",
+        )
+        return errors
+
+    def _overlay_entries(self, raw: Any) -> tuple[list[dict[str, str]], list[str]]:
+        """Shape-check ``overlay`` without trusting it (§3.1 response bound)."""
+        if not isinstance(raw, list):
+            return [], ["overlay must be a list of {path, content} objects"]
+        if len(raw) > MAX_OVERLAY_FILES_PER_RESPONSE:
+            return [], [
+                f"overlay refused: at most {MAX_OVERLAY_FILES_PER_RESPONSE} files per response, got {len(raw)}"
+            ]
+        entries: list[dict[str, str]] = []
+        for index, item in enumerate(raw):
+            if not isinstance(item, dict):
+                return [], [f"overlay[{index}] must be an object with a path and a content string"]
+            path, content = item.get("path"), item.get("content")
+            if not isinstance(path, str) or not path.strip() or not isinstance(content, str):
+                return [], [f"overlay[{index}] needs a non-empty path string and a string content"]
+            entries.append({"path": path, "content": content})
+        total = sum(len(entry["content"].encode("utf-8")) for entry in entries)
+        if total > MAX_OVERLAY_BYTES_PER_RESPONSE:
+            return [], [
+                "overlay refused: at most "
+                f"{MAX_OVERLAY_BYTES_PER_RESPONSE} bytes of content per response, got {total}"
+            ]
+        return entries, []
 
     def _normalize_manifest(
         self, draft: Any, baseline: dict[str, Any]
@@ -1112,6 +1540,7 @@ class OnboardingAgent:
             "model": getattr(self.assistant, "model", ""),
             "calls": self._assistant_calls,
         }
+        self._bind_overlay(metadata)
         merged["metadata"] = metadata
         if len(canonical_json(metadata)) > 64_000:
             return None, ["metadata is too large"]
@@ -1125,6 +1554,33 @@ class OnboardingAgent:
         except Exception as exc:  # contract errors are actionable repair text
             return None, [str(exc)]
         return canonical.to_dict(), []
+
+    def _bind_overlay(self, metadata: dict[str, Any]) -> None:
+        """Recompute the overlay digest at propose time; never trust a declared one."""
+        root = self.tools.overlay_root
+        files = overlay_files(root) if root is not None else []
+        declared = metadata.get("overlay")
+        supplied = str((declared or {}).get("digest") or "") if isinstance(declared, dict) else ""
+        computed = overlay_digest(root) if files and root is not None else ""
+        if supplied and supplied != computed:
+            raise ToolPolicyError(
+                "overlay.digest_mismatch: the runtime computed "
+                f"{computed or '<no overlay>'}, the proposal declared {supplied}",
+                code="overlay.digest_mismatch",
+            )
+        if not computed:
+            metadata.pop("overlay", None)
+            return
+        assert root is not None
+        probe = metadata.get("probe") if isinstance(metadata.get("probe"), dict) else {}
+        base_image = str((probe or {}).get("base_image") or self.tools.overlay_base_image or "")
+        try:
+            block = overlay_metadata(root, base_image=base_image)
+            if self.artifacts is not None:
+                store_overlay(self.artifacts, root)
+        except OverlayPolicyError as exc:
+            raise ToolPolicyError(str(exc), code=exc.code) from exc
+        metadata["overlay"] = block
 
     def _proposal_outcome(
         self,
@@ -1193,6 +1649,7 @@ class OnboardingAgent:
             "rules": rules,
             "comparison": payload["comparison"],
             "gate_attempts": self._gate_attempts,
+            "repair_log": [dict(entry) for entry in self._repair_log],
             "gate_verdict": _gate_verdict(gates) if gates is not None else "",
         }
         self._record(
@@ -1219,6 +1676,8 @@ class OnboardingAgent:
                 "proposer": f"assistant:{getattr(self.assistant, 'kind', 'unknown')}",
             },
         )
+        if passed is not False:
+            self._persist_repair_log()
         return AgentOutcome(
             status=AgentRunStatus.SUCCEEDED,
             steps=self.steps,
@@ -1465,6 +1924,27 @@ def _deep_merge(base: Any, override: Any) -> Any:
     return override
 
 
+def _masked_overlay(raw: Any) -> Any:
+    """Content-free stand-in for an assistant ``overlay`` value (trust invariant 5).
+
+    A list keeps one ``{path, content_sha256}`` record per entry — the same
+    evidence the overlay channel reports. Any other shape is refused by
+    ``_overlay_entries`` before it is read as files, so it has no per-entry
+    evidence to keep and collapses to a single placeholder: the reply's bytes
+    are the thing being withheld, whatever shape they arrived in.
+    """
+    if not isinstance(raw, list):
+        return "<masked>"
+    return [
+        {
+            "path": str(item.get("path")),
+            "content_sha256": sha256_text(str(item.get("content") or "")),
+        }
+        for item in raw
+        if isinstance(item, dict)
+    ]
+
+
 def _manifest_policy_errors(manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     version = str(manifest.get("version") or "")
@@ -1556,3 +2036,230 @@ def _manifest_policy_errors(manifest: dict[str, Any]) -> list[str]:
 
 def bounded_status(status: str) -> str:
     return "error" if status == "error" else status
+
+
+# -- E2c: repair audit trail and the standalone bounded loop ---------------
+
+
+def _failure_pairs(failures: Iterable[Mapping[str, Any]]) -> list[dict[str, str]]:
+    pairs = []
+    for failure in failures or ():
+        pairs.append(
+            {
+                "name": str(failure.get("gate") or failure.get("name") or ""),
+                "detail": redact_secrets(str(failure.get("detail") or ""))[:_REPAIR_DETAIL_LIMIT],
+            }
+        )
+    return pairs
+
+
+def _repair_log_entry(
+    *,
+    attempt: int,
+    decision: RepairDecision | None,
+    gate_runs: int,
+    failing_before: Iterable[Mapping[str, Any]],
+    failing_after: Iterable[Mapping[str, Any]],
+    overlay_root: Optional[Path],
+    at: float | None = None,
+) -> dict[str, Any]:
+    """One §3.4 object per attempt: what was decided, written, and observed."""
+    applied = decision is not None and not decision.stop
+    files: list[dict[str, Any]] = []
+    if overlay_root is not None:
+        for path in overlay_files(overlay_root):
+            try:
+                files.append(
+                    {
+                        "path": path.relative_to(Path(overlay_root)).as_posix(),
+                        "sha256": file_digest(path),
+                        "bytes": path.stat().st_size,
+                    }
+                )
+            except OSError:  # pragma: no cover - a vanished overlay file
+                continue
+    return {
+        "attempt": int(attempt),
+        "rule_id": decision.classification.rule_id if decision is not None else "",
+        "bucket": decision.classification.bucket if decision is not None else SETUP_FIXABLE,
+        "action": (
+            decision.classification.action if applied else "NONE"
+        ),
+        "files": files,
+        "overlay_digest_after": (
+            overlay_digest(overlay_root) if overlay_root is not None else ""
+        ),
+        "gate_runs": int(gate_runs),
+        "failing_before": _failure_pairs(failing_before),
+        "failing_after": _failure_pairs(failing_after),
+        "at": now() if at is None else at,
+    }
+
+
+def _raise_applied_budget(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """§3.2: raise ``applied_*`` to E1c2's derived value. Never a floor."""
+    raised = json.loads(canonical_json(dict(manifest or {})))
+    derived = derive_budget(raised)
+    if derived.floor_source == "unknown":  # never invent a floor
+        return raised
+    caps = dict(raised.get("capabilities") or {})
+    budget = dict(caps.get("budget") or {})
+    budget["applied_steps"] = max(
+        int(budget.get("applied_steps") or 0), int(derived.applied_steps)
+    )
+    budget["applied_timeout_s"] = max(
+        int(budget.get("applied_timeout_s") or 0), int(derived.applied_timeout_s)
+    )
+    caps["budget"] = budget
+    raised["capabilities"] = caps
+    return raised
+
+
+@dataclass
+class RepairOutcome:
+    status: str  # FROZEN | UNSUPPORTED | BLOCKED
+    classification: dict[str, Any]
+    log: list[dict[str, Any]]
+    gate_runs: int
+    manifest: dict[str, Any]
+    gate_outcome: Any = None
+
+
+class RepairLoop:
+    """Bounded repair-first loop over full nine-gate runs (spec §3).
+
+    The table decides the bucket; a human-authored ``propose`` callback may
+    apply an ``OVERLAY_WRITE`` (it is the only LLM-bearing seam, and it is never
+    called to *classify*). ``RAISE_APPLIED_BUDGET`` is applied here from E1c2's
+    derived value. The counter increments on the gate run, never on the write.
+    """
+
+    def __init__(
+        self,
+        gate_runner: Callable[[dict[str, Any]], Any],
+        *,
+        tools: Any = None,
+        artifacts: Any = None,
+        max_attempts: int = MAX_ATTEMPTS,
+        max_writes: int = MAX_OVERLAY_WRITES,
+        setup_budget_s: float = SETUP_PHASE_TIMEOUT_S,
+        attempt_timeout_s: float = ATTEMPT_TIMEOUT_S,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.gate_runner = gate_runner
+        self.tools = tools
+        self.artifacts = artifacts
+        self.max_attempts = int(max_attempts)
+        self.max_writes = int(max_writes)
+        self.setup_budget_s = float(setup_budget_s)
+        self.attempt_timeout_s = float(attempt_timeout_s)
+        self.clock = clock
+        self.overlay_root = getattr(tools, "overlay_root", None) if tools else None
+        self.log: list[dict[str, Any]] = []
+
+    def _writes(self) -> int:
+        return int(getattr(self.tools, "overlay_writes", 0) or 0) if self.tools else 0
+
+    def _budget(self, manifest: Mapping[str, Any]) -> dict[str, Any]:
+        return budget_from_manifest(manifest or {}).to_dict()
+
+    def _finish(
+        self,
+        status: str,
+        classification: dict[str, Any],
+        manifest: dict[str, Any],
+        gate_outcome: Any,
+        gate_runs: int,
+    ) -> RepairOutcome:
+        if self.artifacts is not None and self.log:
+            self.artifacts.put_json(
+                [dict(entry) for entry in self.log], name="overlay-repair-log.json"
+            )
+        return RepairOutcome(
+            status=status,
+            classification=classification,
+            log=[dict(entry) for entry in self.log],
+            gate_runs=gate_runs,
+            manifest=dict(manifest),
+            gate_outcome=gate_outcome,
+        )
+
+    def run(
+        self,
+        manifest: Mapping[str, Any],
+        *,
+        propose: Optional[Callable[[Any, dict[str, Any], int], Any]] = None,
+    ) -> RepairOutcome:
+        current = dict(manifest or {})
+        previous: list[dict[str, Any]] = []
+        last_decision: RepairDecision | None = None
+        started = self.clock()
+        gate_runs = 0
+        while True:
+            attempt_started = self.clock()
+            gate_outcome = self.gate_runner(current)
+            attempt_s = self.clock() - attempt_started
+            gate_runs += 1
+            failures = _gate_failures(gate_outcome)
+            if _gate_passed(gate_outcome):
+                self.log.append(
+                    _repair_log_entry(
+                        attempt=gate_runs - 1,
+                        decision=last_decision,
+                        gate_runs=gate_runs,
+                        failing_before=previous,
+                        failing_after=[],
+                        overlay_root=self.overlay_root,
+                    )
+                )
+                classification = {
+                    "bucket": SETUP_FIXABLE,
+                    "rule_id": (
+                        last_decision.classification.rule_id if last_decision else ""
+                    ),
+                    "reason_code": "",
+                    "evidence": {},
+                }
+                return self._finish(
+                    "FROZEN", classification, current, gate_outcome, gate_runs
+                )
+            decision = decide(
+                failures,
+                budget=self._budget(current),
+                attempt=gate_runs - 1,
+                writes=self._writes(),
+                elapsed_s=self.clock() - started,
+                attempt_s=attempt_s,
+                max_attempts=self.max_attempts,
+                max_writes=self.max_writes,
+                setup_budget_s=self.setup_budget_s,
+                attempt_timeout_s=self.attempt_timeout_s,
+            )
+            self.log.append(
+                _repair_log_entry(
+                    attempt=gate_runs - 1,
+                    decision=decision,
+                    gate_runs=gate_runs,
+                    failing_before=previous,
+                    failing_after=failures,
+                    overlay_root=self.overlay_root,
+                )
+            )
+            previous = [dict(failure) for failure in failures]
+            if decision.stop:
+                classification = decision.as_dict()
+                classification["evidence"] = {
+                    **classification["evidence"],
+                    "last_failing_gates": _failure_pairs(failures),
+                }
+                return self._finish(
+                    decision.status, classification, current, gate_outcome, gate_runs
+                )
+            last_decision = decision
+            if decision.classification.action == RAISE_APPLIED_BUDGET:
+                current = _raise_applied_budget(current)
+            elif propose is not None:
+                updated = propose(decision.classification, current, gate_runs)
+                if isinstance(updated, Mapping):
+                    current = dict(updated)
+

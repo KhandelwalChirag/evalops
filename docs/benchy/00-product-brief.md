@@ -8,8 +8,8 @@
 
 ## 1. One-liner
 
-**Benchy is the hands-off benchmarking and evaluation platform for coding
-agents.** Connect a repo, pick benchmarks and models, and get a trustworthy,
+**Benchy is a complete hands-off benchmarking suite for coding agents.**
+Connect a repo, pick benchmarks and models, and get a trustworthy,
 reproducible evaluation — locally or on your own cloud — without writing
 adapter or orchestration code.
 

@@ -17,7 +17,7 @@ import shutil
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -55,6 +55,7 @@ from benchy.execution.factory import GroupManager
 from benchy.execution.harness_image import HarnessImageError
 from benchy.fake_model import FakeModel
 from benchy.gateway import Gateway, GatewayConfig
+from benchy.harness_budget import bound_for_manifest, setup_budget_evidence
 from benchy.hashing import canonical_json, sha256_json, sha256_text
 from benchy.observability import (
     SPAN_GATEWAY,
@@ -778,7 +779,7 @@ class TrialExecutor:
             "model": model.model_id,
             "base_url": gateway.base_url,
             "api_key": "benchy-gateway",
-            "max_steps": str(manifest.manifest.get("capabilities", {}).get("max_steps", 60)),
+            "max_steps": str(bound_for_manifest(manifest.manifest)[0]),
             "workdir": workdir,
             "task_dir": workdir,
             "harness_dir": harness_dir,
@@ -795,6 +796,11 @@ class TrialExecutor:
         }
         for key, value in (entry.get("env") or {}).items():
             env[str(key)] = _substitute(str(value), values)
+        # §1.5: the overlay's launch config arrives read-only at a fixed path;
+        # the entrypoint learns about it by env var, never by an edited template.
+        overlay_dir = str(getattr(group, "overlay_dir", "") or "")
+        if overlay_dir:
+            env["BENCHY_OVERLAY_DIR"] = overlay_dir
         entry_workdir = entry.get("workdir") or harness_dir
         if entry_workdir in {"/workspace", "workspace"} and task.environment.get("workdir"):
             entry_workdir = str(task.environment["workdir"])
@@ -1416,6 +1422,26 @@ class TrialExecutor:
         group: Any = None,
     ) -> Trial:
         trial = claim.trial
+        # A ceiling below the harness's own workflow is a setup defect, not a
+        # model failure: exclude it with evidence instead of scoring it.
+        budget_evidence = None
+        if not outcome.excluded and outcome.verdict is not Verdict.PASS:
+            try:
+                budget_evidence = setup_budget_evidence(self._manifest(run).manifest)
+            except Exception:  # noqa: BLE001 - a report must not depend on the row
+                budget_evidence = None
+        if budget_evidence is not None:
+            outcome = replace(
+                outcome,
+                verdict=None,
+                excluded=True,
+                failure_class=FailureClass.SETUP_BUDGET,
+                detail=(
+                    f"applied_steps={budget_evidence['applied_steps']} < "
+                    f"floor_steps={budget_evidence['floor_steps']} "
+                    f"({budget_evidence['floor_source']})"
+                ),
+            )
         attempt = claim.attempt.attempt
         for repeat in outcome.repeats:
             artifact = self.artifacts.put_run_text(
@@ -1428,6 +1454,8 @@ class TrialExecutor:
             trial.evidence[f"verifier_run_{repeat.repeat}"] = artifact.sha256
         verification_payload = outcome.to_dict()
         verification_payload["gateway"] = gateway_stats
+        if budget_evidence is not None:
+            verification_payload["budget"] = budget_evidence
         verification_payload["repeats_requested"] = run.spec.verification.repeats
         timeout_payload = dict((trial.verification or {}).get("timeout") or {})
         if timeout_payload:
@@ -1462,13 +1490,18 @@ class TrialExecutor:
             trial.exclude_reason = (
                 f"{outcome.failure_class.value}: {outcome.detail or outcome.confidence}"
             )
-            self._set(
-                trial,
-                TrialState.DEAD,
-                "trial.excluded",
-                {"reason": trial.exclude_reason, "failure_class": trial.failure_class.value,
-                 "confidence": outcome.confidence},
-            )
+            event: dict[str, Any] = {
+                "reason": trial.exclude_reason,
+                "failure_class": trial.failure_class.value,
+                "confidence": outcome.confidence,
+            }
+            if budget_evidence is not None:
+                event["evidence"] = budget_evidence
+                self._record_exclusion(
+                    trial, trial.exclude_reason, outcome.failure_class,
+                    evidence=budget_evidence,
+                )
+            self._set(trial, TrialState.DEAD, "trial.excluded", event)
         else:
             trial.verdict = outcome.verdict
             trial.failure_class = outcome.failure_class
@@ -1717,18 +1750,28 @@ class TrialExecutor:
         self._release(claim)
         return trial
 
-    def _record_exclusion(self, trial: Trial, reason: str, failure_class: FailureClass) -> None:
+    def _record_exclusion(
+        self,
+        trial: Trial,
+        reason: str,
+        failure_class: FailureClass,
+        *,
+        evidence: dict[str, Any] | None = None,
+    ) -> None:
+        payload = {
+            "trial_id": trial.trial_id,
+            "task_id": trial.task_id,
+            "model_id": trial.model_id,
+            "reason": reason,
+            "failure_class": failure_class.value,
+            "recorded_at": time.time(),
+        }
+        if evidence:
+            payload["evidence"] = dict(evidence)
         artifact = self.artifacts.put_run_json(
             self.store,
             trial.run_id,
-            {
-                "trial_id": trial.trial_id,
-                "task_id": trial.task_id,
-                "model_id": trial.model_id,
-                "reason": reason,
-                "failure_class": failure_class.value,
-                "recorded_at": time.time(),
-            },
+            payload,
             trial_artifact_name(trial.trial_id, trial.attempts or 1, "exclusion.json"),
             kind="exclusion",
         )

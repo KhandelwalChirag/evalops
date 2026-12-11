@@ -5,12 +5,14 @@
 #
 # Offline and hermetic: a fake `docker` first on PATH answers `ps`/`rm` from a
 # fixture rows file and records every argv, so this suite never lists, stops or
-# removes a real container. It pins (a) a 45 m-old managed sandbox is selected;
+# removes a real container. It pins (a) a 90 m-old managed sandbox is selected;
 # (b) the same one 2 m old is skipped as younger than the live-gate window;
 # (c) a missing `benchy.managed=true`, (d) `benchy.run=none` and (e) a foreign
 # name are all skipped; (f) `--run <id>` without `--yes` removes nothing;
 # (g) `--yes` echoes `reaped <id> <name> <run> <age>` per removal; (h) an
-# unreachable daemon exits 0 and says so.
+# unreachable daemon exits 0 and says so; (i) a managed sandbox that is not
+# running is never selected; (j) an unparseable `CreatedAt` fails safe; (k) a
+# negative window is a usage error; (l) the floor clears the gate's own bound.
 set -u
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REAP="$HERE/container-reap.sh"
@@ -67,6 +69,10 @@ ps_row() {
   printf '%s|%s|%s|%s|%s|%s|%s\n' "$1" "$2" "$3" \
     "$(date -d "@$((NOW - $4))" '+%Y-%m-%d %H:%M:%S %z') IST" "$5" "$6" "$7"
 }
+# raw_row <id> <name> <state> <created-at verbatim> <managed> <run> <trial>
+raw_row() {
+  printf '%s|%s|%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7"
+}
 # reap <extra-args...>: run the reaper against the current fixture rows.
 reap() { : >"$DOCKER_LOG"; out=$(bash "$REAP" "$@" 2>&1); rc=$?; }
 removals() { grep -c '^rm ' "$DOCKER_LOG" 2>/dev/null || true; }
@@ -75,12 +81,12 @@ OLD_ID=aaaaaaaaaaaa OLD=benchy-trial_9c30-agent-ce825470ea
 RUN=run_80ee249184edb851 TRIAL=trial_9c3082f6b0efde29
 
 # ------------------------------------------------------------------ case a
-echo "case a: a 45 m-old managed sandbox is selected (default 30m window)"
-ps_row "$OLD_ID" "$OLD" running 2700 true "$RUN" "$TRIAL" >"$PS_FILE"
+echo "case a: a 90 m-old managed sandbox is selected (default 60m window)"
+ps_row "$OLD_ID" "$OLD" running 5400 true "$RUN" "$TRIAL" >"$PS_FILE"
 reap
 check "exit code" 0 "$rc"
 check_has "selected" "selected" "$out"
-check_has "plan shows the age" "45m" "$out"
+check_has "plan shows the age" "1h30m" "$out"
 check_has "plan shows the run" "$RUN" "$out"
 check "nothing removed in plan mode" 0 "$(removals)"
 check_has "summary names the plan" "plan only; 1 selected" "$out"
@@ -97,15 +103,25 @@ check "nothing removed" 0 "$(removals)"
 # A tighter window selects the same 2 m-old container: the age is the gate.
 reap --older-than 90s
 check_has "90s window selects it" "selected" "$out"
+# 45 m is still INSIDE the default floor: a gate can still be inside its pytest
+# bound at that age (45.5 min), so that container is not selectable either.
+ps_row "$OLD_ID" "$OLD" running 2700 true "$RUN" "$TRIAL" >"$PS_FILE"
+reap --yes
+check "45m is inside the 60m floor -> nothing removed" 0 "$(removals)"
+check_has "45m skip reason" "younger than the live-gate window" "$out"
+# One minute past the floor is outside it.
+ps_row "$OLD_ID" "$OLD" running 3660 true "$RUN" "$TRIAL" >"$PS_FILE"
+reap --yes
+check "61m is outside the 60m floor -> one removal" 1 "$(removals)"
 
 # --------------------------------------------------- case c: managed label
 echo "case c: a container without benchy.managed=true is skipped"
-ps_row "$OLD_ID" "$OLD" running 2700 "" "$RUN" "$TRIAL" >"$PS_FILE"
+ps_row "$OLD_ID" "$OLD" running 5400 "" "$RUN" "$TRIAL" >"$PS_FILE"
 reap
 check_has "skip reason" "benchy.managed is not true" "$out"
 check_has "says nothing to reap" "nothing to reap" "$out"
 check "nothing removed" 0 "$(removals)"
-ps_row "$OLD_ID" "$OLD" running 2700 false "$RUN" "$TRIAL" >"$PS_FILE"
+ps_row "$OLD_ID" "$OLD" running 5400 false "$RUN" "$TRIAL" >"$PS_FILE"
 reap --yes
 check_has "managed=false is skipped too" "benchy.managed is not true" "$out"
 check "nothing removed even with --yes" 0 "$(removals)"
@@ -119,7 +135,7 @@ check "nothing removed" 0 "$(removals)"
 
 # ------------------------------------------------------ case e: name prefix
 echo "case e: a name that does not start with benchy- is skipped"
-ps_row "$OLD_ID" "postgres-db" running 2700 true "$RUN" "$TRIAL" >"$PS_FILE"
+ps_row "$OLD_ID" "postgres-db" running 5400 true "$RUN" "$TRIAL" >"$PS_FILE"
 reap
 check_has "skip reason" "name does not start with benchy-" "$out"
 check "nothing removed" 0 "$(removals)"
@@ -129,7 +145,7 @@ echo "case f: --run <id> without --yes prints the plan and removes nothing"
 YOUNG_ID=bbbbbbbbbbbb YOUNG=benchy-trial_bafb-agent-180eb39f9b
 YOUNG_RUN=run_1111222233334444 YOUNG_TRIAL=trial_bafbdf1034603f50
 { ps_row "$YOUNG_ID" "$YOUNG" running 120 true "$YOUNG_RUN" "$YOUNG_TRIAL"
-  ps_row "$OLD_ID" "$OLD" running 2700 true "$RUN" "$TRIAL"; } >"$PS_FILE"
+  ps_row "$OLD_ID" "$OLD" running 5400 true "$RUN" "$TRIAL"; } >"$PS_FILE"
 reap --run "$YOUNG_RUN"
 check "exit code" 0 "$rc"
 check_has "names the run's sandbox" "$YOUNG" "$out"
@@ -140,7 +156,7 @@ check_has "summary names the plan" "plan only; 1 selected" "$out"
 
 # ----------------------------------- case g: --yes reaps and echoes identity
 echo "case g: --yes reaps only the selected container and echoes id+name+run+age"
-reap --older-than 30m --yes
+reap --older-than 60m --yes
 check "exit code" 0 "$rc"
 check "exactly one removal" 1 "$(removals)"
 check_has "removal names the id" "rm -f $OLD_ID" "$(cat "$DOCKER_LOG")"
@@ -148,7 +164,7 @@ check_lacks "young sandbox untouched" "$YOUNG_ID" "$(cat "$DOCKER_LOG")"
 check_has "removal echo carries id" "reaped $OLD_ID" "$out"
 check_has "removal echo carries name" "$OLD " "$out"
 check_has "removal echo carries run" "$RUN" "$out"
-check_has "removal echo carries age" "45m" "$out"
+check_has "removal echo carries age" "1h30m" "$out"
 check_has "summary counts the reap" "reaped 1 of 1" "$out"
 # An explicitly named run is reaped whatever its age, once --yes is given.
 reap --run "$YOUNG_RUN" --yes
@@ -165,6 +181,99 @@ check "exit code" 0 "$rc"
 check_has "says so" "docker daemon unreachable" "$out"
 check_has "says nothing to reap" "nothing to reap" "$out"
 check "no removal attempted" 0 "$(removals)"
+
+# ------------------------------------------- case i: not-running is skipped
+echo "case i: a managed sandbox that is not running is never selected"
+# Without this case the state check is unpinned: deleting
+# `[ "$cstate" = "running" ]` left the suite 44/44 green (t_82a6662a).
+ps_row "$OLD_ID" "$OLD" exited 5400 true "$RUN" "$TRIAL" >"$PS_FILE"
+reap --yes
+check "exit code" 0 "$rc"
+check_has "skip reason names the state" "not running (exited)" "$out"
+check "nothing removed" 0 "$(removals)"
+check_has "says nothing to reap" "nothing to reap" "$out"
+ps_row "$OLD_ID" "$OLD" created 5400 true "$RUN" "$TRIAL" >"$PS_FILE"
+reap --yes
+check_has "a created container is skipped too" "not running (created)" "$out"
+check "nothing removed for created" 0 "$(removals)"
+
+# --------------------------------------- case j: an unreadable age fails safe
+echo "case j: an unparseable CreatedAt is skipped, never treated as old"
+# docker prints e.g. "2026-12-11 04:07:33 +0530 IST"; anything date(1) cannot
+# read must fail SAFE. Reading it as old selected every such container.
+raw_row "$OLD_ID" "$OLD" running "garbage-timestamp IST" true "$RUN" "$TRIAL" >"$PS_FILE"
+reap --yes
+check "exit code" 0 "$rc"
+check_has "skip reason" "age unknown" "$out"
+check "nothing removed on an unknown age" 0 "$(removals)"
+check_has "says nothing to reap" "nothing to reap" "$out"
+# A named run still overrides the safe default, because that is a human call.
+reap --run "$RUN" --yes
+check "named run still selectable" 1 "$(removals)"
+
+# ----------------------------------------- case k: a negative floor is refused
+echo "case k: a negative or empty --older-than is a usage error, not a wide-open run"
+# `-30m` used to parse to -1800, and every age comparison is true against a
+# negative limit: --older-than -30m --yes removed a 12-second-old sandbox.
+ps_row "$OLD_ID" "$OLD" running 12 true "$RUN" "$TRIAL" >"$PS_FILE"
+reap --older-than -30m --yes
+check "negative floor exit code" 2 "$rc"
+check_has "negative floor is a usage error" "bad --older-than" "$out"
+check "negative floor removed nothing" 0 "$(removals)"
+reap --older-than ""
+check "empty floor exit code" 2 "$rc"
+check_has "empty floor is a usage error" "bad --older-than" "$out"
+reap --older-than 12s
+check_has "a plain positive window still parses" "selected" "$out"
+
+# ------------------------------- case l: the floor clears the gate's own bound
+echo "case l: the age floor is strictly greater than the gate's pytest bound"
+# The floor is a safety property only if it sits OUTSIDE the worst case of the
+# gate whose sandboxes it can see. local-ci.sh bounds pytest at PYTEST_TIMEOUT +
+# PYTEST_KILL_AFTER and does not bound its preamble suites at all, so a floor at
+# or below that sum lets a finishing gate's reaper select a live gate's sandbox.
+# The floor lived at 30m (1800 s) against a 2730 s bound -- 15.5 min inside it.
+# This case reads both constants out of the gate and fails if they cross.
+GATE="$HERE/local-ci.sh"
+gate_timeout=$(grep -o 'LOCAL_CI_PYTEST_TIMEOUT:-[0-9]*' "$GATE" 2>/dev/null | grep -o '[0-9]*$')
+gate_kill=$(grep -oE '^PYTEST_KILL_AFTER=[0-9]+' "$GATE" 2>/dev/null | grep -o '[0-9]*$')
+floor_default=$(grep -oE '^OLDER_THAN=[0-9]+[smhdw]?' "$REAP" | cut -d= -f2)
+floor_gate=$(grep -oE '^REAP_OLDER_THAN=[0-9]+[smhdw]?' "$GATE" 2>/dev/null | cut -d= -f2)
+secs() {  # secs <duration>: the same syntax the reaper accepts
+  case "$1" in
+    *s) echo $(( ${1%s} )) ;;
+    *m) echo $(( ${1%m} * 60 )) ;;
+    *h) echo $(( ${1%h} * 3600 )) ;;
+    *d) echo $(( ${1%d} * 86400 )) ;;
+    *w) echo $(( ${1%w} * 604800 )) ;;
+    *)  echo "$1" ;;
+  esac
+}
+echo "  (from the gate: PYTEST_TIMEOUT=$gate_timeout PYTEST_KILL_AFTER=$gate_kill;"
+echo "   floor default=$floor_default, gate call site=$floor_gate)"
+check "gate PYTEST_TIMEOUT parsed" yes "$([ -n "$gate_timeout" ] && echo yes || echo no)"
+check "gate PYTEST_KILL_AFTER parsed" yes "$([ -n "$gate_kill" ] && echo yes || echo no)"
+check "reaper default floor parsed" yes "$([ -n "$floor_default" ] && echo yes || echo no)"
+check "gate call-site floor parsed" yes "$([ -n "$floor_gate" ] && echo yes || echo no)"
+if [ -n "$gate_timeout" ] && [ -n "$gate_kill" ] && [ -n "$floor_default" ] && [ -n "$floor_gate" ]; then
+  BOUND=$((gate_timeout + gate_kill))
+  FLOOR_DEFAULT=$(secs "$floor_default")
+  FLOOR_GATE=$(secs "$floor_gate")
+  echo "  (pytest bound ${gate_timeout}+${gate_kill}=${BOUND}s, floor ${FLOOR_DEFAULT}s)"
+  if [ "$FLOOR_DEFAULT" -gt "$BOUND" ]; then
+    ok "default floor ${FLOOR_DEFAULT}s is strictly above the ${BOUND}s bound"
+  else
+    bad "default floor ${FLOOR_DEFAULT}s is NOT above the gate's ${BOUND}s bound"
+  fi
+  if [ "$FLOOR_GATE" -gt "$BOUND" ]; then
+    ok "gate call-site floor ${FLOOR_GATE}s is strictly above the ${BOUND}s bound"
+  else
+    bad "gate call-site floor ${FLOOR_GATE}s is NOT above the gate's ${BOUND}s bound"
+  fi
+  check "default and call-site floors agree" "$FLOOR_DEFAULT" "$FLOOR_GATE"
+else
+  bad "could not read the floor and the pytest bound; the pin is dead"
+fi
 
 echo
 if [ "$fail" -eq 0 ]; then

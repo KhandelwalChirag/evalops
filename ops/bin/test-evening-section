@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Acceptance test for the evening-section owner (t_b04e16d6).
+#   cd <repo> && bash ops/bin/test-evening-section        # git-bash
+#   cd <repo> && wsl bash ops/bin/test-evening-section    # WSL
+#
+# The incident: `chief-evening` had a single daily attempt with `catch_up: false`,
+# so a host asleep at 18:00 lost the evening sync outright (2026-12-08 booked
+# `missed x3 (skipped, catch-up off)`). Giving the job a second attempt at 21:00
+# is only safe if the second run cannot append a second evening section: the
+# prompt used to say "update the report with an Evening section".
+#
+# So the section is owned by ops/bin/evening-section.sh, and this suite pins its
+# contract: exactly one `## Evening sync <HH:MM>` heading per day, the rest of
+# the report byte-identical, the machine-owned `## Host availability` block
+# untouched, and the report never created. Everything runs in a mktemp scratch
+# root against a synthetic report - it never reads or writes the real
+# ops/reports/daily/.
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ES="$HERE/evening-section.sh"
+[ -f "$ES" ] || { echo "FAIL: missing $ES"; exit 1; }
+bash -n "$ES" || { echo "FAIL: syntax error in $ES"; exit 1; }
+for pat in '^## Evening sync' '--report' '--time' '--body' 'host-availability:begin'; do
+  grep -qF -- "$pat" "$ES" || { echo "FAIL: $ES has no [$pat]"; exit 1; }
+done
+
+pass=0; fail=0
+ok()  { echo "  ok   $1"; pass=$((pass + 1)); }
+bad() { echo "  FAIL $1"; fail=$((fail + 1)); }
+check() {  # check <label> <expected> <actual>
+  if [ "$2" = "$3" ]; then ok "$1 -> [$3]"; else bad "$1 -> expected [$2] got [$3]"; fi
+}
+check_has() {  # check_has <label> <needle> <haystack>
+  if printf '%s' "$3" | grep -qF -- "$2"; then ok "$1 contains [$2]"; else bad "$1 -> [$3] does not contain [$2]"; fi
+}
+check_lacks() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then bad "$1 -> [$3] still contains [$2]"; else ok "$1 lacks [$2]"; fi
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/evensect-test.XXXXXX") || exit 1
+if command -v cygpath >/dev/null 2>&1; then T=$(cygpath -m "$T"); fi
+trap 'rm -rf "$T"' EXIT
+
+count_evening() { grep -c '^## Evening sync' "$1" 2>/dev/null || true; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+HOST_BLOCK='<!-- host-availability:begin - written by ops/bin/host-availability.sh, do not edit by hand -->
+## Host availability
+
+- Host asleep 2026-12-09 23:28 -> 2026-12-10 17:36 IST (18h 08m): no cron fire could run in that window.
+
+<!-- host-availability:end -->'
+
+# A day's report in the shape the live one has: a morning brief, one existing
+# evening section with ### subsections, the machine-owned block, then a later
+# section that must survive untouched.
+make_report() {  # make_report <path> [with-evening|without-evening|two-evenings]
+  local p="$1" mode="${2:-with-evening}"
+  {
+    printf '## Top 3\n\n1. land the train\n2. keep the board small\n\n'
+    printf '## Shipped (last 24 h)\n\n- #167 landed\n\n'
+    if [ "$mode" != "without-evening" ]; then
+      printf '## Evening sync 18:28\n\nWritten by the 18:00 fire.\n\n### Shipped\n\n- morning numbers\n\n### Slipped\n\n- nothing\n\n'
+    fi
+    if [ "$mode" = "two-evenings" ]; then
+      printf '## Evening sync 19:47\n\nA second run appended this.\n\n### Shipped\n\n- duplicate\n\n'
+    fi
+    printf '%s\n\n' "$HOST_BLOCK"
+    printf '## Ops: the blackout recovery (t_4d1721bc)\n\nLanded on `master` at 18:36.\n'
+  } >"$p"
+}
+
+new_body() { printf '### Shipped\n\n- #171 landed at 20:58\n\n### Red\n\n- `master` red on one job\n\n### Tomorrow\n\n1. gate #172\n' >"$1"; }
+
+echo "1) the script is present, syntactically clean and documents its flags"
+check preflight-flags yes "$(grep -qF -- '--report' "$ES" && echo yes)"
+
+echo "2) an existing evening section is replaced in place, not appended"
+R="$T/day-replace.md"; make_report "$R"; B="$T/body.md"; new_body "$B"
+BEFORE_HEAD=$(sed -n '1,/^## Evening sync/p' "$R" | head -n -1 | sha256sum | cut -d' ' -f1)
+BEFORE_TAIL=$(sed -n '/^## Host availability/,$p' "$R" | sha256sum | cut -d' ' -f1)
+OUT=$(bash "$ES" --report "$R" --time 21:04 --body "$B" 2>&1); rc=$?
+check replace-exit 0 "$rc"
+check_has replace-says-replaced 'evening-section: replaced' "$OUT"
+check replace-one-section 1 "$(count_evening "$R")"
+check_has replace-heading '## Evening sync 21:04' "$(cat "$R")"
+check_lacks replace-old-heading '## Evening sync 18:28' "$(cat "$R")"
+check replace-old-body-gone 0 "$(grep -c 'morning numbers' "$R" || true)"
+check_has replace-new-body 'gate #172' "$(cat "$R")"
+check replace-head-intact "$BEFORE_HEAD" "$(sed -n '1,/^## Evening sync/p' "$R" | head -n -1 | sha256sum | cut -d' ' -f1)"
+check replace-tail-intact "$BEFORE_TAIL" "$(sed -n '/^## Host availability/,$p' "$R" | sha256sum | cut -d' ' -f1)"
+check_has replace-keeps-marker '<!-- host-availability:begin' "$(cat "$R")"
+
+echo "3) running it twice with the same body is a no-op (idempotent)"
+S1=$(sha "$R")
+OUT=$(bash "$ES" --report "$R" --time 21:04 --body "$B" 2>&1); rc=$?
+check idempotent-exit 0 "$rc"
+check_has idempotent-says-unchanged 'evening-section: unchanged' "$OUT"
+check idempotent-same-bytes "$S1" "$(sha "$R")"
+check idempotent-one-section 1 "$(count_evening "$R")"
+
+echo "4) a report with no evening section gets exactly one, at the end"
+R="$T/day-append.md"; make_report "$R" without-evening
+cp "$R" "$T/day-append.before"
+BEFORE_LINES=$(wc -l <"$R" | tr -d ' ')
+OUT=$(bash "$ES" --report "$R" --time 21:04 --body "$B" 2>&1); rc=$?
+check append-exit 0 "$rc"
+check_has append-says-appended 'evening-section: appended' "$OUT"
+check append-one-section 1 "$(count_evening "$R")"
+check append-last-heading '## Evening sync 21:04' "$(grep '^## ' "$R" | tail -1)"
+check append-keeps-host-block yes "$(grep -qF 'Host asleep 2026-12-09 23:28' "$R" && echo yes)"
+check append-line-count-grows yes "$([ "$(wc -l <"$R" | tr -d ' ')" -gt "$BEFORE_LINES" ] && echo yes || echo no)"
+check append-removes-nothing 0 "$(diff "$T/day-append.before" "$R" | grep '^<' | grep -cv '^< *$' || true)"
+
+echo "5) two evening sections collapse to one"
+R="$T/day-dupes.md"; make_report "$R" two-evenings
+check dupes-precondition 2 "$(count_evening "$R")"
+OUT=$(bash "$ES" --report "$R" --time 21:04 --body "$B" 2>&1); rc=$?
+check dupes-exit 0 "$rc"
+check dupes-one-section 1 "$(count_evening "$R")"
+check_lacks dupes-old-text 'A second run appended this' "$(cat "$R")"
+check_has dupes-host-block 'host-availability:end' "$(cat "$R")"
+
+echo "6) a section that ends at EOF is replaced cleanly"
+R="$T/day-eof.md"
+printf '## Top 3\n\n1. x\n\n## Evening sync 18:28\n\nold body\n' >"$R"
+bash "$ES" --report "$R" --time 21:04 --body "$B" >/dev/null 2>&1; rc=$?
+check eof-exit 0 "$rc"
+check eof-one-section 1 "$(count_evening "$R")"
+check eof-last-line-heading '## Evening sync 21:04' "$(grep '^## ' "$R" | tail -1)"
+check eof-keeps-top 1 "$(grep -c '^1\. x' "$R")"
+
+echo "7) a section butted straight against the host block still keeps the block"
+R="$T/day-tight.md"
+{ printf '## Top 3\n\n1. x\n\n## Evening sync 18:28\n\nold body\n'; printf '%s\n' "$HOST_BLOCK"; } >"$R"
+bash "$ES" --report "$R" --time 21:04 --body "$B" >/dev/null 2>&1; rc=$?
+check tight-exit 0 "$rc"
+check tight-one-section 1 "$(count_evening "$R")"
+check tight-block-intact yes "$(grep -qF 'Host asleep 2026-12-09 23:28' "$R" && echo yes)"
+check tight-no-swallow 1 "$(grep -c '^## Host availability' "$R")"
+check tight-blank-separator blank "$([ -z "$(grep -B1 '^<!-- host-availability:begin' "$R" | head -1 | tr -d ' \r')" ] && echo blank || echo not-blank)"
+
+echo "8) a report without a trailing newline survives with its content"
+R="$T/day-nonl.md"
+printf '## Top 3\n\n1. x\n\n## Evening sync 18:28\n\nold body' >"$R"
+bash "$ES" --report "$R" --time 21:04 --body "$B" >/dev/null 2>&1; rc=$?
+check nonl-exit 0 "$rc"
+check nonl-one-section 1 "$(count_evening "$R")"
+check nonl-keeps-top 1 "$(grep -c '^1\. x' "$R")"
+
+echo "9) the report is never created"
+R="$T/absent.md"
+OUT=$(bash "$ES" --report "$R" --time 21:04 --body "$B" 2>&1); rc=$?
+check missing-exit 3 "$rc"
+check missing-not-created no "$([ -e "$R" ] && echo yes || echo no)"
+check_has missing-says-never-creates 'never creates' "$OUT"
+
+echo "10) a body carrying a top-level heading is refused and the report is untouched"
+R="$T/day-refuse.md"; make_report "$R"; S1=$(sha "$R")
+printf '### Shipped\n\n- fine\n\n## Shipped\n\n- not fine\n' >"$T/body-bad.md"
+OUT=$(bash "$ES" --report "$R" --time 21:04 --body "$T/body-bad.md" 2>&1); rc=$?
+check refuse-heading-exit 4 "$rc"
+check refuse-heading-unchanged "$S1" "$(sha "$R")"
+check_has refuse-heading-names-it 'top-level heading' "$OUT"
+
+echo "11) a body carrying the host-availability markers is refused"
+printf '### Shipped\n\n<!-- host-availability:begin - written by ops/bin/host-availability.sh, do not edit by hand -->\n\n- sneaky\n' >"$T/body-marker.md"
+OUT=$(bash "$ES" --report "$R" --time 21:04 --body "$T/body-marker.md" 2>&1); rc=$?
+check refuse-marker-exit 4 "$rc"
+check refuse-marker-unchanged "$S1" "$(sha "$R")"
+
+echo "12) an empty body is refused"
+: >"$T/body-empty.md"
+OUT=$(bash "$ES" --report "$R" --time 21:04 --body "$T/body-empty.md" 2>&1); rc=$?
+check empty-body-exit 4 "$rc"
+check empty-body-unchanged "$S1" "$(sha "$R")"
+
+echo "13) usage errors are loud"
+OUT=$(bash "$ES" --time 21:04 --body "$B" 2>&1); rc=$?
+check no-report-exit 2 "$rc"
+OUT=$(bash "$ES" --report "$R" --time 9pm --body "$B" 2>&1); rc=$?
+check bad-time-exit 2 "$rc"
+OUT=$(bash "$ES" --report "$R" --nonsense 2>&1); rc=$?
+check unknown-arg-exit 2 "$rc"
+
+echo "14) --time defaults to the run's own clock, quoted as HH:MM"
+R="$T/day-clock.md"; make_report "$R" without-evening
+bash "$ES" --report "$R" --body "$B" >/dev/null 2>&1; rc=$?
+check clock-exit 0 "$rc"
+check clock-heading "## Evening sync $(date +%H:%M)" "$(grep '^## Evening sync' "$R")"
+
+echo "15) the body reaches the report verbatim, ### and all"
+R="$T/day-verbatim.md"; make_report "$R" without-evening
+bash "$ES" --report "$R" --time 21:04 --body "$B" >/dev/null 2>&1
+check verbatim-h3 3 "$(grep -c '^### ' "$R")"
+check verbatim-line 1 "$(grep -Fxc -- '- #171 landed at 20:58' "$R")"
+
+echo "== pass=$pass fail=$fail"
+[ "$fail" = 0 ]

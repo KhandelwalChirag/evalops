@@ -68,6 +68,8 @@ class DockerGroup:
         self.purpose = purpose
         self.workspace = "/workspace"
         self.harness_dir = "/opt/benchy-harness"
+        # §1.5: read-only overlay mount path, "" when the manifest has no overlay.
+        self.overlay_dir = ""
         # Disclosed derived git layer for patch-mode groups ({} when unused).
         self.git_image: dict[str, Any] = {}
         self._destroyed = False
@@ -99,6 +101,20 @@ class DockerGroup:
                 else:
                     shutil.copy2(child, target / child.name)
             self.sandbox.copy_in(self.harness_dir, str(target))
+
+    def install_overlay_runtime(self, source: str | Path) -> None:
+        """Contribute ``overlay/runtime/**`` read-only at ``/opt/benchy-overlay``.
+
+        §1.5: launch-only config (env, headless flags, shims) is contributed as
+        files at a fixed path; the manifest's ``entrypoint.command_template``
+        is never edited in place. The contributed tree is made read-only, so no
+        overlay zone is writable at trial time.
+        """
+        from benchy.execution.harness_image import OVERLAY_DIR
+
+        self.sandbox.copy_in(OVERLAY_DIR, str(source))
+        self.sandbox.exec(f"chmod -R a-w {shlex.quote(OVERLAY_DIR)}", timeout=60)
+        self.overlay_dir = OVERLAY_DIR
 
     def map_path(self, path: str) -> str:
         if path.startswith("/"):
@@ -231,6 +247,12 @@ class GroupManager:
     def _harness_lock(self, tag: str) -> threading.Lock:
         with self._harness_locks_guard:
             return self._harness_locks.setdefault(tag, threading.Lock())
+
+    def _artifact_store(self) -> Any:
+        """The content-addressed seam the build uses to re-materialise an overlay."""
+        from benchy.artifacts import ArtifactStore
+
+        return ArtifactStore(self.settings)
 
     @property
     def driver(self) -> str:
@@ -391,6 +413,41 @@ class GroupManager:
                 pass
         return decision
 
+    def _overlay_runtime_dir(
+        self, *, run_id: str, group_id: str, harness_manifest: dict[str, Any] | None
+    ) -> Path | None:
+        """Materialise the frozen overlay for a trial and return its runtime zone.
+
+        §1.5: the bytes come from the content-addressed artifact, never a live
+        workdir, and ``hash_tree`` must match the manifest digest. A mismatch is
+        fatal (``SandboxError``) — the trial does not run against an overlay the
+        manifest does not describe. ``None`` means the manifest has no overlay,
+        or the overlay contributes no launch config.
+        """
+        overlay = dict(
+            ((harness_manifest or {}).get("metadata") or {}).get("overlay") or {}
+        )
+        digest = str(overlay.get("digest") or "").strip()
+        if not digest:
+            return None
+        from benchy.artifacts import ArtifactStore
+        from benchy.onboarding.overlay import OverlayIntegrityError, materialise_overlay
+
+        target = self.settings.run_dir(run_id) / "overlays" / group_id
+        try:
+            root = materialise_overlay(
+                ArtifactStore(self.settings),
+                str(overlay.get("artifact_sha256") or ""),
+                digest,
+                target,
+            )
+        except OverlayIntegrityError as exc:
+            raise SandboxError(
+                f"overlay for run {run_id} does not match its manifest digest: {exc}"
+            ) from exc
+        runtime = root / "runtime"
+        return runtime if runtime.is_dir() else None
+
     def _prepare_harness_image(
         self,
         *,
@@ -429,6 +486,7 @@ class GroupManager:
                 timeout_s=int(self.settings.harness_image_build_timeout_s or 1800),
             ),
             lock_for=self._harness_lock,
+            overlay_store=self._artifact_store(),
         )
         return prepared
 
@@ -505,6 +563,17 @@ class GroupManager:
 
             base_image = str(environment.get("base_image") or "python:3.12-slim")
             workdir = str(environment.get("workdir") or "/workspace")
+            # §1.5: contribute overlay/runtime/** read-only. Materialised (and
+            # digest-verified) before any container exists, so a tampered overlay
+            # fails as a clean infra error instead of leaking a sandbox.
+            try:
+                overlay_runtime = self._overlay_runtime_dir(
+                    run_id=run_id, group_id=group_id, harness_manifest=harness_manifest
+                )
+            except SandboxError:
+                record.state = "FAILED"
+                self.store.save_group(record)
+                raise
             # Agent/probe groups run the harness: derive one image per
             # (base image id, harness content) with the harness preinstalled.
             # Verifier groups never need it. A build failure is loud (INFRA_ENV
@@ -608,6 +677,8 @@ class GroupManager:
             group.harness_preinstalled = bool(harness_image.get("preinstalled"))
             group.harness_install = dict(harness_image.get("install") or {})
             group.git_image = dict(git_image)
+            if overlay_runtime is not None:
+                group.install_overlay_runtime(overlay_runtime)
         else:
             root = self.settings.run_dir(run_id) / "sandboxes" / group_id
             group = LocalGroup(

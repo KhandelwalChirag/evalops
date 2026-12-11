@@ -12,17 +12,22 @@
 # It is deliberately narrow: a container is selected only when ALL hold --
 # name starts `benchy-`, `benchy.managed=true`, `benchy.run` present and not
 # `none` (that is a human judgement), it is running, and it is at least
-# `--older-than` old (default 30m). The age gate is the safety property: a live
-# gate is itself bounded by `timeout -k` (observed ~18 min), so a managed
-# container older than 30 m cannot belong to one. `--run run_<id> --yes` is the
-# operator override for a named dead run.
+# `--older-than` old (default 60m). The age gate is the safety property: a live
+# gate bounds only its pytest step (`timeout -k` at PYTEST_TIMEOUT + 30 s in
+# ops/bin/local-ci.sh, 45.5 min today) and its preamble suites are not bounded
+# at all, so a managed container younger than the floor may still belong to a
+# gate that is running. The floor therefore sits a whole hour out -- the
+# smallest round value strictly above that bound -- and `test-container-reap`
+# reads PYTEST_TIMEOUT/PYTEST_KILL_AFTER back out of local-ci.sh and fails if
+# the floor ever drops below their sum. `--run run_<id> --yes` is the operator
+# override for a named dead run.
 #
 # Default is a PLAN (`id name run trial age selected|skipped: <reason>`), and
 # nothing durable records a reap, so stdout plus the gate log are the audit
 # trail. Acceptance test: ops/bin/test-container-reap (fake docker).
 set -uo pipefail
 
-OLDER_THAN=30m
+OLDER_THAN=60m
 APPLY=0
 RUN_FILTER=""
 
@@ -30,7 +35,7 @@ usage() {
   cat <<'EOF'
 usage: container-reap.sh [--older-than DUR] [--run RUN_ID] [--yes]
 
-  --older-than DUR  select managed sandboxes at least DUR old (default 30m;
+  --older-than DUR  select managed sandboxes at least DUR old (default 60m;
                     90s/30m/12h/7d/2w or plain seconds)
   --run RUN_ID      select this run's sandboxes regardless of age
   --yes             remove what the plan selects (default: plan only)
@@ -47,20 +52,28 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Same duration syntax as `benchy clean --older-than`.
+# Same duration syntax as `benchy clean --older-than`. The numeric part must be
+# digits only: `-30m` used to parse to `-1800`, and a negative floor makes every
+# age comparison true, so `--older-than -30m --yes` removed a 12-second-old
+# sandbox (probe-confirmed). A negative or empty window is a usage error.
 duration_seconds() {
+  local num unit
   case "$1" in
-    *[0-9]s) echo "$(( ${1%s} ))" ;;
-    *[0-9]m) echo "$(( ${1%m} * 60 ))" ;;
-    *[0-9]h) echo "$(( ${1%h} * 3600 ))" ;;
-    *[0-9]d) echo "$(( ${1%d} * 86400 ))" ;;
-    *[0-9]w) echo "$(( ${1%w} * 604800 ))" ;;
-    *[0-9])  echo "$1" ;;
+    *[0-9]s) num="${1%s}"; unit=1 ;;
+    *[0-9]m) num="${1%m}"; unit=60 ;;
+    *[0-9]h) num="${1%h}"; unit=3600 ;;
+    *[0-9]d) num="${1%d}"; unit=86400 ;;
+    *[0-9]w) num="${1%w}"; unit=604800 ;;
+    *[0-9])  num="$1"; unit=1 ;;
     *) return 1 ;;
   esac
+  case "$num" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  echo "$(( num * unit ))"
 }
 LIMIT=$(duration_seconds "$OLDER_THAN") || {
-  echo "container-reap: bad --older-than '$OLDER_THAN' (use 90s/30m/12h/7d)" >&2
+  echo "container-reap: bad --older-than '$OLDER_THAN' (use a positive 90s/30m/12h/7d)" >&2
   exit 2
 }
 

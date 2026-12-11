@@ -88,8 +88,13 @@ leave its sandboxes `Up` with no Python teardown able to run. `ops/bin/container
 fills exactly that gap from the ops plane, not from retention: it selects a
 container only when its name starts with `benchy-`, it carries
 `benchy.managed=true`, `benchy.run` is present and is not `none`, it is running,
-and it is at least `--older-than` old (default `30m`, comfortably beyond the
-~18-minute bounded suite, so a live gate's sandboxes can never be selected).
+and it is at least `--older-than` old (default `60m`). The window has to clear
+the gate's own worst case, or the reaper could take a sandbox a live gate still
+owns: `local-ci.sh` bounds only its pytest step, at `PYTEST_TIMEOUT` +
+`PYTEST_KILL_AFTER` = 2700 s + 30 s = 45.5 minutes, and its preamble suites are
+not bounded at all, so the floor is a whole hour. `ops/bin/test-container-reap`
+reads both constants back out of `local-ci.sh` and fails if the floor ever drops
+below their sum.
 `--run run_<id> --yes` is the explicit operator override for a named dead run.
 It plans by default and removes only with `--yes`, it never touches
 `benchy.run=none` containers or anything unmanaged, and it is separate from

@@ -17,6 +17,7 @@ from benchy.domain import AgentRun, HarnessRecord, Proposal, SourceRepo
 from benchy.errors import Conflict, NotFound, PolicyError, ValidationError
 from benchy.execution.factory import GroupManager
 from benchy.fake_model import FakeModel
+from benchy.gate_diagnostics import INFRA, classify_gate_report
 from benchy.hashing import hash_tree, sha256_json
 from benchy.ids import new_id
 from benchy.onboarding.agent import AgentOutcome, AgentSpec, OnboardingAgent
@@ -25,6 +26,21 @@ from benchy.onboarding.gates import GateOutcome, HarnessGateRunner
 from benchy.onboarding.scanner import detect_license, scan
 from benchy.states import AgentRunStatus, ManifestStatus
 from benchy.store import Store
+
+
+def status_for_gate_report(gate_report: dict[str, Any], *, passed: bool) -> ManifestStatus:
+    """The manifest status a gate outcome justifies.
+
+    A failure whose every independent check died of an infrastructure signature
+    (`exit 137`, a vanished container, an unreachable daemon) says nothing
+    about the manifest, so the record stays `proposed` and a later probe still
+    has to decide. Only a manifest-shaped failure rejects the manifest.
+    """
+    if passed:
+        return ManifestStatus.GATED
+    if classify_gate_report(gate_report) == INFRA:
+        return ManifestStatus.PROPOSED
+    return ManifestStatus.REJECTED
 
 
 class OnboardingService:
@@ -295,6 +311,7 @@ class OnboardingService:
                 assistant_info=assistant_info,
                 probe_root=probe_root,
                 gate_runner=gate_runner,
+                artifacts=self.artifacts,
             )
             outcome = agent.run()
         finally:
@@ -350,7 +367,9 @@ class OnboardingService:
             benchmark_family=benchmark_family,
         )
         self.store.save_harness(record)
-        return agent_run, record
+        # The saved record, not the one just built: a same-content re-probe is
+        # sealed behind the gated row it must not rewrite.
+        return agent_run, self.store.get_harness(record.manifest_id)
 
     def _run_gates(self, source: SourceRepo, manifest: dict[str, Any]) -> GateOutcome:
         runtime = self.runtime
@@ -385,9 +404,19 @@ class OnboardingService:
             pass
         manifest_id = str(manifest.get("manifest_id") or new_id("harn"))
         gate_report = gates.to_report(manifest_id)
-        status = ManifestStatus.GATED if gates.passed else ManifestStatus.REJECTED
+        # E2c: the repair loop's verdict classification rides in the existing
+        # gate report object (no new bundle field); every non-frozen exit needs
+        # exactly one reason code.
+        classification = (outcome.report or {}).get("classification")
+        if isinstance(classification, dict) and classification:
+            gate_report = dict(gate_report)
+            gate_report["classification"] = dict(classification)
+        # master's #175: an all-infra failure leaves the record `proposed` so a
+        # later probe still decides; only a manifest-shaped failure rejects.
+        status = status_for_gate_report(gate_report, passed=gates.passed)
         confidence = float((outcome.proposal.confidence if outcome.proposal else 0.0) or 0.0)
-        if not gates.passed:
+        if status is ManifestStatus.REJECTED:
+            # Only a manifest-shaped failure is evidence against the proposal.
             confidence = min(confidence, 0.5)
         report_md = self._report_md(
             source=source,
@@ -518,8 +547,7 @@ class OnboardingService:
         record.frozen_at = time.time()
         record.manifest_id = frozen.manifest_id
         record.report_md = record.report_md + "\n\n**Frozen:** `" + frozen.content_hash + "`\n"
-        self.store.save_harness(record)
-        return record
+        return self.store.save_harness(record)
 
     def retry_gates(
         self, harness_id: str, *, manifest_override: Optional[dict[str, Any]] = None
@@ -543,7 +571,7 @@ class OnboardingService:
         record.manifest = manifest
         record.manifest_id = new_id
         record.gate_report = gates.to_report(new_id)
-        record.status = ManifestStatus.GATED if gates.passed else ManifestStatus.REJECTED
+        record.status = status_for_gate_report(record.gate_report, passed=gates.passed)
         record.content_hash = self._content_hash(manifest)
         record.report_md = self._report_md(
             source=source,
@@ -555,10 +583,10 @@ class OnboardingService:
         )
         if gates.passed:
             record.unresolved = []
-        self.store.save_harness(record)
+        saved = self.store.save_harness(record)
         if new_id != old_id:
             self.store.delete_harness(old_id)
-        return record
+        return saved
 
     # -- report -----------------------------------------------------------
 
