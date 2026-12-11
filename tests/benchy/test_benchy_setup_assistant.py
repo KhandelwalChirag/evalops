@@ -653,9 +653,13 @@ def _fallback_scan(
     return calls, agent_run, record
 
 
-# The fallback exit spends no attempt and writes no ``overlay-repair-log.json``
-# (that file only comes from the agent's in-loop persist paths), so the verdict
-# of record may not claim either.
+# The fallback itself spends no repair attempt and writes no
+# ``overlay-repair-log.json`` (that file only comes from the agent's in-loop
+# persist paths), so the verdict of record may not name the trail or a budget.
+# ``attempts_used`` is a different count — it covers every gate run in the agent
+# run, so it is 0 when the assistant fell back on the first proposal and can be
+# non-zero when the loop gated an overlay before it fell back; the verdict's
+# "no repair was attempted" clause is added only when that count is 0.
 FALLBACK_NEXT_STEP_FORBIDDEN = ("overlay-repair-log", "attempt trail", "repair budget")
 
 
