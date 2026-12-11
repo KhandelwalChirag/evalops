@@ -393,10 +393,16 @@ host_availability() {
 #
 # The same script measures the scheduler side (boot time from Kernel-General,
 # minus sleeps and minus the time the box was off, against every profile's
-# execution ledger) and this hook is what puts it in front of a human: the first
-# tick after the gap names it in the chat. The lines are stable for a given
-# closed window, so the state file's signature dedupe keeps it from re-paging
-# every 15 minutes for the rest of the day.
+# execution ledger). This hook decides what reaches the chat, and the rule is
+# "once per gap, not once per tick" (t_33fb43ef review, 12:17): a gap that has
+# CLOSED is announced exactly once and then lives in the day's report, because a
+# finished outage repeated every 15 minutes is the noise this detector was built
+# to replace. A gap that is still OPEN is a different message - "absent now,
+# since HH:MM" - and it is announced on every tick, which is what an alarm is
+# for. The announced lines are kept in SCHED_STATE so a restart of the gateway
+# does not re-announce the day's history.
+SCHED_STATE="${WATCHDOG_SCHED_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchdog.scheduler-absence}"
+
 scheduler_absence() {
   local day out line
   [ -x "${HOSTAVAIL_BIN:-}" ] || return 0
@@ -405,6 +411,16 @@ scheduler_absence() {
   [ -n "${out:-}" ] || return 0
   while IFS= read -r line; do
     [ -n "$line" ] || continue
+    case "$line" in
+      *"Scheduler absent NOW"*)
+        add "Scheduler absence: ${line#- }"
+        continue ;;
+    esac
+    if grep -Fxq -- "$line" "$SCHED_STATE" 2>/dev/null; then continue; fi
+    printf '%s\n' "$line" >>"$SCHED_STATE" 2>/dev/null
+    if [ "$(wc -l <"$SCHED_STATE" 2>/dev/null || printf 0)" -gt 80 ]; then
+      tail -n 60 "$SCHED_STATE" >"$SCHED_STATE.tmp" 2>/dev/null && mv "$SCHED_STATE.tmp" "$SCHED_STATE"
+    fi
     add "Scheduler absence: ${line#- }"
   done <<<"$out"
 }

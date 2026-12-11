@@ -110,6 +110,7 @@ run_ha() {  # run_ha <wevtutil-stub> [args...] -> OUT, RC
   OUT=$(HOSTAVAIL_WEVTUTIL="$wev" HOSTAVAIL_OPS_ROOT="$ROOT" \
     HOSTAVAIL_HERMES_HOME="${HA_HOME:-$T/nohome}" \
     HOSTAVAIL_MIN_GAP=7200 HOSTAVAIL_MIN_SCHED_GAP=1800 \
+    HOSTAVAIL_NOW="${HA_NOW:-}" \
     bash "$HA" "$@" 2>&1)
   RC=$?
 }
@@ -430,7 +431,7 @@ make_executions "$SCHED/cron/executions.db" \
 printf '{"pid": 4242, "kind": "hermes-gateway", "start_time": %s}\\n' "$((GW * 100))" >"$SCHED/gateway.pid"
 { kg_event 12 "$BOOT"; pt_event "$((BOOT - 4000))" "$((BOOT - 3800))"; } \
   | stub_log sched-boot.xml wevtutil-sched
-HA_HOME="$SCHED"
+HA_HOME="$SCHED"; HA_NOW=$((RECOV + 600))
 
 echo "11) a reboot nobody logged into is named as a scheduler absence"
 newrepo sched
@@ -466,7 +467,7 @@ make_executions "$SCHED2/cron/executions.db" \
   "$(date -d "$D 10:00:00" +%s)|completed" "$(date -d "$D 10:20:00" +%s)|completed" \
   "$(date -d "$D 10:40:00" +%s)|completed"
 { kg_event 12 "$B2"; } | stub_log sched-quiet.xml wevtutil-quiet
-HA_HOME="$SCHED2"
+HA_HOME="$SCHED2"; HA_NOW=$(date -d "$D 10:50:00" +%s)
 newrepo sched-quiet
 seed_report
 run_ha "$STUB/wevtutil-quiet" --report "$D"
@@ -483,7 +484,7 @@ echo "14) a missed booking ends the window, and never starts it"
 SCHED3="$T/sched-missed"
 make_executions "$SCHED3/cron/executions.db" \
   "$LAST|completed" "$RECOV|missed" "$((RECOV + 120))|completed"
-HA_HOME="$SCHED3"
+HA_HOME="$SCHED3"; HA_NOW=$((RECOV + 300))
 run_ha "$STUB/wevtutil-sched" --print-scheduler "$D"
 check "exit code" 0 "$RC"
 check_has "the window ends at the booking that proves the scheduler ticked" \
@@ -507,7 +508,7 @@ check_lacks "without claiming an absence" "Scheduler absent" "$TEXT"
 #     an absence cannot be told apart from the box being off. Silence with a
 #     reason, never a guess.
 echo "16) no boot event is 'not measured', not 'the scheduler was absent'"
-HA_HOME="$SCHED"
+HA_HOME="$SCHED"; HA_NOW=$((RECOV + 600))
 newrepo sched-noboot
 seed_report
 run_ha "$STUB/wevtutil" --report "$D"     # the PT-only log from the sleep cases
@@ -518,7 +519,7 @@ check_lacks "and no absence is invented" "Scheduler absent" "$TEXT"
 # 17) --report writes both halves into the one machine-owned block, keeps the
 #     human body byte-identical, and does not churn on a second tick.
 echo "17) --report writes the absence into the same machine-owned block"
-HA_HOME="$SCHED"
+HA_HOME="$SCHED"; HA_NOW=$((RECOV + 600))
 newrepo sched-report
 seed_report
 run_ha "$STUB/wevtutil-sched" --report "$D"
@@ -532,19 +533,66 @@ BEFORE=$(cksum "$REPORT")
 run_ha "$STUB/wevtutil-sched" --report "$D"
 check "a second tick rewrites nothing" "$BEFORE" "$(cksum "$REPORT")"
 
-# 18) The watchdog hook is what puts it in front of a human: the chat line, on
-#     the first tick after the gap.
-echo "18) watchdog --host-only names the scheduler absence in its message"
-HA_HOME="$SCHED"
+# 18) The watchdog hook is what puts it in front of a human - ONCE per closed gap.
+#     A finished 8-hour outage repeated every 15 minutes is the noise this
+#     detector was built to replace (review, 12:17), so the second tick must be
+#     silent about it while the report keeps the record.
+echo "18) watchdog --host-only announces a closed gap once, then stays silent"
+HA_HOME="$SCHED"; HA_NOW=$((RECOV + 600))
 newrepo hook-sched
 seed_report
+SS="$T/announced.state"
 OUT=$(HOSTAVAIL_OPS_ROOT="$ROOT" HOSTAVAIL_WEVTUTIL="$STUB/wevtutil-sched" \
-  HOSTAVAIL_HERMES_HOME="$SCHED" HOSTAVAIL_MIN_SCHED_GAP=1800 \
+  HOSTAVAIL_HERMES_HOME="$SCHED" HOSTAVAIL_MIN_SCHED_GAP=1800 HOSTAVAIL_NOW=$((RECOV + 600)) \
+  WATCHDOG_SCHED_STATE="$SS" \
   WATCHDOG_ROOT="$ROOT" bash "$WD" --host-only 2>&1); RC=$?
 check "exit code" 0 "$RC"
 check_has "the message names the absence" "Scheduler absence: Scheduler absent $(local_hhmm "$LAST")" "$OUT"
 check_has "and why it happened" "logon Startup item" "$OUT"
 check_has "the report gets the same bullets" "Scheduler absent $(local_hhmm "$LAST")" "$(cat "$REPORT")"
+OUT2=$(HOSTAVAIL_OPS_ROOT="$ROOT" HOSTAVAIL_WEVTUTIL="$STUB/wevtutil-sched" \
+  HOSTAVAIL_HERMES_HOME="$SCHED" HOSTAVAIL_MIN_SCHED_GAP=1800 HOSTAVAIL_NOW=$((RECOV + 600)) \
+  WATCHDOG_SCHED_STATE="$SS" \
+  WATCHDOG_ROOT="$ROOT" bash "$WD" --host-only 2>&1); RC2=$?
+check "second tick exit code" 0 "$RC2"
+check_lacks "the second tick says nothing about the finished gap" "Scheduler absent" "$OUT2"
+
+# 19) A gap that is still OPEN is the opposite: every tick names it, with its
+#     start time and a duration that grows, and no announcement state can ever
+#     swallow it. Fixture: nothing has run for 2 h and the verdict is taken at a
+#     pinned "now", so the case does not depend on the wall clock.
+echo "19) a live gap is re-reported on every tick as 'absent NOW since'"
+SCHED4="$T/sched-live"
+LIVESTART=$(date -d "$D 02:00:00" +%s)
+make_executions "$SCHED4/cron/executions.db" "$((LIVESTART - 300))|completed" "$LIVESTART|completed"
+HA_HOME="$SCHED4"
+LIVENOW=$((LIVESTART + 7200))
+out_live() {
+  OUT=$(HOSTAVAIL_WEVTUTIL="$STUB/wevtutil-sched" HOSTAVAIL_OPS_ROOT="$ROOT" \
+    HOSTAVAIL_HERMES_HOME="$SCHED4" HOSTAVAIL_NOW="$LIVENOW" \
+    HOSTAVAIL_MIN_SCHED_GAP=1800 bash "$HA" --print-scheduler "$D" 2>&1)
+  RC=$?
+}
+newrepo live
+out_live
+check "exit code" 0 "$RC"
+check_has "names it as open, with the start time" \
+  "Scheduler absent NOW since $(local_hhmm "$LIVESTART")" "$OUT"
+check_has "and the duration so far" "(2h 00m and counting" "$OUT"
+SS2="$T/live.state"
+run_live_wd() {
+  OUT=$(HOSTAVAIL_OPS_ROOT="$ROOT" HOSTAVAIL_WEVTUTIL="$STUB/wevtutil-sched" \
+    HOSTAVAIL_HERMES_HOME="$SCHED4" HOSTAVAIL_NOW="$LIVENOW" HOSTAVAIL_MIN_SCHED_GAP=1800 \
+    WATCHDOG_SCHED_STATE="$SS2" \
+    WATCHDOG_ROOT="$ROOT" bash "$WD" --host-only 2>&1)
+}
+seed_report
+run_live_wd
+FIRST="$OUT"
+check_has "the watchdog reports the live gap" "Scheduler absence: Scheduler absent NOW since" "$OUT"
+run_live_wd
+check_has "and reports it again on the next tick" "Scheduler absent NOW since" "$OUT"
+check "the live line is not memoised" "$FIRST" "$OUT"
 
 echo
 if [ "$fail" -eq 0 ]; then

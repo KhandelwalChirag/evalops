@@ -396,8 +396,10 @@ SCHED_READ=0
 SCHED_DBS=0
 SCHED_NOTE=""
 sched_gaps() {
-  local want="${1:-}" windows homes db raw act in f gaps boot gw
+  local want="${1:-}" windows homes db raw act in f gaps boot gw now_epoch
   SCHED_READ=0; SCHED_DBS=0; SCHED_NOTE=""
+  now_epoch="${HOSTAVAIL_NOW:-}"
+  case "$now_epoch" in ''|*[!0-9]*) now_epoch=$(date +%s) ;; esac
   in=$(mktemp 2>/dev/null) || { SCHED_NOTE="mktemp failed"; return 0; }
   act=$(mktemp 2>/dev/null) || { rm -f "$in"; SCHED_NOTE="mktemp failed"; return 0; }
   homes=$(ledger_dbs "$HERMES_ROOT")
@@ -427,11 +429,13 @@ sched_gaps() {
   gw=$(gateway_start)
   [ -n "${gw:-}" ] || gw=0
   printf 'G %s\n' "$gw" >>"$in"
+  printf 'N %s\n' "$now_epoch" >>"$in"
   gaps=$(awk -v min="$MIN_SCHED_GAP" '
     $1 == "B" { boot = $2 + 0; next }
     $1 == "S" { ns++; ss[ns] = $2 + 0; se[ns] = $3 + 0; next }
     $1 == "D" { nd++; ds[nd] = $2 + 0; de[nd] = $3 + 0; next }
     $1 == "G" { gw = $2 + 0; next }
+    $1 == "N" { now = $2 + 0; next }
     $1 == "A" { na++; act[na] = $2 + 0; next }
     END {
       # Candidate windows: every run of consecutive executions further apart than
@@ -461,6 +465,14 @@ sched_gaps() {
         if (k > 0 && ws[i] <= wr[k]) { if (we[i] > wr[k]) wr[k] = we[i] }
         else { k++; wl[k] = ws[i]; wr[k] = we[i] }
       }
+      # A gap that has NOT closed: nothing has run for longer than the floor and
+      # nothing followed it. It is marked live so the caller words it as "absent
+      # now, since HH:MM" and re-reports it on every tick - a closed gap is
+      # announced once and then stays in the report, which is the difference
+      # between a pager and the noise it was built to replace.
+      if (na > 0 && now > 0 && now - act[na] > min) {
+        k++; wl[k] = act[na]; wr[k] = now; live[k] = 1
+      }
       # OS-up time inside each window: length minus the measured sleeps and the
       # time the box was off. A window that is all sleep or all downtime is the
       # other detector is job - it must not be named here as a scheduler fault.
@@ -468,15 +480,24 @@ sched_gaps() {
         up = wr[i] - wl[i]
         for (j = 1; j <= ns; j++) { o = (wr[i] < se[j] ? wr[i] : se[j]) - (wl[i] > ss[j] ? wl[i] : ss[j]); if (o > 0) up -= o }
         for (j = 1; j <= nd; j++) { o = (wr[i] < de[j] ? wr[i] : de[j]) - (wl[i] > ds[j] ? wl[i] : ds[j]); if (o > 0) up -= o }
-        if (up > min) printf "%d %d %d %d\n", wl[i], wr[i], up, boot
+        if (up > min) printf "%d %d %d %d %d\n", wl[i], wr[i], up, boot, (live[i] == 1 ? 1 : 0)
       }
     }
   ' "$in")
   rm -f "$in" "$act"
   [ -n "${gaps:-}" ] || return 0
-  local s e up b
-  while read -r s e up b; do
+  local s e up b live
+  while read -r s e up b live; do
     [ -n "${e:-}" ] || continue
+    if [ "${live:-0}" = 1 ] && [ "$want" = "$(date -d "@$now_epoch" +%F 2>/dev/null)" ]; then
+      # A gap that is still open: reported on every tick with a duration that
+      # grows, so it cannot be mistaken for the once-per-gap line below.
+      printf -- '- Scheduler absent NOW since %s %s (%s and counting, %s of it with the OS up): no execution row in any profile ledger since then.\n' \
+        "$(date -d "@$s" '+%Y-%m-%d %H:%M')" "$TZNAME" \
+        "$(printf '%dh %02dm' $(((now_epoch - s) / 3600)) $((((now_epoch - s) % 3600) / 60)))" \
+        "$(printf '%dh %02dm' $((up / 3600)) $(((up % 3600) / 60)))"
+      continue
+    fi
     [ "$(date -d "@$e" +%F 2>/dev/null)" = "$want" ] || continue
     printf -- '- Scheduler absent %s -> %s %s (%s with the OS up and no execution in any profile'"'"'s ledger, and no sleep event covers it).\n' \
       "$(date -d "@$s" '+%Y-%m-%d %H:%M')" "$(date -d "@$e" '+%Y-%m-%d %H:%M')" "$TZNAME" \

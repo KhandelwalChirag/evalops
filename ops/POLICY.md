@@ -285,10 +285,13 @@ here pretends to keep the box up. What the schedule owes instead:
    `ops/bin/host-availability.sh` now measures the OS-up window against every
    profile's execution ledger (boot from Kernel-General, minus measured sleeps,
    minus the time the box was off) and names "Scheduler absent …" in the same
-   `## Host availability` block; the watchdog reports the same line in the chat on
-   the first tick after the gap. A window is only named when the boot time is
-   known, so "the scheduler was absent" is never claimed for "the box was off",
-   and a sleep that covers the window stays item 3's finding.
+   `## Host availability` block; the watchdog reports the same line in the chat
+   **once per closed gap** and then stays quiet (a finished outage repeated every
+   15 minutes is the noise this detector exists to replace), while a gap that is
+   still open is announced on every tick as `absent NOW since <HH:MM>`. A window
+   is only named when the boot time is known, so "the scheduler was absent" is
+   never claimed for "the box was off", and a sleep that covers the window stays
+   item 3's finding.
 
 If the human wants the box to stay awake instead, that is a human decision and it
 is written here *before* any job starts relying on it. Until then, a schedule
