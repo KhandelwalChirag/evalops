@@ -319,6 +319,103 @@ test_dead_owner_pid_breaks_immediately() {
   ok "$name"
 }
 
+# Named acceptance test from t_2fddb1f3. An agent started by the wrapper runs
+# *inside* the wrapper's own lock. On 2026-12-08 the probe said `held by lead
+# pid 78651` and the agent stood down for a pass it was itself running: the
+# holder was its own parent. The wrapper must hand the child the owning pid, and
+# the probe must name that case, so ownership is decided by data and not by the
+# agent reading the process tree.
+test_own_wrapper_lock_is_not_foreign() {
+  local name=test_own_wrapper_lock_is_not_foreign
+  local dir="$TMPROOT/own-lock"
+  local state="$dir/state"
+  local prompt="$HERE/../prompts/lead-review.md"
+  mkdir -p "$dir" "$state"
+
+  # 1. The wrapper exports the owning pid and the lock path into the child it
+  #    starts; the pid it exports is the pid that wrote the owner file.
+  cat >"$dir/fake-hermes" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'wrapper_pid=%s\n' "${LEAD_SWEEP_WRAPPER_PID:-unset}"
+  printf 'lock=%s\n' "${LEAD_SWEEP_LOCK:-unset}"
+  printf 'lock_present=%s\n' "$([ -n "${LEAD_SWEEP_LOCK:-}" ] && [ -d "$LEAD_SWEEP_LOCK" ] && echo yes || echo no)"
+} >"$(dirname "$0")/hermes.env"
+exit 0
+EOF
+  chmod +x "$dir/fake-hermes"
+  printf '# prompt\n' >"$dir/prompt.md"
+
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HERMES="$dir/fake-hermes" \
+    LEAD_SWEEP_PROMPT="$dir/prompt.md" "$SWEEP" >"$dir/run.out" 2>&1 &
+  local wrapper=$!
+  wait "$wrapper"
+  local rc=$?
+  local env_pid
+  env_pid=$(sed -n 's/^wrapper_pid=//p' "$dir/hermes.env" 2>/dev/null)
+  [ "$rc" = 0 ] || { bad "$name" "run exited $rc: $(cat "$dir/run.out")"; return; }
+  [ "$env_pid" = "$wrapper" ] \
+    || { bad "$name" "LEAD_SWEEP_WRAPPER_PID='$env_pid' is not the wrapper pid $wrapper"; return; }
+  grep -qx 'lock_present=yes' "$dir/hermes.env" \
+    || { bad "$name" "LEAD_SWEEP_LOCK is not the held lock: $(cat "$dir/hermes.env")"; return; }
+
+  # A live holder, owned by the pid an agent inside the wrapper would see.
+  LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=6 "$SWEEP" --noop >"$dir/holder.out" 2>&1 &
+  local holder=$!
+  local owner="$state/lead-sweep.lock/owner"
+  for _ in $(seq 1 50); do [ -f "$owner" ] && break; sleep 0.1; done
+  local pid
+  pid=$(sed -n 's/^pid=//p' "$owner" 2>/dev/null)
+  [ -n "$pid" ] || { bad "$name" "holder never wrote an owner file"; kill "$holder" 2>/dev/null; return; }
+
+  # 2. Own lock: LEAD_SWEEP_WRAPPER_PID is the holder, so the probe names the
+  #    lock as ours, exits 0, and prints no bare `held by` for a stand-down
+  #    check to trip over.
+  LEAD_SWEEP_WRAPPER_PID="$pid" LEAD_SWEEP_STATE="$state" "$SWEEP" --probe >"$dir/own.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "own-lock probe exited $rc: $(cat "$dir/own.out")"; kill "$holder" 2>/dev/null; return; }
+  grep -q "^own wrapper lock: pid=$pid " "$dir/own.out" \
+    || { bad "$name" "own lock not reported as own: $(cat "$dir/own.out")"; kill "$holder" 2>/dev/null; return; }
+  if grep -q 'held by' "$dir/own.out"; then
+    bad "$name" "own lock still prints a bare 'held by': $(cat "$dir/own.out")"
+    kill "$holder" 2>/dev/null; return
+  fi
+
+  # 3. A different wrapper pid is a foreign sweep: `held by`, said out loud, and
+  #    no own-lock line. The pass stops here.
+  LEAD_SWEEP_WRAPPER_PID="$((pid + 1))" LEAD_SWEEP_STATE="$state" "$SWEEP" --probe >"$dir/foreign.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "foreign-lock probe exited $rc: $(cat "$dir/foreign.out")"; kill "$holder" 2>/dev/null; return; }
+  grep -qE '^held by lead pid [0-9]+ since ' "$dir/foreign.out" \
+    || { bad "$name" "foreign lock not reported as held: $(cat "$dir/foreign.out")"; kill "$holder" 2>/dev/null; return; }
+  grep -q 'own wrapper lock' "$dir/foreign.out" \
+    && { bad "$name" "another wrapper's lock was reported as own: $(cat "$dir/foreign.out")"; kill "$holder" 2>/dev/null; return; }
+  grep -q 'foreign' "$dir/foreign.out" \
+    || { bad "$name" "foreign lock not named as foreign: $(cat "$dir/foreign.out")"; kill "$holder" 2>/dev/null; return; }
+
+  # 4. Unset (started outside the wrapper): behaviour is unchanged, held → stop.
+  env -u LEAD_SWEEP_WRAPPER_PID LEAD_SWEEP_STATE="$state" "$SWEEP" --probe >"$dir/outside.out" 2>&1
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "outside-the-wrapper probe exited $rc: $(cat "$dir/outside.out")"; kill "$holder" 2>/dev/null; return; }
+  grep -qE '^held by lead pid [0-9]+ since ' "$dir/outside.out" \
+    || { bad "$name" "held lock not reported when the variable is unset: $(cat "$dir/outside.out")"; kill "$holder" 2>/dev/null; return; }
+  grep -q 'own wrapper lock' "$dir/outside.out" \
+    && { bad "$name" "own-lock line printed with no LEAD_SWEEP_WRAPPER_PID: $(cat "$dir/outside.out")"; kill "$holder" 2>/dev/null; return; }
+  wait "$holder" 2>/dev/null
+
+  # 5. The prompt carries the ownership test. The bare "stop on `held by`" line
+  #    is exactly what made a pass stand down for its own wrapper.
+  grep -q 'LEAD_SWEEP_WRAPPER_PID' "$prompt" \
+    || { bad "$name" "prompt has no ownership test (LEAD_SWEEP_WRAPPER_PID): $prompt"; return; }
+  grep -q 'own wrapper lock' "$prompt" \
+    || { bad "$name" "prompt does not name the own-lock probe output"; return; }
+  if grep -qiE 'stop +(on +)?`?held by' "$prompt"; then
+    bad "$name" "prompt still carries an unqualified 'stop on held by': $(grep -niE 'stop +(on +)?`?held by' "$prompt" | head -1)"
+    return
+  fi
+  ok "$name"
+}
+
 # Named acceptance test from t_73fcf32d: the sweep reviews and merges, the
 # 10-minute cron gates. The prompt's per-PR loop must not invoke the gate, a
 # pass over heads with no `local-ci` status must do zero gate work, a green
@@ -852,6 +949,7 @@ test_lock_released_when_sweep_is_killed
 test_probe_is_read_only
 test_owner_file_records_profile_pid_and_start
 test_dead_owner_pid_breaks_immediately
+test_own_wrapper_lock_is_not_foreign
 test_prompt_does_not_gate
 test_plan_reports_unmergeable_heads_not_waiting
 test_plan_reports_drafts_as_drafts

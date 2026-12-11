@@ -30,6 +30,11 @@
 #                                     /c/Users/hkhan/AppData/Local/hermes/cache/benchy-ops
 #   LEAD_SWEEP_PROFILE                profile that runs the sweep (default: lead)
 #   LEAD_SWEEP_PROMPT                 prompt file (default: ops/prompts/lead-review.md)
+#   LEAD_SWEEP_WRAPPER_PID            set by the wrapper for the agent it starts:
+#                                     the pid that owns the lock, so the agent can
+#                                     tell its own parent's lock from a foreign
+#                                     sweep's (t_2fddb1f3)
+#   LEAD_SWEEP_LOCK                   the lock path, exported for the same message
 #   LEAD_SWEEP_HERMES                 hermes executable (default: found on PATH)
 #   LEAD_SWEEP_STALE_MINUTES          age at which a lock is abandoned (default: 45)
 #   LEAD_SWEEP_HOLD                   seconds --noop holds the lock (default: 2)
@@ -181,6 +186,29 @@ lock_description() {
   since="$(owner_field since)"
   [ -n "$since" ] || since="$(date -r "$LOCK" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo unknown)"
   printf 'held by %s pid %s since %s\n' "${profile:-unknown}" "${pid:-unknown}" "$since"
+}
+
+# True when the lock was taken by the wrapper that started this agent. The
+# wrapper exports LEAD_SWEEP_WRAPPER_PID for the child it runs, so a matching
+# owner pid is our own parent, not a foreign sweep. On 2026-12-08 the probe said
+# `held by lead pid 78651` for the agent's own wrapper and the pass stood down
+# without reviewing or dispatching anything (t_2fddb1f3).
+own_wrapper_lock() {
+  local pid
+  [ -n "${LEAD_SWEEP_WRAPPER_PID:-}" ] || return 1
+  pid="$(owner_field pid)"
+  [ -n "$pid" ] && [ "$pid" = "$LEAD_SWEEP_WRAPPER_PID" ]
+}
+
+# The own-lock counterpart of lock_description. It deliberately contains no
+# "held by": a stand-down check that greps for that phrase must not trip over
+# the agent's own wrapper.
+own_lock_description() {
+  local since
+  since="$(owner_field since)"
+  [ -n "$since" ] || since="$(date -r "$LOCK" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo unknown)"
+  printf 'own wrapper lock: pid=%s profile=%s since=%s (LEAD_SWEEP_WRAPPER_PID)\n' \
+    "$(owner_field pid)" "$(owner_field profile)" "$since"
 }
 
 write_owner() {
@@ -584,7 +612,18 @@ case "$MODE" in
   probe)
     # Read-only: a probe never takes the lock and never disturbs a live sweep.
     if [ -d "$LOCK" ]; then
-      lock_description
+      # The agent the wrapper started stands inside its own parent's lock. Tell
+      # it apart from a foreign sweep here, from the exported owner pid, so the
+      # answer does not depend on the agent reading the process tree.
+      if own_wrapper_lock; then
+        own_lock_description
+      else
+        lock_description
+        if [ -n "${LEAD_SWEEP_WRAPPER_PID:-}" ]; then
+          printf '(foreign to LEAD_SWEEP_WRAPPER_PID=%s: another sweep owns the lock)\n' \
+            "$LEAD_SWEEP_WRAPPER_PID"
+        fi
+      fi
       if [ -n "$(older_than "$LOCK")" ]; then
         echo "(lock is older than ${STALE_MIN}m; a run would break it)"
       fi
@@ -629,7 +668,11 @@ case "$MODE" in
       exit 2
     fi
     log "run start profile=$PROFILE prompt=$PROMPT"
-    "$bin" -p "$PROFILE" chat -q "$(cat "$PROMPT")" &
+    # Hand the child the pid that owns the lock it is about to work under: a
+    # pass started by this wrapper must be able to tell its own lock from a
+    # foreign one (t_2fddb1f3).
+    LEAD_SWEEP_WRAPPER_PID=$$ LEAD_SWEEP_LOCK="$LOCK" \
+      "$bin" -p "$PROFILE" chat -q "$(cat "$PROMPT")" &
     CHILD_PID=$!
     wait "$CHILD_PID"
     rc=$?
