@@ -1578,6 +1578,14 @@ DRVGATE
   check plumbing-knob-rc 1 "$RC"
   check plumbing-knob-db "$D/empty.db" "$DB"
 
+  echo "  c2) a knob naming a path that does not exist means no board"
+  # The property the other suites rely on when they point the knob at nothing:
+  # never fall back to the live board behind an explicit knob.
+  askdb RG_BOARD_DB="$D/no-such-board.db" RG_BOARD_DB_DEFAULT="$D/board.db"
+  check plumbing-missing-knob-rc 1 "$RC"
+  check plumbing-missing-knob-db "$D/no-such-board.db" "$DB"
+  check_has plumbing-missing-knob-why "no approving verdict on card t_f8161001" "$OUT"
+
   echo "  d) HERMES_KANBAN_DB is used when nothing names the board explicitly"
   askdb HERMES_KANBAN_DB="$D/board.db" RG_BOARD_DB_DEFAULT="$D/empty.db"
   check plumbing-hermes-rc 0 "$RC"

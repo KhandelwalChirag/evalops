@@ -54,42 +54,43 @@ RG_HELPER="${RG_HELPER:-$RG_DIR/review-evidence.py}"
 # LOCAL_CI_BOARD_DB/RG_BOARD_DB explicitly: a green suite and a broken default
 # (t_f8165e23).
 #
-# So the default is resolved against the filesystem instead of assumed: the
-# first candidate that exists wins; a drive-letter candidate is also tried at
-# its POSIX spelling (/mnt/<drive>/... under WSL, /<drive>/... under Git for
-# Windows); and when nothing exists the first candidate is kept verbatim, so a
-# refusal still names the board it looked for and never silently reviews
-# against some other file.
+# So a path is resolved to the *spelling that exists on this host* before it is
+# used: `C:/x` is tried as given, then as `$RG_BOARD_DB_MNT/c/x` (WSL) and
+# `/c/x` (Git for Windows), and the given spelling is kept when neither exists.
+# The knob that names the board still decides *which* board: a knob pointing at
+# a path that does not exist means "no board", exactly as the tests that point
+# it at nothing require, and never falls back to the live one.
+#
+# `landing-pass.sh` had the sharper form of the same bug: it assigned
+# RG_BOARD_DB from LANDING_BOARD_DB *before* sourcing this file, so with neither
+# knob set `set -u` killed the pass at startup ("RG_BOARD_DB: unbound
+# variable") -- the landing path could not run at all. The call sites use
+# `${X:-${RG_BOARD_DB:-}}` and let the default decide here.
 RG_BOARD_DB_DEFAULT="${RG_BOARD_DB_DEFAULT:-C:/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/kanban.db}"
-# The drive mount root is a knob so the drive-spelling rule below is exercisable
-# on a host with no /mnt at all (the Ubuntu CI runner), where the WSL branch
-# would otherwise be untested code.
+# The drive mount root is a knob so the spelling rule is exercisable on a host
+# with no /mnt at all (the Ubuntu CI runner), where the WSL arm would otherwise
+# be untested code.
 RG_BOARD_DB_MNT="${RG_BOARD_DB_MNT:-/mnt}"
 
-# rg_board_db_path <candidate>... -> <path>. Nothing is written; existence is
-# the whole test. `C:/x` is a spelling, not a location, so it is translated
-# before it is believed.
+# rg_board_db_path <path> -> the spelling of <path> this host can read. Nothing
+# is written; existence is the whole test. Empty in, empty out.
 rg_board_db_path() {
-  local c rest drive alt
-  for c in "$@"; do
-    [ -n "$c" ] || continue
-    [ -e "$c" ] && { printf '%s' "$c"; return 0; }
-  done
-  for c in "$@"; do
-    [ -n "$c" ] || continue
-    case "$c" in
-      [A-Za-z]:/*)
-        drive=$(printf '%s' "${c%%:*}" | tr 'A-Z' 'a-z')
-        rest=${c#?:}
-        for alt in "$RG_BOARD_DB_MNT/$drive$rest" "/$drive$rest"; do
-          [ -e "$alt" ] && { printf '%s' "$alt"; return 0; }
-        done ;;
-    esac
-  done
-  for c in "$@"; do [ -n "$c" ] && { printf '%s' "$c"; return 0; }; done
-  printf '%s' "$RG_BOARD_DB_DEFAULT"
+  local c="${1:-}" rest drive alt
+  [ -n "$c" ] || { printf ''; return 0; }
+  [ -e "$c" ] && { printf '%s' "$c"; return 0; }
+  case "$c" in
+    [A-Za-z]:/*)
+      drive=$(printf '%s' "${c%%:*}" | tr 'A-Z' 'a-z')
+      rest=${c#?:}
+      for alt in "$RG_BOARD_DB_MNT/$drive$rest" "/$drive$rest"; do
+        [ -e "$alt" ] && { printf '%s' "$alt"; return 0; }
+      done ;;
+  esac
+  printf '%s' "$c"
 }
-RG_BOARD_DB=$(rg_board_db_path "${RG_BOARD_DB:-}" "${HERMES_KANBAN_DB:-}" "$RG_BOARD_DB_DEFAULT")
+# RG_BOARD_DB > HERMES_KANBAN_DB > the compiled-in default; the first one that
+# is set names the board, and only its spelling is resolved.
+RG_BOARD_DB=$(rg_board_db_path "${RG_BOARD_DB:-${HERMES_KANBAN_DB:-$RG_BOARD_DB_DEFAULT}}")
 
 review_why=""
 
