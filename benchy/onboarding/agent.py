@@ -1085,9 +1085,18 @@ class OnboardingAgent:
         # reply that sends one object where the array belongs is refused before
         # a byte is written, but it is still an assistant-authored reply and an
         # unmasked excerpt would hand its text to the step.
-        excerpt_text = response.text[:4000]
+        #
+        # The excerpt is derived from ``parsed``, never sliced from the reply
+        # text. A reply that parses is not necessarily a JSON reply:
+        # ``parse_setup_payload`` decodes the first object it finds, so prose
+        # around that object is reply text the parser never read. Slicing the
+        # text would carry it into the step; ``response_sha`` still carries the
+        # raw reply's identity, so nothing diagnostic is lost.
         parsed = response.parsed or {}
-        if not parsed and response.text:
+        if not response.text:
+            # Nothing was answered; the failure arms keep an empty excerpt.
+            excerpt_text = ""
+        elif not parsed:
             # An unparsable reply has no key to mask and no shape to check, and
             # its raw text is exactly what the mask exists to withhold: the
             # model chose every byte of it. Keep a content-free record instead.
@@ -1106,6 +1115,10 @@ class OnboardingAgent:
                     "overlay": _masked_overlay(parsed["overlay"]),
                 }
             )[:4000]
+        else:
+            # Only the bytes the parser read: the proposal the run actually
+            # used, and none of the reply's prose around it.
+            excerpt_text = canonical_json(parsed)[:4000]
         output = {
             "status": response.status,
             "error": redact_secrets(response.error)[:600],

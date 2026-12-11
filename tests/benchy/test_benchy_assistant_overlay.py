@@ -5,7 +5,9 @@ Contract: ``ops/specs/E2-additive-authority.md`` §1.1-§1.3 and §3.1 — a bou
 ``fs.write`` *before* the manifest is normalized, so the runtime-derived digest
 lands in the same round as the gate run. Attempt 0 stays manifest-only, the
 channel is shape-checked and bounded, a repeated file never burns a second write,
-and no assistant-authored byte may reach the step trace.
+and the step trace quotes only the parsed proposal: no overlay/write-payload byte
+and no raw reply text reaches it, because the ``*.propose`` excerpt is derived
+from ``parsed`` and never sliced from the reply.
 """
 
 from __future__ import annotations
@@ -109,6 +111,35 @@ class _UnparsableReply(SetupAssistant):
         self.requests.append(request)
         return AssistantResponse(
             status="invalid_output", text=self.text, parsed={}, error="no JSON",
+            prompt_tokens=1, completion_tokens=1,
+        )
+
+
+class _ProseReply(SetupAssistant):
+    """A reply that parses, but not before wrapping the object in prose.
+
+    ``parse_setup_payload`` scans for the first ``{`` and decodes from there, so
+    a setup object embedded in commentary still parses: ``parsed`` is the
+    extracted object while ``text`` is that object plus the model's prose around
+    it. This is the shape where a shape-keyed mask has no key to key on and the
+    reply is nevertheless not the parsed object.
+    """
+
+    kind = "fake-prose"
+
+    def __init__(self, text: str, parsed: dict):
+        super().__init__(model="fake-model", limits=AssistantLimits())
+        self.text = text
+        self.parsed = dict(parsed)
+        self.requests: list[AssistantRequest] = []
+
+    def _invoke(self, request: AssistantRequest):  # pragma: no cover - overridden
+        raise AssertionError("_ProseReply overrides propose")
+
+    def propose(self, request: AssistantRequest) -> AssistantResponse:
+        self.requests.append(request)
+        return AssistantResponse(
+            status="ok", text=self.text, parsed=dict(self.parsed),
             prompt_tokens=1, completion_tokens=1,
         )
 
@@ -483,4 +514,64 @@ def test_invalid_reply_excerpt_carries_no_authored_bytes(tmp_path):
     # ... and the assistant is not re-prompted with its own text: the fallback
     # is terminal, so the trace is the only place this could have escaped.
     assert len(fake.requests) == 1
+
+
+def test_parsed_reply_excerpt_is_derived_from_parsed_not_text(tmp_path):
+    """A parsed reply is not a pure-JSON reply, and the difference is prose.
+
+    ``parse_setup_payload`` scans for the first ``{`` and decodes from there, so
+    a setup object embedded in commentary parses: ``parsed`` is the extracted
+    object and the prose around it exists only in ``text``. A shape-keyed mask
+    has no key to key on here, and an excerpt sliced from the reply would put
+    the model's prose — which the parser never read — into ``*.propose``, hence
+    into ``agent_run.steps`` and the trace artifact. The excerpt is the parsed
+    proposal, and ``response_sha`` still carries the raw reply's identity, so
+    nothing diagnostic is lost.
+    """
+    inventory, source, baseline = _repo(tmp_path)
+    manifest = deepcopy(baseline["manifest"])
+    marker = "uniquely-authored-prose-bytes-5e0d"
+    payload = {"manifest": deepcopy(manifest)}
+    text = (
+        f"Here is my proposal. {marker} is my build note.\n\n"
+        + json.dumps(payload, sort_keys=True)
+        + "\n\nTell me if you want the overlay too.\n"
+    )
+    parsed = parse_setup_payload(text)
+    # The reply really parses, prose and all. Without this the test would drift
+    # onto the unparsable arm, which already keeps its text out of the trace.
+    assert parsed is not None
+    assert parsed == payload
+
+    fake = _ProseReply(text, parsed)
+    spec = AgentSpec(budgets=AgentBudgets(max_steps=400, max_tool_calls=400))
+    agent = OnboardingAgent(
+        inventory=inventory, source=source, spec=spec, assistant=fake,
+        assistant_info=fake.describe(), probe_root=tmp_path / "probe",
+        gate_runner=lambda _manifest: _gate_outcome(True),
+    )
+    outcome = agent.run()
+
+    # The run still reaches its terminal state, on one request.
+    assert outcome.status is AgentRunStatus.SUCCEEDED, outcome.error
+    assert len(fake.requests) == 1
+
+    trace = _steps(outcome)
+    report = json.dumps(outcome.report, sort_keys=True, default=str)
+    assert marker not in trace
+    assert marker not in report
+    assert text not in trace
+    assert text not in report
+
+    propose = [step for step in outcome.steps if step.kind == "assistant" and step.name.endswith(".propose")]
+    assert len(propose) == 1
+    recorded = propose[0].output
+    assert recorded["status"] == "ok"
+    assert recorded["response_sha"] == sha256_text(text)
+    excerpt = json.loads(recorded["response_excerpt"])
+    # A projection of the parsed proposal: the keys the parser read, and no
+    # byte the reply carried around them.
+    assert set(excerpt) <= set(parsed)
+    assert excerpt == parsed
+    assert marker not in recorded["response_excerpt"]
 
