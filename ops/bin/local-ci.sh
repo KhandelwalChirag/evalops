@@ -282,6 +282,17 @@ elif ! run_gate "hostedselftest" env -u HCG_GH -u HCG_REPO -u HCG_EXCEPTIONS \
   # stubs `gh`, never touches the network, and runs in ~1 s, so it comes right
   # after the lock suite and before the 12-minute one.
   FAILED="hostedselftest"
+elif ! run_gate "supersedeselftest" env -u CS_ROOT -u CS_GH -u CS_TARGET \
+    -u CS_FETCH -u CS_AGENT bash ops/bin/test-close-superseded; then
+  # ops/bin/test-close-superseded is the acceptance suite for the
+  # close-as-superseded proof (t_550dddd9): #199 was closed as "superseded by
+  # the batch" while master still carried the unpatched file, so a close has to
+  # prove the change is on master the way a merge proves a green head. The suite
+  # pins both directions -- a batch that carries the change closes cleanly and
+  # names the carrier, one that does not is refused with the files named -- plus
+  # ancestry, deletions and an unreadable head. It builds scratch repos and a
+  # stub `gh` under mktemp: no network, no live PR, seconds to run.
+  FAILED="supersedeselftest"
 elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
     -u LEAD_SWEEP_REPO -u LEAD_SWEEP_PROFILE -u LEAD_SWEEP_PROMPT \
     -u LEAD_SWEEP_HERMES -u LEAD_SWEEP_STALE_MINUTES \
@@ -439,7 +450,7 @@ elif [ -z "$FAILED" ]; then
   post_status success "local gates: suites + pytest + security passed (${SHA:0:12})"
   "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] green
 
-\`local-ci\` passed on \`${SHA:0:12}\`: suite self-tests (lock, sweep, guard) + full \`pytest -q\` + \`scripts/security_audit.py\`.
+\`local-ci\` passed on \`${SHA:0:12}\`: suite self-tests (lock, hosted gate, supersede, sweep, guard) + full \`pytest -q\` + \`scripts/security_audit.py\`.
 Log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`" >/dev/null 2>&1 || true
   echo "GREEN PR #$PR $SHA"
   exit 0

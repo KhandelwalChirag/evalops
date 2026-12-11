@@ -31,6 +31,14 @@
 Do not create new cards in this sweep. Do not merge red, pending, or
 success-on-a-stale-head work.
 
+**Closing a PR is not a review action.** "Superseded by the batch" is a claim
+about `master`, so it has to be proven there: run
+`ops/bin/close-superseded.sh <n>`. It checks every changed file against
+`master` (ancestry, or the PR's hunks already present under another commit id),
+comments which commit carried each one, and refuses — leaving the PR open, with
+the missing files named on it — when it cannot prove that. Never close with a
+bare `gh pr close`.
+
 **Never gate from this sweep.** The 10-minute `local-ci-sweep` cron owns the
 gate, and running it here serialises against that cron's lock: the pass then
 spends its whole budget waiting on a gate that was already running, and gets

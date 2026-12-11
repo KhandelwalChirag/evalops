@@ -125,10 +125,12 @@ verification (human directive 2026-12-10, `t_034bd3d4`).
   immediately after the gate, holding the single-flight lock across
   update → gate → merge. `git diff <train-head> origin/master` must be empty
   afterwards.
-- **Each member is closed with the batch evidence.** Close each member PR with a
-  comment naming the train head SHA, the `local-ci` and hosted run ids, and the
-  merge commit (`merged in <sha>`). Closed, never re-gated: a member that was in
-  the gated tree is not gated again, and no member merges twice.
+- **Each member is closed with the batch evidence.** Close each member PR with
+  `ops/bin/close-superseded.sh <n>`: it proves the member's files are on
+  `master` and comments the carrying commit. A member it cannot prove stays
+  open; the batch comment is never taken on faith (see "Closing a PR as
+  superseded" below). Closed, never re-gated: a member that was in the gated
+  tree is not gated again, and no member merges twice.
 - **Hard limits.** One train in flight (the lock enforces it). At most ~12
   members; a larger batch splits so conflicts stay resolvable. No train merges
   on a red, pending, stale or unreviewed head, and adding a member after the
@@ -137,6 +139,27 @@ verification (human directive 2026-12-10, `t_034bd3d4`).
 A merge train is not an exception to rule 1. It applies rule 1 to the tree that
 actually lands, once, and makes every member's authorisation traceable to that
 gate.
+
+### Closing a PR as superseded
+
+A PR is closed as superseded only when its change is **on** `master`, and the
+close carries the proof. `ops/bin/close-superseded.sh <n>` is that step:
+
+- it proves each file the PR changes is on the target — the head is an ancestor
+  of `master`, or the PR's hunks are already in the file there under a different
+  commit id (squash, cherry-pick, hand-resolved merge) — and it comments which
+  commit carried each file;
+- a file it cannot prove is named in a comment on the PR, and the PR stays open.
+  Exit 1 means refused, not failed;
+- "superseded by the batch" is not evidence, and neither is the batch having
+  landed. On 2026-12-10 PR #199 was closed as superseded five minutes after it
+  opened with no merge and no comment, while `ops/bin/watchdog.sh` on `master`
+  still carried the unpatched check and its false alarm kept firing
+  (`t_550dddd9`).
+
+Never close a PR as superseded with a bare `gh pr close`, and never infer
+coverage from a batch that landed. A change that is genuinely dead is closed
+with the reason that applies (`wontfix`), not as superseded.
 
 ## Measurements and the record of record
 

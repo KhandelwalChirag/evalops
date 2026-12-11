@@ -33,3 +33,9 @@
 
 Never merge red, pending, missing, skipped, or neutral required checks. Never
 edit tests to pass. Never force-push.
+
+**Never close a PR as superseded by hand.** Run
+`ops/bin/close-superseded.sh <n>`: it proves the changed files are on `master`
+(ancestry or containment) and comments the commit that carried them. If it
+refuses, the change is not on master — merge the PR or the batch that really
+contains it; do not close it on the strength of "the batch landed".
