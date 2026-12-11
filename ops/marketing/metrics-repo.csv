@@ -1,3 +1,4 @@
 date,stars,forks,watchers,open_issues,note
 2026-12-09,0,0,0,31,first check after 8 posts went out (GitHub API)
 2026-12-10,0,0,0,32,second day after 8 posts; no repo conversion yet
+2026-12-11,0,0,0,45,third day; no conversion. open_issues 45, of which 44 are open PRs (GitHub counts PRs as issues)
