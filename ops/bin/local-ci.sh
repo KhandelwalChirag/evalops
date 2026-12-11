@@ -133,8 +133,41 @@ LOG="$LOG_DIR/pr-${PR}-${SHA:0:12}.log"
 WT="$ROOT/.worktrees/ci-pr-${PR}"
 STATUS_API="repos/${OWNER_REPO}/statuses/${SHA}"
 
+# The status that authorises a merge must say when a stage measured a tree other
+# than the head's (run_suite's gate-checkout fallback) or ran nothing at all (the
+# both-trees-absent skip). The log names every stage; this is the short form that
+# rides the verdict, because the verdict is what a reader checks afterwards -- a
+# green that was measured on a different tree has to be distinguishable from one
+# that was measured on the head (t_63768a91, lead ask on #158).
+GATE_RAN_FROM_CHECKOUT=""
+GATE_RAN_COUNT=0
+GATE_SKIPPED=""
+
+gate_notes() {
+  local parts=""
+  if [ "$GATE_RAN_COUNT" = 1 ]; then
+    parts="gate: $GATE_RAN_FROM_CHECKOUT ran from checkout"
+  elif [ "$GATE_RAN_COUNT" -gt 1 ]; then
+    parts="gate: $GATE_RAN_COUNT ran from checkout"
+  fi
+  if [ -n "$GATE_SKIPPED" ]; then
+    parts="${parts:+$parts, }skipped: $GATE_SKIPPED"
+  fi
+  printf '%s' "${parts:+; $parts}"
+}
+
+# GitHub rejects a commit-status description over 140 characters outright and
+# `post_status` swallows the failure, so an over-long description would leave the
+# head on `pending` forever. Trim the tail instead of losing the verdict.
+fit_description() {
+  local d="$1"
+  if [ "${#d}" -gt 140 ]; then d="${d:0:137}..."; fi
+  printf '%s' "$d"
+}
+
 post_status() {
   local state="$1" desc="$2"
+  desc=$(fit_description "$desc")
   "$GH_BIN" api -X POST "$STATUS_API" \
     -f state="$state" -f context="local-ci" \
     -f description="$desc" -f target_url="$URL" >/dev/null 2>&1 || true
@@ -256,8 +289,9 @@ run_gate() {
 # So a stage may only require a file from the PR's tree when its absence is
 # safe. Absence is safe here: a head cut before the suite existed cannot have
 # broken it, and this checkout still holds a copy that tests the gate's own
-# wiring. Run that copy, and name the reason in the log so a green is never
-# silently a different check than the stage claims.
+# wiring. Run that copy, and name the reason in the log *and* in the status that
+# authorises the merge (gate_notes), so a green is never silently a different
+# check than the stage claims.
 #
 # The one unsafe absence is a head that HAD the suite and dropped it. That is
 # not an absence, it is a gate weakening -- the suite is what reds a PR for
@@ -274,10 +308,13 @@ run_suite() {  # run_suite <stage> <suite path relative to the repo> [env args..
     return 1
   elif [ -f "$ROOT/$rel" ]; then
     path="$ROOT/$rel"
+    GATE_RAN_FROM_CHECKOUT="$stage"
+    GATE_RAN_COUNT=$((GATE_RAN_COUNT + 1))
     echo "=== $stage: $rel is absent on this head (cut before it existed); running the gate's own copy ===" >>"$LOG"
   else
     # Nothing to run anywhere. That is this checkout's problem, not the PR's:
     # skip with the reason instead of a 127 the verdict would blame on the head.
+    GATE_SKIPPED="${GATE_SKIPPED:+$GATE_SKIPPED,}$stage"
     echo "=== $stage skipped: $rel is absent on this head and in the gate checkout ($ROOT) ===" >>"$LOG"
     return 0
   fi
@@ -514,7 +551,7 @@ $TAIL
   echo "TIMEOUT PR #$PR $SHA after ${TIMED_OUT}s in $FAILED"
   exit 1
 elif [ -z "$FAILED" ]; then
-  post_status success "local gates: suites + pytest + security passed (${SHA:0:12})"
+  post_status success "local gates: suites + pytest + security passed (${SHA:0:12})$(gate_notes)"
   "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] green
 
 \`local-ci\` passed on \`${SHA:0:12}\`: suite self-tests (lock, sweep, guard) + full \`pytest -q\` + \`scripts/security_audit.py\`.
@@ -522,7 +559,7 @@ Log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`" >/dev/null 2>&1 || true
   echo "GREEN PR #$PR $SHA"
   exit 0
 else
-  post_status failure "local gates failed: $FAILED (${SHA:0:12})"
+  post_status failure "local gates failed: $FAILED (${SHA:0:12})$(gate_notes)"
   TAIL=$(tail -n 30 "$LOG" 2>/dev/null | sed 's/`/\\`/g')
   "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] red — $FAILED
 

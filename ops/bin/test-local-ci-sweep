@@ -2616,10 +2616,14 @@ GITDEL
     "=== hostedselftest: ops/bin/test-hosted-ci-gate is absent on this head (cut before it existed); running the gate's own copy ===" \
     "$(cat "$LOGOLD" 2>/dev/null)"
   check predates-no-127 0 "$(grep -c 'exit=127' "$LOGOLD" 2>/dev/null || true)"
+  # The fallback has to be distinguishable AFTER the fact: the status that
+  # authorises the merge names it, not just the log (lead ask on #158).
+  check_has predates-status-names-fallback "gate: 10 ran from checkout" \
+    "$(grep -F "statuses/$SHA_OLD" "$GH_LOG" 2>/dev/null | tail -1)"
   # All ten gate suites ran, so a fallback is one rule for every stage and not a
   # special case bolted onto the one that happened to break.
   check predates-all-suites 10 "$(grep -c . "$SUITE_LOG" 2>/dev/null || true)"
-  check predates-reached-pytest 1 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null)"
+  check predates-reached-pytest 1 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null || true)"
 
   echo "  b) acceptance: a head that HAD the suite and deleted it reds at that stage"
   run_case 1102 "$SHA_DEL" deleted; local rc2=$?
@@ -2632,6 +2636,24 @@ GITDEL
   check_has deleted-log "=== hostedselftest exit=1 ===" "$(cat "$LOGDEL" 2>/dev/null)"
   check_has deleted-reason "a head may not delete a gate suite" "$(cat "$LOGDEL" 2>/dev/null)"
   check deleted-no-pytest 0 "$(grep -c 'run pytest' "$UV_LOG" 2>/dev/null || true)"
+
+  echo "  c) a suite absent from BOTH trees is a named skip, not a green that ran everything"
+  # The gate checkout loses its evening-section stand-in: nothing can run that
+  # stage, so it must skip with the reason in the log *and* in the verdict,
+  # because POLICY's rule is that a skipped required check is never a pass.
+  rm -f "$S/root/ops/bin/test-evening-section"
+  local SHA_SKIP=cccccccc7777777777777777777777777777cccc
+  run_case 1103 "$SHA_SKIP" predates; local rc3=$?
+  check skipped-exit 0 "$rc3"
+  local LOGSKIP="$S/root/ops/reports/ci/pr-1103-${SHA_SKIP:0:12}.log" SKIPLINE
+  SKIPLINE=$(grep -F "statuses/$SHA_SKIP" "$GH_LOG" 2>/dev/null | tail -1)
+  check_has skipped-status "state=success" "$SKIPLINE"
+  check_has skipped-log \
+    "=== eveningselftest skipped: ops/bin/test-evening-section is absent on this head and in the gate checkout" \
+    "$(cat "$LOGSKIP" 2>/dev/null)"
+  check_has skipped-description "skipped: eveningselftest" "$SKIPLINE"
+  check_has skipped-fallback-count "gate: 9 ran from checkout" "$SKIPLINE"
+  check skipped-no-127 0 "$(grep -c 'exit=127' "$LOGSKIP" 2>/dev/null || true)"
 }
 
 test_gate_runs_its_own_suite_when_the_head_predates_it
