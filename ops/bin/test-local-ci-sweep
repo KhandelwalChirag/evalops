@@ -108,6 +108,32 @@ chmod +x "$T/home/.local/bin/gh" "$T/bin/gh" "$T/home/.local/bin/git"
 export FAKE_GH_LOG="$T/gh.calls" FAKE_GH_SLEEP=0 FAKE_GIT_LOG="$T/git.calls"
 : > "$FAKE_GH_LOG"; : > "$FAKE_GIT_LOG"
 
+# Every `gh pr view` stub in this file serves a fixture (`$FAKE_STATE/view.json`
+# or `$FAKE_PR_JSON`). Since t_fa41aa62 the sweep also asks that call for
+# `reviews` -- POLICY merge rules 2/3 are enforced, not prose -- so this filter
+# attaches a verdict comment naming the head it serves. A case that wants the
+# refusal seeds its own `"reviews": []`, which the filter leaves alone. One
+# implementation: a stub that forgot the gate cannot pass by accident.
+cat > "$T/prview.py" <<'PRVIEW'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(1)
+d.setdefault("title", "[t_0f0f0f0f] sweep stub PR")
+d.setdefault("body", "")
+d.setdefault("files", [])
+if "reviews" not in d:
+    d["reviews"] = [{
+        "state": "COMMENTED",
+        "author": {"login": "KhandelwalChirag"},
+        "body": "review-verdict: reviewer=qa verdict=approve head=%s"
+                % (d.get("headRefOid") or ""),
+    }]
+print(json.dumps(d))
+PRVIEW
+export FAKE_PR_VIEW_PY="$T/prview.py"
+
 probe() {  # probe <lock-dir>
   HOME="$T/home" LOCAL_CI_ROOT="$T/root" LOCAL_CI_SWEEP_LOG="$T/log/sweep.log" \
     LOCAL_CI_LOCK="$1" bash "$SWEEP" --probe
@@ -393,7 +419,7 @@ printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 cmd="${1:-} ${2:-}"
 case "$cmd" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "pr update-branch")
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
     # The nth update of a pass may produce its own new head, so one case can
@@ -472,6 +498,7 @@ GATESTUB
   sweep2() {
     HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_BOARD_DB="$S/board.db" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" \
       FAKE_LOCK_LOG="$S/lock.state" bash "$SWEEP"
@@ -650,6 +677,23 @@ GATESTUB
   check red-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
   [ -d "$S/lock" ] && rlk=present || rlk=gone
   check red-lock-released gone "$rlk"
+
+  echo "  i) a head with no review of record is neither gated nor merged"
+  # t_fa41aa62: rules 2/3 are enforced at the merge path, not prose. The head
+  # here is GREEN and mergeable; the only thing missing is a review, and the
+  # refusal must come before a suite is spent and before any merge. The stub
+  # attaches a verdict comment by default, so seeding `"reviews": []` is the
+  # negative control -- without the fix this case merges.
+  reset2
+  printf '[{"number":110,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN","title":"[t_0f0f0f11] x","body":"","files":[],"reviews":[]}\n' "$H_GREEN" > "$ST/view.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_GREEN.json"
+  out=$(sweep2); rc=$?
+  check review-refused-exit 0 "$rc"
+  check_has review-refused-log "review missing: PR #110 at ${H_GREEN:0:12}" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  check review-refused-no-gate 0 "$(grep -c . "$S/gate.calls" 2>/dev/null || true)"
+  check review-refused-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" 2>/dev/null || true)"
 }
 
 test_behind_head_is_updated_before_gating
@@ -706,7 +750,7 @@ case "${1:-} ${2:-}" in
   "pr view")
     case "$*" in
       *"--json comments"*) printf '{"comments":[]}\n' ;;
-      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+      *) python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
     esac ;;
   "pr update-branch")
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
@@ -747,6 +791,7 @@ GATEANC
   sweeper() {
     HOME="$S/home" LOCAL_CI_ROOT="$REPO" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_BOARD_DB="$S/board.db" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" bash "$SWEEP"
   }
@@ -829,7 +874,7 @@ test_gate_bound_and_signals() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHSTUB3
@@ -988,7 +1033,7 @@ GITSTUB3
 #!/bin/sh
 case "${1:-} ${2:-}" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "api repos/"*|"pr merge") exit 0 ;;
   *) exit 1 ;;
 esac
@@ -1451,7 +1496,7 @@ test_gate_runs_the_sweep_suite() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHSWEEP
@@ -1578,7 +1623,7 @@ test_interrupted_gate_is_not_terminal() {
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "api repos/"*)
     sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
     if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
@@ -1598,6 +1643,7 @@ GATESTUB5
   sweep3() {
     HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_BOARD_DB="$S/board.db" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" bash "$SWEEP"
   }
@@ -1656,7 +1702,7 @@ GATESTUB5
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHSTUB6
@@ -1743,7 +1789,7 @@ case "$cmd" in
       *"--json comments"*)
         if [ -f "$FAKE_STATE/comments.json" ]; then cat "$FAKE_STATE/comments.json";
         else printf '{"comments":[]}\n'; fi ;;
-      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+      *) python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
     esac ;;
   "pr merge") exit 0 ;;
   "pr comment")
@@ -1849,7 +1895,7 @@ test_gate_runs_the_guard_suite() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHGUARD
@@ -1969,7 +2015,7 @@ test_gate_runs_the_watchdog_worktree_suite() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHWD
@@ -2146,7 +2192,7 @@ test_gate_reds_on_a_cron_fire_failure() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHFIRE
@@ -2261,7 +2307,7 @@ case "$cmd" in
       *"--json comments"*)
         if [ -f "$FAKE_STATE/comments.json" ]; then cat "$FAKE_STATE/comments.json";
         else printf '{"comments":[]}\n'; fi ;;
-      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+      *) python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
     esac ;;
   "pr merge") exit 0 ;;
   "pr comment")
@@ -2381,7 +2427,7 @@ test_lock_does_not_cover_hosted_wait() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "pr merge")
     printf 'merge lock=%s %s\n' "$([ -d "$FAKE_LOCK" ] && echo present || echo no-lock)" "$*" >> "$FAKE_TRACE"
     exit 0 ;;
@@ -2405,6 +2451,13 @@ hcg_excused() { :; }
 hcg_unexcused() { :; }
 hcg_comment_refusal() { :; }
 HOSTLAND
+  # POLICY rules 2/3 (t_fa41aa62): this case is about the lock order and the
+  # hosted wait, so the head carries a review of record. ops/bin/test-landing-pass
+  # case 2 pins the refusal itself.
+  cat > "$S/bin/review-stub.sh" <<'REVIEWLAND'
+review_why="review verdict comment by qa at stub"
+review_verdict() { review_why="review verdict comment by qa at stub"; return 0; }
+REVIEWLAND
   # Gate stub: records that it ran and whether the pass held the lock for it.
   cat > "$S/bin/gate" <<'GATELAND'
 #!/bin/sh
@@ -2421,6 +2474,7 @@ GATELAND
       FAKE_LOCK="$S/lock" FAKE_HOSTED_STATE="$2" FAKE_HOSTED_SLEEP="$3" \
       LANDING_ROOT="$S/root" LANDING_LOCK="$S/lock" LANDING_GATE="$S/bin/gate" \
       LANDING_HOSTED_LIB="$S/bin/hosted-stub.sh" LANDING_HOSTED_POLL=1 \
+      LANDING_REVIEW_LIB="$S/bin/review-stub.sh" LANDING_BOARD_DB="$S/board.db" \
       LANDING_LOG="$S/landing.log" LANDING_GH="$S/home/.local/bin/gh"
   }
 
@@ -2487,7 +2541,7 @@ test_consecutive_skip_alarm() {
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "pr merge") exit 0 ;;
   "api repos/"*) printf '[]\n' ;;
   *) exit 0 ;;
@@ -2591,7 +2645,7 @@ UVSTUB30
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
 esac
 exit 0
 GHSTUB30
@@ -2708,7 +2762,10 @@ case "${1:-} ${2:-}" in
   "pr view")
     case "$*" in
       *"--json headRefOid,mergeStateStatus"*) cat "$FAKE_STATE/view.$3.json" 2>/dev/null || exit 1 ;;
-      *) exit 1 ;;
+      # POLICY rules 2/3 (t_fa41aa62): the review gate reads the record for the
+      # head it is about to gate, and this case only cares about the pick. The
+      # filter attaches a verdict comment naming the head it serves.
+      *) python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.$3.json" 2>/dev/null || exit 1 ;;
     esac ;;
   "pr merge") exit 0 ;;
   "pr comment") exit 0 ;;
@@ -2767,6 +2824,7 @@ GATE30
     rm -rf "$S/lock"; : > "$S/gh.calls"; : > "$S/sweep.log"; : > "$S/gate.calls"
     HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_BOARD_DB="$S/board.db" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" FAKE_GATE_LOG="$S/gate.calls" \
       bash "$SWEEP"
   }
