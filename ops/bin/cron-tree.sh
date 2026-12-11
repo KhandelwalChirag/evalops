@@ -95,6 +95,14 @@ fi
 
 head_sha() { git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || printf 'none'; }
 
+# 0. Re-entrancy, before anything is written: a call that re-enters this script
+#    must not stash, report or pin on its way out. (Review observation, 12-11:
+#    the guard used to sit after the tree mutations it was meant to prevent.)
+if [ "${CRON_TREE_DEPTH:-0}" -ge 1 ]; then
+  printf 'cron-tree: refusing to re-enter the pinned tree (CRON_TREE_DEPTH=%s).\n' "$CRON_TREE_DEPTH"
+  exit 3
+fi
+
 # 1. Refresh. stderr is captured (and kept to one line) so a network failure is
 #    named in the message instead of vanishing into the cron log.
 fetch_err=""
@@ -110,26 +118,47 @@ if [ "$DRY" = 1 ]; then
   exit 0
 fi
 
+# Whatever is reported below was caused THIS tick, so the recovery line must wait
+# for a later one — a tick that says "had uncommitted paths, stashed them" and
+# "is current again" in the same breath reads as if nothing happened.
+REPORTED=0
+
 # 2. Uncommitted paths in the pinned tree are an invariant break: nothing is
 #    supposed to write here (the entrypoints keep their state elsewhere). Stash
 #    rather than discard, so an operator can still recover whatever it was, and
 #    never run the edited copy — an edited cron script is exactly the trust hole
-#    this tree exists to close.
+#    this tree exists to close. If the stash itself fails there is no safe
+#    version to run, so the run is refused instead of resetting over the edits.
 dirty=$(git -C "$ROOT" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
 if [ "${dirty:-0}" -gt 0 ]; then
-  stash_ref=$(git -C "$ROOT" stash push --include-untracked --quiet \
-      -m "cron-tree: unauthorized edits stashed $(date -Is)" 2>/dev/null && \
-    git -C "$ROOT" rev-parse --short refs/stash 2>/dev/null)
-  report_once "dirty:${stash_ref:-none}:$(head_sha)" \
-    "Pinned cron tree had $dirty uncommitted path(s); stashed as ${stash_ref:-<failed>} and pinned it back to $REMOTE/master. Cards must never edit $ROOT — the cron runs what is on master (POLICY §Pinned cron tree)."
+  if stash_err=$(git -C "$ROOT" stash push --include-untracked --quiet \
+      -m "cron-tree: unauthorized edits stashed $(date -Is)" 2>&1); then
+    stash_ref=$(git -C "$ROOT" rev-parse --short refs/stash 2>/dev/null)
+    report_once "dirty:${stash_ref:-none}:$(head_sha)" \
+      "Pinned cron tree had $dirty uncommitted path(s); stashed as ${stash_ref:-unknown} and pinned it back to $REMOTE/master. Cards must never edit $ROOT — the cron runs what is on master (POLICY §Pinned cron tree)."
+  else
+    report_once "dirty-unstashable:$dirty:$(head_sha)" \
+      "Pinned cron tree has $dirty uncommitted path(s) that could not be stashed ($(printf '%s' "$stash_err" | head -1)); refusing to run it — an edited cron script is the trust hole this tree exists to close. Move the edits out of $ROOT (POLICY §Pinned cron tree)."
+    exit 3
+  fi
+  REPORTED=1
 fi
 
-# 3. Pin.
+# 3. Pin. A commit made IN the tree (not just an edited file) is reported too:
+#    reset --hard drops it, and the next thing that runs is master's code, so
+#    without a line the only trace is the reflog.
 if [ -n "${target:-}" ]; then
   if [ "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" != "$target" ]; then
+    ahead=$(git -C "$ROOT" rev-list --count "$target..HEAD" 2>/dev/null || printf 0)
+    if [ "${ahead:-0}" -gt 0 ]; then
+      report_once "local-commits:$ahead:$(head_sha):$target" \
+        "Pinned cron tree carried $ahead local commit(s) ($(head_sha) -> ${target:0:7}); reset to $REMOTE/master. Cards must never commit in $ROOT — recover them with 'git -C $ROOT reflog' (POLICY §Pinned cron tree)."
+      REPORTED=1
+    fi
     if ! git -C "$ROOT" reset --quiet --hard "$target" 2>/dev/null; then
       report_once "reset:$target:$(head_sha)" \
         "Pinned cron tree could not be moved to ${target:0:7}; running $(head_sha) (last known good)."
+      REPORTED=1
     fi
   fi
 fi
@@ -142,17 +171,11 @@ if [ -n "${fetch_err:-}" ]; then
 elif [ -n "${target:-}" ] && [ "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" != "$target" ]; then
   report_once "stale:pin:$sha:$target" \
     "Pinned cron tree is at $sha, not ${target:0:7} (reset failed); merges are NOT live."
-else
+elif [ "$REPORTED" = 0 ]; then
   report_clear "$sha"
 fi
 
-# 5. Exec from the tree. The depth guard makes a loop (an entrypoint that
-#    re-enters this script) fail loudly instead of recursing until the cron
-#    kills the tick.
-if [ "${CRON_TREE_DEPTH:-0}" -ge 1 ]; then
-  printf 'cron-tree: refusing to re-enter the pinned tree (CRON_TREE_DEPTH=%s).\n' "$CRON_TREE_DEPTH"
-  exit 3
-fi
+# 5. Exec from the tree.
 entry="$ROOT/ops/bin/$SCRIPT"
 if [ ! -f "$entry" ]; then
   printf 'Pinned cron tree has no ops/bin/%s at %s; nothing ran.\n' "$SCRIPT" "$sha"

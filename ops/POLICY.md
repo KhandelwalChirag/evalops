@@ -283,8 +283,11 @@ had half-updated that checkout at some point.
   entrypoint is exec'd. A merge is therefore live on the next tick, with no human
   moving a checkout.
 - **Cards never edit the pinned tree.** An uncommitted path there is stashed
-  (recoverable, never discarded) and reported, because an edited cron script is
-  exactly the trust hole this tree exists to close.
+  (recoverable, never discarded) and reported; if the stash itself fails the run
+  is **refused** rather than resetting over the edits, and a commit made in the
+  tree is reported and reset (recoverable from the reflog). An edited cron script
+  is exactly the trust hole this tree exists to close, and a reset is only honest
+  when nothing is lost by it.
 - A refresh that fails runs the last known good commit and **says so once per
   distinct failure, then again when it recovers**. Silence about running old code
   is the bug, not the noise a report costs.
