@@ -34,8 +34,11 @@ success-on-a-stale-head work.
 **Never gate from this sweep.** The 10-minute `local-ci-sweep` cron owns the
 gate, and running it here serialises against that cron's lock: the pass then
 spends its whole budget waiting on a gate that was already running, and gets
-killed before it reports. If a head ever genuinely needs a by-hand gate outside
-this loop, the only correct copy is the ops-run checkout,
+killed before it reports. A head with no live `local-ci` status is a `waiting
+on the gate` line, not work for this sweep: a shift pass lands it with
+`ops/bin/landing-pass.sh <n>`, which waits for the hosted run outside the lock
+(`ops/POLICY.md` → Single flight). If a head ever genuinely needs a by-hand gate
+outside that loop, the only correct copy is the ops-run checkout,
 `/mnt/c/Users/hkhan/evalops-ops-run` — never the shared
 `/mnt/c/Users/hkhan/evalops` checkout, whose copy of the gate predates the
 stale-head guard, the timeout bound, and the SIGKILL backstop.

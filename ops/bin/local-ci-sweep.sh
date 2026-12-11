@@ -41,6 +41,9 @@
 #   LOCAL_CI_HEARTBEAT_SECONDS       pass heartbeat interval (60)
 #   LOCAL_CI_ROOT                    repo checkout (default /mnt/c/Users/hkhan/evalops)
 #   LOCAL_CI_SWEEP_LOG               skip/merge/stale log (default <root>/ops/reports/ci/sweep.log)
+#   LOCAL_CI_SKIP_STATE              consecutive-skip counter (default /tmp/benchy-local-ci.skips)
+#   LOCAL_CI_SKIP_MARKER             starvation marker (default /tmp/benchy-local-ci.starved)
+#   LOCAL_CI_SKIP_ALARM              consecutive skips that make it loud (default 3)
 #   LOCAL_CI_GATE                    gate to run (default <root>/ops/bin/local-ci.sh)
 #   LOCAL_CI_LOCK_LIB                lock helpers (default: sibling local-ci-lock.sh)
 #   LOCAL_CI_HOSTED_EXCEPTIONS       bootstrap exception file for the hosted gate
@@ -56,6 +59,10 @@ STALE_MIN="${LOCAL_CI_STALE_MINUTES:-45}"
 PENDING_STALE_MIN="${LOCAL_CI_PENDING_STALE_MINUTES:-20}"
 HEARTBEAT_SECONDS="${LOCAL_CI_HEARTBEAT_SECONDS:-60}"
 SWEEP_LOG="${LOCAL_CI_SWEEP_LOG:-$ROOT/ops/reports/ci/sweep.log}"
+SKIP_STATE="${LOCAL_CI_SKIP_STATE:-/tmp/benchy-local-ci.skips}"
+SKIP_MARKER="${LOCAL_CI_SKIP_MARKER:-/tmp/benchy-local-ci.starved}"
+SKIP_ALARM="${LOCAL_CI_SKIP_ALARM:-3}"
+case "$SKIP_ALARM" in ''|*[!0-9]*|0) SKIP_ALARM=3 ;; esac
 GATE="${LOCAL_CI_GATE:-$ROOT/ops/bin/local-ci.sh}"
 MODE=run
 [ "${1:-}" = "--probe" ] && MODE=probe
@@ -88,6 +95,39 @@ log() {
   printf '%s %s\n' "$(date -Is)" "$*" | tee -a "$SWEEP_LOG" 2>/dev/null || true
 }
 
+# A single skip is normal -- the suite is 15 minutes and this cron is 10 -- but a
+# RUN of them is not, and silence is how it hid. On 2026-12-09 a landing pass
+# held the lock across its hosted-CI wait, so 15 consecutive ticks logged
+# `skipped - already running` against a live holder and nothing was gated for
+# four hours (t_94e77611). The count is durable (one file, one line), the
+# SKIP_ALARM-th consecutive skip is loud on stdout and in the log, and the
+# marker file names it for whoever looks at /tmp. Still exit 0: being locked out
+# is a normal no-op for the cron wrapper, not a failed job.
+record_skip() {
+  local n pid age msg
+  n=$(cat "$SKIP_STATE" 2>/dev/null || echo 0)
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$SKIP_STATE" 2>/dev/null || true
+  [ "$n" -ge "$SKIP_ALARM" ] || return 0
+  pid=$(lc_owner_get "$LOCK" pid)
+  age=$(lc_owner_age "$LOCK")
+  msg="WARNING: $n consecutive gate skips; holder pid=${pid:-unknown} age=${age}s; the gate cron is not being served"
+  printf '%s\n' "$msg"
+  mkdir -p "$(dirname "$SWEEP_LOG")" 2>/dev/null || true
+  printf '%s %s\n' "$(date -Is)" "$msg" >> "$SWEEP_LOG" 2>/dev/null || true
+  printf '%s %s\n' "$(date -Is)" "$msg" > "$SKIP_MARKER" 2>/dev/null || true
+}
+
+# A tick that gets the lock ends the starvation: the queue can be served again,
+# so the counter restarts and the marker goes. Whatever the pass then does with
+# the head is its own result.
+clear_skips() {
+  if [ -f "$SKIP_MARKER" ]; then log "starvation cleared: this tick got the gate lock"; fi
+  rm -f "$SKIP_MARKER" 2>/dev/null || true
+  printf '0\n' > "$SKIP_STATE" 2>/dev/null || true
+}
+
 state=$(lock_state)
 if [ "$MODE" = probe ]; then echo "lock: $state"; exit 0; fi
 case "$state" in
@@ -101,6 +141,7 @@ case "$state" in
     mkdir -p "$(dirname "$SWEEP_LOG")" 2>/dev/null || true
     printf '%s skipped - already running: %s\n' "$(date -Is)" "$(lc_owner_line "$LOCK")" \
       >> "$SWEEP_LOG" 2>/dev/null || true
+    record_skip
     exit 0 ;;
   stale)
     echo "local-ci: reclaiming stale lock ($(lc_owner_line "$LOCK"))"
@@ -128,9 +169,11 @@ cleanup_pass() {
 if ! lc_acquire "$LOCK"; then
   printf '%s skipped - already running: %s\n' "$(date -Is)" "$(lc_owner_line "$LOCK")" \
     >> "$SWEEP_LOG" 2>/dev/null || true
+  record_skip
   exit 0
 fi
 PASS_RUN="$LC_RUN"
+clear_skips
 # EXIT-only on purpose: bash runs an EXIT trap on an untrapped SIGTERM, so a
 # killed pass still releases the lock. Installing a TERM trap here would instead
 # DEFER it until the (possibly hung) gate child finishes -- the opposite of the
