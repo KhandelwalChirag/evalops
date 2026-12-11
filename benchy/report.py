@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from benchy import build_info
 from benchy.artifacts import ArtifactStore
 from benchy.config import Settings
 from benchy.costing import (
@@ -130,6 +131,55 @@ def _security_posture(store: Store, run: Run) -> dict[str, Any]:
             if driver == "process"
             else ""
         ),
+    }
+
+
+def _capability_snapshot(store: Store, run: Run) -> dict[str, Any]:
+    """The frozen capability config that governed this run, plus its key.
+
+    ``comparability_key`` binds the whole resolved capability block and the
+    frozen manifest content hash, so two runs with different step limits,
+    timeouts, tool allowlists or temperatures — or a different harness build —
+    can never be diffed as a capability change. The key deliberately does *not*
+    bind the sealed spec hash: that is *measurement identity*, and it covers the
+    arms (model id, endpoint id, price), so binding it here refused exactly the
+    cross-model comparison this project exists to make. The capability block is
+    hashed as recorded, never projected through a field whitelist: a capability
+    added to the contract later (E1c2's ``budget``) must still split the key.
+
+    A manifest frozen before temperature and the tool allowlist were part of the
+    contract gets an empty key: unknown capability config, never back-filled from
+    today's code defaults, and never re-hashed.
+    """
+    unknown = {
+        "capabilities": {},
+        "capabilities_digest": "",
+        "manifest_content_hash": "",
+        "comparability_key": "",
+    }
+    try:
+        harness = store.get_harness(run.spec.harness_manifest_id)
+    except Exception:  # noqa: BLE001 - a report must render without the manifest row
+        return unknown
+    raw = (harness.manifest or {}).get("capabilities")
+    if not isinstance(raw, dict) or "temperature" not in raw or "tool_allowlist" not in raw:
+        return {**unknown, "manifest_content_hash": harness.content_hash}
+    try:
+        from evalops.contracts.harness import Capabilities
+
+        capabilities = Capabilities.from_dict(raw).to_dict()
+    except Exception:  # noqa: BLE001 - a malformed capability block is unknown
+        return {**unknown, "manifest_content_hash": harness.content_hash}
+    payload: dict[str, Any] = {"capabilities": capabilities}
+    if harness.content_hash:
+        payload["manifest_content_hash"] = harness.content_hash
+    return {
+        "capabilities": capabilities,
+        "capabilities_digest": sha256_json(capabilities),
+        "manifest_content_hash": harness.content_hash,
+        # Capability config + harness content, never the model arm: see the
+        # docstring. The spec hash stays in the sealed run where it belongs.
+        "comparability_key": sha256_json(payload),
     }
 
 
@@ -267,6 +317,21 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
     except Exception:
         internal_spend = 0.0
 
+    capability = _capability_snapshot(store, run)
+    # Which code produced this number. `submitted` is stamped at run creation in
+    # the submitting process; `executed` is this process, the one finalising.
+    # Anything but `consistent: true` means the run is not one build's
+    # measurement, and compare refuses it by name (t_84f3c7ef).
+    build = build_info.executing_identity()
+    submitted_build = ((run.recovery or {}).get("build") or {}).get("submitted")
+    # Null only for a run that predates build stamping. A run that *has* a
+    # submitting build and cannot prove the finaliser is the same one is `False`:
+    # unprovable is not the same as intact (t_84f3c7ef).
+    build_consistent = (
+        None
+        if not submitted_build
+        else build_info.same_build(submitted_build, build) is True
+    )
     sealed = {
         "run_id": run.run_id,
         "project_id": run.project_id,
@@ -281,6 +346,17 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         "verification_repeats": run.spec.verification.repeats,
         "runtime": (run.plan.node_requirements.get("runtime") if run.plan else ""),
         "isolated": bool(run.plan.node_requirements.get("isolated")) if run.plan else False,
+        # What the harness was allowed to do, frozen with the measurement.
+        "capabilities": capability["capabilities"],
+        "capabilities_digest": capability["capabilities_digest"],
+        "manifest_content_hash": capability["manifest_content_hash"],
+        "comparability_key": capability["comparability_key"],
+        # The build that submitted the run and the build that executed it.
+        "build": {
+            "submitted": submitted_build,
+            "executed": build,
+            "consistent": build_consistent,
+        },
     }
     denominator = {
         "attempted": len(trials),
@@ -584,8 +660,9 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             1 for event in store.list_events(run.run_id, kind="run.resumed", limit=10000)
         ),
     }
-    exclusions = [
-        {
+    exclusions = []
+    for t in excluded:
+        row = {
             "trial_id": t.trial_id,
             "task_id": t.task_id,
             "model_id": t.model_id,
@@ -594,8 +671,10 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             "attempts": t.attempts,
             "confidence": (t.verification or {}).get("confidence", ""),
         }
-        for t in excluded
-    ]
+        budget = (t.verification or {}).get("budget")
+        if budget:
+            row["evidence"] = dict(budget)
+        exclusions.append(row)
     per_model_rows = []
     for row in sorted(per_model.values(), key=lambda r: r["model_id"]):
         model_status = normalize_status(
@@ -657,11 +736,30 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             t.trial_id for t in terminal if not t.evidence
         ],
         "all_terminal_trials_have_evidence": all(bool(t.evidence) for t in terminal),
+        # Null means the run predates build stamping; False means the run was
+        # submitted by one build and finalised by another, which is never one
+        # measurement however intact its hashes are (t_84f3c7ef).
+        "build_consistent": build_consistent,
     }
     return {
         "schema_version": 1,
         "generated_at": now(),
         "run": sealed,
+        # report.json's config block is what a compare tool reads: the same
+        # capability config and key that the sealed run records.
+        "config": {
+            "harness": run.spec.harness_manifest_id,
+            "model": run.spec.arms[0].model.model_id if run.spec.arms else "",
+            "spec_hash": run.spec.spec_hash,
+            "capabilities": capability["capabilities"],
+            "capabilities_digest": capability["capabilities_digest"],
+            "manifest_content_hash": capability["manifest_content_hash"],
+            "comparability_key": capability["comparability_key"],
+            # The executing build, flat enough for a compare tool to read: two
+            # bundles from different code are not one measurement config.
+            "build": build,
+            "build_consistent": build_consistent,
+        },
         "denominator": denominator,
         "cost": cost_block,
         "cost_dashboard": cost_dashboard,
@@ -1084,6 +1182,9 @@ class EvidenceService:
                     else ""
                 ),
             },
+            # The executing build travels with the evidence: verify proves the
+            # bytes are intact, this names the code that produced them.
+            "build": (summary.get("run") or {}).get("build", {}),
             "benchmark": (
                 {
                     "benchmark_version_id": benchmark.benchmark_version_id,

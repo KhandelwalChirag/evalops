@@ -7,12 +7,16 @@ worker owns execution; finalization writes the report and portable evidence.
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Mapping, Optional
 
+from benchy import build_info
 from benchy.artifacts import ArtifactStore, trial_artifact_name
 from benchy.config import Settings
+from benchy.filelock import exclusive_file_lock
 from benchy.domain import (
     Action,
     Arm,
@@ -179,7 +183,14 @@ class RunService:
             project_id=project_id,
             status=RunStatus.DRAFT,
             spec=sealed,
-            recovery={"preflight_exclusions": []},
+            # The build that submitted this run, kept outside the sealed spec so
+            # the spec hash (and idempotency) is unchanged. The report compares
+            # it with the build that finalised the run: a bundle must be able to
+            # say whether one process's code produced its own number (t_84f3c7ef).
+            recovery={
+                "preflight_exclusions": [],
+                "build": {"submitted": build_info.executing_identity()},
+            },
         )
         self.store.create_run(run, [])
         self.store.append_event(
@@ -414,12 +425,52 @@ class RunService:
             )
         return results
 
+    def _live_workers(self) -> list[dict[str, Any]]:
+        return self.store.live_workers(
+            ttl_s=max(15.0, float(self.settings.heartbeat_s) * 3),
+            host=socket.gethostname() or "localhost",
+        )
+
+    def foreign_worker(self) -> dict[str, Any] | None:
+        """The live worker that would execute this process's runs with other code.
+
+        ``None`` when no worker owns the home or when the owner is this build.
+        An unprovable build is a refusal: "some process, unknown code" is not a
+        measurement.
+        """
+        mine = build_info.executing_identity()
+        for worker in self._live_workers():
+            if build_info.same_build(worker.get("build"), mine) is not True:
+                return worker
+        return None
+
+    def ensure_single_build(self) -> None:
+        """Refuse to enqueue measurement work for a different build's worker.
+
+        ``handoff evaluate --wait`` used to create runs and wait on *any* worker
+        in the database; a stale ``benchy up`` from the shared checkout then
+        executed them with old code and the bundle could not say so
+        (t_84f3c7ef). One home, one build at a time is what this enforces.
+        """
+        other = self.foreign_worker()
+        if other is None:
+            return
+        mine = build_info.executing_identity()
+        raise Conflict(
+            "this home is owned by a different benchy build: the live worker is "
+            f"{build_info.describe(other.get('build'))} (pid {other.get('pid')}), "
+            f"this process is {build_info.describe(mine)}. Runs it executed would "
+            "be a mixed-code measurement, so nothing was enqueued. Stop that "
+            "worker (ops/bin/benchy-service stop) or run from its checkout."
+        )
+
     def start(self, run_id: str, *, reason: str = "user requested start") -> Run:
         run = self.store.get_run(run_id)
         if run.status is RunStatus.QUEUED or run.status is RunStatus.RUNNING:
             return run
         if run.status not in {RunStatus.DRAFT, RunStatus.PLANNED}:
             raise Conflict(f"run is {run.status.value}; it cannot start")
+        self.ensure_single_build()
         plan = run.plan or self.plan(run_id)
         run = self.store.get_run(run_id)
         if not plan.budget_ok:
@@ -755,84 +806,142 @@ class RunService:
             return run
 
     def finalize(self, run_id: str) -> Run:
-        with self._lock(run_id):
-            run = self.store.get_run(run_id)
-            if run.status is RunStatus.CANCELLED:
-                target = RunStatus.CANCELLED
-            else:
-                target = RunStatus.COMPLETED
-                if run.status not in {RunStatus.COMPLETED, RunStatus.FAILED}:
-                    self.store.set_run_status(run_id, target)
-            run = self.store.get_run(run_id)
-            if run.status is RunStatus.FAILED:
-                return run
-            summary = build_summary(self.store, self.settings, run)
-            markdown = render_markdown(summary, run)
-            html_report = render_html(summary, markdown)
-            from benchy.guardian import Guardian
+        """Seal a run that has no more work, exactly once across processes.
 
-            guardian = Guardian(self.settings, self.store)
-            signals = guardian.observe(run)
-            proposal = None
-            tier_c_error = ""
-            try:
-                proposal = guardian.diagnose(run, signals)
-            except Exception as exc:  # noqa: BLE001 - Tier C is proposal-only
-                tier_c_error = f"{type(exc).__name__}: {exc}"[:500]
-                self.store.append_event(
-                    run_id,
-                    "guardian.tier_c_failed",
-                    {"error": tier_c_error},
-                )
-            recovery = dict(self.store.get_run(run_id).recovery or {})
-            recovery["guardian_tier_c"] = {
+        ``_finalize_locks`` alone excludes threads of this interpreter.  The
+        shipped shape can have more than one process pointed at the same home
+        (a dashboard plus a CLI run, or two dashboards), and both can observe
+        the last trial as terminal.  A cross-process file lock makes the whole
+        export/verify/seal section single-flight; the run is re-read under it
+        so a finalizer that waited returns the sealed run instead of exporting
+        a second time.
+
+        The terminal status is written only at the end, in the same UPDATE as
+        the sealed report, summary and recovery, and it is derived from the
+        summary that is actually sealed -- so ``runs.status`` and
+        ``report_json->run->status`` cannot disagree.
+        """
+        # Read before either lock: a finalizer that waits and then sees the run
+        # already sealed by someone else must not seal it again.
+        before = self.store.get_run(run_id)
+        with self._lock(run_id):
+            with exclusive_file_lock(
+                self.settings.home / "locks" / f"finalize-{run_id}.lock",
+                what=f"finalize {run_id}",
+            ):
+                run = self.store.get_run(run_id)
+                if self._sealed_while_waiting(before, run):
+                    return run
+                return self._finalize_locked(run_id)
+
+    def _sealed_while_waiting(self, before: Run, after: Run) -> bool:
+        """True when another finalizer sealed ``after`` while we waited.
+
+        Re-finalizing a run on purpose (``benchy run verify`` after a missing
+        manifest, the handoff repair path) starts from an already-terminal row
+        and stays allowed; a status that moved from non-terminal to terminal
+        while we were queued is the race, and the report is the proof that the
+        other finalizer sealed it.
+        """
+        if before.status is after.status:
+            return False
+        if after.status not in {
+            RunStatus.COMPLETED,
+            RunStatus.FAILED,
+            RunStatus.CANCELLED,
+        }:
+            return False
+        return bool(self.store.get_report(after.run_id).get("json"))
+
+    def _finalize_locked(self, run_id: str) -> Run:
+        run = self.store.get_run(run_id)
+        if run.status is RunStatus.FAILED:
+            return run
+        target = (
+            RunStatus.CANCELLED
+            if run.status is RunStatus.CANCELLED
+            else RunStatus.COMPLETED
+        )
+        # The run object handed to the report builder carries the status this
+        # finalize is about to seal; only the last write below records it.
+        sealed_run = replace(run, status=target)
+        summary = build_summary(self.store, self.settings, sealed_run)
+        markdown = render_markdown(summary, sealed_run)
+        html_report = render_html(summary, markdown)
+        from benchy.guardian import Guardian
+
+        guardian = Guardian(self.settings, self.store)
+        signals = guardian.observe(sealed_run)
+        proposal = None
+        tier_c_error = ""
+        try:
+            proposal = guardian.diagnose(sealed_run, signals)
+        except Exception as exc:  # noqa: BLE001 - Tier C is proposal-only
+            tier_c_error = f"{type(exc).__name__}: {exc}"[:500]
+            self.store.append_event(
+                run_id,
+                "guardian.tier_c_failed",
+                {"error": tier_c_error},
+            )
+        recovery = dict(self.store.get_run(run_id).recovery or {})
+        recovery["guardian_tier_c"] = {
+            "mode": "deterministic",
+            "proposal": proposal.to_dict() if proposal is not None else None,
+            "error": tier_c_error,
+        }
+        if proposal is not None:
+            recovery["guardian_proposal"] = proposal.to_dict()
+        self.store.set_run_recovery(run_id, recovery)
+        summary["recovery"] = {
+            **summary.get("recovery", {}),
+            "guardian_signals": [signal.to_dict() for signal in signals],
+            "guardian_tier_c": {
                 "mode": "deterministic",
                 "proposal": proposal.to_dict() if proposal is not None else None,
                 "error": tier_c_error,
+            },
+        }
+        try:
+            bundle = self.evidence.export_bundle(run_id, summary, markdown, html_report)
+            verification = self.evidence.verify_bundle(bundle, check_secrets=True)
+            recovery["bundle"] = {
+                "path": str(bundle),
+                "verified": verification.ok,
+                "errors": verification.errors,
+                "digest": (verification.manifest or {}).get("digest", ""),
             }
-            if proposal is not None:
-                recovery["guardian_proposal"] = proposal.to_dict()
-            self.store.set_run_recovery(run_id, recovery)
-            summary["recovery"] = {
-                **summary.get("recovery", {}),
-                "guardian_signals": [signal.to_dict() for signal in signals],
-                "guardian_tier_c": {
-                    "mode": "deterministic",
-                    "proposal": proposal.to_dict() if proposal is not None else None,
-                    "error": tier_c_error,
-                },
-            }
-            self.store.set_run_reports(run_id, json_report=summary, md=markdown, html=html_report)
-            recovery = dict(self.store.get_run(run_id).recovery or {})
-            try:
-                bundle = self.evidence.export_bundle(run_id, summary, markdown, html_report)
-                verification = self.evidence.verify_bundle(bundle, check_secrets=True)
-                recovery["bundle"] = {
-                    "path": str(bundle),
-                    "verified": verification.ok,
-                    "errors": verification.errors,
-                    "digest": (verification.manifest or {}).get("digest", ""),
-                }
-                if not verification.ok:
-                    self.store.set_run_status(run_id, RunStatus.FAILED)
-                    target = RunStatus.FAILED
-            except Exception as exc:  # noqa: BLE001 - disclose, do not pretend
-                recovery["bundle"] = {"path": "", "verified": False, "errors": [str(exc)]}
-                self.store.set_run_status(run_id, RunStatus.FAILED)
+            if not verification.ok:
                 target = RunStatus.FAILED
-                self.store.append_event(run_id, "evidence.failed", {"error": str(exc)[:1000]})
-            recovery["finalized_at"] = now()
-            summary["recovery"] = {**summary.get("recovery", {}), **recovery}
-            self.store.set_run_summary(run_id, summary)
-            self.store.set_run_recovery(run_id, recovery)
-            self.store.append_event(
-                run_id,
-                "run.finished",
-                {
-                    "status": self.store.get_run(run_id).status.value,
-                    "denominator": summary["denominator"],
-                    "cost": summary["cost"],
-                    "bundle": recovery.get("bundle", {}),
-                },
-            )
-            return self.store.get_run(run_id)
+        except Exception as exc:  # noqa: BLE001 - disclose, do not pretend
+            recovery["bundle"] = {"path": "", "verified": False, "errors": [str(exc)]}
+            target = RunStatus.FAILED
+            self.store.append_event(run_id, "evidence.failed", {"error": str(exc)[:1000]})
+        if target is RunStatus.FAILED and summary["run"]["status"] != target.value:
+            # An evidence failure is a FAILED run in the store *and* in the
+            # sealed report, or it is neither.
+            summary["run"]["status"] = target.value
+            markdown = render_markdown(summary, sealed_run)
+            html_report = render_html(summary, markdown)
+        recovery["finalized_at"] = now()
+        summary["recovery"] = {**summary.get("recovery", {}), **recovery}
+        # One UPDATE: status, report, summary and recovery land together, so a
+        # reader can never see runs.status disagree with the sealed report.
+        self.store.set_run_finalization(
+            run_id,
+            target,
+            summary=summary,
+            md=markdown,
+            html=html_report,
+            recovery=recovery,
+        )
+        self.store.append_event(
+            run_id,
+            "run.finished",
+            {
+                "status": self.store.get_run(run_id).status.value,
+                "denominator": summary["denominator"],
+                "cost": summary["cost"],
+                "bundle": recovery.get("bundle", {}),
+            },
+        )
+        return self.store.get_run(run_id)

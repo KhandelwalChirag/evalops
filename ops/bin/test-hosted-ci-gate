@@ -47,6 +47,12 @@ case "$cmd" in
     if [ -f "$FAKE_STATE/$f" ]; then cat "$FAKE_STATE/$f"; else printf '[]\n'; fi
     ;;
   "run view") cat "$FAKE_STATE/jobs.$3.json" 2>/dev/null || exit 1 ;;
+  "run rerun")
+    # The remedy calls `gh run rerun <id> --failed`; FAKE_RERUN_FAIL=1 models an
+    # API that refuses it (a run that is not re-runnable, a permission error).
+    [ "${FAKE_RERUN_FAIL:-0}" = 1 ] && exit 1
+    printf 'ok\n'
+    ;;
   "pr view")
     if [ -f "$FAKE_STATE/comments.json" ]; then cat "$FAKE_STATE/comments.json";
     else printf '{"comments":[]}\n'; fi ;;
@@ -161,6 +167,47 @@ check_has comment-names-marker "<!-- hosted-ci gate: ${SHA:0:12} -->" "$(cat "$S
 printf '{"comments":[{"body":"see <!-- hosted-ci gate: %s -->"}]}\n' "${SHA:0:12}" > "$S/comments.json"
 bash -c ". '$LIB'; hcg_comment_refusal 95 '$SHA' 'docker:failure'"
 check comment-once 1 "$(grep -c '^pr comment 95' "$FAKE_GH_LOG")"
+
+echo "11) the remedy: a red head's failed job is re-run once, on the same code"
+reset
+runs "$SHA" "[$(run 108 completed failure 1)]"
+jobs 108 "docker:failure" "test (3.11):success"
+check red-runs-names-the-run 108 "$(bash -c ". '$LIB'; hcg_red_runs '$SHA'")"
+# A green head has nothing to re-run: the re-run is for red jobs, never a way to
+# make a run *more* green.
+runs "$SHA" "[$(run 109 completed success 2)]"
+check red-runs-empty-on-green "" "$(bash -c ". '$LIB'; hcg_red_runs '$SHA'")"
+
+reset
+runs "$SHA" "[$(run 110 completed failure 1)]"
+jobs 110 "docker:failure"
+out=$(bash -c ". '$LIB'; hcg_retry_red 95 '$SHA' 'docker:failure'; echo rc=\$?; echo why=\"\$HCG_REMEDY\"")
+check_has retry-triggered rc=0 "$out"
+check_has retry-remedy "re-ran the failed hosted jobs (run 110) on the same head" "$out"
+check_has retry-rerun-call "run rerun 110 --repo KhandelwalChirag/evalops --failed" "$(cat "$FAKE_GH_LOG")"
+check_has retry-comment-marker "<!-- hosted-ci remedy: rerun ${SHA:0:12} -->" "$(cat "$S/comment.txt" 2>/dev/null)"
+check_has retry-comment-names-jobs "- docker:failure" "$(cat "$S/comment.txt" 2>/dev/null)"
+check retry-comment-once 1 "$(grep -c '^pr comment 95' "$FAKE_GH_LOG")"
+
+echo "12) once per head: a spent re-run is not repeated every tick"
+# The marker comment is the durable record, which is what keeps the sweep
+# stateless across passes and a red head from being re-run forever.
+printf '{"comments":[{"body":"see <!-- hosted-ci remedy: rerun %s -->"}]}\n' \
+  "${SHA:0:12}" > "$S/comments.json"
+: > "$FAKE_GH_LOG"
+out=$(bash -c ". '$LIB'; hcg_retry_red 95 '$SHA' 'docker:failure'; echo rc=\$?; echo why=\"\$HCG_REMEDY\"")
+check_has retry-second-pass rc=1 "$out"
+check_has retry-second-pass-why "already tried" "$out"
+check retry-second-pass-no-rerun 0 "$(grep -c 'run rerun' "$FAKE_GH_LOG" || true)"
+
+echo "13) a re-run the API refuses is not a remedy: refuse, and say so"
+reset
+runs "$SHA" "[$(run 111 completed failure 1)]"
+jobs 111 "docker:failure"
+out=$(FAKE_RERUN_FAIL=1 bash -c ". '$LIB'; hcg_retry_red 95 '$SHA' 'docker:failure'; echo rc=\$?; echo why=\"\$HCG_REMEDY\"")
+check_has retry-refused rc=1 "$out"
+check_has retry-refused-why "refused by the API" "$out"
+check retry-refused-no-comment 0 "$(grep -c '^pr comment' "$FAKE_GH_LOG" || true)"
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]

@@ -32,18 +32,41 @@ def trial_price_known(result: TrialResult) -> bool:
 
 
 def format_spend(
-    cost_usd: float, unknown_price_calls: int = 0, *, price_known: bool = True
+    cost_usd: float,
+    unknown_price_calls: int = 0,
+    *,
+    price_known: bool = True,
+    unknown_usage_calls: int = 0,
+    usd_is_lower_bound: bool = False,
 ) -> str:
     """One cost renderer for CLI, audit, and comparison output.
 
-    A zero from an unpriced model is *unknown*, never a known zero.
+    A zero from an unpriced model is *unknown*, never a known zero. A run whose
+    streamed calls reported no token usage has a cost that can only be a *lower
+    bound*, even when every price is known: the observed dollars never render
+    as an exact figure. ``usd_is_lower_bound`` carries a bundle's own verdict
+    for runs whose usage count it did not record.
     """
     if unknown_price_calls:
         calls = "call" if unknown_price_calls == 1 else "calls"
         return f"unknown ({unknown_price_calls} unknown-price {calls})"
     if not price_known:
         return "unknown (price unavailable)"
-    return f"${float(cost_usd):,.4f}"
+    text = f"${float(cost_usd):,.4f}"
+    if unknown_usage_calls or usd_is_lower_bound:
+        if float(cost_usd) == 0.0:
+            # A floor of zero is not an observation: no call was priced, so
+            # the bundle's own status is UNKNOWN and a dollar zero would
+            # over-claim. Match benchy's ``cost.display`` wording instead.
+            if unknown_usage_calls:
+                calls = "call" if unknown_usage_calls == 1 else "calls"
+                return f"unknown (usage unmeasured: {unknown_usage_calls} unknown-usage {calls})"
+            return "unknown (usage unmeasured)"
+        if unknown_usage_calls:
+            calls = "call" if unknown_usage_calls == 1 else "calls"
+            return f"{text} (lower bound: {unknown_usage_calls} unknown-usage {calls})"
+        return f"{text} (lower bound: usage unmeasured)"
+    return text
 
 
 def build_automation_audit(events: EventLog, results: list[TrialResult]) -> dict:

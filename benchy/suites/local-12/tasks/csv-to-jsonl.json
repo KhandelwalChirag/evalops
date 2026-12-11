@@ -1,0 +1,30 @@
+{
+  "task_id": "csv-to-jsonl",
+  "instruction": "Read people.csv in the workspace with the header id,name,age. Write one JSON object per data row to rows.jsonl in input order: keys in alphabetical order, compact separators (no space after , or :), id and age as JSON numbers, name as a JSON string, and exactly one newline after each object.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "network": false,
+    "files": { "people.csv": "id,name,age\n1,Ada,36\n2,Grace,45\n" }
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["rows.jsonl"],
+    "command": "python verify.py rows.jsonl",
+    "timeout_s": 120
+  },
+  "resources": { "cpus": 1.0, "memory_mb": 512, "disk_mb": 1024 },
+  "metadata": {
+    "category": "fixture",
+    "tags": ["local-12"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\nartifact = pathlib.Path(sys.argv[1])\nexpected = pathlib.Path('expected.txt').read_bytes()\nactual = artifact.read_bytes() if artifact.is_file() else b''\nif actual == expected:\n    print('PASS')\n    sys.exit(0)\nprint('FAIL')\nsys.exit(1)\n",
+      "expected.txt": "{\"age\":36,\"id\":1,\"name\":\"Ada\"}\n{\"age\":45,\"id\":2,\"name\":\"Grace\"}\n"
+    },
+    "gold_files": {
+      "rows.jsonl": "{\"age\":36,\"id\":1,\"name\":\"Ada\"}\n{\"age\":45,\"id\":2,\"name\":\"Grace\"}\n"
+    }
+  }
+}
