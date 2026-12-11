@@ -370,6 +370,31 @@ def test_rejected_handoff_verdict_carries_the_classification_block(context):
     assert body["classification"] == verdict["classification"]
 
 
+def test_fallback_next_step_never_names_a_trail_after_an_earlier_attempt():
+    """The out-of-loop fallback persists no repair log, even when a loop ran.
+
+    ``attempts_used`` counts gate runs in the agent run, so it is non-zero when
+    the loop gated an overlay before the assistant fell back. The baseline exit
+    still writes no ``overlay-repair-log.json`` (``_fallback`` returns the
+    deterministic outcome), so its next step may not name one — and it may not
+    claim no repair ran either.
+    """
+    from benchy.handoff_verdict import next_step_for_classification
+
+    classification = {
+        "bucket": "SETUP_FIXABLE",
+        "rule_id": "R01",
+        "reason_code": "REPAIR_EXHAUSTED",
+        "evidence": {"gate": "install", "attempts_used": 1, "stop_reason": "assistant_fallback"},
+    }
+    next_step = next_step_for_classification(classification, "read the gate detail")
+
+    assert "fallback" in next_step and "baseline" in next_step
+    assert "overlay-repair-log" not in next_step
+    assert "attempt trail" not in next_step and "repair budget" not in next_step
+    assert "no repair was attempted" not in next_step
+
+
 def test_handoff_api_and_cli_paths(tmp_path, api_client, context, builtins):
     # API: evaluate via HTTP (no wait, then verify separation is exercised by service tests).
     payload = {
