@@ -96,11 +96,20 @@ A generic recipe names only an executable its install step provides: the
 console script `pip install .` writes for a python package, or a checked-in npm
 `bin` script run through `node`. `npm install` installs dependencies but never
 links the package's own bin onto `PATH`, so the declared bin *name* alone is not
-a command; and a bin that points at a build artifact absent from the checkout is
-refused (`UNSUPPORTED`, with the file named) rather than shipped as an
-entrypoint nothing installs. The `install` gate then verifies the entrypoint's
-program exists before `one_task` runs, so a recipe defect is reported against
-the install step instead of surfacing later as `exit: 127`.
+a command. A bin whose target is absent from the checkout is build output, and
+it is accepted only when `package.json` declares one of the named build scripts
+(`build`, `bundle`, `compile`) — preferring one whose name matches the target's
+directory (`bundle` for `bundle/gemini.js`): the install command then runs
+dependencies and that script
+(`npm install --no-fund --no-audit && npm run <script>`), and the chosen script,
+the file it must produce and the shared timeout are recorded in
+`metadata.install_build` — the `install` schema itself is unchanged. Without a
+declared build script the repo stays `UNSUPPORTED` with the missing file named,
+rather than shipped as an entrypoint nothing installs. The `install` gate then
+verifies the entrypoint's program exists **after** the build before `one_task`
+runs, so a recipe defect — including a build script that does not produce the
+target — is reported against the install step instead of surfacing later as
+`exit: 127`.
 
 ### 3.3 Agent exploration
 

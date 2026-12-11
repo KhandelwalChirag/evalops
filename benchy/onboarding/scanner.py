@@ -513,9 +513,46 @@ def _python_console_scripts(root: Path) -> list[str]:
 
 _NODE_SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs")
 
+# Scripts a checked-in package.json may declare that produce build output.  The
+# scanner cannot execute a repo (and must not guess): it runs only a *named*
+# build script, in this order, when the declared bin target is absent from the
+# checkout.  The install gate then proves the target exists after the build —
+# a script that does not produce it fails there instead of at one_task.
+_NODE_BUILD_SCRIPTS = ("build", "bundle", "compile")
 
-def _generic_entrypoint(root: Path, install_kind: str) -> tuple[str, str]:
-    """``(command_template, refusal_reason)`` for a repo no family recipe claims.
+
+def _node_build_script(root: Path, target: str = "") -> str:
+    """The declared npm script this recipe may run to produce a missing bin.
+
+    Preference, in order: a declared build script whose name matches the
+    target's directory (``bundle/gemini.js`` + ``bundle``) or stem, then the
+    first declared script from ``_NODE_BUILD_SCRIPTS``.  The gate is the proof:
+    a chosen script that does not produce the file fails install.
+    """
+    try:
+        data = json.loads(_read(root / "package.json") or "{}")
+    except json.JSONDecodeError:
+        return ""
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    if not isinstance(scripts, dict):
+        return ""
+    declared = [
+        name
+        for name in _NODE_BUILD_SCRIPTS
+        if isinstance(scripts.get(name), str) and scripts[name].strip()
+    ]
+    if not declared:
+        return ""
+    for candidate in (*Path(target).parts, Path(target).stem):
+        if candidate in declared:
+            return candidate
+    return declared[0]
+
+
+def _generic_entrypoint(
+    root: Path, install_kind: str
+) -> tuple[str, str, dict[str, str]]:
+    """``(command_template, refusal_reason, build_step)`` for a generic repo.
 
     The entrypoint must name something the install step provides, because a
     frozen manifest promises install can satisfy it.  For python that is the
@@ -523,18 +560,22 @@ def _generic_entrypoint(root: Path, install_kind: str) -> tuple[str, str]:
     checked-in ``bin`` script: ``npm install`` installs dependencies but never
     links the package's *own* bin onto PATH, so the declared name alone is not a
     command (``agent-canvas``/``gemini`` both died with exit 127 that way).  A
-    bin whose target is a build artifact is refused instead of shipping a
-    manifest whose one_task can only fail: this recipe runs no build step.
+    bin whose target is absent from the checkout is build output: it is accepted
+    only when ``package.json`` declares one of the named build scripts, and
+    then ``build_step`` carries the script and the file it must produce so the
+    install command runs it.  Without a declared build script the repo is
+    refused with the missing file named, rather than shipping a manifest whose
+    one_task can only fail.
     """
     if install_kind == "pip":
         scripts = _python_console_scripts(root)
         if scripts:
-            return f"{scripts[0]} {{instruction}}", ""
+            return f"{scripts[0]} {{instruction}}", "", {}
         return "", (
             "no headless entrypoint: pyproject.toml declares no console script in "
             "[project.scripts] or [tool.poetry.scripts], so the pip install writes "
             "no executable the entrypoint could name — provide a manifest"
-        )
+        ), {}
     if install_kind == "npm":
         bins = _node_bins(root)
         if not bins:
@@ -542,7 +583,7 @@ def _generic_entrypoint(root: Path, install_kind: str) -> tuple[str, str]:
                 "package.json declares no npm bin; `npm install` installs "
                 "dependencies only and an npm script (start/run) is not a headless "
                 "entrypoint — provide a manifest with a documented CLI"
-            )
+            ), {}
         name, target = bins[0]
         relative = target[2:] if target.startswith("./") else target
         if relative.startswith("/") or ".." in Path(relative).parts:
@@ -550,25 +591,30 @@ def _generic_entrypoint(root: Path, install_kind: str) -> tuple[str, str]:
                 f"the npm bin {name!r} points at {relative!r}, which is outside the "
                 "package tree — provide a manifest with an entrypoint the install "
                 "can provide"
-            )
-        path = root / relative
-        if not path.is_file():
-            return "", (
-                f"the npm bin {name!r} points at {relative!r}, which is not in the "
-                "checkout: it is a build artifact and this install command does not "
-                "build it — add the build step to the recipe, or provide a manifest "
-                "whose entrypoint the install can provide"
-            )
+            ), {}
+        build_step: dict[str, str] = {}
+        if not (root / relative).is_file():
+            script = _node_build_script(root, relative)
+            if not script:
+                return "", (
+                    f"the npm bin {name!r} points at {relative!r}, which is not in the "
+                    "checkout: it is a build artifact and this install command does not "
+                    "build it, and package.json declares no build/bundle/compile script "
+                    "to produce it — add the build step to the recipe, provide a "
+                    "package.json build script, or provide a manifest whose entrypoint "
+                    "the install can provide"
+                ), {}
+            build_step = {"script": script, "produced": relative}
         if not relative.endswith(_NODE_SCRIPT_SUFFIXES):
             return "", (
                 f"the npm bin {name!r} points at {relative!r}, which is not a node "
                 "script this recipe can run headlessly — provide a manifest"
-            )
-        return f"node {relative} {{instruction}}", ""
+            ), {}
+        return f"node {relative} {{instruction}}", "", build_step
     return "", (
         "no python or node package metadata declares an installable executable; "
         "provide a manifest with a documented headless entrypoint"
-    )
+    ), {}
 
 
 def scan(root: str | Path, *, repo_url: str = "") -> Inventory:
@@ -727,6 +773,9 @@ def propose_manifest(
         }
     unresolved: list[str] = []
     confidence = 0.6
+    # A declared npm build script the generic recipe must run to produce the
+    # bin target it names; empty for every recipe that needs no build step.
+    build_step: dict[str, str] = {}
     base_image = probe_base_image(inventory)
     install_pin: dict[str, Any] = {
         "kind": "source-commit",
@@ -927,7 +976,7 @@ def propose_manifest(
         }
     else:
         install_kind = "pip" if "python" in inventory.ecosystems else "npm" if "node" in inventory.ecosystems else "none"
-        template, refusal = _generic_entrypoint(Path(inventory.root), install_kind)
+        template, refusal, build_step = _generic_entrypoint(Path(inventory.root), install_kind)
         if refusal:
             # No executable the install step could provide means there is
             # nothing honest to gate. Refuse with the file/metadata named, so
@@ -956,6 +1005,12 @@ def propose_manifest(
             )
         elif install_kind == "npm":
             install["command"] = "npm install --no-fund --no-audit"
+            if build_step:
+                # Dependencies first, then the declared build that produces the
+                # bin target the entrypoint names.  The install gate proves the
+                # file exists afterwards; a script that does not produce it
+                # fails there, not at one_task.
+                install["command"] += f" && npm run {build_step['script']}"
         else:
             install["command"] = ""
         install["workdir"] = "/opt/benchy-harness"
@@ -1041,6 +1096,15 @@ def propose_manifest(
             "install_pin": install_pin,
         },
     }
+    # The build step rides metadata: the install schema rejects unknown keys,
+    # and the bound is the same one the whole install+build runs under.
+    if build_step:
+        manifest["metadata"]["install_build"] = {
+            "script": build_step["script"],
+            "command": f"npm run {build_step['script']}",
+            "produced": build_step["produced"],
+            "timeout_s": install["timeout_s"],
+        }
     # E2a §1.3: the overlay digest is runtime-derived and rides metadata, so it
     # changes manifest_id. There is deliberately no top-level "overlay" key.
     if overlay_root is not None and overlay_files(overlay_root):

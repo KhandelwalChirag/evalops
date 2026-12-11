@@ -502,6 +502,9 @@ def test_scanner_refuses_npm_bin_that_the_install_cannot_provide(tmp_path):
             "bin": {"gemini": "bundle/gemini.js"},
             "private": "true",
             "workspaces": ["packages/*"],
+            # A script is not a build step unless it is one of the named build
+            # scripts this recipe runs; a lint script must not unlock the file.
+            "scripts": {"lint": "node lint.js"},
         },
     )
     inv = scan(root, repo_url="https://github.com/google-gemini/gemini-cli")
@@ -514,6 +517,119 @@ def test_scanner_refuses_npm_bin_that_the_install_cannot_provide(tmp_path):
     reason = payload["reason"]
     assert "bundle/gemini.js" in reason
     assert "build" in reason.lower()
+
+
+def test_scanner_generic_npm_builds_the_declared_bin(tmp_path, context, settings):
+    """A declared build script may produce a bin target absent from the checkout.
+
+    gemini-cli declares ``gemini -> bundle/gemini.js`` and a ``bundle`` script
+    that produces it.  Refusing that repo was only honest for an install that
+    runs no build: when ``package.json`` declares a named build script, the
+    recipe installs dependencies and then runs that script, and the install
+    gate's provided-file check is what proves the bin target exists afterwards.
+    """
+    from benchy.execution.base import LocalGroup
+    from benchy.onboarding.gates import HarnessGateRunner
+
+    root = _npm_repo(
+        tmp_path,
+        "built-tool",
+        {
+            "name": "built-tool",
+            "version": "1.2.0",
+            "bin": {"tool": "dist/tool.js"},
+            "scripts": {"build": "node make.js"},
+        },
+        {
+            "make.js": (
+                "const fs = require('fs');\n"
+                "fs.mkdirSync('dist', {recursive: true});\n"
+                "fs.writeFileSync('dist/tool.js', \"console.log('tool');\\n\");\n"
+            ),
+        },
+    )
+    inv = scan(root, repo_url="https://github.com/example/built-tool")
+    payload = propose_manifest(
+        inv, source_dict(repo_url="https://github.com/example/built-tool", commit="c" * 40)
+    )
+
+    assert "unsupported" not in payload
+    manifest = payload["manifest"]
+    install = manifest["install"]
+    assert install["kind"] == "npm"
+    assert install["command"] == "npm install --no-fund --no-audit && npm run build"
+    # The script and its bound ride metadata; the install schema is unchanged.
+    assert set(install) == {"kind", "command", "workdir", "timeout_s", "cache_key"}
+    build = manifest["metadata"]["install_build"]
+    assert build["script"] == "build"
+    assert build["command"] == "npm run build"
+    assert build["produced"] == "dist/tool.js"
+    assert build["timeout_s"] == install["timeout_s"]
+    template = manifest["entrypoint"]["command_template"]
+    assert template.split("{instruction}")[0].strip() == "node dist/tool.js"
+
+    # The provided-file check is the acceptance signal: it fails while the
+    # build output is absent and passes once the build step has produced it.
+    group = LocalGroup(
+        group_id="gate-probe",
+        run_id="run_onboarding",
+        trial_id="trial_onboarding",
+        recipe_id="gate_probe",
+        node_id="local",
+        purpose="probe",
+        root=tmp_path / "group",
+    )
+    try:
+        group.copy_harness(root, ".")
+        runner = HarnessGateRunner(
+            settings=settings,
+            groups=context.groups,
+            artifacts=context.artifacts,
+            fake_model=context.fake_model,
+            runtime="process",
+        )
+        ok, detail = runner._entrypoint_provided(group, manifest)
+        assert ok is False
+        assert "dist/tool.js" in detail
+        (group.harness_dir / "dist").mkdir()
+        (group.harness_dir / "dist" / "tool.js").write_text("console.log('tool');\n")
+        ok, detail = runner._entrypoint_provided(group, manifest)
+        assert ok is True
+        assert "dist/tool.js" in detail
+        assert "provided by the install step" in detail
+    finally:
+        group.destroy()
+
+
+def test_scanner_prefers_the_build_script_named_by_the_bin_target(tmp_path):
+    """gemini-cli declares both ``build`` and ``bundle``; the target names one.
+
+    ``bundle -> bundle/gemini.js`` is produced by the ``bundle`` script, not by
+    the generic ``build`` script, so the recipe must run the script the target
+    directory names instead of the first declared one.
+    """
+    root = _npm_repo(
+        tmp_path,
+        "gemini-like",
+        {
+            "name": "@example/gemini-like",
+            "version": "0.73.0",
+            "bin": {"gemini": "bundle/gemini.js"},
+            "scripts": {"build": "node scripts/build.js", "bundle": "node esbuild.config.js"},
+        },
+    )
+    inv = scan(root, repo_url="https://github.com/example/gemini-like")
+    payload = propose_manifest(
+        inv, source_dict(repo_url="https://github.com/example/gemini-like", commit="d" * 40)
+    )
+
+    assert "unsupported" not in payload
+    manifest = payload["manifest"]
+    assert manifest["install"]["command"] == (
+        "npm install --no-fund --no-audit && npm run bundle"
+    )
+    assert manifest["metadata"]["install_build"]["script"] == "bundle"
+    assert manifest["metadata"]["install_build"]["produced"] == "bundle/gemini.js"
 
 
 def test_scanner_refuses_generic_npm_without_a_declared_bin(tmp_path):
