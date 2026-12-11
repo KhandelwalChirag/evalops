@@ -11,6 +11,9 @@ def test_handoff_problem_json_carries_verdict(api_client, git_repo):
         "api-blocked-repo",
         {
             "README.md": "# mytool\n\nA small CLI.\n",
+            # The declared bin target is checked in: a missing one is refused at
+            # scan time now, and this fixture exists to reach the gates.
+            "cli.js": "console.log('mytool');\n",
             "package.json": '{"name": "mytool", "version": "1.2.3", "bin": {"mytool": "cli.js"}}',
         },
     )

@@ -92,6 +92,16 @@ declarations of equal strength, or an `exact-package` pin whose version the repo
 does not declare for that package, fail closed as `UNSUPPORTED` with the
 conflict named.
 
+A generic recipe names only an executable its install step provides: the
+console script `pip install .` writes for a python package, or a checked-in npm
+`bin` script run through `node`. `npm install` installs dependencies but never
+links the package's own bin onto `PATH`, so the declared bin *name* alone is not
+a command; and a bin that points at a build artifact absent from the checkout is
+refused (`UNSUPPORTED`, with the file named) rather than shipped as an
+entrypoint nothing installs. The `install` gate then verifies the entrypoint's
+program exists before `one_task` runs, so a recipe defect is reported against
+the install step instead of surfacing later as `exit: 127`.
+
 ### 3.3 Agent exploration
 
 The Onboarding Agent may:
@@ -156,7 +166,7 @@ Required gates are fixed:
 | Gate | Checks |
 |---|---|
 | `clone` | Exact commit, tree hash |
-| `install` | Install command succeeds in a clean image |
+| `install` | Install command succeeds in a clean image **and provides the executable `entrypoint.command_template` names** (a PATH binary, or a script inside the harness tree) |
 | `build_reproducible` | Two builds produce the same env digest |
 | `headless_boot` | Runs with no TTY, exits 0 on version/help |
 | `one_task` | Completes a smoke task and produces a transcript |

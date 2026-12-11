@@ -478,6 +478,99 @@ def _parse_scripts(root: Path) -> dict[str, str]:
     return scripts
 
 
+def _node_bins(root: Path) -> list[tuple[str, str]]:
+    """The checked-in npm ``bin`` declarations: ``(name, relative target)``."""
+    try:
+        data = json.loads(_read(root / "package.json") or "{}")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    bins = data.get("bin")
+    name = str(data.get("name") or "").strip()
+    if isinstance(bins, str):
+        return [(name, bins.strip())] if name and bins.strip() else []
+    if isinstance(bins, dict):
+        return [
+            (str(key).strip(), str(value).strip())
+            for key, value in bins.items()
+            if str(key).strip() and isinstance(value, str) and value.strip()
+        ]
+    return []
+
+
+def _python_console_scripts(root: Path) -> list[str]:
+    """Console script names ``pip install .`` writes from the checked-in metadata."""
+    pyproject = _read(root / "pyproject.toml")
+    names: list[str] = []
+    for header in ("[project.scripts]", "[tool.poetry.scripts]"):
+        for line in _toml_section(pyproject, header).splitlines():
+            match = re.match(r"\s*([A-Za-z0-9_.-]+)\s*=\s*[\"']", line)
+            if match:
+                names.append(match.group(1))
+    return names
+
+
+_NODE_SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs")
+
+
+def _generic_entrypoint(root: Path, install_kind: str) -> tuple[str, str]:
+    """``(command_template, refusal_reason)`` for a repo no family recipe claims.
+
+    The entrypoint must name something the install step provides, because a
+    frozen manifest promises install can satisfy it.  For python that is the
+    console script ``pip install .`` writes onto PATH.  For node it is the
+    checked-in ``bin`` script: ``npm install`` installs dependencies but never
+    links the package's *own* bin onto PATH, so the declared name alone is not a
+    command (``agent-canvas``/``gemini`` both died with exit 127 that way).  A
+    bin whose target is a build artifact is refused instead of shipping a
+    manifest whose one_task can only fail: this recipe runs no build step.
+    """
+    if install_kind == "pip":
+        scripts = _python_console_scripts(root)
+        if scripts:
+            return f"{scripts[0]} {{instruction}}", ""
+        return "", (
+            "no headless entrypoint: pyproject.toml declares no console script in "
+            "[project.scripts] or [tool.poetry.scripts], so the pip install writes "
+            "no executable the entrypoint could name — provide a manifest"
+        )
+    if install_kind == "npm":
+        bins = _node_bins(root)
+        if not bins:
+            return "", (
+                "package.json declares no npm bin; `npm install` installs "
+                "dependencies only and an npm script (start/run) is not a headless "
+                "entrypoint — provide a manifest with a documented CLI"
+            )
+        name, target = bins[0]
+        relative = target[2:] if target.startswith("./") else target
+        if relative.startswith("/") or ".." in Path(relative).parts:
+            return "", (
+                f"the npm bin {name!r} points at {relative!r}, which is outside the "
+                "package tree — provide a manifest with an entrypoint the install "
+                "can provide"
+            )
+        path = root / relative
+        if not path.is_file():
+            return "", (
+                f"the npm bin {name!r} points at {relative!r}, which is not in the "
+                "checkout: it is a build artifact and this install command does not "
+                "build it — add the build step to the recipe, or provide a manifest "
+                "whose entrypoint the install can provide"
+            )
+        if not relative.endswith(_NODE_SCRIPT_SUFFIXES):
+            return "", (
+                f"the npm bin {name!r} points at {relative!r}, which is not a node "
+                "script this recipe can run headlessly — provide a manifest"
+            )
+        return f"node {relative} {{instruction}}", ""
+    return "", (
+        "no python or node package metadata declares an installable executable; "
+        "provide a manifest with a documented headless entrypoint"
+    )
+
+
 def scan(root: str | Path, *, repo_url: str = "") -> Inventory:
     root_path = Path(root).resolve()
     if not root_path.exists():
@@ -833,29 +926,23 @@ def propose_manifest(
             "inventory": inventory.to_dict(),
         }
     else:
-        script = next(iter(inventory.scripts), "")
-        if script:
-            entrypoint["command_template"] = f"{script} {{instruction}}"
-            entrypoint["workdir"] = "/opt/benchy-harness"
-            flags = ["--help"]
-            confidence = 0.44
-            unresolved = ["generic entrypoint guessed from package metadata; human review required"]
-        else:
-            unresolved = ["no headless entrypoint found; provide a manifest manually"]
-            confidence = 0.18
-            # Without a documented CLI entrypoint there is nothing honest to
-            # gate. Return a precise unsupported result rather than a manifest
-            # with an empty command.
+        install_kind = "pip" if "python" in inventory.ecosystems else "npm" if "node" in inventory.ecosystems else "none"
+        template, refusal = _generic_entrypoint(Path(inventory.root), install_kind)
+        if refusal:
+            # No executable the install step could provide means there is
+            # nothing honest to gate. Refuse with the file/metadata named, so
+            # the failure is a recipe decision rather than one_task's exit 127.
             return {
                 "unsupported": True,
-                "reason": (
-                    "no headless entrypoint was found in README/package metadata; "
-                    "provide a manifest manually or use a documentation entrypoint"
-                ),
+                "reason": refusal,
                 "confidence": 0.0,
                 "inventory": inventory.to_dict(),
             }
-        install_kind = "pip" if "python" in inventory.ecosystems else "npm" if "node" in inventory.ecosystems else "none"
+        entrypoint["command_template"] = template
+        entrypoint["workdir"] = "/opt/benchy-harness"
+        flags = ["--help"]
+        confidence = 0.44
+        unresolved = ["generic entrypoint derived from declared package metadata; human review required"]
         install["kind"] = install_kind
         if install_kind == "pip":
             pretence = (
