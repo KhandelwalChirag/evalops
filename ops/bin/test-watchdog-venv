@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Test the watchdog's shared-.venv probe: it must detect a broken .venv and
-# never try to repair it. Runs inside WSL, needs no network and no real venv:
-# every root is a scratch dir under mktemp with a stub bin/python.
+# Test the watchdog's shared-.venv probe and its API start path: it must detect
+# a broken .venv, never try to repair it, and start the API only from a NAMED
+# service checkout that has an environment. Runs inside WSL, needs no network
+# and no real venv: every root is a scratch dir under mktemp with stub binaries.
 #   cd <repo> && wsl bash ops/bin/test-watchdog-venv
 #
 # The tested script is resolved from this file's own directory, so a worktree
@@ -12,6 +13,8 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 WATCHDOG="$HERE/watchdog.sh"
 [ -f "$WATCHDOG" ] || { echo "FAIL: missing $WATCHDOG"; exit 1; }
 bash -n "$WATCHDOG" || { echo "FAIL: syntax error in $WATCHDOG"; exit 1; }
+[ -f "$HERE/benchy-api-start" ] || { echo "FAIL: missing $HERE/benchy-api-start"; exit 1; }
+bash -n "$HERE/benchy-api-start" || { echo "FAIL: syntax error in $HERE/benchy-api-start"; exit 1; }
 
 # The exact line the watchdog must add when the venv is broken (card contract).
 BROKEN='Shared .venv is broken (no working .venv/bin/python); rebuild it only from a dedicated ops task (POLICY §Shared toolchain) — cards must not delete or --clear it.'
@@ -29,6 +32,9 @@ grep -q -- '--probe-only' "$WATCHDOG" \
 # its whole body (docker, gh, dispatch) instead of just the health/restart path.
 grep -q -- '--api-only' "$WATCHDOG" \
   || { echo "FAIL: $WATCHDOG has no --api-only entrypoint"; exit 1; }
+# The API start must resolve a named service root, not trust the caller's tree.
+grep -q '^resolve_service_root()' "$WATCHDOG" \
+  || { echo "FAIL: $WATCHDOG has no resolve_service_root() helper"; exit 1; }
 
 pass=0; fail=0
 check() {
@@ -66,51 +72,111 @@ check "b: interpreter that cannot import benchy -> broken line, rc!=0" "1|$BROKE
 probe "$T/c"
 check "c: interpreter that imports benchy -> silent, rc=0" "0|" "$RC|$OUT"
 
-# d/e) Benchy API health/restart block. watchdog.sh calls bare `wsl`, so a stub
-# earlier on PATH is enough: no real Docker, WSL venv, state file or live API is
-# touched. The stub answers `benchy health` from a call counter and records
-# `benchy up` invocations; `sleep` is stubbed so the 4 s settle wait is free.
+# d-g) Benchy API health/restart block (t_ac719838). The API has ONE named home:
+# a cron/worktree tree has no .venv, so the old `.venv/bin/benchy up` died with
+# ENOENT and the watchdog blamed the API for its own missing binary. venv_sh and
+# start_sh are forced to stay local (WSL_DISTRO_NAME) so every scratch path is
+# real, and `curl`/`sleep` are stubs earlier on PATH: no live API is probed and
+# the bounded health wait costs nothing. The stub service binary records `up`
+# invocations and the cwd they ran from.
 BIN="$T/bin"
 mkdir -p "$BIN"
 
-cat > "$BIN/wsl" <<'STUB'
+cat > "$BIN/curl" <<'STUB'
 #!/bin/sh
-# watchdog.sh invokes: wsl bash -lc '<snippet>' -> the snippet is $3.
-case "${3:-}" in
-  *"benchy health"*)
-    n=$(( $(cat "$STUB_STATE/health_calls" 2>/dev/null || echo 0) + 1 ))
-    echo "$n" > "$STUB_STATE/health_calls"
-    [ "$n" -ge "${STUB_HEALTHY_FROM:-1}" ] ;;
-  *"benchy up"*)
-    echo up >> "$STUB_STATE/up_calls" ;;
+# One health probe per call; healthy once the counter reaches the threshold.
+n=$(( $(cat "$STUB_STATE/health_calls" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$STUB_STATE/health_calls"
+[ "$n" -ge "${STUB_HEALTHY_FROM:-1}" ]
+STUB
+chmod +x "$BIN/curl"
+
+cat > "$BIN/sleep" <<'STUB'
+#!/bin/sh
+# The bounded wait's pacing; the curl stub decides the outcome, so return now.
+exit 0
+STUB
+chmod +x "$BIN/sleep"
+
+# A service checkout that owns a venv: `.venv/bin/benchy --version` succeeds.
+mk_venv_service() {
+  mkdir -p "$1/.venv/bin"
+  cat > "$1/.venv/bin/benchy" <<'STUB'
+#!/bin/sh
+case "${1:-}" in
+  --version) exit 0 ;;
+  up) printf '%s|%s\n' "$PWD" "$*" >> "$STUB_STATE/up_calls" ;;
   *) exit 0 ;;
 esac
 STUB
-chmod +x "$BIN/wsl"
-printf '#!/bin/sh\nexit 0\n' > "$BIN/sleep"
-chmod +x "$BIN/sleep"
+  chmod +x "$1/.venv/bin/benchy"
+}
 
-run_api() { # $1 = scratch dir, $2 = health call number that first succeeds
-  mkdir -p "$1"
-  STUB_STATE="$1" STUB_HEALTHY_FROM="$2" \
-    PATH="$BIN:$PATH" WATCHDOG_STATE="$1/watchdog.state" \
+run_api() { # $1 state dir, $2 health call that first succeeds, $3 documented
+            # checkout. An explicit BENCHY_SERVICE_ROOT is passed as $4.
+  local st=$1 from=$2 doc=$3 explicit=${4:-}
+  mkdir -p "$st"
+  local -a envs=(
+    WSL_DISTRO_NAME=test
+    "BENCHY_SERVICE_DIR=$doc"
+    "BENCHY_SHARED_CHECKOUT=$T/shared"
+    "BENCHY_SERVICE_PORT=8899"
+    "BENCHY_UP_LOG=$st/up.log"
+    "STUB_STATE=$st" "STUB_HEALTHY_FROM=$from"
+    "PATH=$BIN:$PATH" "WATCHDOG_STATE=$st/watchdog.state"
+  )
+  [ -n "$explicit" ] && envs+=("BENCHY_SERVICE_ROOT=$explicit")
+  env -u BENCHY_SERVICE_ROOT -u BENCHY_SERVICE_DIR -u BENCHY_SHARED_CHECKOUT \
+    -u BENCHY_UP_LOG -u BENCHY_SERVICE_PORT "${envs[@]}" \
     bash "$WATCHDOG" --api-only 2>&1
 }
 
-mkdir -p "$T/d" "$T/e"
+up_calls() { # $1 state dir -> number of recorded `up` invocations
+  cat "$1/up_calls" 2>/dev/null | wc -l | tr -d ' '
+}
 
-OUT=$(run_api "$T/d" 2); RC=$?
-check "d: api-restart -> exactly one 'was down; started it'" \
-  "0|Benchy API was down; started it." "$RC|$OUT"
+# The backgrounded `up` runs after the watchdog's health wait; poll briefly so
+# an assertion never races a slow fork instead of a real behaviour change.
+wait_file() {
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$1" ] && return 0; /bin/sleep 0.1; done
+  return 0
+}
+
+SVC="$T/svc-venv"
+mk_venv_service "$SVC"
+
+OUT=$(run_api "$T/d" 2 "$SVC"); RC=$?
+wait_file "$T/d/up_calls"
+check "d: api-restart -> 'was down; started it from <service checkout>'" \
+  "0|Benchy API was down; started it from $SVC." "$RC|$OUT"
 check "d: api-restart -> no 'is down' line" "0" "$(grep -c 'Benchy API is down' <<<"$OUT")"
-check "d: api-restart -> 'benchy up' invoked once" "1" \
-  "$(cat "$T/d/up_calls" 2>/dev/null | wc -l | tr -d ' ')"
+check "d: api-restart -> started from the service root on the configured port" \
+  "$SVC|up --host 127.0.0.1 --port 8899" "$(head -1 "$T/d/up_calls" 2>/dev/null)"
 
-OUT=$(run_api "$T/e" 999); RC=$?
-check "e: api-dead -> exactly one 'is down and did not start'" \
-  "0|Benchy API is down and did not start (see /tmp/benchy-up.log)." "$RC|$OUT"
+OUT=$(run_api "$T/e" 999 "$SVC"); RC=$?
+check "e: api-dead -> 'did not start from <root>' and names the log" \
+  "0|Benchy API is down and did not start from $SVC (see $T/e/up.log)." "$RC|$OUT"
 check "e: api-dead -> no 'was down; started it' line" "0" \
   "$(grep -c 'Benchy API was down' <<<"$OUT")"
+
+# f) THE card's case: run from a tree with no .venv and no service checkout at
+# all. Nothing may be started, and the report must name the missing environment
+# instead of blaming the API ("did not start" is a crash claim, not a path one).
+mkdir -p "$T/venvless"
+OUT=$( cd "$T/venvless" && run_api "$T/f" 999 "$T/no-such-checkout" ); RC=$?
+check "f: venv-less tree, no service env -> names the missing environment" \
+  "0|Benchy API: no service checkout with an environment — API not started (tried $T/no-such-checkout; set BENCHY_SERVICE_ROOT or create that checkout's environment, see ops/SERVICE.md)" \
+  "$RC|$OUT"
+check "f: venv-less tree, no service env -> never claims the API did not start" "0" \
+  "$(grep -c 'did not start' <<<"$OUT")"
+check "f: venv-less tree, no service env -> no start attempt" "0" "$(up_calls "$T/f")"
+
+# g) Health is probed before any environment: an API that is already up stays
+# silent even when no service checkout exists at all.
+OUT=$(run_api "$T/g" 1 "$T/no-such-checkout"); RC=$?
+check "g: api already up -> silent, rc=0" "0|" "$RC|$OUT"
+check "g: api already up -> no start attempt" "0" "$(up_calls "$T/g")"
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
