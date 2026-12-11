@@ -20,7 +20,8 @@
 6. Pick today's top three outcomes and make sure each has a card.
 7. Name the host's blackout if there was one: run
    `bash ops/bin/host-availability.sh --print $(date +%F)`. If it prints a line,
-   quote it as the first item under **Red** and in your reply: a sleep that
+   quote it as the first item under **Red** and in your reply: a sleep — or a
+   reboot nobody logged into, which is the same loss by another route — that
    swallowed the schedule is a fact about the day, and this is how it reaches the
    record without anyone reading the event log. Do not delete the
    `## Host availability` section the watchdog keeps in the report — it is

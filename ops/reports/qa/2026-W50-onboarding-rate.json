@@ -1,0 +1,585 @@
+{
+ "schema_version": 1,
+ "card": "t_b8346527",
+ "directive": "t_034bd3d4 DoD #3 \u2014 measured onboarding rate",
+ "measured_at": "2026-12-11T17:56:59+0530",
+ "measurement_tree": {
+  "checkout": "/home/devstop/benchy-service",
+  "head": "5c9f2a4ddb49cdf9136e4170af50dfdf648bc8f6",
+  "origin_master": "5c9f2a4ddb49cdf9136e4170af50dfdf648bc8f6",
+  "origin_master_live_ls_remote": "5c9f2a4ddb49",
+  "service_status": "SETTLED (server HEAD == origin/master; ops/bin/benchy-service status rc=0)",
+  "server_cwd": "/home/devstop/benchy-service",
+  "cli_version_line": "benchy 2.1.0 (commit 5c9f2a4ddb49)",
+  "tracked_dirt": 0,
+  "docker": "Docker 29.7.2 (WSL2 backend)",
+  "benchy_home": "/home/devstop/.benchy"
+ },
+ "denominator_source": {
+  "file": "ops/reports/qa/2026-W50-E1-zero-touch.json",
+  "sha256": "62f6f69f56fff662d6553067d55e21a683fbd9ce3c2e17fc89807bad18b537a3",
+  "repos": 10,
+  "substitutions": 0,
+  "additions": 0,
+  "removals": 0
+ },
+ "method": {
+  "command": "cd /home/devstop/benchy-service && /mnt/c/Users/hkhan/evalops/.venv/bin/python -m benchy.cli handoff evaluate --repo <url> --commit <sha> --arm bmkv_3043d0c8c483:nvidia/nemotron-3-ultra-550b-a55b --tasks write-greeting --json --timeout 900",
+  "arm": "bmkv_3043d0c8c483:nvidia/nemotron-3-ultra-550b-a55b (terminal-bench-lite 2.0.0, task write-greeting)",
+  "arm_endpoint": {
+   "endpoint_id": "mep_12a5eb9b944e",
+   "provider": "nvidia-nim",
+   "base_url": "https://integrate.api.nvidia.com/v1",
+   "preflight": "pass (TTFT 970.3 ms, 11.402 tok/s)"
+  },
+  "setup_assistant": "BENCHY_SETUP_ASSISTANT=builtin on the same real endpoint (mep_12a5eb9b944e); needed for the E2c classifier/repair surface (deterministic scan records classification {})",
+  "attempts_policy": "one attempt per repo; no infrastructure signature observed, so zero retries",
+  "time_to_first_trial_definition": "first terminal trial event (events.jsonl kind=trial.result) minus run.created, read from runs/<run_id>/events.jsonl (bundle events.jsonl when present)",
+  "hand_written_run_start": false,
+  "fixture_model_used": false
+ },
+ "result": {
+  "passes": 0,
+  "attempts": 10,
+  "rate": "0/10",
+  "verified_bundles": 0,
+  "runs_created": 0,
+  "time_to_first_trial_s_median": null,
+  "time_to_first_trial_s_values": [],
+  "median_cause": "null: none of the 10 repos produced a run, so no trial event exists and the median has no sample (0 numeric values). This is a finding, not a formatting artifact.",
+  "outcomes": {
+   "BLOCKED": 2,
+   "UNSUPPORTED": 8
+  },
+  "refusal_stages": {
+   "gates": 2,
+   "repair": 1,
+   "scan": 7
+  },
+  "classification_present": 1
+ },
+ "per_repo": [
+  {
+   "repo_url": "https://github.com/OpenHands/OpenHands",
+   "commit": "4788dd6fe6d58d6964a4f1c065f65113ef96f59b",
+   "outcome": "BLOCKED",
+   "harness_status": "rejected",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 207.9,
+   "refusal_stage": "gates",
+   "reason": "gates failed: one_task, gateway_transcript",
+   "checks_passed": 7,
+   "checks_total": 9,
+   "failing_gates": [
+    {
+     "name": "one_task",
+     "status": "fail",
+     "detail": "harness family: generic\nprotocol: generic\ncommand: agent-canvas 'Create response.txt containing exactly: ok\nBENCHY_TASK_ID=smoke-check'\nexit: 127\nmodel calls: 0\ngateway: calls=0 errors=0 base_url=http://host.docker.internal:35053/v1\nartifact: response.txt exists=False content_matches=False\nno model calls observed: the harness never reached the gateway at http://host.docker.internal:35053/v1\ntask s"
+    },
+    {
+     "name": "gateway_transcript",
+     "status": "fail",
+     "detail": "0 model call(s) observed by the per-trial gateway"
+    }
+   ],
+   "classification": {},
+   "classification_present": false,
+   "manifest_id": "harn_4eb1fd973338",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "assistant proposed a denied probe command: shell metacharacters and command chaining are denied in the probe",
+    "proposal_vs_baseline": "identical"
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/51/51ee5df24c9d49304a2b345b4458ce8e6c63c43b735b5d631f33b40541dbefa7",
+    "sha256": "51ee5df24c9d49304a2b345b4458ce8e6c63c43b735b5d631f33b40541dbefa7",
+    "recomputed_sha256": "51ee5df24c9d49304a2b345b4458ce8e6c63c43b735b5d631f33b40541dbefa7",
+    "match": true
+   }
+  },
+  {
+   "repo_url": "https://github.com/block/goose",
+   "commit": "fa09753f35bfbfc42686c79b2f7e59268ceb9e56",
+   "outcome": "UNSUPPORTED",
+   "harness_status": "unsupported",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 102.3,
+   "refusal_stage": "scan",
+   "reason": "no headless entrypoint was found in README/package metadata; provide a manifest manually or use a documentation entrypoint",
+   "checks_passed": 0,
+   "checks_total": 0,
+   "failing_gates": [],
+   "classification": {},
+   "classification_present": false,
+   "manifest_id": "harn_d2a2e4da0e08",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "assistant manifest failed schema/policy validation after repairs: install.kind: expected one of ['binary', 'none', 'npm', 'pip', 'script']",
+    "proposal_vs_baseline": ""
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/5d/5deed76e8ff92f7d5af91c3bad9f9d33fc9be1f713bc85ed4c3459cc800a84ac",
+    "sha256": "5deed76e8ff92f7d5af91c3bad9f9d33fc9be1f713bc85ed4c3459cc800a84ac",
+    "recomputed_sha256": "5deed76e8ff92f7d5af91c3bad9f9d33fc9be1f713bc85ed4c3459cc800a84ac",
+    "match": true
+   }
+  },
+  {
+   "repo_url": "https://github.com/Kilo-Org/kilocode",
+   "commit": "13c0268f2685972cab292639565b58f59ff8bf77",
+   "outcome": "UNSUPPORTED",
+   "harness_status": "unsupported",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 201.8,
+   "refusal_stage": "scan",
+   "reason": "opencode: refusing to pin opencode-ai@7.8.43 \u2014 this repository declares version 7.8.43 for @kilocode/kilo, not for opencode-ai. The recipe would install a third-party package the repository does not declare.",
+   "checks_passed": 0,
+   "checks_total": 0,
+   "failing_gates": [],
+   "classification": {},
+   "classification_present": false,
+   "manifest_id": "harn_01bbe682a34c",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "assistant manifest failed schema/policy validation after repairs: install.kind: expected one of ['binary', 'none', 'npm', 'pip', 'script']",
+    "proposal_vs_baseline": ""
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/62/62862b7e8b1bbd258bdab0adf50193a2dd11fef5be42c0627f71d3ed073ca08f",
+    "sha256": "62862b7e8b1bbd258bdab0adf50193a2dd11fef5be42c0627f71d3ed073ca08f",
+    "recomputed_sha256": "62862b7e8b1bbd258bdab0adf50193a2dd11fef5be42c0627f71d3ed073ca08f",
+    "match": true
+   }
+  },
+  {
+   "repo_url": "https://github.com/google-gemini/gemini-cli",
+   "commit": "8ba1fdb293b6647f5f66a0a2fe91cb590d16b6f6",
+   "outcome": "BLOCKED",
+   "harness_status": "rejected",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 348.5,
+   "refusal_stage": "gates",
+   "reason": "gates failed: one_task, gateway_transcript",
+   "checks_passed": 7,
+   "checks_total": 9,
+   "failing_gates": [
+    {
+     "name": "one_task",
+     "status": "fail",
+     "detail": "harness family: generic\nprotocol: generic\ncommand: gemini 'Create response.txt containing exactly: ok\nBENCHY_TASK_ID=smoke-check'\nexit: 127\nmodel calls: 0\ngateway: calls=0 errors=0 base_url=http://host.docker.internal:40235/v1\nartifact: response.txt exists=False content_matches=False\nno model calls observed: the harness never reached the gateway at http://host.docker.internal:40235/v1\ntask success"
+    },
+    {
+     "name": "gateway_transcript",
+     "status": "fail",
+     "detail": "0 model call(s) observed by the per-trial gateway"
+    }
+   ],
+   "classification": {},
+   "classification_present": false,
+   "manifest_id": "harn_6962a14a2932",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "assistant unavailable: AssistantUnavailable: assistant endpoint unreachable at <redacted>/chat/completions: The read operation timed out",
+    "proposal_vs_baseline": "identical"
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/5b/5b1053ebdebfa8a3f1a2d7425abc6676e8cba9d57750577a6deceea4b645513d",
+    "sha256": "5b1053ebdebfa8a3f1a2d7425abc6676e8cba9d57750577a6deceea4b645513d",
+    "recomputed_sha256": "5b1053ebdebfa8a3f1a2d7425abc6676e8cba9d57750577a6deceea4b645513d",
+    "match": true
+   }
+  },
+  {
+   "repo_url": "https://github.com/QwenLM/qwen-code",
+   "commit": "498d0f7f2a54ee5f563e139632267546cde4ef7e",
+   "outcome": "UNSUPPORTED",
+   "harness_status": "unsupported",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 36.8,
+   "refusal_stage": "scan",
+   "reason": "no headless entrypoint was found in README/package metadata; provide a manifest manually or use a documentation entrypoint",
+   "checks_passed": 0,
+   "checks_total": 0,
+   "failing_gates": [],
+   "classification": {},
+   "classification_present": false,
+   "manifest_id": "harn_4b7e3d03485d",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "assistant proposed a denied probe command: shell metacharacters and command chaining are denied in the probe",
+    "proposal_vs_baseline": ""
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/a1/a1e4b6988996969667624049ae102d3bd349b9aa5368169d3823a4c10f9fac19",
+    "sha256": "a1e4b6988996969667624049ae102d3bd349b9aa5368169d3823a4c10f9fac19",
+    "recomputed_sha256": "a1e4b6988996969667624049ae102d3bd349b9aa5368169d3823a4c10f9fac19",
+    "match": true
+   }
+  },
+  {
+   "repo_url": "https://github.com/charmbracelet/crush",
+   "commit": "53032942c48d498a3cfd108183b2b47ed3d20092",
+   "outcome": "UNSUPPORTED",
+   "harness_status": "unsupported",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 16.2,
+   "refusal_stage": "scan",
+   "reason": "no headless entrypoint was found in README/package metadata; provide a manifest manually or use a documentation entrypoint",
+   "checks_passed": 0,
+   "checks_total": 0,
+   "failing_gates": [],
+   "classification": {},
+   "classification_present": false,
+   "manifest_id": "harn_d147a9623cfe",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "assistant proposed a denied probe command: shell metacharacters and command chaining are denied in the probe",
+    "proposal_vs_baseline": ""
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/47/4791af766184e6d73265412feaa253ad3e33b7c89904c0444a9c066fefff4631",
+    "sha256": "4791af766184e6d73265412feaa253ad3e33b7c89904c0444a9c066fefff4631",
+    "recomputed_sha256": "4791af766184e6d73265412feaa253ad3e33b7c89904c0444a9c066fefff4631",
+    "match": true
+   }
+  },
+  {
+   "repo_url": "https://github.com/plandex-ai/plandex",
+   "commit": "e2d772072efadbe41d2946d97d79be55532dbab5",
+   "outcome": "UNSUPPORTED",
+   "harness_status": "unsupported",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 29.7,
+   "refusal_stage": "scan",
+   "reason": "no headless entrypoint was found in README/package metadata; provide a manifest manually or use a documentation entrypoint",
+   "checks_passed": 0,
+   "checks_total": 0,
+   "failing_gates": [],
+   "classification": {},
+   "classification_present": false,
+   "manifest_id": "harn_58b6bd258ec9",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "assistant requested more than one command round",
+    "proposal_vs_baseline": ""
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/20/20f113741ea9388e4ad1ea73addf72278cb1613a610a80df5066c5432f38dcfd",
+    "sha256": "20f113741ea9388e4ad1ea73addf72278cb1613a610a80df5066c5432f38dcfd",
+    "recomputed_sha256": "20f113741ea9388e4ad1ea73addf72278cb1613a610a80df5066c5432f38dcfd",
+    "match": true
+   }
+  },
+  {
+   "repo_url": "https://github.com/OpenAutoCoder/Agentless",
+   "commit": "5ce5888b9f149beaace393957a55ea8ee46c9f71",
+   "outcome": "UNSUPPORTED",
+   "harness_status": "unsupported",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 23.7,
+   "refusal_stage": "scan",
+   "reason": "No headless CLI entrypoint documented. Repository is a Python library (Agentless) for SWE-bench with modules for localization/repair/testing but no console script, __main__.py, or documented 'run' command that accepts a task instruction. README shows only setup (pip install, PYTHONPATH, OPENAI_API_KEY) but not execution. Inventory confirms zero entrypoints discovered. Without a documented non-interactive CLI that can be invoked as a single command with {instruction}, a harness manifest cannot be constructed.",
+   "checks_passed": 0,
+   "checks_total": 0,
+   "failing_gates": [],
+   "classification": {},
+   "classification_present": false,
+   "manifest_id": "harn_5c73359f3678",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "",
+    "proposal_vs_baseline": ""
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/1f/1feac40e3405c98f91e7cc6694e350da94ea5931e0256fa084d98b2e49c25e25",
+    "sha256": "1feac40e3405c98f91e7cc6694e350da94ea5931e0256fa084d98b2e49c25e25",
+    "recomputed_sha256": "1feac40e3405c98f91e7cc6694e350da94ea5931e0256fa084d98b2e49c25e25",
+    "match": true
+   }
+  },
+  {
+   "repo_url": "https://github.com/huggingface/smolagents",
+   "commit": "628ee5c0cba8f778d2032a16a050d72d174b88ac",
+   "outcome": "UNSUPPORTED",
+   "harness_status": "rejected",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 215.4,
+   "refusal_stage": "repair",
+   "reason": "REPAIR_EXHAUSTED",
+   "checks_passed": 4,
+   "checks_total": 9,
+   "failing_gates": [
+    {
+     "name": "install",
+     "status": "fail",
+     "detail": "install failed: exit 1: [notice] A new release of pip is available: 25.0.1 -> 26.3.1\n[notice] To update, run: pip install --upgrade pip\nERROR: Directory '.[toolkit]' is not installable. Neither 'setup.py' nor 'pyproject.toml' found."
+    },
+    {
+     "name": "build_reproducible",
+     "status": "fail",
+     "detail": "reproducibility probe failed: exit 1: [notice] A new release of pip is available: 25.0.1 -> 26.3.1\n[notice] To update, run: pip install --upgrade pip\nERROR: Directory '.[toolkit]' is not installable. Neither 'setup.py' nor 'pyproject.toml' found."
+    },
+    {
+     "name": "headless_boot",
+     "status": "fail",
+     "detail": "headless boot exited 127: bash: line 1: smolagent: command not found"
+    },
+    {
+     "name": "one_task",
+     "status": "fail",
+     "detail": "skipped: install gate failed"
+    },
+    {
+     "name": "gateway_transcript",
+     "status": "fail",
+     "detail": "0 model call(s) observed by the per-trial gateway"
+    }
+   ],
+   "classification": {
+    "bucket": "SETUP_FIXABLE",
+    "evidence": {
+     "detail": "headless boot exited 127: bash: line 1: smolagent: command not found\nheadless boot exited 127: bash: line 1: smolagent: command not found",
+     "gate": "headless_boot",
+     "last_failing_gates": [
+      {
+       "detail": "install failed: exit 1: [notice] A new release of pip is available: 25.0.1 -> 26.3.1\n[notice] To update, run: pip install --upgrade pip\nERROR: Directory '.[toolkit]' is not installable. Neither 'setup.py' nor 'pyproject.toml' found.",
+       "name": "install"
+      },
+      {
+       "detail": "reproducibility probe failed: exit 1: [notice] A new release of pip is available: 25.0.1 -> 26.3.1\n[notice] To update, run: pip install --upgrade pip\nERROR: Directory '.[toolkit]' is not installable. Neither 'setup.py' nor 'pyproject.toml' found.",
+       "name": "build_reproducible"
+      },
+      {
+       "detail": "headless boot exited 127: bash: line 1: smolagent: command not found",
+       "name": "headless_boot"
+      },
+      {
+       "detail": "skipped: install gate failed",
+       "name": "one_task"
+      },
+      {
+       "detail": "0 model call(s) observed by the per-trial gateway",
+       "name": "gateway_transcript"
+      }
+     ],
+     "match": "not found"
+    },
+    "reason_code": "REPAIR_EXHAUSTED",
+    "rule_id": "R03"
+   },
+   "classification_present": true,
+   "manifest_id": "harn_03dc9e48e18e",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "",
+    "proposal_vs_baseline": "differs (name, install.command, install.workdir, entrypoint.workdir, health.version_command)"
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/c2/c2490e914d5363b9efe5fce4d5dc9e4cd0eff8bf6e6ab683a38fbf1267aa7a2d",
+    "sha256": "c2490e914d5363b9efe5fce4d5dc9e4cd0eff8bf6e6ab683a38fbf1267aa7a2d",
+    "recomputed_sha256": "c2490e914d5363b9efe5fce4d5dc9e4cd0eff8bf6e6ab683a38fbf1267aa7a2d",
+    "match": true
+   }
+  },
+  {
+   "repo_url": "https://github.com/aorwall/moatless-tools",
+   "commit": "e47eab26fb867473f678c44f9a37c5fd55e8e608",
+   "outcome": "UNSUPPORTED",
+   "harness_status": "unsupported",
+   "attempts": 1,
+   "passes": 0,
+   "pass": false,
+   "rc": 4,
+   "wall_clock_s": 27.7,
+   "refusal_stage": "scan",
+   "reason": "no headless entrypoint was found in README/package metadata; provide a manifest manually or use a documentation entrypoint",
+   "checks_passed": 0,
+   "checks_total": 0,
+   "failing_gates": [],
+   "classification": {},
+   "classification_present": false,
+   "manifest_id": "harn_2c0ebbd247fe",
+   "assistant": {
+    "kind": "builtin",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "endpoint_id": "mep_12a5eb9b944e",
+    "provider": "nvidia-nim",
+    "fallback": "assistant proposed a denied probe command: shell metacharacters and command chaining are denied in the probe",
+    "proposal_vs_baseline": ""
+   },
+   "run_id": null,
+   "bundle_digest": null,
+   "verify": null,
+   "time_to_first_trial_s": null,
+   "time_to_first_trial_detail": null,
+   "overlay_digest": null,
+   "verdict_artifact": {
+    "path": "/home/devstop/.benchy/artifacts/blobs/44/445f99a73e00fe2c2fa4a5b7ffeaa6d1e40e49ace6246aa254c92bbeac3f5c7f",
+    "sha256": "445f99a73e00fe2c2fa4a5b7ffeaa6d1e40e49ace6246aa254c92bbeac3f5c7f",
+    "recomputed_sha256": "445f99a73e00fe2c2fa4a5b7ffeaa6d1e40e49ace6246aa254c92bbeac3f5c7f",
+    "match": true
+   }
+  }
+ ],
+ "findings": [
+  {
+   "id": "F1",
+   "title": "one_task picks an entrypoint binary the install gate never provides (exit 127)",
+   "evidence": [
+    "OpenHands manifest harn_4eb1fd973338 one_task: `agent-canvas 'Create response.txt...'` exit 127",
+    "gemini-cli manifest harn_6962a14a2932 one_task: `gemini 'Create response.txt...'` exit 127"
+   ],
+   "effect": "2 of 10 repos stop at 7/9 gates with install/build_reproducible/headless_boot green",
+   "card": "t_0f484298"
+  },
+  {
+   "id": "F2",
+   "title": "the assistant-fallback path skips the classifier (BLOCKED with classification {})",
+   "evidence": [
+    "OpenHands/gemini-cli report_md: 'Assistant fallback: assistant proposed a denied probe command: shell metacharacters and command chaining are denied in the probe'",
+    "their verdict artifacts carry classification {} although gates ran (7/9)"
+   ],
+   "effect": "the classifier surface the card asks for is absent on the fallback path; only 1 of 10 repos records bucket/rule_id",
+   "card": "t_3cece770"
+  },
+  {
+   "id": "F3",
+   "title": "with the setup assistant enabled, smolagents installs `.[toolkit]` (invalid extra) and drops from E1d's 7/9 to 4/9",
+   "evidence": [
+    "harn_03dc9e48e18e install: \"Directory '.[toolkit]' is not installable\"",
+    "3 gate attempts, classifier SETUP_FIXABLE/R03/REPAIR_EXHAUSTED, no overlay written"
+   ],
+   "effect": "the assistant-authored install recipe is worse than the deterministic baseline on this repo; the repair loop exhausted without a productive overlay",
+   "card": "recorded in this report for triage (not filed separately)"
+  },
+  {
+   "id": "F4",
+   "title": "classifier precision: an invalid-extra install failure misses R01 and is classified through R03 (headless_boot)",
+   "evidence": [
+    "R01 pattern is ModuleNotFoundError/No module named/command not found; the actual detail is 'ERROR: Directory .[toolkit] is not installable'",
+    "classification.evidence.gate = headless_boot"
+   ],
+   "effect": "the recorded rule id names the second failing gate, not the first cause",
+   "card": "recorded, not blocking"
+  }
+ ],
+ "north_star_lines_for_chief": [
+  "| Onboarding success | Unseen repos that reach a frozen manifest without a human fix | 0 of 10 unseen public repos (2026-12-11, `5c9f2a4`, \u00a7Measured 2026-12-11) | >70% |",
+  "| Time to first trial | Repo URL \u2192 first completed trial | unmeasured for unseen repos (2026-12-11: 0 of 10 reached a run; median `time_to_first_trial_s` is `null`) | <15 min |",
+  "| External proof | Public repos onboarded / case studies with bundles | 0 of 10 attempted; 0 case studies (2026-12-11) | 3 / 1 |"
+ ],
+ "commands": [
+  "wsl -e bash -lc 'cd /mnt/c/Users/hkhan/evalops && ops/bin/benchy-service update'   # 4000a85 -> 5c9f2a4",
+  "wsl -e bash -lc 'cd /mnt/c/Users/hkhan/evalops && ops/bin/benchy-service restart'  # server cwd /home/devstop/benchy-service, HEAD 5c9f2a4ddb49",
+  "wsl -e bash -lc 'cd /home/devstop/benchy-service && /mnt/c/Users/hkhan/evalops/.venv/bin/python -m benchy.cli handoff evaluate --repo <url> --commit <sha> --arm bmkv_3043d0c8c483:nvidia/nemotron-3-ultra-550b-a55b --tasks write-greeting --json --timeout 900'  # x10",
+  "wsl -e bash -lc 'cd /mnt/c/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/workspaces/t_b8346527 && python3 dod3_driver.py collect'"
+ ]
+}

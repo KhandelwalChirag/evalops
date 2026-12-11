@@ -15,6 +15,7 @@ the install path is covered without a network build.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -77,6 +78,22 @@ def _repo_with_one_commit(root: Path) -> str:
     _git(root, "add", "a.txt")
     _git(root, "commit", "-qm", "one")
     return _git(root, "rev-parse", "HEAD")
+
+
+def _foreign_repo_with_package(base: Path) -> tuple[Path, str]:
+    """A git-managed home that happens to contain ``site-packages``.
+
+    This is the shape a dotfiles repo produces: the enclosing repository is real,
+    but it is not the repository this package was written in.
+    """
+    foreign = base / "dotfiles"
+    site_packages = foreign / "site-packages"
+    (site_packages / "benchy").mkdir(parents=True)
+    (foreign / "dotfiles.txt").write_text("x\n", encoding="utf-8")
+    _git(foreign, "init", "-q", "-b", "master")
+    _git(foreign, "add", "dotfiles.txt")
+    _git(foreign, "commit", "-qm", "dotfiles")
+    return site_packages, _git(foreign, "rev-parse", "HEAD")
 
 
 def _copied_clean_checkout(tmp_path: Path, name: str) -> tuple[Path, str]:
@@ -218,6 +235,59 @@ def test_installed_build_names_the_commit_it_was_built_from(tmp_path, monkeypatc
     assert identity["source"] == "stamped"
     # No checkout to compare against: the stamp carries no freshness claim.
     assert identity["behind_origin_master"] is None
+
+
+def test_package_inside_a_foreign_repo_does_not_claim_its_head(
+    context, tmp_path, monkeypatch
+):
+    """``git -C`` walks up: an enclosing repository is not this package's build.
+
+    A git-managed home (a dotfiles repo, say) that happens to contain
+    ``site-packages`` answers ``rev-parse HEAD`` with *its* commit. The build
+    honestly recorded ``commit: null``; that answer must survive instead of
+    being replaced by a confident, wrong SHA on the unauthenticated ``/health``.
+    """
+    site_packages, foreign_head = _foreign_repo_with_package(tmp_path)
+    (site_packages / "benchy" / build_stamp.STAMP_FILE).write_text(
+        json.dumps({"commit": None, "dirty": None, "version": "2.1.0"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", site_packages)
+
+    identity = build_info.build_identity()
+
+    assert identity["source"] == "unstamped"
+    assert identity["commit"] is None
+    assert identity["checkout"] == "site-packages"
+    # `benchy --version` must not print the enclosing repository's SHA either.
+    assert build_info.short_identity() == "unstamped build"
+
+    app = create_app(context.settings, context=context, start_worker=False)
+    with TestClient(app) as client:
+        build = client.get("/api/v1/health").json()["build"]
+
+    assert set(build) == BUILD_KEYS
+    assert build["commit"] is None
+    assert build["source"] == "unstamped"
+    assert build["commit"] != foreign_head
+
+
+def test_stamped_package_inside_a_foreign_repo_names_its_own_build(
+    tmp_path, monkeypatch
+):
+    """Live git from a *containing* repo must not outrank the build's own stamp."""
+    site_packages, foreign_head = _foreign_repo_with_package(tmp_path)
+    checkout = tmp_path / "checkout-fixture"
+    sha = _repo_with_one_commit(checkout)
+    build_stamp.install_into(site_packages, checkout)
+
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", site_packages)
+    identity = build_info.build_identity()
+
+    assert identity["source"] == "stamped"
+    assert identity["commit"] == sha
+    assert identity["commit"] != foreign_head
+    assert build_info.short_identity() == f"commit {sha[:12]}"
 
 
 def test_install_from_a_modified_checkout_is_stamped_dirty(tmp_path, monkeypatch):
@@ -475,6 +545,11 @@ def test_build_identity_counts_a_local_origin_master_ref(tmp_path, monkeypatch):
     monkeypatch.setattr(build_info, "PACKAGE_ROOT", checkout)
     identity = build_info.build_identity()
 
+    # The package root *is* the repository here, so live git stays authoritative:
+    # refusing an enclosing repo must not turn a real checkout unstamped.
+    assert Path(_git(checkout, "rev-parse", "--show-toplevel")).resolve() == (
+        checkout.resolve()
+    )
     assert identity["commit"] == first
     assert identity["behind_origin_master"] == 1
     assert identity["dirty"] is True
