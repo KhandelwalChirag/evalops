@@ -13,8 +13,11 @@ cached; no request shells out and nothing here touches the network.
 Three sources answer, in this order:
 
 ``git``
-    The package sits inside a checkout, so live git metadata is authoritative —
-    including how far behind the local ``origin/master`` ref it is.
+    The package root *is* a checkout's top level, so live git metadata is
+    authoritative — including how far behind the local ``origin/master`` ref it
+    is. Merely sitting inside some enclosing repository (a git-managed home, a
+    dotfiles repo) is not a checkout of this package: git walks up, so that
+    answer would name a commit that does not contain the running code.
 
 ``stamped``
     The package sits in ``site-packages`` (``install.sh`` → ``uv tool``/``pipx``/
@@ -98,6 +101,14 @@ def _unstamped() -> dict[str, Any]:
 
 def _git_identity() -> dict[str, Any] | None:
     """Live identity of a checkout, or ``None`` when this is not one."""
+    # ``git -C`` walks up: a package root that merely sits *inside* some
+    # repository (a git-managed home, a dotfiles repo) would otherwise be
+    # answered with that repository's HEAD. Only the package root itself being
+    # the repository makes git the authority.
+    toplevel = _git_stdout("rev-parse", "--show-toplevel")
+    if not toplevel or Path(toplevel).resolve() != PACKAGE_ROOT.resolve():
+        return None
+
     commit = _git_stdout("rev-parse", "HEAD")
     if not commit or len(commit) != _SHA_LEN:
         return None

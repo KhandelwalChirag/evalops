@@ -730,11 +730,49 @@ def cmd_run_report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_verify_summary(result: dict[str, Any]) -> None:
+    """The evidence verdict as a line or two; the verifier document is ``--json``.
+
+    ``ok=False`` is a failed measurement, so the errors travel with the verdict
+    instead of hiding behind a flag.
+    """
+    verdict = "OK" if result.get("ok") else "FAILED"
+    checked = result.get("artifacts_checked")
+    tail = f" · {checked} artifacts" if checked else ""
+    _print_fields(
+        {
+            "run": result.get("run_id"),
+            "evidence": f"{verdict} {result.get('path') or ''}{tail}",
+        }
+    )
+    for error in result.get("errors") or []:
+        print(f"{'error':<10} {error}")
+    for warning in result.get("warnings") or []:
+        print(f"{'warning':<10} {warning}")
+
+
 def cmd_run_verify(args: argparse.Namespace) -> int:
     client = _client(args)
     result = client.post(f"/runs/{args.run_id}:verify", {})
-    _print(result, args.json)
+    if args.json:
+        _print(result, True)
+    else:
+        _print_verify_summary(result)
     return EXIT_OK if result["ok"] else EXIT_FAILED_MEASUREMENT
+
+
+def _print_lifecycle_summary(
+    action: str, data: dict[str, Any], *, trial_id: str = ""
+) -> None:
+    """One lifecycle answer: what was asked, on which run, and where it landed."""
+    fields: dict[str, Any] = {
+        "action": action,
+        "run": data.get("run_id"),
+        "status": data.get("status"),
+    }
+    if trial_id:
+        fields["trial"] = trial_id
+    _print_fields(fields)
 
 
 def cmd_run_lifecycle(args: argparse.Namespace) -> int:
@@ -759,7 +797,10 @@ def cmd_run_lifecycle(args: argparse.Namespace) -> int:
     else:
         print(f"unknown lifecycle action: {action}", file=sys.stderr)
         return EXIT_USAGE
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_lifecycle_summary(action, data, trial_id=args.trial_id or "")
     return EXIT_OK
 
 
@@ -912,6 +953,22 @@ def cmd_benchmarks_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_benchmark_summary(data: dict[str, Any]) -> None:
+    """One registered benchmark version: what it is and what it contains."""
+    benchmark = data.get("benchmark") or {}
+    version = data.get("version") or {}
+    _print_fields(
+        {
+            "benchmark": version.get("benchmark_version_id"),
+            "name": f"{benchmark.get('name')}@{version.get('version')}",
+            "verifier": version.get("verifier_mode"),
+            "tasks": f"{version.get('task_count')} tasks",
+            "health": version.get("health"),
+            "license": benchmark.get("license"),
+        }
+    )
+
+
 def cmd_benchmarks_register(args: argparse.Namespace) -> int:
     client = _client(args)
     body = {
@@ -930,7 +987,10 @@ def cmd_benchmarks_register(args: argparse.Namespace) -> int:
     if args.image_namespace:
         body["image_namespace"] = args.image_namespace
     data = client.post("/benchmarks:register", body, key=f"register-{args.name}")
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_benchmark_summary(data)
     return EXIT_OK
 
 

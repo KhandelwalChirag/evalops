@@ -292,7 +292,10 @@ Paginated trial list with state, verdict, failure class, cost, evidence refs.
 
 ### `GET /runs/{id}/events`
 
-Paginated event log. `after_seq`, `kind`, `trial_id` filters.
+Paginated event log. `after_seq`, `kind`, `trial_id` filters. By default `limit`
+windows forward from the cursor (oldest first); `tail=1` returns the newest
+`limit` events instead — still oldest first — for callers that need the current
+event rather than the beginning of the run.
 
 ### `GET /runs/{id}/stream`
 

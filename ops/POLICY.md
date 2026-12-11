@@ -41,11 +41,70 @@ A PR may merge only when all of the following are true:
    - Branch protection enforces `local-ci` only, so the hosted gate is the
      merge path's job, not GitHub's; nothing green about `local-ci` stands in
      for it.
+   - A green whose base moved while it was measured is never merged, and it is
+     not a dead end either. `master` is `strict`, a gate is 15-23 min and master
+     moves every ~20-30 min, so the head a gate started on is routinely BEHIND
+     when the gate ends. The sweep then re-runs `update-branch` -> gate -> merge
+     for that same PR inside the pass that already holds the lock
+     (`LOCAL_CI_MAX_ATTEMPTS`, default 2), and the status that authorises the
+     merge is always one posted on the head the update produced. Discarding the
+     staled green and ending the pass -- the behaviour before t_00d8fef7 -- made
+     a nightly report PR wait for a human to run `update-branch` by hand.
 2. `lead` reviewed the diff against the card's acceptance criteria.
 3. For trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox),
    `qa` also reviewed and a test proves the invariant.
 4. No `needs-human` label and no open blocking comment.
 5. The PR is small enough to review: under ~400 changed lines, one concern.
+
+### Rule 2/3's evidence is a verdict comment, because a formal approval cannot exist here
+
+Every PR in this repo is authored by the one GitHub account the fleet
+authenticates as, so GitHub refuses a review verdict from that same account:
+
+```
+$ gh pr review 169 --approve
+failed to create review: GraphQL: Review Can not approve your own pull request
+```
+
+`--request-changes` fails the same way. `reviewDecision` is therefore
+permanently `""` and is **never evidence** — no gate, script, prompt or report
+may read it, and no reviewer is told to run `--approve`. The earlier records
+that said `qa APPROVED #205 / #210` were review *comments*; they are real
+reviews, but not formal approvals.
+
+The review of record is a **verdict comment**: a review whose body carries this
+line, naming the reviewer role, the verdict and the exact head SHA the reviewer
+read.
+
+```
+review-verdict: reviewer=qa verdict=approve head=<40-hex>
+```
+
+- `verdict` is `approve` or `changes-requested`; `reviewer` is one of `lead`,
+  `qa`, `dev1`, `dev2`, `chief`. A marker naming another head reviewed *that*
+  revision and authorises nothing here, so a push after the review needs a new
+  sign-off.
+- The **newest** verdict on a head governs: a `changes-requested` posted after
+  an `approve` revokes it, and an `approve` after one is the rework sign-off.
+- A card note is not bound to a revision, so it decides only when the head
+  carries no verdict comment of its own: a rebased head does not inherit round
+  1's "request changes — rebase", which no marker could ever clear.
+- Rule 3's trust-sensitive paths need `qa`'s newest verdict on the head, marker
+  included: a `lead` marker alone is `missing-qa`, and qa's newest
+  `changes-requested` is a refusal whatever anyone else posted.
+- `ops/bin/review-sign <pr> --reviewer <role> --verdict <approve|changes-requested>
+  --body-file <file>` posts it (`gh pr review --comment`, never `--approve`) and
+  refuses a head that moved while posting. `ops/bin/review-evidence.py <head-sha>
+  <board-db>` reads the marker (plus an `APPROVED` review, if a separate reviewer
+  credential ever exists, and an approving card note) and prints the verdict and
+  the reason, so rules 2 and 3 are a machine-checkable record instead of prose an
+  auditor has to believe.
+- A **dedicated reviewer credential** (a separate bot account, or a fine-grained
+  PAT for one) would make a formal `APPROVED` review possible and would be the
+  record's long-term shape. It is a credentials decision, which is the human's
+  (Escalation), so it is an upgrade to make deliberately — not a precondition
+  for rules 2/3, and never a reason to leave a reviewer's instruction
+  unsatisfiable in the meantime.
 
 If `local-ci` cannot run because the host is unavailable, the card uses a
 `local-only` contract and `lead` must run the equivalent gates locally and
@@ -183,6 +242,23 @@ prompt.
   prevent: it produces non-squash history, duplicate review comments, and
   "already merged" races. Anything that needs a second actor must wait for the
   lock, not work around it.
+- The `local-ci` lock (`/tmp/benchy-local-ci.lock`) is a lock on the **local
+  suite**, not on a landing pass. A pass that has to wait for the hosted `ci`
+  run — 20–30 minutes on this host — waits **outside** it: hosted green first,
+  then take the lock, re-check the head SHA and that master is still an ancestor
+  of it (GitHub's `mergeStateStatus` is not `BEHIND`), gate, `merge
+  --match-head-commit`, release. A pass that takes the lock before the hosted
+  wait starves the 10-minute `local-ci-sweep` cron, the designated gate owner:
+  on 2026-12-09, 15 consecutive ticks logged `skipped - already running` against
+  a live holder and nothing was gated for four hours (t_94e77611). The order
+  lives in `ops/bin/landing-pass.sh`, never in a per-session `pass-*.sh` written
+  in an agent scratch dir — only a reviewed file can be audited and enforced.
+- Starvation is loud, not silent. `local-ci-sweep.sh` counts consecutive
+  `skipped - already running` ticks; three in a row print
+  `WARNING: N consecutive gate skips; holder pid=<pid> age=<n>s` and write
+  `/tmp/benchy-local-ci.starved`, and the first tick that gets the lock clears
+  both. A single skip is still a normal no-op and still exits 0 — the suite is
+  15 minutes and the cron is 10 — but a run of skips must never be quiet again.
 
 ## Marketing policy
 
@@ -206,6 +282,9 @@ ops task.
 ## Host availability
 
 This box is a laptop that sleeps, and nothing in the repo can run while it does.
+It is also a box whose scheduler only starts at an interactive logon (item 5), so
+a reboot costs the schedule exactly as much as a sleep does — and a schedule has
+to survive both.
 On 2026-12-09 23:28 IST it went down until 2026-12-10 17:36 IST — **18 h 08 m**,
 a lid close / hibernate, not power-plan drift (`STANDBYIDLE` is already `0` on AC
 and DC, so no setting in this repo could have prevented it). The cost: the 06:00,
@@ -248,6 +327,47 @@ here pretends to keep the box up. What the schedule owes instead:
    nothing — the evening fire ran on time with one set for 23 h — but the job's
    record then no longer says whether its send landed, which is the thing that
    must stay true.
+5. **A reboot is not a sleep, and the scheduler's own absence is measured too.**
+   Measured 2026-12-11 (`t_33fb43ef`): the box shut down 03:09:42 and booted
+   03:11:35 (Kernel-General 13→12; `net statistics workstation` agrees, "since
+   03:11:47"), the last execution was 03:05:25 and the next one 11:08:21 — **8 h
+   03 m with the OS up** and no Power-Troubleshooter event anywhere, so item 3's
+   detector found nothing to name. The ledgers counted the loss: `cron-fire-guard`
+   `missed ×96`, `local-ci-sweep` ×48, `benchy-watchdog` ×32, `chief-morning`
+   `missed ×1 (collapsed into one catch-up run)` at 11:08, `lead-review` ×1
+   collapsed, `lead-shift` ×1 dropped (`catch_up: false`).
+
+   **The start path is a logon item, not a boot task.** The gateway is started by
+   `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Hermes_Gateway.vbs`,
+   which re-runs `%LOCALAPPDATA%\hermes\gateway-service\Hermes_Gateway.vbs`
+   (`python -m hermes_cli.main gateway run`). There is **no** scheduled task
+   (`schtasks /query` lists 314, none of them Hermes), **no** `Run` key entry and
+   **no** service. Startup-folder items fire at interactive logon, so on 12-11 the
+   schedule resumed when a human logged in: `explorer.exe` started 11:06:08 and
+   the gateway 11:07:30, **7 h 55 m after the boot**. Every reboot therefore costs
+   the schedule the time until somebody logs in, and that is what stranded PR
+   #196's `local-ci` gate at 03:23.
+
+   **It cannot be made boot-start from here, and the reason is not a missing
+   script.** A boot-time task needs elevation (this agent runs unelevated — the
+   Security log answers `Access is denied`), and a stored-credential task or
+   `AutoAdminLogon` needs the account password, which is a human credential
+   decision. A `SYSTEM` boot task is not an alternative either: the gateway's
+   workers shell into WSL, Docker Desktop and `gh`, all of which are per-user and
+   per-session, so a session-0 gateway would start and then fail every card —
+   worse than absent, because it looks alive. Both routes are the human's call and
+   are recorded as such on a `blocked` card; until one is taken, **the gap is
+   expected, named and detected**, not pretended away:
+   `ops/bin/host-availability.sh` now measures the OS-up window against every
+   profile's execution ledger (boot from Kernel-General, minus measured sleeps,
+   minus the time the box was off) and names "Scheduler absent …" in the same
+   `## Host availability` block; the watchdog reports the same line in the chat
+   **once per closed gap** and then stays quiet (a finished outage repeated every
+   15 minutes is the noise this detector exists to replace), while a gap that is
+   still open is announced on every tick as `absent NOW since <HH:MM>`. A window
+   is only named when the boot time is known, so "the scheduler was absent" is
+   never claimed for "the box was off", and a sleep that covers the window stays
+   item 3's finding.
 
 If the human wants the box to stay awake instead, that is a human decision and it
 is written here *before* any job starts relying on it. Until then, a schedule
