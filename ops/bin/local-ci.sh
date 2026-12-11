@@ -140,6 +140,48 @@ post_status() {
     -f description="$desc" -f target_url="$URL" >/dev/null 2>&1 || true
 }
 
+# --- the sandbox reaper (t_350ec0c2) ----------------------------------------
+# Host hygiene from the TERMINAL paths only. The suite runs under `timeout -k`,
+# so a SIGTERM/SIGKILL leaves managed sandbox containers `Up` with nothing to
+# own them: no Python teardown can run, and `benchy clean --containers` refuses
+# running containers by design. A run id that is never re-driven then leaks its
+# sandboxes forever, which is what ops/bin/container-reap.sh owns.
+#
+# The age floor must sit strictly OUTSIDE this gate's own worst case, or the
+# reaper selects a container a live gate still owns: pytest is bounded at
+# PYTEST_TIMEOUT + PYTEST_KILL_AFTER = 2700 + 30 = 2730 s (45.5 min) and the
+# preamble suites are not bounded at all, so 60m is the smallest safe round
+# value. The floor lived at 30m for a pass -- 15.5 minutes INSIDE that bound,
+# so a finishing gate's reaper could take a running gate's sandbox (t_82a6662a).
+# The reaper's own default is the same value, and ops/bin/test-container-reap
+# reads both constants back out of this file and fails if the floor drops below
+# their sum.
+REAP_BIN="$ROOT/ops/bin/container-reap.sh"
+REAP_OLDER_THAN=60m
+reap_sandboxes() {
+  {
+    echo "--- container-reap --older-than $REAP_OLDER_THAN --yes (best effort, after the run) ---"
+    if [ -f "$REAP_BIN" ]; then
+      bash "$REAP_BIN" --older-than "$REAP_OLDER_THAN" --yes 2>&1 || echo "container-reap: failed (ignored)"
+    else
+      echo "container-reap: not installed at $REAP_BIN; nothing to reap"
+    fi
+  } >>"$LOG"
+}
+# One terminal exit point. Defined here, not beside the verdicts, because
+# `interrupted` needs it while the pytest gate is still running -- a SIGTERMed
+# gate leaks exactly the sandboxes this is for. Every path that can have started
+# a suite goes through it: a verdict (0/1), a voided run (3) and a signal (143).
+# A path that calls `exit` directly never reaps, and those two did exactly that
+# on 1f5fb634 (the pre-suite exit-2 paths cannot own a sandbox, so they stay
+# plain exits). Its failure is logged and never allowed to change the verdict;
+# resolved from LOCAL_CI_ROOT so a copied gate or a test root without the script
+# simply skips.
+finish() {
+  reap_sandboxes
+  exit "$1"
+}
+
 # A terminate (cron/runner bound, `kill -TERM`) must not strand the PR on the
 # `pending` posted below. Bash defers a trap while a foreground child runs, so
 # the gates are launched in the background and reaped with `wait`, which a
@@ -160,7 +202,7 @@ interrupted() {
     post_status error "local gates interrupted by signal (${SHA:0:12})"
     echo "INTERRUPTED PR #$PR $SHA"
   fi
-  exit 143
+  finish 143
 }
 trap interrupted TERM INT HUP
 
@@ -350,6 +392,15 @@ elif ! run_gate "fireselftest" env -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAU
   # it goes before the 12-minute pytest gate. An unavailable suite is a red gate,
   # never a skip.
   FAILED="fireselftest"
+elif ! run_gate "reapelftest" bash ops/bin/test-container-reap; then
+  # ops/bin/test-container-reap is the acceptance suite for the post-verdict
+  # sandbox reaper (t_350ec0c2). That reaper runs unattended against the LIVE
+  # Docker daemon after every gate, so a regression there can remove a running
+  # container: it must cost the PR its green, not wait for a human to run the
+  # suite. Every case puts a fake `docker` first on PATH -- no daemon, no repo,
+  # no network -- and it takes seconds, so it goes before the 12-minute pytest
+  # gate. An unavailable suite is a red gate, never a skip.
+  FAILED="reapelftest"
 elif ! run_gate "hostselftest" env -u HOSTAVAIL_OPS_ROOT -u HOSTAVAIL_WEVTUTIL \
     -u HOSTAVAIL_MIN_GAP -u HOSTAVAIL_MAX_EVENTS -u WATCHDOG_HOSTAVAIL \
     -u HOSTAVAIL_MIN_SCHED_GAP -u HOSTAVAIL_HERMES_HOME -u HOSTAVAIL_LOOKBACK_DAYS \
@@ -429,7 +480,7 @@ if [ -n "$NEW_SHA" ] && [ "$NEW_SHA" != "$SHA" ]; then
   echo "$MOVED" >>"$LOG"
   post_status error "$MOVED"
   echo "STALE PR #$PR $SHA -> $NEW_SHA"
-  exit 3
+  finish 3
 fi
 
 if [ -n "$TIMED_OUT" ]; then
@@ -446,7 +497,7 @@ Full log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`
 $TAIL
 \`\`\`" >/dev/null 2>&1 || true
   echo "TIMEOUT PR #$PR $SHA after ${TIMED_OUT}s in $FAILED"
-  exit 1
+  finish 1
 elif [ -z "$FAILED" ]; then
   post_status success "local gates: suites + pytest + security passed (${SHA:0:12})"
   "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] green
@@ -454,7 +505,7 @@ elif [ -z "$FAILED" ]; then
 \`local-ci\` passed on \`${SHA:0:12}\`: suite self-tests (lock, sweep, guard) + full \`pytest -q\` + \`scripts/security_audit.py\`.
 Log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`" >/dev/null 2>&1 || true
   echo "GREEN PR #$PR $SHA"
-  exit 0
+  finish 0
 else
   post_status failure "local gates failed: $FAILED (${SHA:0:12})"
   TAIL=$(tail -n 30 "$LOG" 2>/dev/null | sed 's/`/\\`/g')
@@ -466,5 +517,5 @@ else
 $TAIL
 \`\`\`" >/dev/null 2>&1 || true
   echo "RED PR #$PR $SHA at $FAILED"
-  exit 1
+  finish 1
 fi
