@@ -18,9 +18,11 @@
 #   4. on green, merge immediately and end the pass: a second gate in the same
 #      pass would be staled by the first green's own merge;
 #   5. if the head falls BEHIND between gate start and green, discard the result
-#      (`stale-green discarded <sha>`), do not merge, and re-pick next pass.
-#      A staled green is never reported as "waiting on CI" -- that is what hid
-#      the deadlock.
+#      (`stale-green discarded <sha>`) and never merge it, then retry the same
+#      PR from step 2 inside this pass -- LOCAL_CI_MAX_ATTEMPTS, default 2 --
+#      while the lock is still held. The retry re-gates the NEW head, so a green
+#      measured before the update is never the one that merges. A staled green
+#      is never reported as "waiting on CI" -- that is what hid the deadlock.
 #
 # The suite takes ~15 min, longer than this 10-min cron, so an overlapping tick
 # is normal and must be a silent no-op: the cron wrapper reports any non-zero
@@ -212,18 +214,36 @@ else:
 # microsecond of the head race; hosted_authorises closes the one that mattered
 # (t_cb33cb6e: PR #95 merged on `local-ci` alone while its hosted `docker` job
 # was red, which ops/POLICY.md rule 1 has forbidden since t_6764707c).
+#
+# Returns 0 merged; 2 the green is stale (the head moved, or the branch is
+# DIRTY: never merged, and not ours to retry); 5 the base moved (the head is
+# still this SHA but BEHIND -- re-update and re-gate); 1 every pre-check passed
+# and GitHub still refused the merge -- under `strict` protection the ordinary
+# outcome for a head that was current a moment ago -- and 4 not ours to retry
+# (the hosted gate refused). The caller re-updates and re-gates on 1 or 5, so a
+# green that cannot merge is not a dead end (t_00d8fef7).
 merge_pr() {
   local pr="$1" sha="$2" view got gstate
   view=$(view_pr "$pr"); got=${view%% *}; gstate=${view#* }
-  if [ "$got" != "$sha" ] || [ "$gstate" = BEHIND ] || [ "$gstate" = DIRTY ]; then
+  if [ "$got" != "$sha" ]; then
     log "stale-green discarded $sha"
-    return 0
+    return 2
   fi
-  if ! hosted_authorises "$pr" "$sha"; then return 0; fi
+  if [ "$gstate" = BEHIND ]; then
+    log "stale-green discarded $sha"
+    return 5
+  fi
+  if [ "$gstate" = DIRTY ]; then
+    log "stale-green discarded $sha"
+    return 2
+  fi
+  if ! hosted_authorises "$pr" "$sha"; then return 4; fi
   if gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then
     log "merged PR #$pr at ${sha:0:12} -- authorised by $HOSTED_WHY"
+    return 0
   else
-    log "merge failed for PR #$pr at ${sha:0:12}; re-pick next pass"
+    log "merge failed for PR #$pr at ${sha:0:12}; the base moved under the green, retrying"
+    return 1
   fi
 }
 
@@ -316,18 +336,57 @@ rows = [r for r in rows
 rows.sort(key=lambda r: r.get("updatedAt") or "")
 print("\n".join(str(r.get("number")) for r in rows))' 2>/dev/null) || exit 0
 
-for PR in $PICKS; do
+# How many times one pass may re-run the update -> gate -> merge sequence for
+# the SAME PR when the base moves under a gate it just paid for.
+#
+# Why a bounded retry and not discard-and-re-pick (t_00d8fef7): `master`
+# requires an up-to-date branch (strict), a gate takes 15-23 min on this host and
+# master moves every ~20-30 min, so a head that was current when its gate
+# started is routinely BEHIND when the gate ends. The old path logged
+# `stale-green discarded`, ended the pass, and the next pass re-picked whatever
+# was oldest -- usually a different PR -- so the head that had just paid for a
+# full suite lost its turn and a nightly report PR needed a human to run
+# `gh api update-branch` by hand. Retrying under the lock the pass already holds
+# costs one more gate and keeps the measured green in play; the merge itself
+# still re-reads the head, so a green from before an update is never merged.
+MAX_ATTEMPTS="${LOCAL_CI_MAX_ATTEMPTS:-2}"
+case "$MAX_ATTEMPTS" in
+  ''|*[!0-9]*|0) MAX_ATTEMPTS=2 ;;
+esac
+
+# attempt_pr <pr> <attempt>: one locked run of update -> gate -> merge for one
+# candidate. Returns
+#   0 = the pass is over (merged, or the head is the author's to fix),
+#   4 = this PR is not actionable in this pass (the caller tries the next one),
+#   3 = the head was re-staled under a green we measured; the caller re-runs
+#       this PR (bounded) while the pass still holds the lock,
+#   other = infra error; the caller exits with it.
+attempt_pr() {
+  local PR="$1" attempt="$2"
+  local VIEW SHA MSTATE STATE out rc NEW NEWSHA GOT GSTATE mrc forced=0
   VIEW=$(view_pr "$PR"); SHA=${VIEW%% *}; MSTATE=${VIEW#* }
   # Empty or malformed answer: do not guess a SHA.
-  if [ -z "$SHA" ] || [ "$SHA" = "$VIEW" ]; then continue; fi
+  if [ -z "$SHA" ] || [ "$SHA" = "$VIEW" ]; then return 4; fi
 
   # Step 2: never gate a BEHIND head -- its green dies the moment anything
   # merges. Update first, then gate the head GitHub made.
-  if [ "$MSTATE" = BEHIND ]; then
-    log "PR #$PR head ${SHA:0:12} is BEHIND; update-branch first"
+  #
+  # A retry (attempt >= 2) forces that update whatever the enum says. The first
+  # attempt ended on a head that could not merge after a full gate, and the enum
+  # is a cache: it has been observed UNKNOWN and BLOCKED on heads that were
+  # several commits behind (t_96bf89e5, and #166 read BLOCKED while its green
+  # could not merge). Re-reading a stale enum and doing nothing is how a green
+  # head with a stale base stayed a dead end.
+  [ "$attempt" -gt 1 ] && forced=1
+  if [ "$MSTATE" = BEHIND ] || [ "$forced" = 1 ]; then
+    if [ "$forced" = 1 ]; then
+      log "PR #$PR head ${SHA:0:12}: retry $attempt/$MAX_ATTEMPTS forces the base update (enum was $MSTATE)"
+    else
+      log "PR #$PR head ${SHA:0:12} is BEHIND; update-branch first"
+    fi
     if ! gh pr update-branch "$PR" >/dev/null 2>&1; then
       log "PR #$PR update-branch failed; re-pick next pass"
-      exit 0
+      return 0
     fi
     # update-branch is queued server-side; wait for the new head instead of
     # gating the stale one out of impatience.
@@ -340,7 +399,7 @@ for PR in $PICKS; do
     NEWSHA=${NEW%% *}
     if [ -z "$NEWSHA" ] || [ "$NEWSHA" = "$SHA" ]; then
       log "PR #$PR update-branch produced no new head; re-pick next pass"
-      exit 0
+      return 0
     fi
     log "PR #$PR updated ${SHA:0:12} -> ${NEWSHA:0:12}"
     SHA=$NEWSHA; MSTATE=${NEW#* }
@@ -355,24 +414,34 @@ for PR in $PICKS; do
     # run is not a measurement, so that head falls through and is re-gated.
     pending|failure|'?')
       log "PR #$PR head ${SHA:0:12}: local-ci is $STATE; not gating"
-      continue ;;
+      return 4 ;;
     # Two `error` runs on one SHA means re-gating loops: stop retrying and
     # leave the head for a human/agent (t_33fbea74).
     gate-error-loop)
       log "PR #$PR head ${SHA:0:12} gate-error-loop: 2 consecutive errors; not gating"
-      continue ;;
+      return 4 ;;
   esac
 
   if [ "$STATE" = success ]; then
     log "PR #$PR head ${SHA:0:12} already green; merging"
-    merge_pr "$PR" "$SHA"
-    exit 0
+    merge_pr "$PR" "$SHA"; mrc=$?
+    case "$mrc" in
+      0) return 0 ;;
+      # GitHub refused a merge whose pre-checks passed, or the head is BEHIND at
+      # merge time: that green can never merge where it stands. Re-update and
+      # re-gate in this pass instead of logging "re-pick next pass" and
+      # repeating the same refusal on every tick (t_00d8fef7). A head that moved
+      # or conflicts is the author's, not the base's: end the pass (#91).
+      1|5) log "PR #$PR head ${SHA:0:12}: green unusable (merge rc=$mrc); retrying under the base update"
+           return 3 ;;
+      *) return 0 ;;
+    esac
   fi
 
   # A head whose hosted run is red in a way the exception does not cover cannot
   # merge even if this gate goes green, so refuse it before spending ~15 minutes
   # of host time (t_cb33cb6e). The merge itself re-decides on the head it merges.
-  if hosted_red_refusal "$PR" "$SHA"; then continue; fi
+  if hosted_red_refusal "$PR" "$SHA"; then return 4; fi
 
   # Step 3+4: gate under this pass's lock, then merge in the same pass.
   log "PR #$PR head ${SHA:0:12} has no usable local-ci status; gating"
@@ -384,7 +453,7 @@ for PR in $PICKS; do
   # the exit code alone -- rc=2 also covers usage and fork PRs.
   if [ "$rc" = 2 ] && printf '%s' "$out" | grep -q "already running"; then
     echo "local-ci: another sweep holds the lock; skipping"
-    exit 0
+    return 0
   fi
   # A red suite is a RESULT, not a crash: local-ci.sh has already recorded it as
   # a `local-ci` commit status on the head SHA and written the log. Exiting 1
@@ -394,7 +463,7 @@ for PR in $PICKS; do
   # it because the recorded status is `failure`.
   if [ "$rc" = 1 ]; then
     log "PR #$PR RED on ${SHA:0:12}; result recorded, not merging"
-    exit 0
+    return 0
   fi
   # rc=3 is "head moved during the run" -- a race with whoever pushed, not an
   # infra fault. The gate already wrote the truth on the head it ran; record the
@@ -402,21 +471,54 @@ for PR in $PICKS; do
   # 3 made the cron report "Script exited with code 3" for a normal race.
   if [ "$rc" = 3 ]; then
     log "PR #$PR head moved during the gate; re-pick next pass"
-    exit 0
+    return 0
   fi
   if [ "$rc" != 0 ]; then
     log "PR #$PR gate failed (rc=$rc); not merging"
-    exit "$rc"
+    return "$rc"
   fi
   # Step 5: the green is only usable if the head did not move and is not BEHIND
-  # now -- another actor's merge re-stales it while the gate runs.
+  # now -- another actor's merge re-stales it while the gate runs. A head that
+  # moved because its author pushed is a race with that author (#91: end the
+  # pass), but a head that is still this SHA and BEHIND lost only its base, and
+  # that is exactly the case a locked retry can still land (t_00d8fef7).
   VIEW=$(view_pr "$PR"); GOT=${VIEW%% *}; GSTATE=${VIEW#* }
-  if [ "$GOT" != "$SHA" ] || [ "$GSTATE" = BEHIND ]; then
+  if [ "$GOT" != "$SHA" ]; then
     log "stale-green discarded $SHA"
-    exit 0
+    return 0
   fi
-  merge_pr "$PR" "$SHA"
-  exit 0
+  if [ "$GSTATE" = BEHIND ]; then
+    log "stale-green discarded $SHA"
+    return 3
+  fi
+  merge_pr "$PR" "$SHA"; mrc=$?
+  case "$mrc" in
+    0) return 0 ;;
+    1|5) log "PR #$PR head ${SHA:0:12}: green unusable (merge rc=$mrc); retrying under the base update"
+         return 3 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Drive the pass: one candidate at a time, and a bounded number of locked
+# attempts at that candidate when the base moves under a green we measured.
+for PR in $PICKS; do
+  ATTEMPT=1
+  while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+    attempt_pr "$PR" "$ATTEMPT"; rc=$?
+    case "$rc" in
+      0) exit 0 ;;
+      4) break ;;
+      3)
+        if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+          log "PR #$PR: ${ATTEMPT} locked attempt(s) each ended on a head that could not merge; re-pick next pass"
+          exit 0
+        fi
+        log "PR #$PR: attempt $ATTEMPT/$MAX_ATTEMPTS ended on a green that could not merge; updating and re-gating in this pass (lock held)"
+        ATTEMPT=$((ATTEMPT + 1)) ;;
+      *) exit "$rc" ;;
+    esac
+  done
 done
   # Idle ticks are the common case (drafts only, or everything freshly gated).
   # Record it but keep it off the chat: a 10-minute cron announcing "nothing to do"

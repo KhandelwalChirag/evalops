@@ -388,8 +388,20 @@ case "$cmd" in
   "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
   "pr update-branch")
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
-    cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
-  "pr merge") exit 0 ;;
+    # The nth update of a pass may produce its own new head, so one case can
+    # drive two consecutive updates in a single pass (t_00d8fef7). Cases that
+    # only ever update once keep using view.updated.json.
+    n=$(cat "$FAKE_STATE/ub.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_STATE/ub.n"
+    if [ -f "$FAKE_STATE/view.updated$n.json" ]; then
+      cp "$FAKE_STATE/view.updated$n.json" "$FAKE_STATE/view.json"
+    else
+      cp "$FAKE_STATE/view.updated.json" "$FAKE_STATE/view.json" 2>/dev/null || exit 1
+    fi ;;
+  "pr merge")
+    # merge.fail.once is GitHub refusing a merge whose head went out of date
+    # under `strict` protection; the next attempt is accepted.
+    if [ -f "$FAKE_STATE/merge.fail.once" ]; then rm -f "$FAKE_STATE/merge.fail.once"; exit 1; fi
+    exit 0 ;;
   # The hosted gate (t_cb33cb6e) asks for the `ci` run on the exact head SHA and
   # its jobs. This case is about BEHIND/stale handling, so an unseeded head gets
   # a green hosted run by default; the hosted-gate cases have their own stub.
@@ -429,7 +441,14 @@ printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
 if [ -d "$LOCAL_CI_LOCK" ]; then echo lock-present >> "$FAKE_LOCK_LOG"; else echo no-lock >> "$FAKE_LOCK_LOG"; fi
 sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "$FAKE_STATE/view.json" 2>/dev/null | head -1 >> "$FAKE_GATE_SHA_LOG"
 [ -f "$FAKE_STATE/gate.red" ] && exit 1
-if [ -f "$FAKE_STATE/view.after.json" ]; then cp "$FAKE_STATE/view.after.json" "$FAKE_STATE/view.json"; fi
+# The nth gate of a pass may leave a different merge state behind it, so one
+# case can stale the first gate and leave the second current (t_00d8fef7).
+n=$(cat "$FAKE_STATE/gate.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_STATE/gate.n"
+if [ -f "$FAKE_STATE/view.after$n.json" ]; then
+  cp "$FAKE_STATE/view.after$n.json" "$FAKE_STATE/view.json"
+elif [ -f "$FAKE_STATE/view.after.json" ]; then
+  cp "$FAKE_STATE/view.after.json" "$FAKE_STATE/view.json"
+fi
 exit 0
 GATESTUB
   chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/git" "$S/bin/gate"
@@ -441,6 +460,9 @@ GATESTUB
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" \
       FAKE_LOCK_LOG="$S/lock.state" bash "$SWEEP"
   }
+  # sweep2max <n>: the same pass with an explicit retry budget, so the bound
+  # itself can be asserted (t_00d8fef7).
+  sweep2max() { LOCAL_CI_MAX_ATTEMPTS="$1" sweep2; }
   reset2() {
     rm -rf "$ST" "$S/lock" "$S/sweep.log"
     mkdir -p "$ST"; : > "$S/gh.calls"; : > "$S/gate.calls"; : > "$S/gate.sha"; : > "$S/lock.state"
@@ -452,6 +474,8 @@ GATESTUB
   local H_BEHIND=4444444444444444444444444444444444444444
   local H_UPD=5555555555555555555555555555555555555555
   local H_RED=6666666666666666666666666666666666666666
+  local H_UPD2=7777777777777777777777777777777777777777
+  local H_GREEN2=8888888888888888888888888888888888888888
 
   echo "  a) a BEHIND head is updated first and only the new head is gated"
   # Two actionable PRs: the pass must gate the first and end, never start a
@@ -485,18 +509,83 @@ GATESTUB
   check_has green-merge "pr merge 102" "$(cat "$S/gh.calls")"
   check_has green-merge-match-head "--match-head-commit $H_GREEN" "$(cat "$S/gh.calls")"
 
-  echo "  c) a green whose head fell BEHIND during the gate is discarded, not merged"
+  echo "  c) a green staled by a base move is re-updated and re-gated in the same pass"
+  # The measured dead end (t_00d8fef7): a gate takes 15-23 min and master moves
+  # every ~20-30 min, so a head that was current when its gate started is BEHIND
+  # when it ends. The pass used to discard that green and end, and the next pass
+  # re-picked another PR -- the head that had just paid for a full suite lost its
+  # turn. It must instead update the branch again and re-gate the NEW head while
+  # it still holds the lock, and it must never merge the green that predates the
+  # update.
   reset2
   printf '[{"number":103,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
   printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_BEHIND" > "$ST/view.json"
-  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD" > "$ST/view.updated.json"
-  # A neighbouring merge lands while the gate runs: the gated head is BEHIND now.
-  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_UPD" > "$ST/view.after.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD" > "$ST/view.updated1.json"
+  # A neighbouring merge lands while the first gate runs: that head is BEHIND now.
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_UPD" > "$ST/view.after1.json"
+  # The retry's own update, and a second gate that ends on a current head.
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD2" > "$ST/view.updated2.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD2" > "$ST/view.after2.json"
   out=$(sweep2); rc=$?
   check stale-exit 0 "$rc"
   check_has stale-green-message "stale-green discarded $H_UPD" "$out"
   check_has stale-green-log "stale-green discarded $H_UPD" "$(cat "$S/sweep.log" 2>/dev/null)"
-  check stale-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has stale-retry-log "attempt 1/2 ended on a green that could not merge" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check stale-gated-twice 2 "$(grep -c . "$S/gate.calls")"
+  check stale-first-gate-head "$H_UPD" "$(sed -n 1p "$S/gate.sha")"
+  check stale-second-gate-head "$H_UPD2" "$(sed -n 2p "$S/gate.sha")"
+  check stale-updated-twice 2 "$(grep -c 'pr update-branch 103' "$S/gh.calls")"
+  # The safety property: the green measured before the update is never merged.
+  check stale-old-green-not-merged 0 "$(grep -c -- "--match-head-commit $H_UPD\$" "$S/gh.calls")"
+  check_has stale-retry-merge "--match-head-commit $H_UPD2" "$(cat "$S/gh.calls")"
+  check stale-behind-head-never-gated 0 "$(grep -c "$H_BEHIND" "$S/gh.calls")"
+  [ -d "$S/lock" ] && slk=present || slk=gone
+  check stale-lock-released gone "$slk"
+
+  echo "  f) a merge GitHub refuses on a green head is retried after the base update"
+  # The enum can say BLOCKED/CLEAN while the head is out of date (#166 read
+  # BLOCKED with an unmountably stale green), so the merge itself is the only
+  # honest signal. A refusal must fall into the update+gate path instead of
+  # being retried identically on every tick forever.
+  reset2
+  printf '[{"number":104,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_GREEN2" > "$ST/view.json"
+  printf '[{"context":"local-ci","state":"success","created_at":"2026-12-03T01:00:00Z"}]\n' > "$ST/statuses.$H_GREEN2.json"
+  : > "$ST/merge.fail.once"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD2" > "$ST/view.updated1.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD2" > "$ST/view.after1.json"
+  out=$(sweep2); rc=$?
+  check merge-refused-exit 0 "$rc"
+  check_has merge-refused-log "green unusable (merge rc=1)" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has merge-refused-updated "pr update-branch 104" "$(cat "$S/gh.calls")"
+  check merge-refused-gated-once 1 "$(grep -c . "$S/gate.calls")"
+  check merge-refused-gate-head "$H_UPD2" "$(sed -n 1p "$S/gate.sha")"
+  check_has merge-refused-final "--match-head-commit $H_UPD2" "$(cat "$S/gh.calls")"
+
+  echo "  g) the retry is bounded: LOCAL_CI_MAX_ATTEMPTS=1 keeps the old one-gate pass"
+  reset2
+  printf '[{"number":108,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"BEHIND","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_BEHIND" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD" > "$ST/view.updated1.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"BEHIND"}\n' "$H_UPD" > "$ST/view.after1.json"
+  out=$(sweep2max 1); rc=$?
+  check bounded-exit 0 "$rc"
+  check bounded-gate-once 1 "$(grep -c . "$S/gate.calls")"
+  check bounded-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
+  check_has bounded-log "1 locked attempt(s) each ended on a head that could not merge" "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  h) a head pushed during the gate is still a race, not a retry"
+  # #91: the author moved the head. Re-gating it in the same pass would spend a
+  # second suite on a branch nobody has reviewed at that SHA.
+  reset2
+  printf '[{"number":109,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_OLD" > "$ST/view.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$H_UPD" > "$ST/view.after1.json"
+  out=$(sweep2); rc=$?
+  check moved-exit 0 "$rc"
+  check moved-gate-once 1 "$(grep -c . "$S/gate.calls")"
+  check moved-no-update 0 "$(grep -c 'pr update-branch' "$S/gh.calls")"
+  check moved-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
 
   echo "  d) the gate never releases the pass lock"
   # The sweep hands its lock identity down instead of having the gate take it

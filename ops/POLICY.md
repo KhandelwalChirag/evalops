@@ -41,6 +41,15 @@ A PR may merge only when all of the following are true:
    - Branch protection enforces `local-ci` only, so the hosted gate is the
      merge path's job, not GitHub's; nothing green about `local-ci` stands in
      for it.
+   - A green whose base moved while it was measured is never merged, and it is
+     not a dead end either. `master` is `strict`, a gate is 15-23 min and master
+     moves every ~20-30 min, so the head a gate started on is routinely BEHIND
+     when the gate ends. The sweep then re-runs `update-branch` -> gate -> merge
+     for that same PR inside the pass that already holds the lock
+     (`LOCAL_CI_MAX_ATTEMPTS`, default 2), and the status that authorises the
+     merge is always one posted on the head the update produced. Discarding the
+     staled green and ending the pass -- the behaviour before t_00d8fef7 -- made
+     a nightly report PR wait for a human to run `update-branch` by hand.
 2. `lead` reviewed the diff against the card's acceptance criteria.
 3. For trust-sensitive paths (verifier, evidence, gateway, auth, cost, sandbox),
    `qa` also reviewed and a test proves the invariant.
