@@ -318,6 +318,96 @@ def test_install_without_git_metadata_is_stamped_unstamped(tmp_path):
     assert stamp["version"]
 
 
+def _foreign_repo_with_source_tree(base: Path) -> tuple[Path, str]:
+    """A git-managed home holding an unpacked sdist: a tree, not a checkout.
+
+    The enclosing repository is real and committed, but the source tree inside
+    it has no ``.git`` of its own — the shape a wheel built from an sdist
+    unpacked into a home directory (or any repository) takes.
+    """
+    foreign = base / "git-managed-home"
+    source = foreign / "unpacked-sdist"
+    (source / "benchy").mkdir(parents=True)
+    (source / "setup.py").write_text("# sdist\n", encoding="utf-8")
+    (source / "benchy" / "__init__.py").write_text(
+        '__version__ = "2.1.0"\n', encoding="utf-8"
+    )
+    (foreign / "notes.txt").write_text("x\n", encoding="utf-8")
+    _git(foreign, "init", "-q", "-b", "master")
+    _git(foreign, "add", "notes.txt", "unpacked-sdist")
+    _git(foreign, "commit", "-qm", "unpacked")
+    return source, _git(foreign, "rev-parse", "HEAD")
+
+
+def test_a_source_tree_inside_a_foreign_repo_is_not_stamped_with_its_head(
+    tmp_path,
+):
+    """``git -C`` walks up: an enclosing repository is not this tree's checkout.
+
+    ``setup.py`` stamps ``ROOT`` — the tree being built. An sdist unpacked into a
+    git-managed home is not a checkout, so asking git there answers with the
+    *containing* repository's HEAD: a confident, wrong attribution that the
+    stamp's own contract forbids (``commit`` is ``None`` when the source is not a
+    git checkout) and that ``/health`` would report as ``stamped``
+    (t_3b03bbd4, the build-time half of #206).
+    """
+    source, foreign_head = _foreign_repo_with_source_tree(tmp_path)
+    # The defect is only reachable because git really does walk up here.
+    assert _git(source, "rev-parse", "HEAD") == foreign_head
+
+    stamp = build_stamp.stamp_for(source)
+
+    assert stamp["commit"] is None
+    assert stamp["dirty"] is None
+    assert stamp["version"]
+    assert foreign_head not in repr(stamp)
+
+
+def test_a_real_checkout_root_still_stamps_its_own_head(tmp_path):
+    """The only layout ``install.sh`` and release builds use keeps its stamp."""
+    checkout = tmp_path / "checkout-fixture"
+    sha = _repo_with_one_commit(checkout)
+
+    stamp = build_stamp.stamp_for(checkout)
+    assert stamp["commit"] == sha
+    assert stamp["dirty"] is False
+
+    (checkout / "a.txt").write_text("changed\n", encoding="utf-8")
+    assert build_stamp.stamp_for(checkout)["commit"] == sha
+    assert build_stamp.stamp_for(checkout)["dirty"] is True
+
+
+def test_a_wheel_built_from_a_tree_inside_a_repo_reports_no_commit(
+    tmp_path, monkeypatch
+):
+    """The build says "I do not know", so the install cannot inherit a wrong SHA.
+
+    ``build_py`` writes the stamp from the source tree; a wheel built in a
+    foreign repository used to ship that repository's commit and every surface
+    that reads the stamp — ``/health`` and ``benchy --version`` — answered
+    ``stamped`` with a commit that does not contain the running package.
+    """
+    source, foreign_head = _foreign_repo_with_source_tree(tmp_path)
+    site_packages = tmp_path / "site-packages"
+    (site_packages / "benchy").mkdir(parents=True)
+
+    written = build_stamp.install_into(site_packages, source)
+    assert written["commit"] is None
+    assert written["dirty"] is None
+    assert foreign_head not in repr(written)
+
+    monkeypatch.setattr(build_info, "PACKAGE_ROOT", site_packages)
+    identity = build_info.build_identity()
+    assert identity["source"] == "unstamped"
+    assert identity["commit"] is None
+    # `executing_identity` is what `/health` answers with, and the version line
+    # is what `benchy --version` prints: neither may name the foreign commit.
+    executing = build_info.executing_identity()
+    assert executing["commit"] is None
+    assert executing["source"] == "unstamped"
+    assert build_info.short_identity() == "unstamped build"
+
+
 def test_a_copied_clean_checkout_is_not_dirty(tmp_path, monkeypatch):
     """``cp -a``/``rsync``/Docker ``COPY`` only invalidate the index stat cache.
 
