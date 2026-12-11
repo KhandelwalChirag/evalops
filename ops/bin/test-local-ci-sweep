@@ -2606,5 +2606,164 @@ else
 fi
 check gate-eveningselftest-between-host-and-pytest yes "$EVEN_ORDER"
 
+# ---------------------------------------------------------------------------
+# 33) test-review-comment-does-not-demote
+# ---------------------------------------------------------------------------
+# The queue must reward readiness, not silence. GitHub bumps a PR's `updatedAt`
+# on ANY comment -- including the bot's own review -- so ordering the queue by
+# it moved a PR to the BACK the moment it was reviewed: approving #153, #158,
+# #145 and requesting changes on #127 at 22:30 on 2026-12-09 pushed all four
+# behind PRs nobody had touched (t_0735cf2c). The key is now the head commit's
+# committer date, which only moves when the head moves: a comment must not
+# change the pick, a push must. Selection (draft, DIRTY, needs-human, fork) is
+# untouched -- this case only drives eligible PRs.
+test-review-comment-does-not-demote() {
+  local S="$T/order30"
+  local ST="$S/state"
+  rm -rf "$S"; mkdir -p "$ST" "$S/home/.local/bin" "$S/bin" "$S/root"
+
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB30'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
+  "pr view")
+    case "$*" in
+      *"--json headRefOid,mergeStateStatus"*) cat "$FAKE_STATE/view.$3.json" 2>/dev/null || exit 1 ;;
+      *) exit 1 ;;
+    esac ;;
+  "pr merge") exit 0 ;;
+  "pr comment") exit 0 ;;
+  "pr update-branch") exit 0 ;;
+  # Hosted gate: default green for whatever head is asked about, so a pick that
+  # gets this far actually merges and the pick is observable on `pr merge`.
+  "run list")
+    hsha=""
+    for a in "$@"; do
+      case "$prev" in --commit) hsha="$a" ;; esac
+      prev="$a"
+    done
+    if [ -n "$hsha" ]; then
+      printf '[{"databaseId":900,"status":"completed","conclusion":"success","headSha":"%s","createdAt":"2026-12-08T02:00:00Z"}]\n' "$hsha"
+    else printf '[]\n'; fi ;;
+  "run view") printf '{"jobs":[{"name":"docker","conclusion":"success"},{"name":"test (3.13)","conclusion":"success"}]}\n' ;;
+  "api repos/"*)
+    path="$2"; sha=$(printf '%s' "$path" | sed 's#.*/commits/##; s#/statuses.*##')
+    case "$path" in
+      */statuses*)
+        if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"
+        else printf '[]\n'; fi ;;
+      # The head commit read the queue key comes from. A missing fixture is a
+      # failed read (404), which is what part d) exercises.
+      *)
+        if [ -f "$FAKE_STATE/dates.$sha" ]; then cat "$FAKE_STATE/dates.$sha"
+        else exit 1; fi ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+GHSTUB30
+  chmod +x "$S/home/.local/bin/gh"
+  cat > "$S/bin/gate" <<'GATE30'
+#!/bin/sh
+printf '%s\n' "$1" >> "$FAKE_GATE_LOG"
+exit 0
+GATE30
+  chmod +x "$S/bin/gate"
+
+  local H_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  local H_A2=cccccccccccccccccccccccccccccccccccccccc
+  local H_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+  # prs <A.updatedAt> <A.head>: two eligible PRs, A's head older than B's.
+  prs() {
+    printf '[{"number":410,"createdAt":"2026-12-07T09:00:00Z","updatedAt":"%s","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":420,"createdAt":"2026-12-07T10:00:00Z","updatedAt":"2026-12-08T01:00:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' \
+      "$1" "$2" "$H_B" > "$ST/prs.json"
+  }
+  view() { printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN"}\n' "$2" > "$ST/view.$1.json"; }
+  # Head commit dates: A's head landed 2026-12-07T09:05, B's 2026-12-08T10:00.
+  heads() {
+    printf '2026-12-07T09:05:00Z\n' > "$ST/dates.$H_A"
+    printf '2026-12-08T10:00:00Z\n' > "$ST/dates.$H_B"
+  }
+  run30() {
+    rm -rf "$S/lock"; : > "$S/gh.calls"; : > "$S/sweep.log"; : > "$S/gate.calls"
+    HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
+      LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" FAKE_GATE_LOG="$S/gate.calls" \
+      bash "$SWEEP"
+  }
+
+  echo "  a) A's head is older and A carries a fresh bot comment -> A is picked"
+  # A.updatedAt is the newest in the queue (the bot reviewed it at 22:30) and
+  # B's head is newer. Keyed on updatedAt this picks B -- the incentive
+  # inversion. Keyed on the head commit date it picks A.
+  heads; view 410 "$H_A"; view 420 "$H_B"
+  prs 2026-12-09T22:30:00Z "$H_A"
+  run30 >/dev/null; rc=$?
+  check order-comment-exit 0 "$rc"
+  check order-comment-picked 410 "$(head -1 "$S/gate.calls")"
+  check_has order-comment-merged "pr merge 410" "$(cat "$S/gh.calls")"
+  check order-comment-b-untouched 0 "$(grep -c ' 420' "$S/gh.calls")"
+  check_has order-comment-log "PR #410 key=2026-12-07T09:05:00Z, PR #420 key=2026-12-08T10:00:00Z" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+
+  echo "  b) the same two heads with the comment removed -> the same pick"
+  # Same heads, A.updatedAt now the oldest in the queue: only the comment
+  # changed, so the pick must not.
+  heads; view 410 "$H_A"; view 420 "$H_B"
+  prs 2026-12-07T08:00:00Z "$H_A"
+  run30 >/dev/null; rc=$?
+  check order-nocomment-exit 0 "$rc"
+  check order-nocomment-picked 410 "$(head -1 "$S/gate.calls")"
+
+  echo "  c) A's head moves -> A is re-queued behind B"
+  # A push is the one thing that must move a PR in the queue.
+  heads; printf '2026-12-10T00:00:00Z\n' > "$ST/dates.$H_A2"
+  view 410 "$H_A2"; view 420 "$H_B"
+  prs 2026-12-09T22:30:00Z "$H_A2"
+  run30 >/dev/null; rc=$?
+  check order-push-exit 0 "$rc"
+  check order-push-picked 420 "$(head -1 "$S/gate.calls")"
+  check order-push-a-not-merged 0 "$(grep -c 'pr merge 410' "$S/gh.calls")"
+
+  echo "  d) an unreadable head date falls back to createdAt, never updatedAt"
+  # A's head date read fails (404/rate limit). The fallback is the PR's
+  # createdAt -- immutable -- so a comment still cannot demote it.
+  heads; rm -f "$ST/dates.$H_A"
+  view 410 "$H_A"; view 420 "$H_B"
+  prs 2026-12-09T22:30:00Z "$H_A"
+  run30 >/dev/null; rc=$?
+  check order-fallback-exit 0 "$rc"
+  check order-fallback-picked 410 "$(head -1 "$S/gate.calls")"
+
+  echo "  e) unreadable head AND empty createdAt -> key ~, sorts last"
+  # Review round 1, defect 1: fields were joined with a tab, which is IFS
+  # whitespace, so `read` collapsed the empty createdAt and the head SHA became
+  # the sort key. A SHA is arbitrary -- one starting 0/1 sorts BEFORE every real
+  # date -- so the "unreadable PR waits at the back" property was false. Head
+  # 0000... makes that promotion visible: with the collapse this row picks 430,
+  # with 0x1f-joined fields the key is `~` and 410 is picked.
+  # Defect 2: `~` sorts LAST only under C collation (en_US.UTF-8 puts it first),
+  # so the sweep pins LC_ALL=C on the sort; the pin itself is asserted below
+  # because WSL has no en_US.UTF-8 locale to exercise it end-to-end.
+  local H_C=0000000000000000000000000000000000000000
+  heads; view 410 "$H_A"; view 420 "$H_B"; view 430 "$H_C"
+  printf '[{"number":410,"createdAt":"2026-12-07T09:00:00Z","updatedAt":"2026-12-09T22:30:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":420,"createdAt":"2026-12-07T10:00:00Z","updatedAt":"2026-12-08T01:00:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]},{"number":430,"createdAt":"","updatedAt":"2026-12-09T22:40:00Z","headRefOid":"%s","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' \
+    "$H_A" "$H_B" "$H_C" > "$ST/prs.json"
+  rm -f "$ST/dates.$H_C"
+  run30 >/dev/null; rc=$?
+  check order-nocreated-exit 0 "$rc"
+  check order-nocreated-picked 410 "$(head -1 "$S/gate.calls")"
+  check order-nocreated-c-untouched 0 "$(grep -c ' 430' "$S/gh.calls")"
+  check_has order-nocreated-key "PR #430 key=~" "$(cat "$S/sweep.log" 2>/dev/null)"
+  check_has order-nocreated-order \
+    "PR #410 key=2026-12-07T09:05:00Z, PR #420 key=2026-12-08T10:00:00Z, PR #430 key=~" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  # The locale pin is the only way to state the "~ sorts last" property here.
+  check_has order-sort-locale "LC_ALL=C sort" "$(strip_comments < "$SWEEP")"
+}
+
+test-review-comment-does-not-demote
+
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
