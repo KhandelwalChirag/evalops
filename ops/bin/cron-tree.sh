@@ -49,7 +49,9 @@ set -uo pipefail
 # because the missing-tree check passes in bash (/c/... IS that directory) and
 # the failure then shows up as a refresh error (t_6941e56d review observation
 # F2). The deployed wrapper always passes --tree, so this only matters to a human
-# running the script by hand — and it must work there.
+# running the script by hand — and it must work there. In WSL the same tree is
+# /mnt/c/Users/hkhan/evalops-cron: the default is the Windows-side spelling
+# because the cron itself runs host-side, and a WSL caller passes --tree.
 ROOT="${CRON_TREE_ROOT:-C:/Users/hkhan/evalops-cron}"
 REMOTE="${CRON_TREE_REMOTE:-origin}"
 CANON_URL="${CRON_TREE_URL:-https://github.com/KhandelwalChirag/evalops.git}"
