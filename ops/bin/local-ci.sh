@@ -26,6 +26,12 @@
 #                               backstop had to) are a bound, not a red test:
 #                               both are recorded as a `failure` status, never
 #                               left `pending` (t_34f22cb3, t_ae7736eb).
+#                               A step killed by any OTHER signal (143 SIGTERM,
+#                               139 SEGV, 130 INT, ...) is not a bound either
+#                               and not a red test: it is recorded as `error`
+#                               with the signal and the elapsed time, because a
+#                               murdered run must stay re-gateable
+#                               (t_5974efed; PR #115/7801bd0b, 2026-12-10).
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -234,19 +240,76 @@ fi
 run_gate() {
   local name="$1"; shift
   echo "=== $name ===" >>"$LOG"
+  local t0 t1 rc
+  # /proc/uptime is monotonic; `date` is not. This host steps CLOCK_REALTIME
+  # every ~30 s (systemd-resolved logs "Clock change detected" in pairs), so a
+  # wall-clock elapsed can be short or negative -- an elapsed bound read off it
+  # is a coin flip (t_53b11509).
+  t0=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
   # Background + wait, not a foreground call: a signal interrupts `wait`, so
   # interrupted() runs mid-suite instead of after a hung child finishes.
   "$@" >>"$LOG" 2>&1 &
   GATE_PID=$!
   wait "$GATE_PID"
-  local rc=$?
+  rc=$?
   GATE_PID=""
+  t1=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
+  STEP_ELAPSED=$(awk -v a="$t0" -v b="$t1" 'BEGIN { d = b - a; printf "%d", (d < 0 ? 0 : d) }')
+  # A step that dies from a signal was KILLED, not failed: bash reports
+  # 128+signo for a child killed by a signal, and no suite here exits on
+  # 129/130/131/143 of its own accord. 124/137 are deliberately absent -- those
+  # are this gate's own pytest bound, mapped to a verdict below (t_34f22cb3,
+  # t_ae7736eb). Nothing in /proc records who sent the signal, so what is
+  # recorded here is the signal and the elapsed time; kill_diagnostics() adds
+  # the host shape at that moment.
+  STEP_SIGNAL=""
+  case "$rc" in
+    129) STEP_SIGNAL=HUP ;;
+    130) STEP_SIGNAL=INT ;;
+    131) STEP_SIGNAL=QUIT ;;
+    134) STEP_SIGNAL=ABRT ;;
+    135) STEP_SIGNAL=BUS ;;
+    136) STEP_SIGNAL=FPE ;;
+    139) STEP_SIGNAL=SEGV ;;
+    141) STEP_SIGNAL=PIPE ;;
+    143) STEP_SIGNAL=TERM ;;
+  esac
   echo "=== $name exit=$rc ===" >>"$LOG"
   return $rc
 }
 
+# Report the shape of the host when a step was killed. A killed step is the one
+# failure a reader cannot judge from the log today: on 2026-12-10 PR #115's gate
+# printed `=== pytest exit=143 ===` at 58% and the gate posted `failure: local
+# gates failed: pytest`, which is indistinguishable from a red suite, so the
+# head was re-gated blind and cost a 20-minute pass each time. Bounded output,
+# no network, no repo state.
+kill_diagnostics() {
+  echo "kill-diagnostics: loadavg $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null) nproc $(nproc 2>/dev/null || echo '?')"
+  echo "kill-diagnostics: this gate's own tree (pid ppid pgid stat args):"
+  ps -eo pid,ppid,pgid,stat,args --no-headers 2>/dev/null | awk -v me="$$" '$1 == me || $2 == me' | head -12
+  echo "kill-diagnostics: other pytest / local-ci processes on this host (pid pgid etime args):"
+  ps -eo pid,pgid,etime,args --no-headers 2>/dev/null \
+    | grep -E 'pytest|local-ci\.sh|timeout -k' | grep -v grep | head -12
+}
+
+# The bound that applies to a step, for the verdict text: a killed run must say
+# which limit did NOT stop it, so nobody "fixes" this by raising a timeout that
+# was never reached.
+step_bound() {
+  case "$1" in
+    pytest) printf '%ss' "$PYTEST_TIMEOUT" ;;
+    *)      printf 'no bound' ;;
+  esac
+}
+
 FAILED=""
 TIMED_OUT=""
+KILLED_STEP=""
+KILLED_SIG=""
+KILLED_SECS=""
+STEP_SIGNAL=""
+STEP_ELAPSED=0
 {
   echo "PR #$PR  $URL"
   echo "head $SHA  base $BASE  branch $BRANCH"
@@ -400,6 +463,20 @@ if [ -n "$TIMED_OUT" ]; then
     echo "the suite ignored TERM; SIGKILL backstop ${PYTEST_KILL_AFTER}s later" >>"$LOG"
 fi
 
+# A step that died from a signal is not a verdict from that step (AGENTS trust
+# invariant 3 -- the same principle as VERIFIER_UNSTABLE: a disagreement is not
+# a loss). Only the step that set $FAILED matters, and the last run_gate() call
+# is always that step: every failure arm goes straight to the verdict without
+# running another gate. 124/137 never reach here (TIMED_OUT took them).
+if [ -n "$FAILED" ] && [ -z "$TIMED_OUT" ] && [ -n "${STEP_SIGNAL:-}" ]; then
+  KILLED_STEP="$FAILED"
+  KILLED_SIG="$STEP_SIGNAL"
+  KILLED_SECS="$STEP_ELAPSED"
+  echo "killed: step $KILLED_STEP died from SIG$KILLED_SIG after ${KILLED_SECS}s" >>"$LOG"
+  echo "killed: that is not a test result; the gate's own bound for $KILLED_STEP is $(step_bound "$KILLED_STEP") and was never reached" >>"$LOG"
+  kill_diagnostics >>"$LOG"
+fi
+
 echo "finished $(date -Is)" >>"$LOG"
 
 # $SHA was read before the ~12-minute run. If the PR head moved (a push, a
@@ -432,6 +509,32 @@ Full log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`
 $TAIL
 \`\`\`" >/dev/null 2>&1 || true
   echo "TIMEOUT PR #$PR $SHA after ${TIMED_OUT}s in $FAILED"
+  exit 1
+elif [ -n "$KILLED_STEP" ]; then
+  # Killed, not failed: `error`, never `failure` (t_33fbea74). A `failure` here
+  # is indistinguishable from a red suite; the sweeper treats any terminal
+  # status as a measured result, so the head is never re-gated and the PR parks
+  # forever with a log that says "gates failed" for a run that never failed a
+  # test (PR #91 was pinned that way; PR #115's head 7801bd0b on 2026-12-10 read
+  # `=== pytest exit=143 ===` at 58% and posted `local gates failed: pytest`).
+  # `error` means "this run did not finish", which the sweep re-gates (bounded:
+  # 2 consecutive errors -> gate-error-loop), so a murdered run gets one honest
+  # retry instead of costing a human a 20-minute re-gate by hand.
+  KILL_BOUND=$(step_bound "$KILLED_STEP")
+  post_status error "killed by SIG${KILLED_SIG} in ${KILLED_STEP} after ${KILLED_SECS}s - not a test red (${SHA:0:12})"
+  TAIL=$(tail -n 30 "$LOG" 2>/dev/null | sed 's/`/\\`/g')
+  "$GH_BIN" pr comment "$PR" --body "## [bot:local-ci] error — killed, not measured
+
+\`${SHA:0:12}\` did not fail a test. The **$KILLED_STEP** step was killed by **SIG$KILLED_SIG** after **${KILLED_SECS}s**, so it never produced a verdict.
+The gate's own bound for that step is **$KILL_BOUND** and was never reached — this is not a timeout, and it is not a red suite.
+
+Posted as \`error\`, not \`failure\`: a killed run is not a measurement (AGENTS trust invariant 3), so the head stays re-gateable instead of being parked as if the code were broken.
+Full log: \`${LOG#/mnt/c/Users/hkhan/evalops/}\`
+
+\`\`\`text
+$TAIL
+\`\`\`" >/dev/null 2>&1 || true
+  echo "KILLED PR #$PR $SHA at $KILLED_STEP SIG$KILLED_SIG after ${KILLED_SECS}s"
   exit 1
 elif [ -z "$FAILED" ]; then
   post_status success "local gates: suites + pytest + security passed (${SHA:0:12})"

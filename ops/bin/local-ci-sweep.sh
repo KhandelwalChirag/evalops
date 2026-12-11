@@ -393,6 +393,15 @@ for PR in $PICKS; do
   # The pass still ends here: a red head is not merged, and the next tick skips
   # it because the recorded status is `failure`.
   if [ "$rc" = 1 ]; then
+    # A RED suite is a measured result; a KILLED one is not (t_5974efed). The
+    # gate says which in its last line, and posts `error` for a killed step --
+    # which this sweep re-gates, where `failure` is terminal. Say which happened:
+    # "RED ... result recorded" for a murdered run is how a head gets read as
+    # broken and re-gated by hand.
+    if printf '%s' "$out" | grep -q '^KILLED PR '; then
+      log "PR #$PR KILLED on ${SHA:0:12}; not a test result -- error recorded, re-gating next pass"
+      exit 0
+    fi
     log "PR #$PR RED on ${SHA:0:12}; result recorded, not merging"
     exit 0
   fi
