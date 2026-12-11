@@ -36,14 +36,23 @@
 #       nothing ran and the message says what to do about it).
 #
 # Knobs (env):
-#   CRON_TREE_ROOT    pinned tree          (default /c/Users/hkhan/evalops-cron)
+#   CRON_TREE_ROOT    pinned tree          (default C:/Users/hkhan/evalops-cron)
 #   CRON_TREE_REMOTE  remote to refresh    (default origin)
+#   CRON_TREE_URL     origin URL that tree must fetch from (default: canonical)
 #   CRON_TREE_STATE   one-line ledger      (default: hermes cache, see below)
 #   CRON_TREE_DEPTH   re-exec guard; set by this script for the child
 set -uo pipefail
 
-ROOT="${CRON_TREE_ROOT:-/c/Users/hkhan/evalops-cron}"
+# The default is the wrapper's native spelling on purpose. This host disables
+# MSYS argument conversion, so `git -C /c/...` is handed to git.exe unchanged and
+# cannot be opened; a default that git cannot read is worse than no default,
+# because the missing-tree check passes in bash (/c/... IS that directory) and
+# the failure then shows up as a refresh error (t_6941e56d review observation
+# F2). The deployed wrapper always passes --tree, so this only matters to a human
+# running the script by hand — and it must work there.
+ROOT="${CRON_TREE_ROOT:-C:/Users/hkhan/evalops-cron}"
 REMOTE="${CRON_TREE_REMOTE:-origin}"
+CANON_URL="${CRON_TREE_URL:-https://github.com/KhandelwalChirag/evalops.git}"
 BRANCH="refs/heads/master"
 PIN_REF="refs/remotes/$REMOTE/master"
 STATE="${CRON_TREE_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-cron-tree.state}"
@@ -51,7 +60,7 @@ DRY=0
 SCRIPT=""
 
 usage() {
-  printf 'usage: %s [--tree DIR] [--ref REF] [--dry-run] -- <script> [args...]\n' "${0##*/}"
+  printf 'usage: %s [--tree DIR] [--dry-run] -- <script> [args...]\n' "${0##*/}"
   printf '       <script> is a bare name under the pinned tree'"'"'s ops/bin/ (e.g. watchdog.sh)\n'
   exit 2
 }
@@ -93,6 +102,24 @@ if [ ! -d "$ROOT/.git" ]; then
   exit 3
 fi
 
+# 0a. The tree must fetch from the canonical repository, and this is checked
+#     before anything is stashed, fetched or reset. Anyone who can write to the
+#     tree can repoint `remote.origin.url`; `git status --porcelain` stays empty
+#     for a config edit, so the dirty check never fires, the fetch "succeeds", the
+#     reset pins to the attacker's master and the next tick execs it under a
+#     normal-looking `ops @<sha>` stamp — the one stealthy path left once edited
+#     files are stashed and local commits are reset (t_6941e56d review observation
+#     F3). A refusal is not reported once: it repeats until an operator fixes it,
+#     because unlike a refresh failure nothing ran and no pin is being kept warm.
+origin_url=$(git -C "$ROOT" config --get remote.origin.url 2>/dev/null)
+if [ "$origin_url" != "$CANON_URL" ]; then
+  printf 'Pinned cron tree at %s fetches from %s, not %s; refusing to run it.\n' \
+    "$ROOT" "${origin_url:-<no origin URL>}" "$CANON_URL"
+  printf 'Nothing ran. A swapped origin is how edited code would ride in as a normal pin (POLICY §Pinned cron tree). Fix it once with:\n'
+  printf '  git -C %s remote set-url origin %s\n' "$ROOT" "$CANON_URL"
+  exit 3
+fi
+
 head_sha() { git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || printf 'none'; }
 
 # 0. Re-entrancy, before anything is written: a call that re-enters this script
@@ -114,7 +141,20 @@ target=$(git -C "$ROOT" rev-parse --verify --quiet "$PIN_REF" 2>/dev/null)
 if [ "$DRY" = 1 ]; then
   printf 'tree=%s head=%s target=%s script=%s/%s\n' "$ROOT" "$(head_sha)" "${target:0:7}" "$ROOT/ops/bin" "$SCRIPT"
   [ -n "${fetch_err:-}" ] && printf 'refresh=failed %s\n' "$fetch_err"
-  [ "${target:-}" = "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" ] && printf 'refresh=current\n' || printf 'refresh=pending\n'
+  # current/pending are claims about two SHAs. When either is missing there is
+  # nothing to compare, and comparing two empty strings used to print
+  # `refresh=current` for a tree git could not even open — the class of bug this
+  # script exists to prevent (t_6941e56d review observation F2).
+  cur=$(git -C "$ROOT" rev-parse --verify --quiet HEAD 2>/dev/null)
+  if [ -z "${target:-}" ]; then
+    printf 'refresh=unknown (no %s in %s)\n' "$PIN_REF" "$ROOT"
+  elif [ -z "${cur:-}" ]; then
+    printf 'refresh=unknown (%s has no resolvable HEAD)\n' "$ROOT"
+  elif [ "$target" = "$cur" ]; then
+    printf 'refresh=current\n'
+  else
+    printf 'refresh=pending\n'
+  fi
   exit 0
 fi
 

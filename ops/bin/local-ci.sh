@@ -369,7 +369,7 @@ elif ! run_gate "hostselftest" env -u HOSTAVAIL_OPS_ROOT -u HOSTAVAIL_WEVTUTIL \
   # out of the suite, which sets every one of them per case.
   FAILED="hostselftest"
 elif ! run_gate "crontreeselftest" env -u CRON_TREE_ROOT -u CRON_TREE_REMOTE \
-    -u CRON_TREE_REF -u CRON_TREE_STATE -u CRON_TREE_DEPTH \
+    -u CRON_TREE_REF -u CRON_TREE_STATE -u CRON_TREE_DEPTH -u CRON_TREE_URL \
     bash ops/bin/test-cron-tree; then
   # ops/bin/test-cron-tree is the acceptance suite for the pinned cron tree
   # (t_6941e56d): the cron executes the entrypoint from a tree refreshed to

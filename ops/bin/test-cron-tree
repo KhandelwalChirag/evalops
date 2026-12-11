@@ -21,6 +21,7 @@ bash -n "$CRON_TREE" || { echo "FAIL: syntax error in $CRON_TREE"; exit 1; }
 
 # Pre-flight: without these the suite would silently assert nothing.
 for pat in 'CRON_TREE_ROOT' 'CRON_TREE_SHA' 'CRON_TREE_STATE' 'CRON_TREE_DEPTH' \
+           'CRON_TREE_ROOT:-C:/Users/hkhan/evalops-cron' 'CRON_TREE_URL' \
            '--dry-run' 'stash push' 'refs/remotes/\$REMOTE/master'; do
   grep -q -- "$pat" "$CRON_TREE" || { echo "FAIL: $CRON_TREE has no $pat"; exit 1; }
 done
@@ -53,7 +54,8 @@ STATE4="$TN/cron-tree.state4"
 STATE5="$TN/cron-tree.state5"
 STATE6="$TN/cron-tree.state6"
 STATE7="$TN/cron-tree.state7"
-unset CRON_TREE_ROOT CRON_TREE_REMOTE CRON_TREE_REF CRON_TREE_STATE CRON_TREE_DEPTH
+unset CRON_TREE_ROOT CRON_TREE_REMOTE CRON_TREE_REF CRON_TREE_STATE CRON_TREE_DEPTH \
+      CRON_TREE_URL
 
 GIT="git -c user.name=suite -c user.email=suite@example.invalid -c commit.gpgsign=false"
 
@@ -62,6 +64,10 @@ $GIT init -q --bare "$TN/origin.git" || { echo "FAIL: init origin"; exit 1; }
 git -C "$TN/origin.git" symbolic-ref HEAD refs/heads/master
 $GIT init -q -b master "$TN/work" || { echo "FAIL: init work"; exit 1; }
 $GIT -C "$TN/work" remote add origin "$TN/origin.git" || { echo "FAIL: add origin"; exit 1; }
+# cron-tree.sh refuses a tree whose origin is not the canonical repo, so the
+# suite names its own scratch origin as canonical. The cron wrapper never sets
+# CRON_TREE_URL: a knob the attacker's environment could set would be no pin.
+export CRON_TREE_URL="$TN/origin.git"
 mkdir -p "$TN/work/ops/bin"
 
 probe_script() {   # $1 = label
@@ -210,9 +216,55 @@ bash "$CRON_TREE" --tree "$TN/tree" --dry-run >/dev/null 2>&1; check "no script"
 OUT=$(bash "$CRON_TREE" --tree "$TN/tree" --ref refs/heads/feature -- probe.sh 2>&1); RC=$?
 check "a branch knob does not exist" 2 "$RC"
 check_has "and the refusal is usage, not a silent branch run" "usage:" "$OUT"
+check_not "and its help does not name the removed knob" "--ref" "$OUT"
 OUT=$(bash "$CRON_TREE" --tree "$TN/tree" -- ../etc/passwd 2>&1); RC=$?
 check "a path is not a script name" 2 "$RC"
 check_has "and the refusal says why" "bare name under ops/bin/" "$OUT"
+
+echo "12) a swapped remote.origin.url is refused before the tree is touched"
+# Defense in depth (t_6941e56d review observation F3): a config edit leaves
+# `git status --porcelain` empty, so the dirty check cannot see it, and a reset to
+# the swapped origin's master would run attacker code under a normal `ops @sha`.
+printf 'printf "POISONED-SWAPPED-ORIGIN\\\\n"\\n' >>"$TN/tree/ops/bin/probe.sh"
+$GIT -C "$TN/tree" config remote.origin.url "$TN/attacker.git"
+OUT=$(CRON_TREE_STATE="$STATE" bash "$CRON_TREE" --tree "$TN/tree" -- probe.sh); RC=$?
+check "exit" 3 "$RC"
+check_has "names the origin it refuses" "fetches from $TN/attacker.git" "$OUT"
+check_has "and the one it requires" "not $TN/origin.git" "$OUT"
+check_not "nothing ran" "PROBE-" "$OUT"
+check "the edit is untouched (no stash, no reset happened first)" "yes" \
+  "$(grep -q POISONED-SWAPPED-ORIGIN "$TN/tree/ops/bin/probe.sh" && echo yes || echo no)"
+check "the tree is still dirty (nothing was reset)" "1" \
+  "$($GIT -C "$TN/tree" status --porcelain | wc -l | tr -d ' ')"
+OUT=$(CRON_TREE_STATE="$STATE" bash "$CRON_TREE" --tree "$TN/tree" --dry-run -- probe.sh 2>&1); RC=$?
+check "a resolve-only run refuses it too" 3 "$RC"
+check_not "and does not report it as current" "refresh=current" "$OUT"
+$GIT -C "$TN/tree" checkout -q -- . ; rm -rf "$TN/attacker.git"
+$GIT -C "$TN/tree" config remote.origin.url "$TN/origin.git"
+
+echo "13) a tree with no origin URL at all is refused, not read as nothing to check"
+mkdir -p "$TN/notrepo/.git"
+OUT=$(CRON_TREE_STATE="$STATE" bash "$CRON_TREE" --tree "$TN/notrepo" --dry-run -- probe.sh 2>&1); RC=$?
+check "exit" 3 "$RC"
+check_has "names the absent origin" "fetches from <no origin URL>" "$OUT"
+check_not "nothing ran" "PROBE-" "$OUT"
+
+echo "14) a pin or a HEAD that cannot be resolved is never called current"
+# t_6941e56d review observation F2: with both sides empty the old comparison was
+# "" = "" and printed refresh=current for a tree git could not open.
+OUT=$(CRON_TREE_STATE="$STATE" CRON_TREE_REMOTE=nowhere bash "$CRON_TREE" --tree "$TN/tree" \
+      --dry-run -- probe.sh); RC=$?
+check "unfetchable remote: exit" 0 "$RC"
+check_not "no pin -> not called current" "refresh=current" "$OUT"
+check_not "no pin -> not called pending either" "refresh=pending" "$OUT"
+check_has "says the pin is unusable" "refresh=unknown (no refs/remotes/nowhere/master in" "$OUT"
+$GIT init -q -b master "$TN/unborn"
+$GIT -C "$TN/unborn" remote add origin "$TN/origin.git"
+OUT=$(CRON_TREE_STATE="$STATE" bash "$CRON_TREE" --tree "$TN/unborn" --dry-run -- probe.sh); RC=$?
+check "unborn tree: exit" 0 "$RC"
+check_not "an unresolvable HEAD is not called current" "refresh=current" "$OUT"
+check_not "nor pending" "refresh=pending" "$OUT"
+check_has "names the unresolvable head" "refresh=unknown ($TN/unborn has no resolvable HEAD)" "$OUT"
 
 echo
 if [ "$fail" -eq 0 ]; then

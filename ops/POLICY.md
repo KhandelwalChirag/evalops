@@ -288,6 +288,12 @@ had half-updated that checkout at some point.
   tree is reported and reset (recoverable from the reflog). An edited cron script
   is exactly the trust hole this tree exists to close, and a reset is only honest
   when nothing is lost by it.
+- **The tree's origin is pinned too.** `remote.origin.url` must be the canonical
+  repository, checked before anything is stashed, fetched or reset; anything else
+  is refused with exit 3. A config swap leaves `git status --porcelain` empty, so
+  it is the one stealthy way an edit inside the tree could still reach the next
+  tick — as a normal-looking `ops @<sha>` pin. Defense in depth, not a closure of
+  the threat model: the host wrapper is writable too.
 - A refresh that fails runs the last known good commit and **says so once per
   distinct failure, then again when it recovers**. Silence about running old code
   is the bug, not the noise a report costs.
