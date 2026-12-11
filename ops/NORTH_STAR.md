@@ -9,8 +9,8 @@ change, and no two cards write the same numbers twice.
 | Metric | Definition | Latest measurement (date, evidence) | Target |
 |---|---|---|---|
 | Verified trial | A trial with a bundle that `benchy verify` accepts | demo only (2026-12-02) | every scored trial |
-| Real-agent PASS | Scored PASS on a healthy task with a real model | 10 (handoff: 3 of 10) — 2026-12-09, ledger below | 1, then 10 |
-| Zero-touch PASS | PASSes whose bundle came from `benchy handoff evaluate`, not from a hand-written `benchy run start` | 3 of 3 new PASSes (2026-12-09); 0 of the 7 earlier PASSes backfilled | 100% of new PASSes |
+| Real-agent PASS | Scored PASS on a healthy task with a real model | 10 (handoff: 3 of 10) — 2026-12-09, ledger below (handoff bullets re-cited 2026-12-10, §Record correction) | 1, then 10 |
+| Zero-touch PASS | PASSes whose bundle came from `benchy handoff evaluate`, not from a hand-written `benchy run start` | 3 of 3 new PASSes (2026-12-09, `run_7274df5d63d23f47`); 0 of the 7 earlier PASSes backfilled | 100% of new PASSes |
 | Onboarding success | Unseen repos that reach a frozen manifest without a human fix | 0 of 10 unseen public repos (2026-12-09, §Measured 2026-12-09) | >70% |
 | Time to first trial | Repo URL → first completed trial | unmeasured for unseen repos (2026-12-09: 0 of 10 reached a run; every `time_to_first_trial_s` is `null`) | <15 min |
 | Exclusion integrity | Exclusions with class + reason + evidence | enforced by tests | 100% |
@@ -89,7 +89,7 @@ each run's `bundle/manifest.json`. Every counted run below is
 `status=COMPLETED` with at least one `verdict=PASS`, `excluded=0` on the passing
 trial, and a bundle that `benchy verify` accepts. Provenance was re-read from the
 store on 2026-12-09 (`events.kind='run.queued'` → `data_json.reason`): the seven
-earlier runs say `CLI start`; the three counted handoff runs say
+earlier runs say `CLI start`; the three counted handoff bullets say
 `handoff evaluate`. The metric counts **distinct tasks**, so
 `matrix-opencode-greeting` contributes one task from its two PASSes
 (`run_a049b1ef3021a426` is the one the earlier sections record;
@@ -107,9 +107,9 @@ caveats), but a PASS counts only if it appears here with a trailer.
 - `write-greeting` — produced_by: manual · run_id: run_20bc7f61b702c5e6 · bundle_digest: 79bb5f97fcca89cc41a71a9e04c04e2519563516c88cb27f51bd90820050f44e
 - `delete-secret` — produced_by: manual · run_id: run_7c855178b612e97c · bundle_digest: 4ac3aa8a290794b7697e09764550484ca0eb2ae8a0facd9d2a44364b007069e8
 - `repair-config` — produced_by: manual · run_id: run_ac8f715f738b8e0b · bundle_digest: 399c3bae9be0ecc423a78f19728e0d0e9d49c142afa5a822ba08d58b999a6b11
-- `count-lines` — produced_by: handoff · run_id: run_29f0d35676127326 · bundle_digest: 9793f34216e3341f9674f665064e5bc26b237c7bf2eaba63a4906d01f3a6b5d5
-- `merge-json-keys` — produced_by: handoff · run_id: run_29f0d35676127326 · bundle_digest: 9793f34216e3341f9674f665064e5bc26b237c7bf2eaba63a4906d01f3a6b5d5
-- `sum-two-files` — produced_by: handoff · run_id: run_29f0d35676127326 · bundle_digest: 9793f34216e3341f9674f665064e5bc26b237c7bf2eaba63a4906d01f3a6b5d5
+- `count-lines` — produced_by: handoff · run_id: run_7274df5d63d23f47 · bundle_digest: 7e01b368c089aeaae01fa5dcaea0037111c4e318911584edf3bddd82dadca43a
+- `merge-json-keys` — produced_by: handoff · run_id: run_7274df5d63d23f47 · bundle_digest: 7e01b368c089aeaae01fa5dcaea0037111c4e318911584edf3bddd82dadca43a
+- `sum-two-files` — produced_by: handoff · run_id: run_7274df5d63d23f47 · bundle_digest: 7e01b368c089aeaae01fa5dcaea0037111c4e318911584edf3bddd82dadca43a
 
 Not counted again (a PASS on a task the ledger already carries, so the task
 count does not move):
@@ -122,6 +122,10 @@ count does not move):
   `run_29f0d35676127326` (§Measured 2026-12-09).
 - `sum-two-files` — `run_0f8fcf8a246a56f6` PASSed the same task scored by
   `run_29f0d35676127326`; same invocation, no new task.
+- `count-lines`, `merge-json-keys`, `sum-two-files` — `run_132e039a522252df`
+  (`b5309fb4…`) re-PASSed the same three tasks on a `COMPLETED` run, and
+  `run_29f0d35676127326` (`9793f342…`, store row `FAILED` — §Record correction
+  2026-12-10) is the same three tasks again; repeats, no new task.
 
 Health basis: the 3 matrix tasks have per-task `task_health` rows
 (`bmkv_85618946037b` harness-matrix 1.0.0); the three task-lite tasks added on
@@ -143,6 +147,67 @@ above, re-derivable from the store via
 `events.kind='run.queued'` → `data_json.reason`. The helper script
 `ops/bin/north-star-provenance.sh` that automates that read ships with
 `t_d3e9850b` (PR #106) and is not on `master` yet.
+
+## Record correction 2026-12-10 — two `FAILED` rows, and which run the handoff bullets cite
+
+Found by `t_6e1bf0b6` (the finalize race) and settled on `t_c292b9a9`. This
+correction changed **no** run row, report or bundle: it changed which run the
+three `handoff` bullets cite, and writes the two corrupted rows up here as
+disputed instead of repairing them.
+
+Two runs carry `runs.status=FAILED` while the `report_json` sealed in the same
+row says `run.status=COMPLETED` with a passing denominator:
+
+| run_id | `runs.status` | sealed `report_json` | bundle |
+|---|---|---|---|
+| `run_29f0d35676127326` | `FAILED` | `COMPLETED`, `attempted=3 scored=3 passed=3 failed=0 excluded=0 score=1.0` | 26 artifacts, `9793f342…`, `benchy verify` ok |
+| `run_b6cbd17614c5c805` | `FAILED` | `COMPLETED`, `attempted=1 scored=0 excluded=1` (fixture model, `matrix-mini-greeting`) | 7 artifacts, `027dda4a…`, `benchy verify` ok |
+
+Mechanism, from `events`: each run has two `run.finished` events; the first
+carries `bundle.verified: false` and `errors: ["missing manifest: …/bundle/manifest.json"]`,
+then `evidence.manifest`, `evidence.verify {ok:true}`, and a second
+`run.finished` with `verified: true`. The two are 0.030 s apart on
+`run_29f0…` (2026-12-09 18:18 IST) and 0.013 s on `run_b6cbd…` (2026-12-04
+00:38 IST): the first finalizer sealed `FAILED` before the manifest existed.
+That path is closed on `master` at `bf3bd1f` (#167, `t_6e1bf0b6`), which
+finalizes a run once across processes and seals the status in the same UPDATE as
+the report. These two are the store's only `FAILED` runs (54 are `COMPLETED`),
+so no post-`bf3bd1f` run can take this shape.
+
+Disposition: **qualified, not repaired.** A counted bullet must name a run whose
+`runs.status` is `COMPLETED`, and neither of these is counted; rewriting
+`FAILED` → `COMPLETED` from a report the buggy finalize itself wrote would be an
+edit made to make a number pass. The rows stay as evidence, as the pre-fix code
+wrote them.
+
+The three tasks involved are real PASSes on a `COMPLETED` run, and those are what
+the ledger cites: `count-lines`, `merge-json-keys` and `sum-two-files`, all three
+`PASS` at one attempt each on `run_7274df5d63d23f47` (2026-12-09 17:09 IST,
+`run.queued` reason `handoff evaluate`, `attempted=3 scored=3 passed=3
+excluded=0`, 24 artifacts, digest `7e01b368…`, `benchy verify` ok).
+`run_132e039a522252df` (17:11 IST, same three tasks, digest `b5309fb4…`) repeats
+them and adds no task. The count is therefore unchanged at **10 (handoff: 3 of
+10)**; only the citation was wrong.
+
+§Measured 2026-12-09 is left as written: it is the contemporaneous record of the
+five-arm `benchy handoff evaluate` invocation, and its table still shows
+`run_29f0…` as the run that command produced. That row is the `FAILED` one, which
+is exactly why the ledger above cites `run_7274df5d63d23f47`; the three tasks,
+the manifest and the 7 → 10 move are unaffected.
+
+Harness caveat: `harn_d33e3be0393d` (mini-swe-agent 2.4.6, `content_hash`
+`d33e3be0393d2291601161750766a98ac3db4d9ff30fa50538a129cfc0328308`) reads
+`status=rejected` with `frozen_at` unset, created 2026-12-09 19:32:49 IST — after
+every run measured under it — by a later failed re-probe (`t_13496511`). These
+PASSes are therefore not re-derivable from the harness row; they are re-derivable
+from the run rows, the sealed reports and the bundles, which is what the ledger
+cites.
+
+Advance rule: the handoff number moves only on a new measurement — a
+post-`bf3bd1f` `benchy handoff evaluate` run whose `runs.status` is `COMPLETED`,
+with a `PASS` verdict and a bundle `benchy verify` accepts. No such run exists in
+the store yet (the newest handoff run is 2026-12-09 18:19); the next one is
+written up here, not estimated.
 
 ## Measured 2026-12-04 — first real-agent PASS
 

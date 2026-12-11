@@ -1,0 +1,33 @@
+{
+  "task_id": "merge-json-settings",
+  "instruction": "Read base.json and override.json in the workspace. Deep-merge override onto base: nested objects merge recursively and a scalar in override replaces the base value. Write the result to merged.json with sorted keys, 2-space indentation, and exactly one trailing newline.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "network": false,
+    "files": {
+      "base.json": "{\"a\": 1, \"b\": {\"x\": 1, \"y\": 2}, \"c\": 3}\n",
+      "override.json": "{\"b\": {\"y\": 20, \"z\": 30}, \"c\": 4}\n"
+    }
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["merged.json"],
+    "command": "python verify.py merged.json",
+    "timeout_s": 120
+  },
+  "resources": { "cpus": 1.0, "memory_mb": 512, "disk_mb": 1024 },
+  "metadata": {
+    "category": "fixture",
+    "tags": ["local-12"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\nartifact = pathlib.Path(sys.argv[1])\nexpected = pathlib.Path('expected.txt').read_bytes()\nactual = artifact.read_bytes() if artifact.is_file() else b''\nif actual == expected:\n    print('PASS')\n    sys.exit(0)\nprint('FAIL')\nsys.exit(1)\n",
+      "expected.txt": "{\n  \"a\": 1,\n  \"b\": {\n    \"x\": 1,\n    \"y\": 20,\n    \"z\": 30\n  },\n  \"c\": 4\n}\n"
+    },
+    "gold_files": {
+      "merged.json": "{\n  \"a\": 1,\n  \"b\": {\n    \"x\": 1,\n    \"y\": 20,\n    \"z\": 30\n  },\n  \"c\": 4\n}\n"
+    }
+  }
+}
