@@ -155,23 +155,51 @@ event_pairs() {
       '
 }
 
+# ISO-8601 (UTC, trailing Z) -> epoch seconds, in awk.
+#
+# `date -d` costs ~36 ms a call on this host and the System log holds ~50 boots
+# and ~50 sleep/wake pairs, so converting them one subprocess at a time made a
+# single watchdog tick take 20 s (measured). The arithmetic is identical; the
+# strings always come from wevtutil's XML export, which is UTC with a trailing Z.
+AWK_ISO_EPOCH='
+function civil_days(y, m, d,   era, yoe, doy, doe) {
+  if (m <= 2) y--
+  era = int(y / 400); yoe = y - era * 400
+  doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+  doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+}
+function iso_epoch(s,   y, m, d, hh, mm, ss) {
+  if (length(s) < 19) return 0
+  y = substr(s, 1, 4) + 0; m = substr(s, 6, 2) + 0; d = substr(s, 9, 2) + 0
+  hh = substr(s, 12, 2) + 0; mm = substr(s, 15, 2) + 0; ss = substr(s, 18, 2) + 0
+  return civil_days(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss
+}'
+
+# The same pairs as event_pairs, as "<sleep-epoch>\t<wake-epoch>", one awk pass.
+sleep_pairs_epochs() {
+  local pairs
+  pairs=$(event_pairs) || return 3
+  [ -n "$pairs" ] || return 0
+  printf '%s\n' "$pairs" | awk -F'\t' "$AWK_ISO_EPOCH"'
+    { se = iso_epoch($1); we = iso_epoch($2)
+      if (se > 0 && we > 0) printf "%d\t%d\n", se, we }'
+}
+
 # One bullet per gap that WOKE on the requested day, as plain text (the caller
-# adds the markdown). RFC3339 UTC in, local human time out: the report is read in
-# the host's own timezone, and the UTC values stay in the line so an entry can be
-# cross-checked against the event log without converting anything.
+# adds the markdown). Epoch seconds in, local human time out: the report is read
+# in the host's own timezone, and the UTC values stay in the line so an entry can
+# be cross-checked against the event log without converting anything.
 #
 # Sets EVENT_COUNT (pairs read) and returns 3 when the log could not be read, so
 # the caller can stay silent instead of recording a gap-free day it never saw.
 EVENT_COUNT=0
 gap_lines() {
-  local want="${1:-}" pairs s w se we gap wd h m
+  local want="${1:-}" pairs se we gap wd h m
   EVENT_COUNT=0
-  pairs=$(event_pairs) || return 3
+  pairs=$(sleep_pairs_epochs) || return 3
   [ -n "$pairs" ] || return 0
-  while IFS=$'\t' read -r s w; do
-    [ -n "${s:-}" ] && [ -n "${w:-}" ] || continue
-    se=$(date -u -d "$s" +%s 2>/dev/null) || continue
-    we=$(date -u -d "$w" +%s 2>/dev/null) || continue
+  while IFS=$'\t' read -r se we; do
     [ -n "${se:-}" ] && [ -n "${we:-}" ] || continue
     EVENT_COUNT=$((EVENT_COUNT + 1))
     gap=$((we - se))
@@ -181,7 +209,8 @@ gap_lines() {
     h=$((gap / 3600)); m=$(((gap % 3600) / 60))
     printf -- '- Host asleep %s -> %s %s (%dh %02dm): no cron fire could run in that window (Power-Troubleshooter id 1; sleep %s, wake %s).\n' \
       "$(date -d "@$se" '+%Y-%m-%d %H:%M')" "$(date -d "@$we" '+%Y-%m-%d %H:%M')" \
-      "$TZNAME" "$h" "$m" "$s" "$w"
+      "$TZNAME" "$h" "$m" \
+      "$(date -u -d "@$se" '+%Y-%m-%dT%H:%M:%SZ')" "$(date -u -d "@$we" '+%Y-%m-%dT%H:%M:%SZ')"
   done <<<"$pairs"
 }
 
@@ -229,7 +258,7 @@ host_path() {
   fi
 }
 
-# Kernel-General 12 (OS started) / 13 (shut down), oldest first, as "<id> <iso>".
+# Kernel-General 12 (OS started) / 13 (shut down), oldest first, as "<id> <epoch>".
 # /f:xml is the only usable form: /f:text renders the timestamp in LOCAL time and
 # still prints a trailing Z (measured: an 11:11 IST event printed 11:11Z while
 # the clock read 06:00Z), which would shift every window by the UTC offset.
@@ -242,14 +271,15 @@ kg_events() {
     /f:xml /c:"$MAX_EVENTS" /rd:true 2>/dev/null)
   rc=$?
   [ "$rc" = 0 ] || return 3
-  printf '%s' "$raw" | tr -d '\r\000' | sed 's/></>\n</g' | awk '
+  printf '%s' "$raw" | tr -d '\r\000' | sed 's/></>\n</g' | awk "$AWK_ISO_EPOCH"'
     /<EventID>/ { id = $0; gsub(/.*<EventID>|<\/EventID>.*/, "", id) }
     /TimeCreated SystemTime=/ {
       t = $0; sub(/.*SystemTime=./, "", t); sub(/["'"'"'].*/, "", t)
-      if (id == "12" || id == "13") print id, t
+      e = iso_epoch(t)
+      if ((id == "12" || id == "13") && e > 0) printf "%s %d\n", id, e
       id = ""
     }
-  ' | sort -k2
+  ' | sort -k2 -n
 }
 
 # Emits "B <epoch>" for the newest boot and "D <start> <end>" for every interval
@@ -257,13 +287,11 @@ kg_events() {
 # the log cannot be read: a caller that cannot tell "off" from "absent" must stay
 # silent rather than guess.
 host_windows() {
-  local rows id t epoch nextish
+  local rows id epoch last12="" pend13="" ivals=""
   rows=$(kg_events) || return 3
   [ -n "${rows:-}" ] || return 3
-  local last12="" pend13="" ivals=""
-  while read -r id t; do
-    [ -n "${t:-}" ] || continue
-    epoch=$(date -u -d "$t" +%s 2>/dev/null) || continue
+  while read -r id epoch; do
+    case "${epoch:-}" in ''|*[!0-9]*) continue ;; esac
     case "$id" in
       12) [ -n "$pend13" ] && ivals="${ivals}${pend13} ${epoch}"$'\n'
           pend13=""; last12="$epoch" ;;
@@ -349,13 +377,10 @@ gateway_start() {
 # gap_lines, different output shape: the absence measurement subtracts these from
 # an OS-up window, so it needs epochs, not formatted lines.
 sleep_epochs() {
-  local pairs s w se we
-  pairs=$(event_pairs) || return 3
+  local pairs se we
+  pairs=$(sleep_pairs_epochs) || return 3
   [ -n "$pairs" ] || return 0
-  while IFS=$'\t' read -r s w; do
-    [ -n "${s:-}" ] && [ -n "${w:-}" ] || continue
-    se=$(date -u -d "$s" +%s 2>/dev/null) || continue
-    we=$(date -u -d "$w" +%s 2>/dev/null) || continue
+  while IFS=$'\t' read -r se we; do
     [ -n "${se:-}" ] && [ -n "${we:-}" ] || continue
     printf 'S %s %s\n' "$se" "$we"
   done <<<"$pairs"
@@ -504,15 +529,22 @@ write_section() {
 }
 
 # gap_lines sets EVENT_COUNT, and a command substitution would run it in a
-# subshell and lose that - so the bullets go through a temp file instead.
-GAPS=$(mktemp 2>/dev/null) || exit 0
-if ! gap_lines "$DAY" >"$GAPS"; then
+# subshell and lose that - so the bullets go through a temp file instead. The
+# sleep half is skipped for --print-scheduler: it costs two `date` calls per gap
+# to format lines nobody asked for, and the watchdog runs both modes every tick.
+GAPS=""
+LINES=""
+READ=0
+if [ "$MODE" != printsched ]; then
+  GAPS=$(mktemp 2>/dev/null) || exit 0
+  if ! gap_lines "$DAY" >"$GAPS"; then
+    rm -f "$GAPS"
+    exit 0                     # log unreadable: say nothing, record nothing
+  fi
+  READ=$EVENT_COUNT
+  LINES=$(cat "$GAPS")
   rm -f "$GAPS"
-  exit 0                     # log unreadable: say nothing, record nothing
 fi
-READ=$EVENT_COUNT
-LINES=$(cat "$GAPS")
-rm -f "$GAPS"
 
 # The scheduler half. Run in this shell with a redirect (not `$(...)`): sched_gaps
 # sets SCHED_READ/SCHED_DBS/SCHED_NOTE, and a subshell would throw them away and
