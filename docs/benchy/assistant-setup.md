@@ -313,9 +313,12 @@ produce a baseline and always runs when the assistant is:
 
 In those cases the run succeeds with the baseline manifest (or its honest
 `unsupported` result), and the report says why the assistant was not used.
-Gate failures of a valid assistant proposal are **not** hidden by a deterministic
-fallback: the assistant's rejected manifest and gate evidence are returned so a
-human can repair it.
+The baseline is gated **once** on that path; when those gates refuse, the run is
+not left uncoded: the E2c table classifies the refusal and the single reason code
+rides the gate report and the handoff verdict, with the fallback reason in its
+evidence. Gate failures of a valid assistant proposal are **not** hidden by a
+deterministic fallback: the assistant's rejected manifest and gate evidence are
+returned so a human can repair it.
 
 ## 10. Production follow-ups
 
