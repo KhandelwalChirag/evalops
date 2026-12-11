@@ -328,7 +328,8 @@ they are the launch claims that previously had no automated gate.
    `".[dev,e2e]"`, so the merge-authorising gate runs the arm. The residual gap is
    the host that lacks them: it records the named skip in the gate log while the
    `local-ci` success description does not count skips, so the log's pytest
-   summary (e.g. `2 skipped`) is where a skip is visible.
+   summary (e.g. `4 skipped`: the arm's three browser-driven tests plus the
+   by-design live-Modal case) is where a skip is visible.
 2. **WSL is a parity contract in CI, not a real WSL kernel.** A genuine WSL
    install remains a manual launch check.
 3. **macOS is tested in CI, not in this workspace.** The local environment is
