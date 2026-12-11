@@ -199,6 +199,11 @@ class RunSide:
     # The frozen harness content hash, when the writer recorded one. Part of the
     # key: the same ceilings over a different harness build is not one config.
     manifest_content_hash: str = ""
+    # The benchy build that executed the run (git sha + version), and whether it
+    # is the same build that submitted it. A bundle finalised by other code than
+    # the code that submitted the run is not one measurement, whatever its hashes.
+    build: dict[str, Any] = field(default_factory=dict)
+    build_consistent: Optional[bool] = None
     tasks: dict[str, TaskOutcome] = field(default_factory=dict)
     tests: dict[str, TaskTests] = field(default_factory=dict)
 
@@ -291,6 +296,20 @@ def load_run_side(run_dir: str | Path) -> RunSide:
     usage_known = bool(cost.get("usage_known", unknown_usage == 0)) and unknown_usage == 0
     usd_is_lower_bound = bool(cost.get("usd_is_lower_bound")) or not usage_known
     capabilities = _recorded_capabilities_of(data, config)
+    sealed_run = data.get("run")
+    if not isinstance(sealed_run, dict):
+        sealed_run = {}
+    sealed_build = sealed_run.get("build")
+    if not isinstance(sealed_build, dict):
+        sealed_build = {}
+    build = config.get("build")
+    if not isinstance(build, dict) or not build:
+        build = sealed_build.get("executed") or {}
+    if not isinstance(build, dict):
+        build = {}
+    build_consistent = config.get("build_consistent")
+    if build_consistent is None:
+        build_consistent = sealed_build.get("consistent")
     side = RunSide(
         run_id=data.get("run_id") or directory.name,
         harness=config.get("harness", "unknown"),
@@ -305,6 +324,8 @@ def load_run_side(run_dir: str | Path) -> RunSide:
         capabilities=capabilities,
         comparability_key=_comparability_key_of(data, config),
         manifest_content_hash=_manifest_content_hash_of(data, config),
+        build=build if isinstance(build, dict) else {},
+        build_consistent=build_consistent,
     )
     side.tasks = _task_statuses(results)
     side.tests = load_test_results(directory)
@@ -551,6 +572,38 @@ def _partial_recording_warning(a: RunSide, b: RunSide) -> str:
     )
 
 
+def _build_reason(a: RunSide, b: RunSide) -> str:
+    """Refuse a comparison across builds, or a bundle that mixes two of them.
+
+    A bundle that records ``build_consistent: false`` was submitted by one build
+    and finalised by another: its own number is already a mixed-code result, so
+    pairing it with anything is a category error. Across two bundles, a different
+    commit is two different code versions; a dirty tree names no version at all.
+    """
+    for side, run in (("A", a), ("B", b)):
+        if run.build_consistent is False:
+            return (
+                f"run {side} records a bundle finalised by a different build than "
+                "the one that submitted it — a mixed-code measurement is not one "
+                "number, whatever its evidence hashes say"
+            )
+    a_commit = str(a.build.get("commit") or "")
+    b_commit = str(b.build.get("commit") or "")
+    if a_commit and b_commit and a_commit != b_commit:
+        return (
+            f"different benchy build (A {a_commit[:12]} vs B {b_commit[:12]}) — "
+            "two code versions are not one measurement config"
+        )
+    a_dirty = a.build.get("dirty") is True
+    b_dirty = b.build.get("dirty") is True
+    if a_dirty != b_dirty and (a_commit or b_commit):
+        return (
+            "one side ran from a dirty tree, whose commit does not describe the "
+            "code it executed — the two runs cannot be shown to be one build"
+        )
+    return ""
+
+
 def _comparability(a: RunSide, b: RunSide) -> tuple[bool, str, str]:
     """Two runs may only be diffed when the same frozen config governed both.
 
@@ -559,6 +612,9 @@ def _comparability(a: RunSide, b: RunSide) -> tuple[bool, str, str]:
     sealed spec hash. A refusal names only the fields that actually differ; a
     comparison allowed on partial data says which fields it is assuming.
     """
+    build_reason = _build_reason(a, b)
+    if build_reason:
+        return False, build_reason, ""
     a_records = bool(a.capabilities or a.comparability_key)
     b_records = bool(b.capabilities or b.comparability_key)
     if not a_records and not b_records:

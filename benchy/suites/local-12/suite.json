@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "name": "local-12",
+  "version": "1.0.0",
+  "description": "Twelve deterministic read-derive fixture tasks that exercise the local suite pipeline end to end; this is a fixture, not a model-quality claim.",
+  "counted": 12,
+  "defaults": {
+    "repo": "fixture://benchy",
+    "harness": "fixture://demo-harness",
+    "model": "fixture-model",
+    "runtime": "auto",
+    "trials": 1,
+    "concurrency": 2,
+    "verify_repeats": 2
+  },
+  "tasks": [
+    "tasks/sum-csv-column.json",
+    "tasks/dedupe-lines.json",
+    "tasks/extract-config-field.json",
+    "tasks/top-word.json",
+    "tasks/csv-to-jsonl.json",
+    "tasks/epoch-to-iso.json",
+    "tasks/merge-json-settings.json",
+    "tasks/file-sha256.json",
+    "tasks/error-lines.json",
+    "tasks/range-sum.json",
+    "tasks/sort-semver-lines.json",
+    "tasks/count-log-levels.json"
+  ],
+  "health": {
+    "sum-csv-column": {"status": "unmeasured"},
+    "dedupe-lines": {"status": "unmeasured"},
+    "extract-config-field": {"status": "unmeasured"},
+    "top-word": {"status": "unmeasured"},
+    "csv-to-jsonl": {"status": "unmeasured"},
+    "epoch-to-iso": {"status": "unmeasured"},
+    "merge-json-settings": {"status": "unmeasured"},
+    "file-sha256": {"status": "unmeasured"},
+    "error-lines": {"status": "unmeasured"},
+    "range-sum": {"status": "unmeasured"},
+    "sort-semver-lines": {"status": "unmeasured"},
+    "count-log-levels": {"status": "unmeasured"}
+  },
+  "excluded": []
+}
