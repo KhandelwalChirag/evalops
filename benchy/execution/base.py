@@ -11,9 +11,17 @@ import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from benchy.hashing import hash_tree
+from evalops.core.hashing import DEFAULT_EXCLUDES, sha256_file
+
+# The harness tree is addressable with one path on both drivers: Docker has it
+# at ``/opt/benchy-harness`` and ``LocalGroup.map_path`` maps that exact string
+# to ``<root>/harness``. A relative path would map to the *workspace* and hash
+# the wrong tree (or raise FileNotFoundError), so this constant is absolute on
+# purpose — do not "simplify" it back.
+HARNESS_TREE_PATH = "/opt/benchy-harness"
 
 
 class SandboxError(RuntimeError):
@@ -102,6 +110,42 @@ def snapshot_tree(root: Path) -> dict[str, str]:
         except (UnicodeDecodeError, OSError):
             result[relative] = f"<binary:{path.stat().st_size}>"
     return result
+
+
+def snapshot_file_hashes(
+    root: Path, excludes: Iterable[str] = DEFAULT_EXCLUDES
+) -> dict[str, str]:
+    """``relative path -> sha256`` for a tree, using ``hash_tree``'s predicate.
+
+    The digest itself comes from ``group.tree_hash`` (each driver keeps its own
+    canonical form); this map only exists so a mismatch can name the paths that
+    moved. ``DEFAULT_EXCLUDES`` is applied so interpreter caches
+    (``__pycache__``, ``.venv``, ``node_modules``) cannot false-positive.
+    """
+    result: dict[str, str] = {}
+    if not root.exists():
+        return result
+    excluded = frozenset(excludes)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(name for name in dirnames if name not in excluded)
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            relative = path.relative_to(root).as_posix()
+            try:
+                result[relative] = sha256_file(path)
+            except OSError:
+                result[relative] = "unreadable"
+    return result
+
+
+def harness_tree_hash(group: Any) -> str:
+    """§1.4 surface 1: the harness-tree digest, one call on both drivers."""
+    return group.tree_hash(HARNESS_TREE_PATH)
+
+
+def harness_tree_snapshot(group: Any) -> dict[str, str]:
+    """The per-file map behind :func:`harness_tree_hash` (for ``changed_paths``)."""
+    return group.tree_file_hashes(HARNESS_TREE_PATH)
 
 
 def build_fsdiff(baseline: dict[str, str], current: dict[str, str]) -> str:
@@ -422,6 +466,11 @@ class LocalGroup:
     def tree_hash(self, path: str | None = None) -> str:
         target = self.map_path(path) if path else self.workspace
         return hash_tree(target)
+
+    def tree_file_hashes(self, path: str | None = None) -> dict[str, str]:
+        """Per-file sha256 map for ``path`` (default: the workspace)."""
+        target = self.map_path(path) if path else self.workspace
+        return snapshot_file_hashes(target)
 
     def snapshot(self) -> dict[str, str]:
         return snapshot_tree(self.workspace)
