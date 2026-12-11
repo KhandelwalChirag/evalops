@@ -594,6 +594,30 @@ run_live_wd
 check_has "and reports it again on the next tick" "Scheduler absent NOW since" "$OUT"
 check "the live line is not memoised" "$FIRST" "$OUT"
 
+echo "20) the printed stamp names the code and is NOT part of the dedupe signature"
+# t_6941e56d review R2: the diff's `sig` is correct, but a mutant that folds the
+# sha into it announced every alarm twice per merge and passed all four suites
+# (this file, worktrees, cron-tree). Pinned through --emit-only, the entrypoint
+# that exercises the live print path without any probe.
+ST="$T/stamp.state"
+rm -f "$ST"
+emit() { WATCHDOG_STATE="$ST" CRON_TREE_SHA="${1:-}" bash "$WD" --emit-only "$2" 2>&1; }
+OUT=$(emit abc1234 "alarm one")
+check_has "the first print carries the stamp" "ops @abc1234" "$OUT"
+check_has "and is still dated" "(checked " "$OUT"
+OUT=$(emit deadbee "alarm one")
+check "an unchanged alarm does not re-announce on a new commit" "" "$OUT"
+if grep -qF 'ops @' "$ST" 2>/dev/null; then STAMPED=yes; else STAMPED=no; fi
+check "the state file holds the bare message, not the stamp" "no" "$STAMPED"
+OUT=$(emit deadbee "alarm two")
+check_has "a changed alarm does announce" "alarm two" "$OUT"
+check_has "with the new stamp" "ops @deadbee" "$OUT"
+OUT=$(emit "" "alarm three")
+HERE_SHA=$(git -C "$(cygpath -m "$HERE/../.." 2>/dev/null || printf '%s' "$HERE/../..")" \
+  rev-parse --short HEAD 2>/dev/null || echo unknown)
+check_has "no CRON_TREE_SHA falls back to this tree's revision" "ops @$HERE_SHA" "$OUT"
+check "the state keeps the bare message" "alarm three" "$(cat "$ST" 2>/dev/null)"
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "PASS: $pass checks"

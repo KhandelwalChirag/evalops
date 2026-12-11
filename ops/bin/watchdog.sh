@@ -676,10 +676,51 @@ if [ "${1:-}" = "--api-only" ]; then
   exit 0
 fi
 
+STATE="${WATCHDOG_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchdog.state}"
+
+# The one place a change becomes a message. The DEDUPE SIGNATURE is the bare
+# message (`sig`); the `ops @<sha7>` stamp is printed and never signed, so
+# landing a new commit cannot re-announce an alarm that has not changed — a
+# mutant that folds the sha into `sig` announces every alarm twice per merge,
+# which review missed and this entrypoint exists to pin (t_6941e56d review R2).
+emit_changes() {
+  local sig ops_rev
+  if [ -z "${msg:-}" ]; then
+    rm -f "$STATE"
+    return 0
+  fi
+  # Signature without trailing newlines, so it compares equal to $(cat ...).
+  sig="$(printf '%s' "$msg")"
+  [ "$(cat "$STATE" 2>/dev/null)" = "$sig" ] && return 0
+  printf '%s' "$sig" >"$STATE"
+  # Which copy produced this alarm goes on the PRINTED copy only. Until the cron
+  # executed from a pinned tree (2026-12-11) a merged watchdog fix could be live
+  # on master and absent from the process that runs for days, and nothing in the
+  # message said so.
+  ops_rev="${CRON_TREE_SHA:-}"
+  if [ -z "$ops_rev" ]; then
+    ops_rev=$(git -C "$(native_path "$WATCHDOG_DIR/../..")" rev-parse --short HEAD 2>/dev/null ||
+              printf 'unknown')
+  fi
+  printf '%s\n(checked %s · ops @%s)\n' "${msg%$'\n'}" "$(date '+%Y-%m-%d %H:%M')" "$ops_rev"
+}
+
+# `--emit-only <text>` prints one message exactly the way a live change is
+# printed — dedupe and stamp included — and exits, before the `cd` into the
+# checkout and before any probe, so it is inert on any host.
+# ops/bin/test-watchdog-host drives it: the printed form and the signature are
+# then pinned by a test rather than by review.
+if [ "${1:-}" = "--emit-only" ]; then
+  [ "$#" -ge 2 ] || { printf 'usage: watchdog.sh --emit-only <text>\n' >&2; exit 2; }
+  shift
+  msg="${1}"$'\n'
+  emit_changes
+  exit 0
+fi
+
 cd /c/Users/hkhan/evalops 2>/dev/null || exit 0
 [ -f ops/STOP ] && exit 0
 
-STATE="${WATCHDOG_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-watchdog.state}"
 
 # Report a broken venv instead of letting every interpreter-backed check
 # misread it (a missing python used to surface as "Benchy API is down").
@@ -779,15 +820,4 @@ if [ -n "${avail_kb:-}" ] && [ "$avail_kb" -lt 5242880 ]; then
   add "Low disk: $((avail_kb / 1024 / 1024)) GB free on C:."
 fi
 
-if [ -n "$msg" ]; then
-  # Signature without trailing newlines, so it compares equal to $(cat ...).
-  sig="$(printf '%s' "$msg")"
-  if [ "$(cat "$STATE" 2>/dev/null)" != "$sig" ]; then
-    printf '%s' "$sig" > "$STATE"
-    # State dedupe uses the bare message; the printed copy is dated so a delivery
-    # that queues behind a busy chat is readable as "this is what it was at 17:16".
-    printf '%s\n(checked %s)\n' "${msg%$'\n'}" "$(date '+%Y-%m-%d %H:%M')"
-  fi
-else
-  rm -f "$STATE"
-fi
+emit_changes

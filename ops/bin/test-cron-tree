@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Acceptance suite for ops/bin/cron-tree.sh — the rule that the cron executes
+# from a PINNED tree and a dirty human checkout is never in the execution path
+# (t_6941e56d, ops/POLICY.md §Pinned cron tree).
+#
+# The regression it pins, measured 2026-12-11: the cron entry point exec'd
+# /c/Users/hkhan/evalops/ops/bin/watchdog.sh — the human checkout, 95 commits
+# behind master with 49 dirty paths. #199 merged at 19:58 and the false "shared
+# .venv is broken" alarm kept firing at 20:01 and 20:16, because the process that
+# runs predated the fix. The test that would have caught it is this one: commit a
+# change, run again, read the new text.
+#
+# Every case is a scratch bare origin + clones under mktemp: no network, no real
+# repo, no live cron state. Runs in WSL or git-bash (paths go through cygpath on
+# MSYS, where MSYS_NO_PATHCONV hands /tmp/... to git.exe unchanged).
+set -uo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+CRON_TREE="$HERE/cron-tree.sh"
+[ -f "$CRON_TREE" ] || { echo "FAIL: missing $CRON_TREE"; exit 1; }
+bash -n "$CRON_TREE" || { echo "FAIL: syntax error in $CRON_TREE"; exit 1; }
+
+# Pre-flight: without these the suite would silently assert nothing.
+for pat in 'CRON_TREE_ROOT' 'CRON_TREE_SHA' 'CRON_TREE_STATE' 'CRON_TREE_DEPTH' \
+           '--dry-run' 'stash push' 'refs/remotes/\$REMOTE/master'; do
+  grep -q -- "$pat" "$CRON_TREE" || { echo "FAIL: $CRON_TREE has no $pat"; exit 1; }
+done
+
+pass=0; fail=0
+check() {
+  if [ "$2" = "$3" ]; then echo "  ok   $1 -> [$3]"; pass=$((pass+1));
+  else echo "  FAIL $1 -> expected [$2] got [$3]"; fail=$((fail+1)); fi
+}
+check_has() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then echo "  ok   $1 contains [$2]"; pass=$((pass+1));
+  else echo "  FAIL $1 -> [$3] does not contain [$2]"; fail=$((fail+1)); fi
+}
+check_not() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then echo "  FAIL $1 -> [$3] contains [$2]"; fail=$((fail+1));
+  else echo "  ok   $1 does not contain [$2]"; pass=$((pass+1)); fi
+}
+
+# Native paths for native git: MSYS shells that disable argument conversion
+# (MSYS_NO_PATHCONV) hand /tmp/... to git.exe unchanged, and it cannot open it.
+nat() { cygpath -m "$1" 2>/dev/null || printf '%s' "$1"; }
+
+T=$(mktemp -d) || { echo "FAIL: mktemp"; exit 1; }
+trap 'rm -rf "$T"' EXIT
+T=$(cd "$T" && pwd)
+TN=$(nat "$T")
+STATE="$TN/cron-tree.state"
+STATE2="$TN/cron-tree.state2"
+STATE4="$TN/cron-tree.state4"
+STATE5="$TN/cron-tree.state5"
+STATE6="$TN/cron-tree.state6"
+STATE7="$TN/cron-tree.state7"
+unset CRON_TREE_ROOT CRON_TREE_REMOTE CRON_TREE_REF CRON_TREE_STATE CRON_TREE_DEPTH
+
+GIT="git -c user.name=suite -c user.email=suite@example.invalid -c commit.gpgsign=false"
+
+# A bare origin whose HEAD is master, plus a work clone to push from.
+$GIT init -q --bare "$TN/origin.git" || { echo "FAIL: init origin"; exit 1; }
+git -C "$TN/origin.git" symbolic-ref HEAD refs/heads/master
+$GIT init -q -b master "$TN/work" || { echo "FAIL: init work"; exit 1; }
+$GIT -C "$TN/work" remote add origin "$TN/origin.git" || { echo "FAIL: add origin"; exit 1; }
+mkdir -p "$TN/work/ops/bin"
+
+probe_script() {   # $1 = label
+  cat >"$TN/work/ops/bin/probe.sh" <<EOF
+#!/usr/bin/env bash
+# Stand-in for an entrypoint (watchdog.sh): names the label baked into the
+# commit and the pinned-tree facts it was handed.
+printf 'PROBE-$1 sha=%s root=%s depth=%s src=%s\\n' "\${CRON_TREE_SHA:-unset}" "\${CRON_TREE_ROOT:-unset}" "\${CRON_TREE_DEPTH:-unset}" "\${BASH_SOURCE[0]}"
+EOF
+}
+
+commit() {         # $1 = label, $2 = commit message
+  probe_script "$1"
+  $GIT -C "$TN/work" add -A >/dev/null
+  $GIT -C "$TN/work" commit -q -m "$2" >/dev/null
+  $GIT -C "$TN/work" push -q origin master >/dev/null 2>&1
+}
+
+commit v1 "probe: v1"
+$GIT clone -q "$TN/origin.git" "$TN/tree" || { echo "FAIL: clone tree"; exit 1; }
+V1=$($GIT -C "$TN/tree" rev-parse --short HEAD)
+
+run() {  # run the pinned-tree wrapper against the scratch tree
+  CRON_TREE_STATE="$STATE" bash "$CRON_TREE" --tree "$TN/tree" -- probe.sh "$@"
+}
+
+echo "1) --dry-run resolves the pin without executing anything"
+OUT=$(CRON_TREE_STATE="$STATE" bash "$CRON_TREE" --tree "$TN/tree" --dry-run -- probe.sh); RC=$?
+check "exit" 0 "$RC"
+check_has "dry-run names the tree" "tree=$TN/tree" "$OUT"
+check_has "dry-run names the head" "head=$V1" "$OUT"
+check_has "dry-run says the pin is current" "refresh=current" "$OUT"
+check_not "dry-run executes nothing" "PROBE-" "$OUT"
+
+echo "2) the entrypoint runs FROM the pinned tree, with its sha exported"
+OUT=$(run); RC=$?
+check "exit" 0 "$RC"
+check_has "runs the committed label" "PROBE-v1" "$OUT"
+check_has "exports the pinned sha" "sha=$V1" "$OUT"
+check_has "names the tree it ran from" "root=$TN/tree" "$OUT"
+check_has "bumps the re-exec guard" "depth=1" "$OUT"
+
+echo "3) a commit on origin is live on the NEXT run (the acceptance) and stale without the refresh"
+commit v2 "probe: v2"
+OUT=$(run)
+check "next run picks up the new commit" "PROBE-v2" "$(printf '%s\n' "$OUT" | grep -o 'PROBE-v[0-9]*')"
+# RED half: the same wrapper with a remote that cannot be fetched keeps running
+# the old text — the exact pre-fix behaviour, named instead of silent.
+OUT=$(CRON_TREE_STATE="$STATE" CRON_TREE_REMOTE=nowhere bash "$CRON_TREE" --tree "$TN/tree" \
+      -- probe.sh)
+check "a failed refresh runs the last known good code" "PROBE-v2" \
+  "$(printf '%s\n' "$OUT" | grep -o 'PROBE-v[0-9]*')"
+check_has "and says the tree is stale" "Pinned cron tree could not refresh from nowhere" "$OUT"
+
+echo "4) a dirty human checkout is never in the execution path"
+$GIT clone -q "$TN/origin.git" "$TN/human"
+printf 'printf "HUMAN-CHECKOUT\\n"\n' >>"$TN/human/ops/bin/probe.sh"
+HUMAN_HEAD=$($GIT -C "$TN/human" rev-parse --short HEAD)
+check "the human checkout is dirty" "1" "$($GIT -C "$TN/human" status --porcelain | wc -l | tr -d ' ')"
+OUT=$(run)
+check_not "the human copy never runs" "HUMAN-CHECKOUT" "$OUT"
+check_has "the tree's commit runs" "PROBE-v2" "$OUT"
+# Not vacuous: the executed file's own path is asserted, so a wrapper that
+# resolved the human checkout instead would red here (review observation 12-11:
+# the poison marker alone can only prove the human file was not *this* exec).
+check_has "and the script that ran is the tree's copy" "src=$TN/tree/ops/bin/probe.sh" "$OUT"
+check "the human checkout is untouched" "$HUMAN_HEAD" \
+  "$($GIT -C "$TN/human" rev-parse --short HEAD)"
+check "and still dirty (nothing reset it)" "1" \
+  "$($GIT -C "$TN/human" status --porcelain | wc -l | tr -d ' ')"
+
+echo "5) an edit inside the pinned tree is stashed, never run, never discarded"
+printf 'printf "POISONED-UNCOMMITTED\\n"\n' >>"$TN/tree/ops/bin/probe.sh"
+OUT=$(CRON_TREE_STATE="$STATE2" bash "$CRON_TREE" --tree "$TN/tree" -- probe.sh)
+check_not "the edited copy does not run" "POISONED-UNCOMMITTED" "$OUT"
+check_has "the alarm names the invariant break" "uncommitted path(s)" "$OUT"
+check_has "and points at the policy" "POLICY §Pinned cron tree" "$OUT"
+check "the tree is clean afterwards" "0" "$($GIT -C "$TN/tree" status --porcelain | wc -l | tr -d ' ')"
+check_has "the edit is recoverable from the stash" "POISONED-UNCOMMITTED" \
+  "$($GIT -C "$TN/tree" stash show -p 'stash@{0}' 2>/dev/null)"
+check_not "the same tick does not also claim to be current again" "current again" "$OUT"
+
+echo "5b) an edit that cannot be stashed is refused, not reset over"
+# A real failure, not a hook: git refuses to write the index while index.lock
+# exists, so the stash fails. Refusing to run is the only honest outcome —
+# resetting would destroy an edit no operator can recover.
+printf 'printf "POISONED-UNSTASHABLE\\n"\n' >>"$TN/tree/ops/bin/probe.sh"
+: >"$TN/tree/.git/index.lock"
+OUT=$(CRON_TREE_STATE="$STATE6" bash "$CRON_TREE" --tree "$TN/tree" -- probe.sh); RC=$?
+rm -f "$TN/tree/.git/index.lock"
+check "exit" 3 "$RC"
+check_has "names the refusal" "could not be stashed" "$OUT"
+check_not "nothing ran" "PROBE-" "$OUT"
+check "the edit survived the refusal" "yes" \
+  "$(grep -q POISONED-UNSTASHABLE "$TN/tree/ops/bin/probe.sh" && echo yes || echo no)"
+
+echo "5c) a commit made in the pinned tree is reported and reset to master"
+printf 'printf "POISONED-COMMIT\\n"\n' >>"$TN/tree/ops/bin/probe.sh"
+$GIT -C "$TN/tree" commit -qam "rogue: a commit in the pinned tree" >/dev/null
+OUT=$(CRON_TREE_STATE="$STATE7" bash "$CRON_TREE" --tree "$TN/tree" -- probe.sh)
+check_not "the local commit does not run" "POISONED-COMMIT" "$OUT"
+check_has "the alarm names the local commit" "local commit(s)" "$OUT"
+check_has "and says it was reset" "reset to origin/master" "$OUT"
+check "the tree is back on the pin" "$($GIT -C "$TN/tree" rev-parse --short origin/master)" \
+  "$($GIT -C "$TN/tree" rev-parse --short HEAD)"
+
+echo "6) a repeating refresh failure is reported once, not every tick"
+OUT1=$(CRON_TREE_STATE="$STATE4" CRON_TREE_REMOTE=nowhere bash "$CRON_TREE" --tree "$TN/tree" \
+       -- probe.sh)
+OUT2=$(CRON_TREE_STATE="$STATE4" CRON_TREE_REMOTE=nowhere bash "$CRON_TREE" --tree "$TN/tree" \
+       -- probe.sh)
+check_has "the first failure is named" "Pinned cron tree could not refresh from nowhere" "$OUT1"
+check_not "the repeat is silent" "Pinned cron tree could not refresh" "$OUT2"
+check_has "and the entrypoint still runs on the last good code" "PROBE-v" "$OUT2"
+
+echo "7) recovery is announced once, then the tick is silent again"
+CRON_TREE_STATE="$STATE5" CRON_TREE_REMOTE=nowhere bash "$CRON_TREE" --tree "$TN/tree" \
+  -- probe.sh >/dev/null 2>&1        # leaves the ledger holding a stale condition
+OUT=$(CRON_TREE_STATE="$STATE5" bash "$CRON_TREE" --tree "$TN/tree" -- probe.sh)
+check_has "recovery names the tree" "Pinned cron tree is current again" "$OUT"
+check_has "recovery names the sha" "running $($GIT -C "$TN/tree" rev-parse --short HEAD)" "$OUT"
+OUT=$(CRON_TREE_STATE="$STATE5" bash "$CRON_TREE" --tree "$TN/tree" -- probe.sh)
+check_not "a healthy tick says nothing extra" "Pinned cron tree" "$OUT"
+
+echo "8) a missing pinned tree stops the run and says how to create it"
+OUT=$(CRON_TREE_STATE="$STATE" bash "$CRON_TREE" --tree "$TN/absent" -- probe.sh); RC=$?
+check "exit" 3 "$RC"
+check_has "names the missing tree" "Pinned cron tree is missing at $TN/absent" "$OUT"
+check_has "gives the bootstrap command" "git clone https://github.com/KhandelwalChirag/evalops.git" "$OUT"
+check_not "nothing ran" "PROBE-" "$OUT"
+
+echo "9) a missing entrypoint in the tree stops the run"
+OUT=$(CRON_TREE_STATE="$STATE" bash "$CRON_TREE" --tree "$TN/tree" -- no-such.sh); RC=$?
+check "exit" 3 "$RC"
+check_has "names the missing entrypoint" "has no ops/bin/no-such.sh" "$OUT"
+
+echo "10) a re-entrant call fails loudly instead of recursing"
+OUT=$(CRON_TREE_STATE="$STATE" CRON_TREE_DEPTH=1 bash "$CRON_TREE" --tree "$TN/tree" -- probe.sh); RC=$?
+check "exit" 3 "$RC"
+check_has "refuses the re-entry" "refusing to re-enter the pinned tree" "$OUT"
+check_not "and does not exec" "PROBE-" "$OUT"
+
+echo "11) usage errors are refused, not guessed"
+bash "$CRON_TREE" >/dev/null 2>&1;   check "no arguments" 2 "$?"
+bash "$CRON_TREE" --tree "$TN/tree" --dry-run >/dev/null 2>&1; check "no script" 2 "$?"
+OUT=$(bash "$CRON_TREE" --tree "$TN/tree" --ref refs/heads/feature -- probe.sh 2>&1); RC=$?
+check "a branch knob does not exist" 2 "$RC"
+check_has "and the refusal is usage, not a silent branch run" "usage:" "$OUT"
+OUT=$(bash "$CRON_TREE" --tree "$TN/tree" -- ../etc/passwd 2>&1); RC=$?
+check "a path is not a script name" 2 "$RC"
+check_has "and the refusal says why" "bare name under ops/bin/" "$OUT"
+
+echo
+if [ "$fail" -eq 0 ]; then
+  echo "PASS: $pass checks"
+else
+  echo "FAIL: $fail of $((pass + fail)) checks failed"
+  exit 1
+fi
