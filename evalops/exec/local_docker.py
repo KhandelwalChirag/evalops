@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import shlex
 import shutil
 import subprocess
@@ -30,6 +31,24 @@ from typing import Any, Optional
 
 from evalops.core.recipe import Recipe
 from evalops.exec.base import ExecResult, ExecutionProvider, Sandbox, SandboxError
+
+
+def _tree_scan_command(target: str) -> str:
+    """``find``/``sha256sum`` over a tree, pruning ``hash_tree``'s exclusions.
+
+    The set is ``evalops.core.hashing.DEFAULT_EXCLUDES`` plus ``*.pyc`` (this
+    driver's historical exclusion), so ``__pycache__``/``.venv``/``node_modules``
+    cannot make a clean trial look like a mutated harness tree.
+    """
+    from evalops.core.hashing import DEFAULT_EXCLUDES
+
+    prune = " -o ".join(
+        f"-name {shlex.quote(name)}" for name in sorted(DEFAULT_EXCLUDES)
+    )
+    return (
+        f"find {shlex.quote(target)} \\( {prune} -o -name '*.pyc' \\) -prune "
+        f"-o -type f -print0 | sort -z | xargs -0 -r sha256sum"
+    )
 
 # One build lock per image tag. `docker build` is expensive and the previous
 # check-then-build sequence let N workers build the same tag concurrently.
@@ -424,16 +443,34 @@ class DockerSandbox(Sandbox):
     def tree_hash(self, path: Optional[str] = None) -> str:
         self._assert_alive()
         target = path or "."
-        cmd = (
-            f"cd {self.recipe.workdir} && find {target} -type f -not -path '*/.git/*' "
-            f"-not -name '*.pyc' -print0 | sort -z | xargs -0 -r sha256sum"
-        )
+        cmd = f"cd {self.recipe.workdir} && {_tree_scan_command(target)}"
         proc = _run(["docker", "exec", self.container_id, "bash", "-lc", cmd], timeout=120)
         if proc.returncode != 0:
             raise SandboxError(f"tree_hash failed: {proc.stderr.strip()}")
         from evalops.core.hashing import sha256_text
 
         return sha256_text(proc.stdout)
+
+    def tree_file_hashes(self, path: Optional[str] = None) -> dict[str, str]:
+        """``relative path -> sha256`` for a tree, same predicate as ``tree_hash``.
+
+        Used by the trial-time harness-tree assertion to name the paths that
+        moved, without a second exclusion rule that could drift from the digest.
+        """
+        self._assert_alive()
+        target = path or "."
+        cmd = f"cd {self.recipe.workdir} && {_tree_scan_command(target)}"
+        proc = _run(["docker", "exec", self.container_id, "bash", "-lc", cmd], timeout=120)
+        if proc.returncode != 0:
+            raise SandboxError(f"tree_file_hashes failed: {proc.stderr.strip()}")
+        files: dict[str, str] = {}
+        for line in proc.stdout.splitlines():
+            digest, _, name = line.partition("  ")
+            if not name:
+                continue
+            relative = posixpath.relpath(name, target) if target not in {"", "."} else posixpath.normpath(name)
+            files[relative] = digest
+        return files
 
     def has_changes(self) -> bool:
         self._assert_alive()
