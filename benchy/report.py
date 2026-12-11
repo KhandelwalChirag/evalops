@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from benchy import build_info
 from benchy.artifacts import ArtifactStore
 from benchy.config import Settings
 from benchy.costing import (
@@ -317,6 +318,20 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         internal_spend = 0.0
 
     capability = _capability_snapshot(store, run)
+    # Which code produced this number. `submitted` is stamped at run creation in
+    # the submitting process; `executed` is this process, the one finalising.
+    # Anything but `consistent: true` means the run is not one build's
+    # measurement, and compare refuses it by name (t_84f3c7ef).
+    build = build_info.executing_identity()
+    submitted_build = ((run.recovery or {}).get("build") or {}).get("submitted")
+    # Null only for a run that predates build stamping. A run that *has* a
+    # submitting build and cannot prove the finaliser is the same one is `False`:
+    # unprovable is not the same as intact (t_84f3c7ef).
+    build_consistent = (
+        None
+        if not submitted_build
+        else build_info.same_build(submitted_build, build) is True
+    )
     sealed = {
         "run_id": run.run_id,
         "project_id": run.project_id,
@@ -336,6 +351,12 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
         "capabilities_digest": capability["capabilities_digest"],
         "manifest_content_hash": capability["manifest_content_hash"],
         "comparability_key": capability["comparability_key"],
+        # The build that submitted the run and the build that executed it.
+        "build": {
+            "submitted": submitted_build,
+            "executed": build,
+            "consistent": build_consistent,
+        },
     }
     denominator = {
         "attempted": len(trials),
@@ -715,6 +736,10 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             t.trial_id for t in terminal if not t.evidence
         ],
         "all_terminal_trials_have_evidence": all(bool(t.evidence) for t in terminal),
+        # Null means the run predates build stamping; False means the run was
+        # submitted by one build and finalised by another, which is never one
+        # measurement however intact its hashes are (t_84f3c7ef).
+        "build_consistent": build_consistent,
     }
     return {
         "schema_version": 1,
@@ -730,6 +755,10 @@ def build_summary(store: Store, settings: Settings, run: Run) -> dict[str, Any]:
             "capabilities_digest": capability["capabilities_digest"],
             "manifest_content_hash": capability["manifest_content_hash"],
             "comparability_key": capability["comparability_key"],
+            # The executing build, flat enough for a compare tool to read: two
+            # bundles from different code are not one measurement config.
+            "build": build,
+            "build_consistent": build_consistent,
         },
         "denominator": denominator,
         "cost": cost_block,
@@ -1153,6 +1182,9 @@ class EvidenceService:
                     else ""
                 ),
             },
+            # The executing build travels with the evidence: verify proves the
+            # bytes are intact, this names the code that produced them.
+            "build": (summary.get("run") or {}).get("build", {}),
             "benchmark": (
                 {
                     "benchmark_version_id": benchmark.benchmark_version_id,

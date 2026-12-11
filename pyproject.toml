@@ -36,7 +36,17 @@ include = ["evalops*", "benchy*"]
 
 [tool.setuptools.package-data]
 evalops = ["web/*.html", "web/fonts/*.woff2"]
-benchy = ["web/*.html", "web/*.js", "web/*.css", "web/assets/*", "fixtures/demo_harness/*", "fixtures/harness_matrix/*"]
+benchy = [
+    "web/*.html",
+    "web/*.js",
+    "web/*.css",
+    "web/assets/*",
+    "fixtures/demo_harness/*",
+    "fixtures/harness_matrix/*",
+    "suites/local-12/suite.json",
+    "suites/local-12/tasks/*.json",
+    "suites/local-12/health/*.json",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -46,10 +46,18 @@ benchy 2.1.0
 ... "ok": true ...
 ```
 
-`benchy doctor` exits `1` when a **required** check fails. A busy dashboard
-port fails unless the listener proves it is Benchy: an already-running
-dashboard on the configured port is reported `[pass] ... already running`,
-while a port held by anything else still fails. Pick another port in that case:
+`benchy doctor` exits `1` when a **required** check fails. When the dashboard
+port is busy, it asks the listener which home it serves
+(`GET /api/v1/settings`) and sends it no credential:
+
+- a dashboard already running for this home is `[pass] ... already running`;
+- a Benchy dashboard serving a *different* home is a `[warn]` naming both homes;
+- a Benchy dashboard that cannot confirm its home (an older server, or a
+  token-guarded one whose token `doctor` does not carry) is a `[warn]`;
+- a port held by anything that is not Benchy is a required `[fail]` (exit `1`).
+
+Both `[warn]` cases are advisory and leave the exit code unchanged. Stop the
+other instance or pick another port in any of these cases:
 
 ```bash
 BENCHY_PORT=8800 benchy doctor
@@ -287,7 +295,8 @@ always carries a reason and evidence, and mid-trial resume is not implemented.
 
 | Symptom | Cause / action |
 |---|---|
-| `benchy doctor` fails on the dashboard port | Another process owns 8787. Stop it or use `BENCHY_PORT=8800 benchy up --port 8800`. |
+| `benchy doctor` fails on the dashboard port | The port is held by something that is not Benchy. Stop it or use `BENCHY_PORT=8800 benchy up --port 8800`. |
+| `benchy doctor` warns on the dashboard port | A dashboard for another home (or one that cannot confirm its home) owns 8787. Stop that instance or use `BENCHY_PORT=8800 benchy up --port 8800`. |
 | Onboarding gates fail without Docker | Start Docker, or explicitly set `BENCHY_RUNTIME=process` and accept that it is not an isolation boundary. |
 | Setup sits in `gates` | The worker is running the real install/boot gates. Poll the session; cancel stops at a phase boundary. |
 | Run page says “evidence not verified” | Run `benchy run verify <run_id>` and inspect `errors`; do not hand-edit the bundle. |

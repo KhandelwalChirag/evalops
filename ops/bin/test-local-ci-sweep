@@ -595,8 +595,9 @@ GITSTUB3
     # The gate runs ops/bin/test-local-ci-sweep (t_d33e630c),
     # ops/bin/test-lead-sweep (t_59e508a6),
     # ops/bin/test-watchdog-worktrees (t_14614c93),
-    # ops/bin/test-shared-checkout-guard (t_55713fc8) and
-    # ops/bin/test-cron-fire-guard (t_7fa29503) from the PR worktree
+    # ops/bin/test-shared-checkout-guard (t_55713fc8),
+    # ops/bin/test-cron-fire-guard (t_7fa29503) and
+    # ops/bin/test-watchdog-host (t_4d1721bc) from the PR worktree
     # before pytest. These nested gates are fixtures with an empty worktree: a
     # passing stand-in for each keeps any step from recursing into this
     # suite (or failing on a worktree that has no ops/), so the cases below
@@ -619,6 +620,15 @@ GITSTUB3
     # exactly the master-wide red that made `fireselftest` look like a timeout
     # misclassification (t_3e220b56).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the host-availability suite, which the gate now runs after
+    # fireselftest (t_4d1721bc). Same 127 trap: without this line every case
+    # below reds at hostselftest instead of at its own subject.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    # ... and the evening-section suite, which the gate runs last before pytest
+    # (t_b04e16d6). Same trap a third time: a missing stand-in is a 127 at
+    # eveningselftest and every case below reports "local gates failed" for a
+    # reason that has nothing to do with what it measures.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -1119,6 +1129,9 @@ UVSWEEP
     # (t_7fa29503); without its stand-in the gate reds at fireselftest after
     # this case's subject has already gone green.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the host-availability suite the gate runs after it (t_4d1721bc).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
     cat > "$wt/ops/bin/test-lead-sweep" <<SWEEPSUITE
@@ -1128,7 +1141,7 @@ exit $suite_rc
 SWEEPSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" "$wt/ops/bin/test-lead-sweep" \
       "$wt/ops/bin/test-hosted-ci-gate" "$wt/ops/bin/test-shared-checkout-guard" \
-      "$wt/ops/bin/test-cron-fire-guard"
+      "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_SWEEP_LOG="$SWEEP_LOG" \
       FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -1298,9 +1311,10 @@ UVSTUB6
     "$SHA_TERM" "$pr" > "$G/pr.json"
   local wt="$G/root/.worktrees/ci-pr-$pr"
   mkdir -p "$wt/ops/bin"
-  # The gate runs six suite self-tests from the worktree before pytest (lock,
-  # hosted, sweep, watchdog, guard, cron-fire); stand-ins keep this case about
-  # the TERM verdict and off the real suites.
+  # The gate runs eight suite self-tests from the worktree before pytest (lock,
+  # hosted, sweep, watchdog, guard, cron-fire, host-availability,
+  # evening-section); stand-ins keep this case about the TERM verdict and off the
+  # real suites.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-local-ci-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-lead-sweep"
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-hosted-ci-gate"
@@ -1309,6 +1323,11 @@ UVSTUB6
   # ... and the cron-fire guard suite (t_7fa29503), or the gate dies at
   # fireselftest 127 before the pytest stub below can write its pid file.
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+  # ... and the host-availability suite that now runs after it (t_4d1721bc),
+  # which would otherwise be the 127 that ends the run.
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+  # ... and the evening-section suite, the last step before pytest (t_b04e16d6).
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
   : > "$G/gh.calls"
   HOME="$G/home" FAKE_GH_LOG="$G/gh.calls" FAKE_PR_JSON="$G/pr.json" \
     FAKE_UV_PID="$G/uv.pid" \
@@ -1518,6 +1537,9 @@ GITGUARD
     # ... and the cron-fire guard suite, which the gate runs after the guard
     # suite (t_7fa29503). Its 127 is what makes the green arm below exit 1.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the host-availability suite it now hands over to (t_4d1721bc).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     # The guard suite under test is the real one from this worktree.
     cp "$HERE/test-shared-checkout-guard" "$wt/ops/bin/test-shared-checkout-guard"
     if [ "$hookset" = real ]; then
@@ -1619,6 +1641,9 @@ UVWD
     # ... and the cron-fire guard suite (t_7fa29503), which the gate runs after
     # the worktree-sweep step under test; a missing stand-in reds the green arm.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-fire-guard"
+    # ... and the host-availability suite after it (t_4d1721bc), same reason.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     # The worktree-sweep suite stand-in records that it ran and returns the
     # verdict the case wants.
     cat > "$wt/ops/bin/test-watchdog-worktrees" <<WDSUITE
@@ -1629,7 +1654,7 @@ WDSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" \
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
-      "$wt/ops/bin/test-cron-fire-guard" \
+      "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host" \
       "$wt/ops/bin/test-watchdog-worktrees"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$WD_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
@@ -1733,7 +1758,6 @@ else
 fi
 check gate-fireselftest-between-guard-and-pytest yes "$FIRE_ORDER"
 
-# ---------------------------------------------------------------------------
 # 29) test_gate_reds_on_a_cron_fire_failure
 # ---------------------------------------------------------------------------
 # The symmetric case to 26, for the step t_7fa29503 added after it. Cases 27/28
@@ -1797,10 +1821,16 @@ UVFIRE
 printf 'ran\n' >> "\$FAKE_FIRE_LOG"
 exit $suite_rc
 FIRESUITE
+    # The host-availability suite runs AFTER the fireselftest arm this case is
+    # about, so it only needs a passing stand-in (t_4d1721bc); without one the
+    # green arm below would die at hostselftest 127 instead of reaching pytest.
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
     chmod +x "$wt/ops/bin/test-local-ci-sweep" \
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
-      "$wt/ops/bin/test-watchdog-worktrees" "$wt/ops/bin/test-cron-fire-guard"
+      "$wt/ops/bin/test-watchdog-worktrees" "$wt/ops/bin/test-cron-fire-guard" \
+      "$wt/ops/bin/test-watchdog-host"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$FIRE_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
       FAKE_FIRE_LOG="$FIRE_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -1839,6 +1869,7 @@ FIRESUITE
 }
 
 test_gate_reds_on_a_cron_fire_failure
+
 
 # 30) a hosted-red refusal carries its own remedy (t_828f7c3c)
 # ---------------------------------------------------------------------------
@@ -1946,6 +1977,126 @@ run29 >/dev/null; rc=$?
 check remedy-green-exit 0 "$rc"
 check_has remedy-green-merge "pr merge 401" "$(cat "$S29/gh.calls")"
 check_has remedy-green-authorised "authorised by local-ci + hosted ci" "$(cat "$S29/sweep.log")"
+
+
+# 31) test_gate_pins_a_distinct_test_port_and_home
+# ---------------------------------------------------------------------------
+# t_64ffb812: the suite runs on a host where the product may be serving
+# 127.0.0.1:8787 (the console a stranger opens after the launch post). A gate
+# that lets a test inherit the product default port, or the operator's live
+# home, is one bad test away from stopping the product. This is functional, not
+# a grep: the uv stub records the BENCHY_* the pytest step actually received,
+# and the gate log must name the same port, so a run can be audited for "the
+# suite never got the default port".
+test_gate_pins_a_distinct_test_port_and_home() {
+  local S="$T/testport" GH_LOG UV_LOG ENV_LOG
+  rm -rf "$S"; mkdir -p "$S/home/.local/bin" "$S/root/ops/reports/ci"
+  GH_LOG="$S/gh.calls"; UV_LOG="$S/uv.calls"; ENV_LOG="$S/pytest.env"
+  cat > "$S/home/.local/bin/uv" <<'UVSTUB30'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_UV_LOG"
+case "${1:-} ${2:-}" in
+  "venv --python"|"pip install") exit 0 ;;
+  "run pytest")
+    { printf 'BENCHY_PORT=%s\n' "${BENCHY_PORT-<unset>}"
+      printf 'BENCHY_HOME=%s\n' "${BENCHY_HOME-<unset>}"; } > "${FAKE_ENV_LOG:?}"
+    echo "3 passed in 0.10s"; exit 0 ;;
+esac
+exit 0
+UVSTUB30
+  cat > "$S/home/.local/bin/gh" <<'GHSTUB30'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+esac
+exit 0
+GHSTUB30
+  printf '#!/bin/sh\nexit 0\n' > "$S/home/.local/bin/git"
+  chmod +x "$S/home/.local/bin/gh" "$S/home/.local/bin/uv" "$S/home/.local/bin/git"
+
+  local pr=905 SHA=eeee0000aaaa1111bbbb2222cccc3333dddd4444
+  printf '{"headRefOid":"%s","headRefName":"wt/test","baseRefName":"master","isCrossRepository":false,"url":"https://github.com/KhandelwalChirag/evalops/pull/%s"}\n' \
+    "$SHA" "$pr" > "$S/pr.json"
+  local wt="$S/root/.worktrees/ci-pr-$pr"
+  mkdir -p "$wt/ops/bin"
+  for suite in test-local-ci-sweep test-lead-sweep test-hosted-ci-gate \
+      test-watchdog-worktrees test-shared-checkout-guard test-cron-fire-guard \
+      test-watchdog-host test-evening-section; do
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/$suite"
+  done
+
+  HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_ENV_LOG="$ENV_LOG" \
+    FAKE_PR_JSON="$S/pr.json" LOCAL_CI_ROOT="$S/root" LOCAL_CI_LOCK="$S/lock" \
+    LOCAL_CI_GH="$S/home/.local/bin/gh" LOCAL_CI_HEARTBEAT_SECONDS=60 \
+    bash "$LOCALCI" "$pr" >"$S/out" 2>&1
+  local rc=$?
+  check testport-gate-exit 0 "$rc"
+
+  local port home
+  port=$(sed -n 's/^BENCHY_PORT=//p' "$ENV_LOG" 2>/dev/null)
+  home=$(sed -n 's/^BENCHY_HOME=//p' "$ENV_LOG" 2>/dev/null)
+  local distinct=no
+  case "$port" in ''|*[!0-9]*) ;; *) [ "$port" != "8787" ] && distinct=yes ;; esac
+  check testport-pytest-gets-a-port yes "$distinct"
+  local under_wt=no
+  case "$home" in "$wt"/*) under_wt=yes ;; esac
+  check testport-pytest-gets-a-scratch-home yes "$under_wt"
+  check_has testport-log-names-the-port "test env: BENCHY_PORT=$port" \
+    "$(cat "$S/root/ops/reports/ci/pr-$pr-${SHA:0:12}.log" 2>/dev/null)"
+}
+test_gate_pins_a_distinct_test_port_and_home
+
+
+# ---------------------------------------------------------------------------
+# 32) test_gate_wires_the_host_availability_suite_before_pytest
+# ---------------------------------------------------------------------------
+# The same cheap pin as cases 27/28, for the host-availability suite
+# (t_4d1721bc). It exists because that is exactly how the repo has gone red
+# before: a suite was added to the gate and the fake worktrees above were not
+# taught about it (t_3e220b56 -- every case that reached a verdict posted
+# "local gates failed: fireselftest" on a tree where the fixture, not the gate,
+# was wrong). A grep cannot prove the step RUNS -- case 26/29's nested runs do
+# that for their steps -- but it proves the step this file stubs still exists,
+# still runs the suite this file stubs, and still sits after fireselftest and
+# before the 12-minute pytest gate, which is the wiring a deleted `run_gate`
+# line silently breaks. Comment-blanked and arm-anchored for the reason case 27
+# found: commenting the arm out used to keep the pin green while the gate
+# stopped running the suite at all.
+echo "32) the gate script runs the host-availability suite between fireselftest and pytest"
+check_has gate-runs-hostselftest 'run_gate "hostselftest"' "$GATE_CODE"
+check_has gate-hostselftest-suite 'bash ops/bin/test-watchdog-host' "$GATE_CODE"
+HOST_LINE=$(arm_line hostselftest)
+FIRE_LINE2=$(line_no 'run_gate "fireselftest"')
+PY_LINE2=$(line_no 'run_gate "pytest"')
+if [ -n "$HOST_LINE" ] && [ -n "$FIRE_LINE2" ] && [ -n "$PY_LINE2" ] &&
+   [ "$HOST_LINE" -gt "$FIRE_LINE2" ] && [ "$HOST_LINE" -lt "$PY_LINE2" ]; then
+  HOST_ORDER=yes
+else
+  HOST_ORDER=no
+fi
+check gate-hostselftest-between-fire-and-pytest yes "$HOST_ORDER"
+
+# ---------------------------------------------------------------------------
+# 32) test_gate_wires_the_evening_section_suite_before_pytest
+# ---------------------------------------------------------------------------
+# The same cheap pin a third time, for the evening-section suite (t_b04e16d6):
+# `chief-evening` gets a second daily attempt, so its output path may not append
+# a second "## Evening sync" section, and the suite that pins that must be a step
+# of the gate rather than a file nobody runs. Arm-anchored like case 31, and
+# ordered after hostselftest so a red here names this suite and not its
+# neighbour.
+echo "32) the gate script runs the evening-section suite between hostselftest and pytest"
+check_has gate-runs-eveningselftest 'run_gate "eveningselftest"' "$GATE_CODE"
+check_has gate-eveningselftest-suite 'bash ops/bin/test-evening-section' "$GATE_CODE"
+EVEN_LINE=$(arm_line eveningselftest)
+if [ -n "$EVEN_LINE" ] && [ -n "$HOST_LINE" ] && [ -n "$PY_LINE2" ] &&
+   [ "$EVEN_LINE" -gt "$HOST_LINE" ] && [ "$EVEN_LINE" -lt "$PY_LINE2" ]; then
+  EVEN_ORDER=yes
+else
+  EVEN_ORDER=no
+fi
+check gate-eveningselftest-between-host-and-pytest yes "$EVEN_ORDER"
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]

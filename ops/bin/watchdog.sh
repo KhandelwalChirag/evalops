@@ -97,13 +97,18 @@ pid_alive() {
 # which would put a Python start-up inside a cron job whose contract is to stay
 # cheap and silent.
 #
-# Two backends because the two hosts differ: git-bash (where cron runs this
-# script) ships sqlite3, WSL does not but has python3. `tr -d '\r'` is not
+# The two ledger backends (sqlite3 CLI on git-bash, python3 on WSL) live in
+# db_rows above, shared with the delivery audit. `tr -d '\r'` there is not
 # cosmetic -- the Windows sqlite3 CLI ends its rows with CRLF, and a trailing CR
 # on claim_expires makes the integer compare silently false, which is exactly
 # the "card looks dead" bug this sweep exists to avoid.
-kanban_query() {
-  local bin c
+# One statement per database, read whichever ledger backend this side of the
+# Windows/WSL boundary has (git-bash ships the sqlite3 CLI, WSL does not but has
+# python3). -readonly and </dev/null for the same reasons as task_row's loop:
+# stdin is never inherited and nothing can write to a live ledger.
+db_rows() {
+  local db="${1:-}" sql="${2:-}" bin c
+  [ -f "$db" ] || return 1
   bin=$(command -v sqlite3 2>/dev/null)
   if [ -z "${bin:-}" ]; then
     for c in /c/msys64/mingw64/bin/sqlite3 /mingw64/bin/sqlite3 /usr/bin/sqlite3; do
@@ -111,18 +116,21 @@ kanban_query() {
     done
   fi
   if [ -n "${bin:-}" ]; then
-    "$bin" -readonly -noheader "$KANBAN_DB" "$1" 2>/dev/null | tr -d '\r'
+    "$bin" -readonly -noheader -separator '|' "$db" "$sql" 2>/dev/null </dev/null | tr -d '\r'
   elif command -v python3 >/dev/null 2>&1; then
-    KB="$KANBAN_DB" Q="$1" python3 -c '
-import os, sqlite3, sys
-db = os.environ["KB"].replace("?", "%3f")
-con = sqlite3.connect("file:" + db + "?mode=ro", uri=True)
-for row in con.execute(os.environ["Q"]):
+    WD_DB="$db" WD_SQL="$sql" python3 - <<'PY' 2>/dev/null
+import os, sqlite3
+con = sqlite3.connect("file:" + os.environ["WD_DB"].replace("?", "%3f") + "?mode=ro", uri=True)
+for row in con.execute(os.environ["WD_SQL"]):
     print("|".join("" if v is None else str(v) for v in row))
-' 2>/dev/null
+PY
   else
     return 1
   fi
+}
+
+kanban_query() {
+  db_rows "$KANBAN_DB" "$1"
 }
 
 task_row() {
@@ -347,6 +355,132 @@ if [ "${1:-}" = "--lock-only" ]; then
   exit 0
 fi
 
+# ---- Host availability ------------------------------------------------------
+# Nothing in the repo runs while the host is asleep: 2026-12-09 23:28 -> 2026-12-10
+# 17:36 IST (18 h 08 m, lid close/hibernate) took three `chief-morning` fires,
+# every `lead-sweep` tick and one `qa-nightly`, and the digest only said so
+# because a human read the Power-Troubleshooter log by hand. The day before, the
+# same shape cost the morning brief with nobody noticing at all.
+#
+# ops/bin/host-availability.sh measures the gap from that event log and owns a
+# marker-delimited section in the day's report; this hook is what runs it without
+# a human. It never creates the report on purpose (chief-morning treats an
+# existing report as "the brief is already written", and the dead-man switch
+# below treats its absence as "no digest today"), so when the report is missing
+# the helper prints the gap and it is reported here instead.
+WATCHDOG_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
+HOSTAVAIL_BIN="${WATCHDOG_HOSTAVAIL:-$WATCHDOG_DIR/host-availability.sh}"
+
+host_availability() {
+  local day out line
+  [ -x "${HOSTAVAIL_BIN:-}" ] || return 0
+  day=$(date +%F)
+  out=$("$HOSTAVAIL_BIN" --report "$day" 2>/dev/null) || return 0
+  [ -n "${out:-}" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    add "Host availability: ${line#- } - and $day's report does not exist yet, so this gap is recorded nowhere else."
+  done <<<"$out"
+}
+
+# ---- Delivery queue audit ---------------------------------------------------
+# A send handed to the durable delivery queue that never settles leaves the job's
+# last_status at `delivery_queued`: `hermes cron list` says "Delivery still in
+# progress" and the digest's arrival can never be confirmed from the job record.
+# Two shapes are reported, because the failure has two halves:
+#   * a row still `pending`/`delivering` in <home>/cron/deliveries.db more than
+#     DELIVERY_STALE_MIN old - the live queue is stuck, the send goes nowhere;
+#   * a `last_delivery_queued` marker in <home>/cron/jobs.json whose run ended
+#     more than DELIVERY_STALE_MIN ago - the marker never cleared.
+# The second is the shape this host actually had on 2026-12-10: chief-evening
+# carried a marker from 2026-12-09 18:26 for 23 h 34 m, lead-shift and qa-nightly
+# from 22:45/22:52 the same night (the fires the 18 h blackout suspended). Their
+# ledger rows were `delivered` within a second of the fire, so the marker is a
+# bookkeeping leak, NOT a lost send: the field is cleared only when a later run's
+# bookkeeping sees it, and a job whose next fire never came keeps it forever. Nor
+# does it block anything - the 18:00 fire of 2026-12-10 ran on time with its
+# marker still set. What it costs is that the job record no longer says whether
+# its last send landed, so it is reported and not "repaired": the scheduler owns
+# that field, and a watchdog that cleared it would erase the only trace there is.
+DELIVERY_STALE_MIN="${WATCHDOG_DELIVERY_STALE_MIN:-120}"
+WATCHDOG_HERMES="${WATCHDOG_HERMES_HOME:-C:/Users/hkhan/AppData/Local/hermes}"
+
+humantime() { date -d "$1" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$1"; }
+
+home_label() {
+  case "$1" in
+    "$WATCHDOG_HERMES") printf 'default' ;;
+    *) basename -- "$1" ;;
+  esac
+}
+
+# One statement per database; the two-backend reader (sqlite3 CLI on git-bash,
+# python3 on WSL) is db_rows above, shared with the board query.
+delivery_audit() {
+  local home label db rows status created name since age age_h age_m
+  [ -d "$WATCHDOG_HERMES" ] || return 0
+  for home in "$WATCHDOG_HERMES" "$WATCHDOG_HERMES"/profiles/*/; do
+    home="${home%/}"
+    label=$(home_label "$home")
+
+    db="$home/cron/deliveries.db"
+    if [ -f "$db" ]; then
+      rows=$(db_rows "$db" "select status, created_at from deliveries
+                             where status in ('pending','delivering')
+                               and (julianday('now') - julianday(created_at)) * 1440 > $DELIVERY_STALE_MIN
+                             order by created_at limit 3;")
+      while IFS='|' read -r status created; do
+        [ -n "${status:-}" ] || continue
+        add "Stuck delivery queue: $label has a send still '${status}' since $(humantime "$created") (over ${DELIVERY_STALE_MIN}m) - an unsettled send is never replayed, so this one is lost."
+      done <<<"${rows:-}"
+    fi
+
+    # The jobs.json half needs a JSON reader; without python3 the deliveries.db
+    # half above still reports a live stuck queue, so this degrades rather than
+    # lying. Rows are "name|last_run_at|job_id".
+    db="$home/cron/jobs.json"
+    if [ -f "$db" ] && command -v python3 >/dev/null 2>&1; then
+      rows=$(python3 - "$db" <<'PY' 2>/dev/null
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+jobs = doc if isinstance(doc, list) else doc.get("jobs", doc)
+if isinstance(jobs, dict):
+    jobs = list(jobs.values())
+for j in jobs:
+    if not isinstance(j, dict) or not j.get("last_delivery_queued"):
+        continue
+    print("%s|%s|%s" % (j.get("name") or j.get("id") or "?", j.get("last_run_at") or "",
+                        j.get("id") or "?"))
+PY
+)
+      while IFS='|' read -r name since _jid; do
+        [ -n "${name:-}" ] && [ -n "${since:-}" ] || continue
+        age=$(( $(date +%s) - $(date -d "$since" +%s 2>/dev/null || date +%s) ))
+        [ "$age" -gt $((DELIVERY_STALE_MIN * 60)) ] || continue
+        age_h=$((age / 3600)); age_m=$((age % 3600 / 60))
+        add "Stuck delivery queue: $name ($label) still carries a queued-delivery marker from $(humantime "$since") (${age_h}h ${age_m}m) - it never cleared, so the send's outcome cannot be read from the job record."
+      done <<<"${rows:-}"
+    fi
+  done
+}
+
+# `--host-only` / `--deliveries-only` run one hook each and print what it would
+# add; ops/bin/test-watchdog-host drives them against scratch roots and a stub
+# event log, so the suite never reads this host's report or live cron state.
+if [ "${1:-}" = "--host-only" ]; then
+  host_availability
+  printf '%s' "$msg"
+  exit 0
+fi
+if [ "${1:-}" = "--deliveries-only" ]; then
+  delivery_audit
+  printf '%s' "$msg"
+  exit 0
+fi
+
 # Sourced by a test: expose the helpers above and run no checks.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
@@ -453,6 +587,16 @@ day=$(date +%F)
 if [ "$((10#$hour))" -ge 7 ] && [ ! -f "ops/reports/daily/${day}.md" ]; then
   add "Daily digest missing for ${day}."
 fi
+
+# A sleep/wake gap longer than 2 h is written into that day's report here (see
+# host_availability above), so the next digest does not depend on somebody
+# reading the event log. Runs after the dead-man switch on purpose: the gap is
+# only attached once there is a report to attach it to.
+host_availability
+
+# A delivery that never settles silently outlives the run that produced it (see
+# delivery_audit above).
+delivery_audit
 
 # Disk headroom
 avail_kb=$(df -Pk /c 2>/dev/null | awk 'NR==2 {print $4}')

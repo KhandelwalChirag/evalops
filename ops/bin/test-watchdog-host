@@ -1,0 +1,356 @@
+#!/usr/bin/env bash
+# Acceptance test for the host-availability + delivery-queue hooks (t_4d1721bc).
+#   cd <repo> && bash ops/bin/test-watchdog-host       # git-bash
+#   cd <repo> && wsl bash ops/bin/test-watchdog-host   # WSL (python3 ledger backend)
+#
+# The incident: 2026-12-09 23:28 -> 2026-12-10 17:36 IST (18 h 08 m) the host was
+# asleep, three `chief-morning` fires were booked `missed`, every `lead-sweep` tick
+# vanished and `qa-nightly` did not run. The digest only said so because a human
+# read the Power-Troubleshooter log by hand. Two things must therefore be true
+# without a human: (1) the day's report names the gap, and (2) a delivery that
+# never settles is reported instead of silently outliving its run.
+#
+# Everything here is a scratch repo, a scratch Hermes home and a stub event log
+# under mktemp: the suite never reads this host's event log, never writes the real
+# ops/reports/daily/, and never touches live cron state. The scripts under test
+# are resolved from this file's own directory, so a worktree run tests the
+# worktree copy. Run it on both sides of the boundary: the ledger read has two
+# backends and only one of them exists on either host.
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+HA="$HERE/host-availability.sh"
+WD="$HERE/watchdog.sh"
+for f in "$HA" "$WD"; do [ -f "$f" ] || { echo "FAIL: missing $f"; exit 1; }; done
+for f in "$HA" "$WD"; do bash -n "$f" || { echo "FAIL: syntax error in $f"; exit 1; }; done
+
+# Pre-flight: without these the suite would pass while asserting nothing (or,
+# worse, run the live watchdog body against this host).
+for pat in '^event_pairs()' '^gap_lines()' '^write_section()' '--print' '--report'; do
+  grep -q -- "$pat" "$HA" || { echo "FAIL: $HA has no $pat"; exit 1; }
+done
+for pat in '^host_availability()' '^delivery_audit()' '^db_rows()' '--host-only' '--deliveries-only' 'WATCHDOG_HOSTAVAIL'; do
+  grep -q -- "$pat" "$WD" || { echo "FAIL: $WD has no $pat"; exit 1; }
+done
+
+pass=0; fail=0
+ok()  { echo "  ok   $1"; pass=$((pass + 1)); }
+bad() { echo "  FAIL $1"; fail=$((fail + 1)); }
+check() {  # check <label> <expected> <actual>
+  if [ "$2" = "$3" ]; then ok "$1 -> [$3]"; else bad "$1 -> expected [$2] got [$3]"; fi
+}
+check_has() {  # check_has <label> <needle> <haystack>
+  if printf '%s' "$3" | grep -qF -- "$2"; then ok "$1 contains [$2]"; else bad "$1 -> [$3] does not contain [$2]"; fi
+}
+check_lacks() {
+  if printf '%s' "$3" | grep -qF -- "$2"; then bad "$1 -> [$3] still contains [$2]"; else ok "$1 lacks [$2]"; fi
+}
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/wd-host.XXXXXX") || exit 1
+# Native spelling before anything reads the path: under git-bash the mingw
+# python and native sqlite3 do not understand /tmp (an MSYS mount).
+if command -v cygpath >/dev/null 2>&1; then T=$(cygpath -m "$T"); fi
+trap 'rm -rf "$T"' EXIT
+
+iso_utc() { date -u -d "@$1" '+%Y-%m-%dT%H:%M:%SZ'; }
+local_hhmm() { date -d "@$1" '+%Y-%m-%d %H:%M'; }
+
+D=$(date +%F)                       # the day the long gap woke on
+DPREV=$(date -d "$D -1 day" +%F)    # ... and the previous day, for a gap that must not be named
+DNEXT=$(date -d "$D +1 day" +%F)    # a day with no gap at all
+
+# The incident, reproduced to the second: wake today 12:06, sleep 18 h 08 m earlier.
+W1=$(date -d "$D 12:06" +%s); S1=$((W1 - 18 * 3600 - 8 * 60))
+# Below the 2 h floor: 30 minutes.
+W2=$(date -d "$D 08:30" +%s); S2=$((W2 - 30 * 60))
+# Long enough to name, but it woke the previous day: belongs to that day's report.
+W3=$(date -d "$DPREV 09:00" +%s); S3=$((W3 - 3 * 3600))
+
+# event_log <file>: two events on ONE line with no separator between them, which
+# is how wevtutil /f:xml actually prints them - the parser must not rely on a
+# newline per event.
+event_log() {
+  {
+    printf "<Event xmlns='e'><System><EventID>1</EventID></System><EventData><Data Name='SleepTime'>%s</Data><Data Name='WakeTime'>%s</Data><Data Name='SleepDuration'>%s</Data></EventData></Event>" \
+      "$(iso_utc "$S1")" "$(iso_utc "$W1")" 655
+    printf "<Event xmlns='e'><System><EventID>1</EventID></System><EventData><Data Name='SleepTime'>%s</Data><Data Name='WakeTime'>%s</Data></EventData></Event>" \
+      "$(iso_utc "$S2")" "$(iso_utc "$W2")" 655
+    printf "<Event xmlns='e'><System><EventID>1</EventID></System><EventData><Data Name='SleepTime'>%s</Data><Data Name='WakeTime'>%s</Data></EventData></Event>" \
+      "$(iso_utc "$S3")" "$(iso_utc "$W3")" 655
+    printf '\r\n'
+  } >"$1"
+}
+
+STUB="$T/bin"; mkdir -p "$STUB"
+event_log "$T/events.xml"
+printf '#!/bin/sh\ncat "%s"\n' "$T/events.xml" >"$STUB/wevtutil"
+printf '#!/bin/sh\nexit 1\n' >"$STUB/wevtutil-broken"
+chmod +x "$STUB/wevtutil" "$STUB/wevtutil-broken"
+
+# repo <dir>: a scratch ops root whose daily report is the input the hook edits.
+newrepo() {
+  ROOT="$T/$1/repo"
+  mkdir -p "$ROOT/ops/reports/daily"
+  REPORT="$ROOT/ops/reports/daily/$D.md"
+}
+seed_report() {
+  printf '# Daily report - %s (chief)\n\nHand-written body that must survive.\n\n## Top 3\n\n1. something\n' \
+    "$D" >"$REPORT"
+}
+seed_day() {  # seed_day <day>: a report for another day, so cases cannot borrow one
+  printf '# Daily report - %s (chief)\n' "$1" >"$ROOT/ops/reports/daily/$1.md"
+}
+
+run_ha() {  # run_ha <wevtutil-stub> [args...] -> OUT, RC
+  local wev="$1"; shift
+  OUT=$(HOSTAVAIL_WEVTUTIL="$wev" HOSTAVAIL_OPS_ROOT="$ROOT" \
+    HOSTAVAIL_MIN_GAP=7200 bash "$HA" "$@" 2>&1)
+  RC=$?
+}
+
+# ---------------------------------------------------------------------------
+# 1) --print names the >2 h gap that woke on the requested day, and nothing else.
+#    The 30-minute sleep is under the floor; the 3-hour one woke yesterday, so it
+#    belongs to yesterday's report and naming it today would be a wrong date.
+# ---------------------------------------------------------------------------
+echo "1) --print <day> names the long gap that woke that day"
+newrepo print
+run_ha "$STUB/wevtutil" --print "$D"
+check "exit code" 0 "$RC"
+check_has "names the sleep instant" "$(local_hhmm "$S1")" "$OUT"
+check_has "names the wake instant" "$(local_hhmm "$W1")" "$OUT"
+check_has "names the duration" "(18h 08m)" "$OUT"
+check "one line, one gap: the sub-threshold sleep is not named" 1 \
+  "$(printf '%s\n' "$OUT" | grep -c 'Host asleep')"
+check_lacks "the 30-minute sleep is never named" "$(local_hhmm "$W2")" "$OUT"
+check_lacks "a gap that woke yesterday is not named for today" "$(local_hhmm "$W3")" "$OUT"
+
+run_ha "$STUB/wevtutil" --print "$DPREV"
+check_has "the previous day's own gap is named on its own day" "$(local_hhmm "$W3")" "$OUT"
+check_lacks "and today's gap is not" "$(local_hhmm "$W1")" "$OUT"
+
+# ---------------------------------------------------------------------------
+# 2) --report writes one marker section into an existing report, keeps the human
+#    body, and is idempotent: a 15-minute watchdog tick must not churn the file.
+# ---------------------------------------------------------------------------
+echo "2) --report writes the section into an existing report, idempotently"
+newrepo report
+seed_report
+run_ha "$STUB/wevtutil" --report "$D"
+check "exit code" 0 "$RC"
+check "silent when the report exists" "" "$OUT"
+TEXT=$(cat "$REPORT")
+check_has "the section is there" "## Host availability" "$TEXT"
+check_has "and names the gap" "Host asleep $(local_hhmm "$S1") -> $(local_hhmm "$W1")" "$TEXT"
+check_has "the human body survives" "Hand-written body that must survive." "$TEXT"
+check_has "the human body keeps its place (section appended below it)" "1. something" "$TEXT"
+check "exactly one marker" 1 "$(grep -c 'host-availability:begin' "$REPORT")"
+BEFORE=$(cksum "$REPORT")
+run_ha "$STUB/wevtutil" --report "$D"
+AFTER=$(cksum "$REPORT")
+check "a second run rewrites nothing" "$BEFORE" "$AFTER"
+
+# ---------------------------------------------------------------------------
+# 3) A report for a day with no long gap says so, and says how much it read.
+#    "No gap" must be an auditable result, not indistinguishable from "nobody
+#    checked" - and an empty log is a third answer, reported as itself.
+# ---------------------------------------------------------------------------
+echo "3) a gap-free day records the negative result, with the event count"
+seed_day "$DNEXT"
+run_ha "$STUB/wevtutil" --report "$DNEXT"
+TEXT=$(cat "$ROOT/ops/reports/daily/$DNEXT.md")
+check "exit code" 0 "$RC"
+check_has "the negative line is written" "No host sleep longer than 2h woke on $DNEXT" "$TEXT"
+check_has "and says how many events were read" "3 sleep/wake event(s) read" "$TEXT"
+check_lacks "and no gap is claimed" "Host asleep" "$TEXT"
+
+EMPTYLOG="$T/empty.xml"; : >"$EMPTYLOG"
+printf '#!/bin/sh\ncat "%s"\n' "$EMPTYLOG" >"$STUB/wevtutil-empty"; chmod +x "$STUB/wevtutil-empty"
+seed_day "$DNEXT"
+run_ha "$STUB/wevtutil-empty" --report "$DNEXT"
+TEXT=$(cat "$ROOT/ops/reports/daily/$DNEXT.md")
+check_has "an empty event log is reported as an empty log" "0 read" "$TEXT"
+check_lacks "and is not dressed up as a measured gap-free day" "No host sleep longer" "$TEXT"
+
+# ---------------------------------------------------------------------------
+# 4) No report yet: nothing is created and the gap is printed instead.
+#    chief-morning step 0 stops when the report exists ("digest already
+#    written") and the watchdog's dead-man switch reads its absence as "no
+#    digest today", so a machine-created stub would silently cancel the brief -
+#    the very failure the section exists to expose.
+# ---------------------------------------------------------------------------
+echo "4) a missing report is never created; the gap is printed for the caller"
+newrepo missing
+run_ha "$STUB/wevtutil" --report "$D"
+check "exit code" 0 "$RC"
+check "no report file was created" "absent" "$([ -e "$REPORT" ] && echo present || echo absent)"
+check_has "the gap is printed instead" "18h 08m" "$OUT"
+
+# ---------------------------------------------------------------------------
+# 5) An unreadable event log is not a crash and not a rewrite: the hook runs
+#    every tick from cron, and inventing a gap would be worse than silence.
+# ---------------------------------------------------------------------------
+echo "5) an unreadable event log is silent and writes nothing"
+newrepo broken
+seed_report
+BEFORE=$(cksum "$REPORT")
+run_ha "$STUB/wevtutil-broken" --report "$D"
+check "exit code" 0 "$RC"
+check "silent" "" "$OUT"
+check "report untouched" "$BEFORE" "$(cksum "$REPORT")"
+run_ha "$T/nonexistent-wevtutil" --report "$D"
+check "a missing wevtutil binary is equally quiet" 0 "$RC"
+check "and equally silent" "" "$OUT"
+
+# ---------------------------------------------------------------------------
+# 6) The watchdog hook: with a report present it writes the section and says
+#    nothing (silent when healthy is the watchdog's whole contract).
+# ---------------------------------------------------------------------------
+echo "6) watchdog --host-only writes the section and stays silent"
+newrepo hook
+seed_report
+OUT=$(HOSTAVAIL_OPS_ROOT="$ROOT" HOSTAVAIL_WEVTUTIL="$STUB/wevtutil" \
+  WATCHDOG_ROOT="$ROOT" bash "$WD" --host-only 2>&1); RC=$?
+check "exit code" 0 "$RC"
+check "silent when it wrote the section" "" "$OUT"
+check_has "the report names the gap" "Host asleep $(local_hhmm "$S1") -> $(local_hhmm "$W1")" \
+  "$(cat "$REPORT")"
+
+# ---------------------------------------------------------------------------
+# 7) ... and when there is no report, the gap is named in the watchdog's own
+#    message rather than dropped: that message is the only thing a human or the
+#    chief's digest will see before the next brief is written.
+# ---------------------------------------------------------------------------
+echo "7) watchdog --host-only names an unrecorded gap in its message"
+newrepo hook-missing
+OUT=$(HOSTAVAIL_OPS_ROOT="$ROOT" HOSTAVAIL_WEVTUTIL="$STUB/wevtutil" \
+  WATCHDOG_ROOT="$ROOT" bash "$WD" --host-only 2>&1); RC=$?
+check "exit code" 0 "$RC"
+check_has "the message names the gap" "Host availability: Host asleep $(local_hhmm "$S1")" "$OUT"
+check_has "and says why it is here" "recorded nowhere else" "$OUT"
+check "still no report file" "absent" "$([ -e "$REPORT" ] && echo present || echo absent)"
+
+# ---------------------------------------------------------------------------
+# 8) The delivery audit. Fixtures mirror the real schema (all three statuses
+#    are reachable: `delivered` today, `pending` when the gateway dies before
+#    picking a send up, `delivering` when it dies mid-send).
+# ---------------------------------------------------------------------------
+ISO() { date -d "@$1" -Is; }
+make_deliveries() {  # make_deliveries <db> <exec>|<status>|<epoch> ...
+  local db="$1"; shift
+  mkdir -p "$(dirname "$db")"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 "$db" 'create table deliveries (execution_id text primary key, job_json text not null default "{}", content text not null default "", for_failure integer not null default 0, status text not null, owner_process_id text, owner_pid integer, owner_started_at integer, created_at text not null, finished_at text, error text);'
+    local r id status created
+    for r in "$@"; do
+      IFS='|' read -r id status created <<<"$r"
+      sqlite3 "$db" "insert into deliveries (execution_id,status,created_at) values ('$id','$status','$(ISO "$created")');"
+    done
+  else
+    ROWS="$(printf '%s\n' "$@")" WD_DB="$db" python3 - <<'PY'
+import datetime, os, sqlite3
+con = sqlite3.connect(os.environ["WD_DB"])
+con.execute('create table deliveries (execution_id text primary key, job_json text not null default "{}", content text not null default "", for_failure integer not null default 0, status text not null, owner_process_id text, owner_pid integer, owner_started_at integer, created_at text not null, finished_at text, error text)')
+for line in os.environ["ROWS"].splitlines():
+    if not line.strip():
+        continue
+    i, s, c = line.split("|")
+    con.execute("insert into deliveries (execution_id,status,created_at) values (?,?,?)",
+                (i, s, datetime.datetime.fromtimestamp(int(c)).astimezone().isoformat()))
+con.commit()
+PY
+  fi
+}
+
+# make_jobs <jobs.json> <name>|<marker?>|<last_run_at epoch or ""> ...
+make_jobs() {
+  local file="$1"; shift
+  JOBS="$*" WD_JOBS_FILE="$file" python3 - <<'PY'
+import json, os
+jobs = []
+for spec in os.environ["JOBS"].split(" "):
+    if not spec:
+        continue
+    name, marker, run_at = spec.split("|")
+    job = {"id": "id-" + name, "name": name, "last_status": "ok"}
+    if run_at:
+        import datetime
+        job["last_run_at"] = datetime.datetime.fromtimestamp(int(run_at)).astimezone().isoformat()
+    if marker:
+        job["last_delivery_queued"] = {"bot-chat:chief": {"status": "queued",
+                                                          "delivery_id": "deadbeef" + name}}
+    jobs.append(job)
+json.dump({"jobs": jobs}, open(os.environ["WD_JOBS_FILE"], "w", encoding="utf-8"), indent=2)
+PY
+}
+
+NOW=$(date +%s)
+H="$T/hermes"
+run_da() {
+  OUT=$(WATCHDOG_HERMES_HOME="$H" WATCHDOG_DELIVERY_STALE_MIN=120 \
+    bash "$WD" --deliveries-only 2>&1)
+  RC=$?
+}
+
+make_deliveries "$H/cron/deliveries.db" \
+  "d-stuck|pending|$((NOW - 3 * 3600))" \
+  "d-mid|delivering|$((NOW - 4 * 3600))" \
+  "d-young|pending|$((NOW - 600))" \
+  "d-ok|delivered|$((NOW - 5 * 3600))"
+make_deliveries "$H/profiles/chief/cron/deliveries.db" \
+  "c-ok|delivered|$((NOW - 20 * 3600))"
+make_jobs "$H/cron/jobs.json" \
+  "stale-marker|1|$((NOW - 5 * 3600))" \
+  "fresh-marker|1|$((NOW - 300))" \
+  "clean-job||$((NOW - 6 * 3600))"
+make_jobs "$H/profiles/chief/cron/jobs.json" "chief-evening|1|$((NOW - 140 * 60))"
+
+echo "8) --deliveries-only reports stuck queues and stuck markers, and nothing else"
+run_da
+check "exit code" 0 "$RC"
+check_has "names the stuck pending send" \
+  "Stuck delivery queue: default has a send still 'pending' since $(local_hhmm $((NOW - 3 * 3600)))" "$OUT"
+check_has "names the stuck delivering send" \
+  "still 'delivering' since $(local_hhmm $((NOW - 4 * 3600)))" "$OUT"
+check_has "names the stale marker on a job" \
+  "Stuck delivery queue: stale-marker (default) still carries a queued-delivery marker from $(local_hhmm $((NOW - 5 * 3600))) (5h 0m)" "$OUT"
+check_has "names the stale marker in a profile home" \
+  "Stuck delivery queue: chief-evening (chief)" "$OUT"
+check_lacks "a 10-minute-old send is not stuck" "d-young" "$OUT"
+check_lacks "a delivered send is not stuck" "'delivered'" "$OUT"
+check_lacks "a fresh marker is not stuck" "fresh-marker" "$OUT"
+check_lacks "a job with no marker is not named" "clean-job" "$OUT"
+check "one line per finding" 4 "$(printf '%s\n' "$OUT" | grep -c '^Stuck delivery queue:')"
+
+# ---------------------------------------------------------------------------
+# 9) A second pass over unchanged state says the same thing: --deliveries-only
+#    has no state of its own (the watchdog's STATE file dedupes the message), so
+#    this pins that the audit is deterministic rather than one-shot.
+# ---------------------------------------------------------------------------
+echo "9) the audit is deterministic on unchanged state"
+FIRST="$OUT"
+run_da
+check "same output" "$FIRST" "$OUT"
+
+# ---------------------------------------------------------------------------
+# 10) Degrade, never lie: a home with no ledgers, an unreadable deliveries.db
+#     and a corrupt jobs.json are all silence with exit 0. The hook runs from
+#     cron every 15 minutes; a parse error must not page.
+# ---------------------------------------------------------------------------
+echo "10) missing/broken state is silence, not a crash"
+H2="$T/hermes-broken"; mkdir -p "$H2/cron"
+printf 'not a database at all\n' >"$H2/cron/deliveries.db"
+printf '{ this is not json\n' >"$H2/cron/jobs.json"
+OUT=$(WATCHDOG_HERMES_HOME="$H2" bash "$WD" --deliveries-only 2>&1); RC=$?
+check "exit code" 0 "$RC"
+check "silent" "" "$OUT"
+OUT=$(WATCHDOG_HERMES_HOME="$T/nowhere" bash "$WD" --deliveries-only 2>&1); RC=$?
+check "a Hermes home that does not exist is silent" "" "$OUT"
+check "and exits 0" 0 "$RC"
+
+echo
+if [ "$fail" -eq 0 ]; then
+  echo "PASS: $pass checks"
+  exit 0
+fi
+echo "FAIL: $fail failed, $pass passed"
+exit 1

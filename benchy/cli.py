@@ -19,7 +19,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Optional
 
-from benchy import __version__
+from benchy import __version__, build_info
 from benchy.benchmarks import ensure_builtins, register_local_suite, register_terminal_bench
 from benchy.config import Settings
 from benchy.context import AppContext
@@ -31,6 +31,7 @@ from benchy.hashing import canonical_json
 from benchy.launch import dashboard_source, dashboard_url
 from benchy.report import EvidenceService
 from benchy.states import RunStatus
+from benchy.suites import SuiteNotFound, list_suites, load_suite, validate_manifest_file
 
 EXIT_OK = 0
 EXIT_FAILED_MEASUREMENT = 1
@@ -47,6 +48,18 @@ def _print(value: Any, as_json: bool = False) -> None:
         print(value)
     else:
         print(json.dumps(value, indent=2, sort_keys=True, default=str))
+
+
+def _print_fields(fields: dict[str, Any]) -> None:
+    """``label<10} value`` lines: the human default for a short record command.
+
+    ``_print`` dumps JSON for any non-``str`` value in *both* branches, so a
+    command that hands it a dict has no human default at all. These commands
+    print a few named fields instead, and keep the exact document behind
+    ``--json``.
+    """
+    for label, value in fields.items():
+        print(f"{label:<10} {value}")
 
 
 class ApiError(RuntimeError):
@@ -197,9 +210,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print("Benchy doctor\n")
         for check in payload["checks"].values():
             print(f"[{check['status']:<4}] {check['name']:<14} {check['detail']}")
-        print()
-        print(f"Dashboard: {payload['dashboard_url']}")
         if not payload["ok"]:
+            print()
             print("Required checks failed; fix them before starting an isolated scored run.")
     return EXIT_OK if payload["ok"] else EXIT_FAILED_MEASUREMENT
 
@@ -222,7 +234,18 @@ def cmd_up(args: argparse.Namespace) -> int:
     settings = Settings.load(args.home)
     host = args.host or settings.host
     port = args.port or settings.port
-    app = create_app(settings, start_worker=True)
+    # One home is executed by one worker: a second `benchy up` used to start
+    # against the same ~/.benchy and revoke the first one's live leases as
+    # "worker restarted" (LEASE_LOST, t_84f3c7ef). Claim the home before the
+    # port is bound so the refusal is one named line, not a lifespan traceback.
+    context = AppContext.create(settings)
+    try:
+        context.worker.claim_home()
+    except BenchyError as exc:
+        print(f"error: {exc.detail}", file=sys.stderr)
+        context.close()
+        return EXIT_INFRA
+    app = create_app(settings, context=context, start_worker=True)
     url = dashboard_url(settings, host=host, port=port)
     print(f"Benchy {__version__} starting at {url}", flush=True)
     print(f"Dashboard: {url}", flush=True)
@@ -230,7 +253,10 @@ def cmd_up(args: argparse.Namespace) -> int:
     print("Press Ctrl-C to stop.", flush=True)
     if args.open:
         _open_dashboard(url)
-    uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    try:
+        uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    finally:
+        context.close()
     return EXIT_OK
 
 
@@ -602,9 +628,84 @@ def cmd_run_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_events_path(run_id: str, home: Optional[str]) -> str:
+    """Where this run's event log lives locally, if it lives here at all.
+
+    The CLI may be pointed at a remote ``--url``, so an absent local file is not
+    an error: the caller falls back to naming the command that streams it.
+    """
+    try:
+        settings = Settings.load(home, ensure=False)
+    except Exception:  # noqa: BLE001 - a summary must never fail on path lookup
+        return ""
+    candidate = settings.runs_dir / run_id / "events.jsonl"
+    return str(candidate) if candidate.is_file() else ""
+
+
+def _print_run_summary(payload: dict[str, Any], home: Optional[str] = None) -> None:
+    """A short, human-readable view of one run and where its evidence sits.
+
+    The denominator comes from the sealed report when the run has finished; an
+    unfinished run says so instead of showing a score it does not have yet.
+    """
+    run_id = str(payload.get("run_id") or "")
+    summary = payload.get("summary") or {}
+    denominator = summary.get("denominator") or {}
+    totals = payload.get("totals") or {}
+    bundle = payload.get("bundle") or {}
+    print(f"{'run':<10} {run_id}")
+    print(f"{'status':<10} {payload.get('status')}")
+    benchmark = payload.get("benchmark") or {}
+    if benchmark:
+        print(
+            f"{'benchmark':<10} {benchmark.get('benchmark_id')} {benchmark.get('version')}"
+            f" · {benchmark.get('task_count')} tasks · {benchmark.get('verifier_mode')}"
+        )
+    harness = payload.get("harness") or {}
+    if harness:
+        print(f"{'harness':<10} {harness.get('name')} {harness.get('version')}")
+    models = ", ".join(
+        str(model.get("model_id") or "") for model in payload.get("models") or []
+    )
+    if models:
+        print(f"{'model':<10} {models}")
+    if denominator:
+        print(
+            f"{'score':<10} {denominator.get('passed', 0)}/{denominator.get('scored', 0)} scored"
+            f" · {denominator.get('excluded', 0)} excluded"
+            f" · {denominator.get('score_display')}"
+        )
+    else:
+        print(
+            f"{'score':<10} not sealed yet · {totals.get('passed', 0)}/{totals.get('scored', 0)}"
+            f" scored · {totals.get('excluded', 0)} excluded"
+        )
+    cost_display = totals.get("cost_display") or display_cost(
+        float(totals.get("cost_usd") or 0.0), str(totals.get("cost_status") or "UNKNOWN")
+    )
+    print(f"{'cost':<10} {cost_display} · {totals.get('calls', 0)} calls")
+    if bundle.get("path"):
+        verified = "verified" if bundle.get("verified") else "NOT VERIFIED"
+        print(f"{'bundle':<10} {bundle['path']} · {verified}")
+    else:
+        print(f"{'bundle':<10} not sealed yet")
+    if bundle.get("digest"):
+        print(f"{'digest':<10} {bundle['digest']}")
+    for error in bundle.get("errors") or []:
+        print(f"{'evidence':<10} {error}")
+    report_ready = "ready" if payload.get("report_ready") else "not ready"
+    print(f"{'report':<10} {report_ready} · benchy run report {run_id} --format md")
+    events = _run_events_path(run_id, home)
+    print(f"{'events':<10} {events or f'benchy run watch {run_id}'}")
+
+
 def cmd_run_show(args: argparse.Namespace) -> int:
     client = _client(args)
-    _print(client.get(f"/runs/{args.run_id}"), args.json)
+    payload = client.get(f"/runs/{args.run_id}")
+    if args.json:
+        _print(payload, True)
+    else:
+        _print_run_summary(payload, getattr(args, "home", None))
     return EXIT_OK
 
 
@@ -744,9 +845,42 @@ def cmd_harness_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_harness_summary(data: dict[str, Any]) -> None:
+    """One harness as a few lines: identity, source, gate verdict, and blockers."""
+    _print_fields(
+        {
+            "harness": f"{data.get('manifest_id')} {data.get('status')}",
+            "name": f"{data.get('name')} {data.get('version')}",
+            "hash": data.get("content_hash"),
+            "confidence": f"{float(data.get('confidence') or 0.0):.0%}",
+        }
+    )
+    source = data.get("source") or {}
+    if source:
+        print(f"{'source':<10} {source.get('repo_url')} @ {source.get('commit')}")
+    checks = data.get("gates") or (data.get("gate_report") or {}).get("checks") or []
+    if checks:
+        passed = sum(1 for check in checks if check.get("status") == "pass")
+        print(f"{'gates':<10} {passed}/{len(checks)} passed")
+    for check in checks:
+        if check.get("status") != "pass":
+            print(
+                f"{'gate':<10} [{check.get('status')}] {check.get('id')}: "
+                f"{str(check.get('detail') or '')[:120]}"
+            )
+    for item in data.get("unresolved") or []:
+        print(f"{'unresolved':<10} {item}")
+    if data.get("unsupported_reason"):
+        print(f"{'unsupported':<10} {data['unsupported_reason']}")
+
+
 def cmd_harness_show(args: argparse.Namespace) -> int:
     client = _client(args)
-    _print(client.get(f"/harnesses/{args.harness_id}"), args.json)
+    data = client.get(f"/harnesses/{args.harness_id}")
+    if args.json:
+        _print(data, True)
+    else:
+        _print_harness_summary(data)
     return EXIT_OK
 
 
@@ -757,7 +891,10 @@ def cmd_harness_freeze(args: argparse.Namespace) -> int:
         {"reason": args.reason},
         key=f"freeze-{args.harness_id}",
     )
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_harness_summary(data)
     return EXIT_OK if data["status"] == "frozen" else EXIT_FAILED_MEASUREMENT
 
 
@@ -831,10 +968,28 @@ def cmd_models_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_probe_summary(data: dict[str, Any]) -> None:
+    """An endpoint probe: did it answer, and which models did it list."""
+    _print_fields(
+        {
+            "endpoint": data.get("endpoint_id"),
+            "probe": "ok" if data.get("ok") else "failed",
+        }
+    )
+    models = data.get("models") or []
+    if models:
+        print(f"{'models':<10} {len(models)}: {', '.join(str(model) for model in models)}")
+    if data.get("error"):
+        print(f"{'error':<10} {data['error']}")
+
+
 def cmd_models_probe(args: argparse.Namespace) -> int:
     client = _client(args)
     data = client.post("/models:probe", {"endpoint_id": args.endpoint_id})
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_probe_summary(data)
     return EXIT_OK if data.get("ok") else EXIT_FAILED_MEASUREMENT
 
 
@@ -970,6 +1125,25 @@ def cmd_models_preflight(args: argparse.Namespace) -> int:
     return EXIT_OK if data.get("verdict") in {"pass", "warn"} else EXIT_FAILED_MEASUREMENT
 
 
+def _print_endpoint_summary(data: dict[str, Any]) -> None:
+    """A registered endpoint: where it points, whose key it uses, and its models."""
+    _print_fields(
+        {
+            "endpoint": data.get("endpoint_id"),
+            "provider": data.get("provider"),
+            "label": data.get("label"),
+            "base_url": data.get("base_url"),
+            "key": (
+                f"source={data.get('key_source')} present={bool(data.get('key_present'))}"
+                f" required={bool(data.get('key_required'))}"
+            ),
+        }
+    )
+    models = [str(model.get("model_id")) for model in data.get("models") or []]
+    if models:
+        print(f"{'models':<10} {', '.join(models)}")
+
+
 def cmd_models_endpoint(args: argparse.Namespace) -> int:
     client = _client(args)
     body = {
@@ -982,7 +1156,10 @@ def cmd_models_endpoint(args: argparse.Namespace) -> int:
         "pricing": json.loads(args.pricing) if args.pricing else {},
     }
     data = client.post("/endpoints", body, key=f"endpoint-{args.label}")
-    _print(data, args.json)
+    if args.json:
+        _print(data, True)
+    else:
+        _print_endpoint_summary(data)
     return EXIT_OK
 
 
@@ -998,9 +1175,41 @@ def cmd_agents_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_settings_summary(data: dict[str, Any]) -> None:
+    """Where this server keeps its state and what it will run, not the whole document."""
+    key_store = data.get("key_store") or {}
+    telemetry = data.get("telemetry") or {}
+    _print_fields(
+        {
+            "runtime": (
+                f"{data.get('runtime')} · setting={data.get('runtime_setting')}"
+                f" · isolated={data.get('isolated')}"
+            ),
+            "workers": (
+                f"max_workers={data.get('max_workers')}"
+                f" · lease_ttl_s={data.get('lease_ttl_s')}"
+            ),
+            "home": data.get("home"),
+            "db": data.get("db"),
+            "runs": data.get("runs_dir"),
+            "project": data.get("project_id"),
+            "worker": "running" if data.get("worker_running") else "not running",
+            "key_store": (
+                f"available={bool(key_store.get('available'))}"
+                f" · backend={key_store.get('backend')}"
+            ),
+            "telemetry": telemetry.get("exporter") if telemetry.get("enabled") else "off",
+        }
+    )
+
+
 def cmd_settings(args: argparse.Namespace) -> int:
     client = _client(args)
-    _print(client.get("/settings"), args.json)
+    data = client.get("/settings")
+    if args.json:
+        _print(data, True)
+    else:
+        _print_settings_summary(data)
     return EXIT_OK
 
 
@@ -1012,6 +1221,11 @@ def cmd_health(args: argparse.Namespace) -> int:
     non-ok status). The watchdog gates restarts on this code, so a failure must
     never look healthy. With ``--json`` exactly one parseable object is printed,
     including the failure case.
+
+    The default is one line naming the status and the URL that answered (a
+    failure keeps its one `API error (<http status>): <detail>` line on stderr).
+    Health is not machine-only: the watchdog reads the exit code and always
+    passes ``--json``, so a human gets the verdict instead of a dumped document.
     """
     client = _client(args)
     try:
@@ -1033,7 +1247,10 @@ def cmd_health(args: argparse.Namespace) -> int:
         return EXIT_INFRA if exc.status == 0 else EXIT_DEGRADED
     payload = dict(data) if isinstance(data, dict) else {"data": data}
     payload["ok"] = payload.get("status") == "ok"
-    _print(payload, args.json)
+    if args.json:
+        _print(payload, True)
+    else:
+        print(f"{'status':<10} {payload.get('status')} · {client.base_url}")
     return EXIT_OK if payload["ok"] else EXIT_DEGRADED
 
 
@@ -1112,6 +1329,62 @@ def _print_handoff_verdict(verdict: dict[str, Any], as_json: bool) -> None:
         print(f"artifact   {artifact.get('path')}  sha256={artifact.get('sha256')}")
 
 
+def _print_handoff_run_summary(payload: dict[str, Any]) -> None:
+    """One handoff evaluation: the run(s) it produced and where their evidence sits.
+
+    Cost always renders through ``cost_display`` so an unknown price never reads
+    as ``$0.00``, and a field the payload does not carry is not printed: a run
+    with no totals shows no denominator.
+    """
+    harness = payload.get("harness") or {}
+    print(f"{'harness':<10} {harness.get('manifest_id')} {harness.get('status')}")
+    if "arms" in payload:
+        arms = payload["arms"]
+        failed = sum(1 for arm in arms if arm.get("verify") == "FAIL")
+        print(f"{'arms':<10} {len(arms)} · verify ok={len(arms) - failed} failed={failed}")
+        for arm in arms:
+            line = (
+                f"{'arm':<10} {arm.get('benchmark_version_id')}  {arm.get('model_ref')}  "
+                f"run={arm.get('run_id')}  status={arm.get('status')}"
+                f"  verify={arm.get('verify')}"
+            )
+            arm_totals = arm.get("totals") or {}
+            if arm_totals:
+                display = arm_totals.get("cost_display") or display_cost(
+                    float(arm_totals.get("cost_usd") or 0.0),
+                    str(arm_totals.get("cost_status") or "UNKNOWN"),
+                )
+                line += f"  {display}"
+            print(line)
+        return
+    run = payload.get("run") or {}
+    totals = run.get("totals") or {}
+    fields: dict[str, Any] = {"run": f"{run.get('run_id')} status={run.get('status')}"}
+    if "scored" in totals:
+        fields["score"] = (
+            f"{totals.get('passed', 0)}/{totals['scored']} scored"
+            f" · {totals.get('excluded', 0)} excluded"
+        )
+    if totals:
+        display = totals.get("cost_display") or display_cost(
+            float(totals.get("cost_usd") or 0.0), str(totals.get("cost_status") or "UNKNOWN")
+        )
+        fields["cost"] = f"{display} · {totals.get('calls', 0)} calls"
+    _print_fields(fields)
+    verification = payload.get("verification")
+    if verification is not None:
+        errors = verification.get("errors") or []
+        print(
+            f"{'bundle':<10} ok={verification.get('ok')}"
+            f" errors={', '.join(str(error) for error in errors) or 'none'}"
+        )
+    if payload.get("verify"):
+        print(
+            f"{'verify':<10} {payload['verify']}"
+            f"  digest={(payload.get('bundle_digest') or '')[:12]}"
+        )
+
+
 def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
     """Evaluate a repo. Exit codes: 0 ok, 1 failed measurement, 2 usage, 4 blocked."""
 
@@ -1155,16 +1428,11 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
             # A refusal is a verdict, not a crash: print it and exit 4.
             _print_handoff_verdict(exc.verdict, args.json)
             return EXIT_BLOCKED
-        _print(payload, args.json)
+        if args.json:
+            _print(payload, True)
+        else:
+            _print_handoff_run_summary(payload)
         if "arms" in payload:
-            if not args.json:
-                print(f"harness  {payload['harness']['manifest_id']} {payload['harness']['status']}")
-                print(f"verify   {payload['verify']}  totals={payload['totals']}")
-                for arm in payload["arms"]:
-                    print(
-                        f"arm      {arm['benchmark_version_id']}  {arm['model_ref']}  "
-                        f"run={arm['run_id']}  status={arm['status']}  verify={arm['verify']}"
-                    )
             completed = all(arm["status"] == "COMPLETED" for arm in payload["arms"])
             return (
                 EXIT_OK
@@ -1174,17 +1442,45 @@ def cmd_handoff_evaluate(args: argparse.Namespace) -> int:
         run = payload["run"]
         if args.json:
             return EXIT_OK
-        totals = run.get("totals", {})
-        print(f"run      {run['run_id']}  status={run['status']}")
-        print(f"totals   {totals}")
-        print(f"harness  {payload['harness']['manifest_id']} {payload['harness']['status']}")
-        if payload.get("verification"):
-            print(f"bundle   ok={payload['verification']['ok']} errors={payload['verification']['errors']}")
-        if payload.get("verify"):
-            print(f"verify   {payload['verify']}  digest={(payload.get('bundle_digest') or '')[:12]}")
         return EXIT_OK if run["status"] == "COMPLETED" else EXIT_FAILED_MEASUREMENT
     finally:
         context.close()
+
+
+def _print_checkpoints_summary(payload: dict[str, Any]) -> None:
+    """A run's restorable captures, or one trial's restore preview.
+
+    The per-capture line is the one ``docs/RECOVERY.md`` records for
+    ``benchy handoff checkpoints <run_id>``; ``--json`` keeps the whole document.
+    """
+    if "checkpoints" in payload:
+        _print_fields(
+            {
+                "run": payload.get("run_id"),
+                "status": payload.get("status"),
+                "trials": payload.get("trial_count"),
+                "captures": len(payload.get("checkpoints") or []),
+            }
+        )
+        for item in payload.get("checkpoints") or []:
+            print(f"{item['checkpoint_id']}  trial={item['trial_id']}  kind={item['kind']}")
+        return
+    checkpoint = payload.get("checkpoint") or {}
+    _print_fields(
+        {
+            "checkpoint": checkpoint.get("checkpoint_id"),
+            "trial": checkpoint.get("trial_id"),
+            "kind": checkpoint.get("kind"),
+            "restorable": payload.get("restorable"),
+        }
+    )
+    if payload.get("restored_count") is not None:
+        print(f"{'restored':<10} {payload['restored_count']} file(s)")
+    validation = payload.get("validation") or {}
+    if validation.get("reason"):
+        print(f"{'why':<10} {validation['reason']}")
+    if payload.get("restore_error"):
+        print(f"{'error':<10} {payload['restore_error']}")
 
 
 def cmd_handoff_checkpoints(args: argparse.Namespace) -> int:
@@ -1195,10 +1491,10 @@ def cmd_handoff_checkpoints(args: argparse.Namespace) -> int:
             payload = handoff.restore_preview(args.run_id, args.trial_id)
         else:
             payload = handoff.checkpoints_for_run(args.run_id)
-        _print(payload, args.json)
-        if not args.json:
-            for item in payload.get("checkpoints", []):
-                print(f"{item['checkpoint_id']}  trial={item['trial_id']}  kind={item['kind']}")
+        if args.json:
+            _print(payload, True)
+        else:
+            _print_checkpoints_summary(payload)
         return EXIT_OK if payload.get("restorable", True) is not False else EXIT_FAILED_MEASUREMENT
     finally:
         context.close()
@@ -1208,19 +1504,118 @@ def cmd_handoff_repair(args: argparse.Namespace) -> int:
     context = _local_context(args)
     try:
         payload = context.handoff().repair_run(args.run_id, auto=not args.manual)
-        _print(payload, args.json)
-        if not args.json:
-            print(f"executed={len(payload['executed'])} escalated={len(payload['escalated'])}")
-            for row in payload["executed"] + payload["escalated"]:
+        if args.json:
+            _print(payload, True)
+        else:
+            _print_fields(
+                {
+                    "run": payload.get("run_id"),
+                    "executed": len(payload.get("executed") or []),
+                    "escalated": len(payload.get("escalated") or []),
+                }
+            )
+            for row in (payload.get("executed") or []) + (payload.get("escalated") or []):
                 print(f"  {row['type']:<22} {row['status']} {row.get('action_id','')}")
         return EXIT_OK
     finally:
         context.close()
 
 
+class _VersionAction(argparse.Action):
+    """``--version`` that resolves the build identity only when it is asked for.
+
+    Eagerly formatting the string would run git on every CLI start — ``benchy
+    up`` included — to print a flag nobody passed.
+    """
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, **kwargs):
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            **kwargs,
+        )
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        # argparse's own version action prints to stdout and exits 0; keep that
+        # contract (`--version` is piped and grepped). `parser.exit(message=…)`
+        # would go to stderr instead.
+        parser._print_message(
+            f"benchy {__version__} ({build_info.short_identity()})\n", sys.stdout
+        )
+        parser.exit(0)
+
+
+def cmd_suites_list(args: argparse.Namespace) -> int:
+    rows = list_suites()
+    if args.json:
+        _print(rows, True)
+        return EXIT_OK
+    for row in rows:
+        state = "valid" if row["valid"] else f"INVALID ({len(row['errors'])} violation(s))"
+        print(f"{row['name']}  {row['version']}  {row['counted']} counted  {state}")
+    return EXIT_OK
+
+
+def cmd_suites_show(args: argparse.Namespace) -> int:
+    try:
+        suite = load_suite(args.name)
+    except SuiteNotFound as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    payload = suite.summary()
+    if args.json:
+        _print(payload, True)
+        return EXIT_OK
+    print(
+        f"{payload['name']} {payload['version']} "
+        f"({payload['counted']} counted, {len(payload['excluded'])} excluded)"
+    )
+    print(payload["description"])
+    for task_id in payload["task_ids"]:
+        entry = payload["health"].get(task_id)
+        status = (
+            str(entry.get("status") or "unmeasured") if isinstance(entry, dict) else "unmeasured"
+        )
+        print(f"  {task_id:<22} {status}")
+    return EXIT_OK
+
+
+def cmd_suites_validate(args: argparse.Namespace) -> int:
+    try:
+        suite = load_suite(args.name)
+    except SuiteNotFound as exc:
+        if args.json:
+            _print({"suite": args.name, "path": "", "ok": False, "errors": [str(exc)]}, True)
+        else:
+            print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    errors = validate_manifest_file(suite.manifest_path)
+    ok = not errors
+    if args.json:
+        _print(
+            {"suite": suite.name, "path": str(suite.manifest_path), "ok": ok, "errors": errors},
+            True,
+        )
+    elif ok:
+        print(f"OK {suite.name}: {suite.counted} counted task(s), {len(suite.excluded)} excluded")
+    else:
+        print(f"INVALID {suite.name}: {len(errors)} violation(s)")
+        for error in errors:
+            print(f"  {error}")
+    return EXIT_OK if ok else EXIT_FAILED_MEASUREMENT
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="benchy", description=__doc__)
-    parser.add_argument("--version", action="version", version=f"benchy {__version__}")
+    parser.add_argument(
+        "--version",
+        action=_VersionAction,
+        # Name the code, not just the release: an install that cannot say which
+        # commit it runs is the gap this surfaced from (t_de977a4d).
+        help="print the version and the commit this build was made from",
+    )
     sub = parser.add_subparsers(dest="command")
 
     def common(p: argparse.ArgumentParser, *, needs_api: bool = True) -> None:
@@ -1485,6 +1880,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", required=True)
     p.add_argument("--repeats", type=int, default=3)
     p.set_defaults(func=cmd_benchmarks_health)
+
+    # suites (repository manifests: read-only, local context, no API)
+    suites = sub.add_parser("suites", help="repository suite manifests")
+    s_sub = suites.add_subparsers(required=True)
+    p = s_sub.add_parser("list", help="list repository suites")
+    common(p, needs_api=False)
+    p.set_defaults(func=cmd_suites_list)
+    p = s_sub.add_parser("show", help="show one suite manifest")
+    common(p, needs_api=False)
+    p.add_argument("name")
+    p.set_defaults(func=cmd_suites_show)
+    p = s_sub.add_parser("validate", help="validate one suite manifest (exit 1 on any violation)")
+    common(p, needs_api=False)
+    p.add_argument("name")
+    p.set_defaults(func=cmd_suites_validate)
 
     # models
     models = sub.add_parser("models", help="model catalog and endpoints")
