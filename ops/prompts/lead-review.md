@@ -1,8 +1,20 @@
 # Lead review sweep — every 2 hours
 
 > Runs under `ops/bin/lead-sweep`, which holds the single-flight lock
-> (`ops/POLICY.md` → Single flight). If you are started outside the wrapper,
-> run `ops/bin/lead-sweep --probe` first and stop on `held by`.
+> (`ops/POLICY.md` → Single flight). Run `ops/bin/lead-sweep --probe` first and
+> decide ownership from its output plus `LEAD_SWEEP_WRAPPER_PID`, never from
+> `held by` alone: an agent the wrapper started stands **inside its own
+> parent's** lock, and standing down for it loses the whole pass (t_2fddb1f3).
+>
+> - `own wrapper lock: pid=<pid> …` — the wrapper that started you owns the
+>   lock (`LEAD_SWEEP_WRAPPER_PID` is that pid). The lock is yours: proceed
+>   with step 1.
+> - `held by <profile> pid <pid> …` plus
+>   `(foreign to LEAD_SWEEP_WRAPPER_PID=<other>)` — a **different** pid owns
+>   the lock. Stop.
+> - `held by …` with `LEAD_SWEEP_WRAPPER_PID` unset — you were started outside
+>   the wrapper and a foreign sweep owns the lock. Stop.
+> - `free` — no sweep holds the lock. Proceed with step 1.
 
 1. If `ops/STOP` exists, stop.
 2. Run `ops/bin/lead-sweep --plan`. It is read-only: it reads the `local-ci`

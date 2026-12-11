@@ -225,9 +225,17 @@ wrapper takes an exclusive lock (`<state>/lead-sweep.lock`) before any work and
 releases it on exit; the `lead-review` cron job runs the wrapper, not the bare
 prompt.
 
-- A sweep that finds the lock held must not merge, comment, review, or
-  dispatch. It prints `held by <profile> pid <pid> since <t>` and exits 0.
-  Being locked out is a normal outcome, not a failure.
+- A sweep that finds the lock held by **another pid** must not merge, comment,
+  review, or dispatch. It prints `held by <profile> pid <pid> since <t>` and
+  exits 0. Being locked out is a normal outcome, not a failure.
+- The one exception is the pass the wrapper itself started: the wrapper exports
+  `LEAD_SWEEP_WRAPPER_PID` (the lock's owner) and `LEAD_SWEEP_LOCK` into the
+  agent's environment. When the exported pid is the lock owner, the probe prints
+  `own wrapper lock: pid=<pid> … lock=<path>` and that pass proceeds: it is
+  working inside its own wrapper's lock, not waiting on a foreign sweep. Reading
+  `held by` alone stands the pass down for its own parent and loses the whole
+  window (2026-12-08, t_2fddb1f3). An agent started outside the wrapper has no
+  `LEAD_SWEEP_WRAPPER_PID`, so `held by` there still means another sweep.
 - A lock is abandoned when its owner pid is gone, or when it is older than 45
   minutes: it is broken with a `broke stale lock … (reason=dead-owner pid=<pid>)`
   or `(reason=stale-age)` line and the run proceeds. A live sweep touches its
