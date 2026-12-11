@@ -665,9 +665,16 @@ if [ -n "$msg" ]; then
   sig="$(printf '%s' "$msg")"
   if [ "$(cat "$STATE" 2>/dev/null)" != "$sig" ]; then
     printf '%s' "$sig" > "$STATE"
-    # State dedupe uses the bare message; the printed copy is dated so a delivery
-    # that queues behind a busy chat is readable as "this is what it was at 17:16".
-    printf '%s\n(checked %s)\n' "${msg%$'\n'}" "$(date '+%Y-%m-%d %H:%M')"
+    # The code that produced this alarm goes on the PRINTED copy only: the
+    # dedupe signature above stays comparable across runs, but a reader can tell
+    # which copy ran. Until the cron executed from a pinned tree (2026-12-11,
+    # t_6941e56d) a merged watchdog fix could be live on master and absent from
+    # the process that runs for days, and nothing in the message said so.
+    ops_rev="${CRON_TREE_SHA:-}"
+    if [ -z "$ops_rev" ]; then
+      ops_rev=$(git -C "$WATCHDOG_DIR/../.." rev-parse --short HEAD 2>/dev/null || printf 'unknown')
+    fi
+    printf '%s\n(checked %s · ops @%s)\n' "${msg%$'\n'}" "$(date '+%Y-%m-%d %H:%M')" "$ops_rev"
   fi
 else
   rm -f "$STATE"

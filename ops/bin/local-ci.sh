@@ -368,6 +368,21 @@ elif ! run_gate "hostselftest" env -u HOSTAVAIL_OPS_ROOT -u HOSTAVAIL_WEVTUTIL \
   # gate, never a skip. The env scrub keeps a caller's own HOSTAVAIL_*/WATCHDOG_*
   # out of the suite, which sets every one of them per case.
   FAILED="hostselftest"
+elif ! run_gate "crontreeselftest" env -u CRON_TREE_ROOT -u CRON_TREE_REMOTE \
+    -u CRON_TREE_REF -u CRON_TREE_STATE -u CRON_TREE_DEPTH \
+    bash ops/bin/test-cron-tree; then
+  # ops/bin/test-cron-tree is the acceptance suite for the pinned cron tree
+  # (t_6941e56d): the cron executes the entrypoint from a tree refreshed to
+  # origin/master, and a dirty human checkout is never in the execution path.
+  # The regression it pins was measured, not imagined — the wrapper exec'd the
+  # human checkout 95 commits behind master, so #199's merge was correct on
+  # master and absent from the process that runs, and the false "shared .venv is
+  # broken" alarm kept firing. Nothing invoked any test of that path before this
+  # suite existed, so a PR could break the refresh and still go green. Every case
+  # is a mktemp bare origin plus clones: no network, no real repo, no live cron
+  # state, seconds to run, so it comes before the 12-minute pytest gate. The env
+  # scrub keeps a caller's CRON_TREE_* out of the suite, which sets them per case.
+  FAILED="crontreeselftest"
 elif ! run_gate "eveningselftest" bash ops/bin/test-evening-section; then
   # ops/bin/test-evening-section is the acceptance suite for the evening-section
   # owner (t_b04e16d6). `chief-evening` now fires at 18:00 and 21:00 with
