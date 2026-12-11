@@ -350,6 +350,47 @@ print("%s\t%d" % (state, age))
 ' "$PENDING_STALE_MIN" 2>/dev/null || printf 'none\t0\n'
 }
 
+# behind_by_ancestry <sha>: does this head contain origin/master?
+#   0 = behind (the head does not contain master)   -> update-branch first
+#   1 = current (the head contains master)          -> its green is usable
+#   2 = cannot tell (no origin/master here, or a head this checkout has never
+#       fetched)                                    -> the enum decides
+#
+# Asked of the object graph, never of `mergeStateStatus`. The enum is an
+# asynchronous cache: on 2026-12-11 the plan read it as CLEAN/UNKNOWN for two
+# heads that were commits behind master, and after #154 local-ci-sweep.sh
+# already decides BEHIND this way. The plan answers from objects the checkout
+# already has -- it is read-only and must stay cheap over 200 heads -- so a
+# head it has never fetched answers "cannot tell" instead of guessing
+# (t_979e68b4). git's exit codes must not collapse: 1 is "no", 128 is "I do
+# not know"; reading the latter as behind would update-branch the queue.
+behind_by_ancestry() {
+  local sha="$1"
+  git -C "$REPO" rev-parse --verify --quiet "origin/master^{commit}" >/dev/null 2>&1 || return 2
+  git -C "$REPO" cat-file -e "${sha}^{commit}" 2>/dev/null || return 2
+  git -C "$REPO" merge-base --is-ancestor origin/master "$sha" 2>/dev/null
+  case $? in
+    0) return 1 ;;
+    1) return 0 ;;
+  esac
+  return 2
+}
+
+# fresh_merge_state <pr>: the `mergeStateStatus` GitHub reports right now, or
+# empty when the read fails. One `gh pr view` per candidate whose listed state
+# was unresolved, so a head GitHub was still computing reports the state it
+# settled on and two consecutive plans agree on the count (t_979e68b4).
+fresh_merge_state() {
+  "$GH_BIN" pr view "$1" --json mergeStateStatus 2>/dev/null | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin) or {}
+except Exception:
+    print(""); raise SystemExit
+print(d.get("mergeStateStatus") or "")
+' 2>/dev/null
+}
+
 # Why a head with this mergeStateStatus can never be gated. Prints the reason
 # and returns 0 for the states that are the author's to resolve; returns 1 for
 # states the 10-minute gate can still cover (CLEAN/BEHIND/UNKNOWN/...).
@@ -390,6 +431,7 @@ draft_line() {
 # Read-only: what this pass would review, and what waits for the gate.
 run_plan() {
   local json lines num sha ms is_draft lc lc_age reason reviewed=0 eligible=0 waiting=0 failed=0 deferred=0 drafts=0 listed=0
+  local lc_fresh ancestry
   json=$("$GH_BIN" pr list --state open --limit "$PR_LIMIT" \
     --json number,headRefOid,mergeStateStatus,isDraft,state 2>/dev/null) || {
     echo "lead-sweep: cannot list open PRs with $GH_BIN" >&2
@@ -463,18 +505,45 @@ for p in rows:
           deferred=$((deferred + 1))
           continue
         fi
+        # An unresolved merge state is never eligible (t_979e68b4): UNKNOWN is
+        # what GitHub answers while it is still computing mergeability for a
+        # head it has not resolved, and the old `*)` arm advertised every such
+        # value as merge-eligible -- #200 (8 commits BEHIND) and #173
+        # (CONFLICTING) spent a whole review pass between them. Re-read once
+        # per unresolved candidate so a head caught mid-computation reports the
+        # state it settles on; a re-read that fails or stays unresolved leaves
+        # the head waiting rather than calling it eligible.
         case "$ms" in
-          BEHIND)
-            printf 'PR #%s %s behind: run gh pr update-branch %s, then wait for the gate\n' \
+          CLEAN|BEHIND|DIRTY|BLOCKED|DRAFT) : ;;
+          *)
+            lc_fresh=$(fresh_merge_state "$num")
+            lc_fresh="${lc_fresh%$'\r'}"
+            if [ -n "$lc_fresh" ]; then ms="$lc_fresh"; fi ;;
+        esac
+        # Behind is the object graph's answer first, and it wins over the enum:
+        # a green on a head that does not contain master dies at the next merge,
+        # so it waits for update-branch + a re-gate instead of the review budget.
+        behind_by_ancestry "$sha"; ancestry=$?
+        if [ "$ancestry" = 0 ] || { [ "$ancestry" != 1 ] && [ "$ms" = BEHIND ]; }; then
+          printf 'PR #%s %s behind: run gh pr update-branch %s, then wait for the gate\n' \
+            "$num" "${sha:0:12}" "$num"
+          waiting=$((waiting + 1))
+          continue
+        fi
+        case "$ms" in
+          CLEAN|BEHIND)
+            # BEHIND only reaches here when ancestry proved the head contains
+            # master: a stale enum does not make that green unusable.
+            printf 'PR #%s %s merge-eligible: local-ci success (review, then ops/bin/lead-sweep --merge %s)\n' \
               "$num" "${sha:0:12}" "$num"
-            waiting=$((waiting + 1)) ;;
+            eligible=$((eligible + 1)); reviewed=$((reviewed + 1)) ;;
           DIRTY|BLOCKED|DRAFT)
             printf 'PR #%s %s %s: not mergeable until it is resolved\n' "$num" "${sha:0:12}" "$ms"
             failed=$((failed + 1)); reviewed=$((reviewed + 1)) ;;
           *)
-            printf 'PR #%s %s merge-eligible: local-ci success (review, then ops/bin/lead-sweep --merge %s)\n' \
-              "$num" "${sha:0:12}" "$num"
-            eligible=$((eligible + 1)); reviewed=$((reviewed + 1)) ;;
+            printf 'PR #%s %s waiting on the gate: mergeability unresolved (%s)\n' \
+              "$num" "${sha:0:12}" "${ms:-none}"
+            waiting=$((waiting + 1)) ;;
         esac ;;
       *)
         printf 'PR #%s %s gate %s: see ops/reports/ci/pr-%s-%s.log\n' \

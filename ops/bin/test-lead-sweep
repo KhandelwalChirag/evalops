@@ -696,6 +696,171 @@ PY
   ok "$name"
 }
 
+# Named acceptance test from t_979e68b4: an unresolved merge state is never
+# merge-eligible. `--plan` classified on the `mergeStateStatus` string alone and
+# every value outside BEHIND/DIRTY/BLOCKED/DRAFT -- crucially UNKNOWN, which
+# GitHub returns while it is still computing mergeability -- fell through `*)`
+# as "merge-eligible". On 2026-12-11 that advertised #200 (8 commits BEHIND) and
+# #173 (CONFLICTING) as eligible, so a whole review pass went to two heads that
+# could never merge. "Behind" is decided by the object graph instead -- the same
+# ancestry rule #154 put in local-ci-sweep.sh -- and a head GitHub was still
+# resolving is re-read once so two consecutive plans agree on the count.
+test_plan_unknown_is_not_eligible() {
+  local name=test_plan_unknown_is_not_eligible
+  local dir="$TMPROOT/unknown"
+  local state="$dir/state"
+  local repo="$dir/repo"
+  mkdir -p "$dir/bin" "$dir/statuses" "$state" "$repo"
+
+  # Ancestry needs a real object graph: origin/master, a head that contains it,
+  # and a head that forked before master moved on.
+  git -C "$repo" init -q
+  git -C "$repo" symbolic-ref HEAD refs/heads/master
+  git -C "$repo" config user.email lead-sweep@test
+  git -C "$repo" config user.name lead-sweep-test
+  printf 'base\n' >"$repo/base.txt"
+  git -C "$repo" add base.txt
+  git -C "$repo" commit -qm base
+  local fork head_current head_behind
+  fork=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" checkout -q -b behind "$fork"
+  printf 'behind\n' >"$repo/behind.txt"
+  git -C "$repo" add behind.txt
+  git -C "$repo" commit -qm behind
+  head_behind=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" checkout -q master
+  printf 'master moves on\n' >>"$repo/base.txt"
+  git -C "$repo" commit -qam master-moves
+  git -C "$repo" update-ref refs/remotes/origin/master HEAD
+  git -C "$repo" checkout -q -b current master
+  printf 'current\n' >>"$repo/base.txt"
+  git -C "$repo" commit -qam current
+  head_current=$(git -C "$repo" rev-parse HEAD)
+
+  # A `gh` whose `pr list` reports the cached enum and whose `pr view` is the
+  # moment GitHub lands its answer: a head listed as UNKNOWN flips to the state
+  # it resolved to on the first re-read and stays there, exactly as the real
+  # enum does. $FAKE_GH_ENUMS is where that state lives, $FAKE_GH_RESOLVE says
+  # what an UNKNOWN head resolves to (a head left out of it never resolves).
+  cat >"$dir/bin/gh" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_GH_LOG"], "a") as fh:
+    fh.write(" ".join(args) + "\n")
+prs = json.load(open(os.environ["FAKE_GH_PRS"]))
+enums_path = os.environ["FAKE_GH_ENUMS"]
+enums = json.load(open(enums_path))
+resolve_path = os.environ.get("FAKE_GH_RESOLVE") or ""
+resolve = json.load(open(resolve_path)) if resolve_path and os.path.exists(resolve_path) else {}
+
+def with_enum(p):
+    q = dict(p)
+    q["mergeStateStatus"] = enums.get(str(p["number"]), p.get("mergeStateStatus") or "UNKNOWN")
+    return q
+
+if args[:2] == ["pr", "list"]:
+    print(json.dumps([with_enum(p) for p in prs]))
+elif args[:2] == ["pr", "view"]:
+    n = str(int(args[2]))
+    p = [q for q in prs if q["number"] == int(n)][0]
+    if enums.get(n) == "UNKNOWN" and n in resolve:
+        enums[n] = resolve[n]
+        with open(enums_path, "w") as fh:
+            json.dump(enums, fh)
+    print(json.dumps(with_enum(p)))
+elif args[:2] == ["pr", "merge"]:
+    print("ok")
+elif args[:1] == ["api"]:
+    sha = args[1].split("/commits/")[1].split("/")[0]
+    path = os.path.join(os.environ["FAKE_GH_STATUS_DIR"], sha + ".json")
+    print(open(path).read() if os.path.exists(path) else "[]")
+else:
+    sys.stderr.write("fake gh: unhandled %s\n" % " ".join(args))
+    sys.exit(9)
+PY
+  chmod +x "$dir/bin/gh"
+
+  local sha_unseen=9999999988888888777777776666666655555555
+  cat >"$dir/prs.json" <<EOF
+[{"number": 201, "headRefOid": "$head_behind", "mergeStateStatus": "UNKNOWN", "isDraft": false, "state": "OPEN"},
+ {"number": 202, "headRefOid": "$sha_unseen", "mergeStateStatus": "UNKNOWN", "isDraft": false, "state": "OPEN"},
+ {"number": 203, "headRefOid": "$head_current", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"},
+ {"number": 204, "headRefOid": "$sha_unseen", "mergeStateStatus": "UNKNOWN", "isDraft": false, "state": "OPEN"}]
+EOF
+  printf '{"201": "UNKNOWN", "202": "UNKNOWN", "203": "CLEAN", "204": "UNKNOWN"}' >"$dir/enums.json"
+  # 201 stays unresolved forever (GitHub never finishes computing it), 204
+  # resolves to CLEAN on the first re-read.
+  printf '{"204": "CLEAN"}' >"$dir/resolve.json"
+  local s
+  for s in "$head_behind" "$head_current" "$sha_unseen"; do
+    printf '[{"context": "local-ci", "state": "success", "created_at": "2026-12-04T18:00:00Z"}]' \
+      >"$dir/statuses/$s.json"
+  done
+
+  local run
+  run() {
+    PATH="$dir/bin:$PATH" \
+      FAKE_GH_PRS="$dir/prs.json" FAKE_GH_LOG="$dir/gh-$1.log" \
+      FAKE_GH_ENUMS="$dir/enums.json" FAKE_GH_RESOLVE="$dir/resolve.json" \
+      FAKE_GH_STATUS_DIR="$dir/statuses" \
+      LEAD_SWEEP_REPO="$repo" LEAD_SWEEP_STATE="$state" \
+      "$SWEEP" --plan >"$dir/$1.out" 2>&1
+  }
+  run first
+  local rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "plan exited $rc: $(cat "$dir/first.out")"; return; }
+
+  # 1. UNKNOWN with a green gate is waiting on the mergeability computation,
+  #    not merge-eligible: the head's state was simply not known yet.
+  grep -qE "^PR #202 ${sha_unseen:0:12} waiting on the gate: mergeability unresolved" "$dir/first.out" \
+    || { bad "$name" "UNKNOWN head not reported as unresolved: $(cat "$dir/first.out")"; return; }
+  if grep -q '^PR #202 .*merge-eligible' "$dir/first.out"; then
+    bad "$name" "UNKNOWN head counted as merge-eligible: $(grep '^PR #202 ' "$dir/first.out")"
+    return
+  fi
+  # 2. Behind is the object graph's answer: this head forked before master moved
+  #    on, so it prints the update-branch line whatever the enum said.
+  grep -qxE "PR #201 ${head_behind:0:12} behind: run gh pr update-branch 201, then wait for the gate" "$dir/first.out" \
+    || { bad "$name" "behind-by-ancestry head not reported behind: $(cat "$dir/first.out")"; return; }
+  # 3. A genuinely clean head with a green gate is still merge-eligible -- and
+  #    so is one the re-read resolved to CLEAN.
+  grep -qE "^PR #203 ${head_current:0:12} merge-eligible" "$dir/first.out" \
+    || { bad "$name" "clean, current head is not merge-eligible: $(cat "$dir/first.out")"; return; }
+  grep -qE "^PR #204 ${sha_unseen:0:12} merge-eligible" "$dir/first.out" \
+    || { bad "$name" "head resolved by the re-read is not merge-eligible: $(cat "$dir/first.out")"; return; }
+  grep -qxE '^pass: waiting=2 failed=0 eligible=2 deferred=0 draft=0 budget=3$' "$dir/first.out" \
+    || { bad "$name" "unexpected tally: $(grep '^pass:' "$dir/first.out")"; return; }
+  # One `gh pr view` per unresolved candidate, none for a head the list already
+  # resolved.
+  local views
+  views=$(grep -c '^pr view ' "$dir/gh-first.log" || true)
+  [ "$views" = 3 ] \
+    || { bad "$name" "expected 3 re-reads (201, 202, 204), got $views: $(grep '^pr view ' "$dir/gh-first.log")"; return; }
+  grep -q '^pr view 203 ' "$dir/gh-first.log" \
+    && { bad "$name" "re-read a head the list already resolved: $(grep '^pr view 203 ' "$dir/gh-first.log")"; return; }
+
+  # 4. Two consecutive plans with no repo activity between them report the same
+  #    eligible count: the first pass resolves what GitHub was still computing,
+  #    so the second reads it directly and lands on the same numbers.
+  run second
+  rc=$?
+  [ "$rc" = 0 ] || { bad "$name" "second plan exited $rc: $(cat "$dir/second.out")"; return; }
+  local first_pass second_pass first_eligible second_eligible
+  first_pass=$(grep '^pass:' "$dir/first.out")
+  second_pass=$(grep '^pass:' "$dir/second.out")
+  [ "$first_pass" = "$second_pass" ] \
+    || { bad "$name" "consecutive plans disagree: '$first_pass' vs '$second_pass'"; return; }
+  first_eligible=$(printf '%s' "$first_pass" | grep -oE 'eligible=[0-9]+')
+  second_eligible=$(printf '%s' "$second_pass" | grep -oE 'eligible=[0-9]+')
+  [ "$first_eligible" = "$second_eligible" ] \
+    || { bad "$name" "eligible count moved between plans: $first_eligible then $second_eligible"; return; }
+  diff -u "$dir/first.out" "$dir/second.out" >"$dir/stability.diff" 2>&1 \
+    || { bad "$name" "consecutive plans printed different lines: $(cat "$dir/stability.diff")"; return; }
+
+  ok "$name"
+}
+
 # Named acceptance test from t_0b51b6fb: `gh pr list` returns newest first, so
 # the old `--limit 20` dropped the 21st-most-recent open PR and everything older
 # without a log line (#120 sat green and unreviewed for hours). The default must
@@ -855,6 +1020,7 @@ test_dead_owner_pid_breaks_immediately
 test_prompt_does_not_gate
 test_plan_reports_unmergeable_heads_not_waiting
 test_plan_reports_drafts_as_drafts
+test_plan_unknown_is_not_eligible
 test_plan_enumerates_every_open_pr
 
 # A shell-level error (renamed function, typo'd command) usually surfaces on
