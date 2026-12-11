@@ -176,6 +176,9 @@ check_not "and does not exec" "PROBE-" "$OUT"
 echo "11) usage errors are refused, not guessed"
 bash "$CRON_TREE" >/dev/null 2>&1;   check "no arguments" 2 "$?"
 bash "$CRON_TREE" --tree "$TN/tree" --dry-run >/dev/null 2>&1; check "no script" 2 "$?"
+OUT=$(bash "$CRON_TREE" --tree "$TN/tree" --ref refs/heads/feature -- probe.sh 2>&1); RC=$?
+check "a branch knob does not exist" 2 "$RC"
+check_has "and the refusal is usage, not a silent branch run" "usage:" "$OUT"
 OUT=$(bash "$CRON_TREE" --tree "$TN/tree" -- ../etc/passwd 2>&1); RC=$?
 check "a path is not a script name" 2 "$RC"
 check_has "and the refusal says why" "bare name under ops/bin/" "$OUT"

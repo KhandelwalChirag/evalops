@@ -914,6 +914,12 @@ GITSTUB3
     # eveningselftest and every case below reports "local gates failed" for a
     # reason that has nothing to do with what it measures.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+    # ... and the pinned-cron-tree suite, which the gate runs between
+    # hostselftest and eveningselftest (t_6941e56d). Same 127 trap: without this
+    # stand-in every nested gate below reds at crontreeselftest, which is how the
+    # first gate of that PR failed (2 of 3 nested cases reported "local gates
+    # failed: crontreeselftest" against a fixture, not against the gate).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-tree"
   }
   status_line() { grep -F "statuses/$1" "$GH_LOG" 2>/dev/null | tail -1; }
 
@@ -1418,6 +1424,12 @@ UVSWEEP
     # ... and the host-availability suite the gate runs after it (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+    # ... and the pinned-cron-tree suite, which the gate runs between
+    # hostselftest and eveningselftest (t_6941e56d). Same 127 trap: without this
+    # stand-in every nested gate below reds at crontreeselftest, which is how the
+    # first gate of that PR failed (2 of 3 nested cases reported "local gates
+    # failed: crontreeselftest" against a fixture, not against the gate).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-tree"
     # The sweep suite stand-in records the environment the gate gave it and
     # returns the verdict the case wants.
     cat > "$wt/ops/bin/test-lead-sweep" <<SWEEPSUITE
@@ -1427,7 +1439,8 @@ exit $suite_rc
 SWEEPSUITE
     chmod +x "$wt/ops/bin/test-local-ci-sweep" "$wt/ops/bin/test-lead-sweep" \
       "$wt/ops/bin/test-hosted-ci-gate" "$wt/ops/bin/test-shared-checkout-guard" \
-      "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host"
+      "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host" \
+      "$wt/ops/bin/test-evening-section" "$wt/ops/bin/test-cron-tree"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$SWEEP_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" FAKE_SWEEP_LOG="$SWEEP_LOG" \
       FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -1615,6 +1628,9 @@ UVSTUB6
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
   # ... and the evening-section suite, the last step before pytest (t_b04e16d6).
   printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+  # ... and the pinned-cron-tree suite, which runs between hostselftest and
+  # eveningselftest (t_6941e56d); a missing stand-in is the same 127.
+  printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-tree"
   : > "$G/gh.calls"
   HOME="$G/home" FAKE_GH_LOG="$G/gh.calls" FAKE_PR_JSON="$G/pr.json" \
     FAKE_UV_PID="$G/uv.pid" \
@@ -1828,6 +1844,12 @@ GITGUARD
     # ... and the host-availability suite it now hands over to (t_4d1721bc).
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+    # ... and the pinned-cron-tree suite, which the gate runs between
+    # hostselftest and eveningselftest (t_6941e56d). Same 127 trap: without this
+    # stand-in every nested gate below reds at crontreeselftest, which is how the
+    # first gate of that PR failed (2 of 3 nested cases reported "local gates
+    # failed: crontreeselftest" against a fixture, not against the gate).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-tree"
     # The guard suite under test is the real one from this worktree.
     cp "$HERE/test-shared-checkout-guard" "$wt/ops/bin/test-shared-checkout-guard"
     if [ "$hookset" = real ]; then
@@ -1933,6 +1955,12 @@ UVWD
     # ... and the host-availability suite after it (t_4d1721bc), same reason.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+    # ... and the pinned-cron-tree suite, which the gate runs between
+    # hostselftest and eveningselftest (t_6941e56d). Same 127 trap: without this
+    # stand-in every nested gate below reds at crontreeselftest, which is how the
+    # first gate of that PR failed (2 of 3 nested cases reported "local gates
+    # failed: crontreeselftest" against a fixture, not against the gate).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-tree"
     # The worktree-sweep suite stand-in records that it ran and returns the
     # verdict the case wants.
     cat > "$wt/ops/bin/test-watchdog-worktrees" <<WDSUITE
@@ -1944,7 +1972,8 @@ WDSUITE
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
       "$wt/ops/bin/test-cron-fire-guard" "$wt/ops/bin/test-watchdog-host" \
-      "$wt/ops/bin/test-watchdog-worktrees"
+      "$wt/ops/bin/test-watchdog-worktrees" "$wt/ops/bin/test-evening-section" \
+      "$wt/ops/bin/test-cron-tree"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$WD_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
       FAKE_WD_LOG="$WD_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -2116,11 +2145,18 @@ FIRESUITE
     # green arm below would die at hostselftest 127 instead of reaching pytest.
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-watchdog-host"
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-evening-section"
+    # ... and the pinned-cron-tree suite, which the gate runs between
+    # hostselftest and eveningselftest (t_6941e56d). Same 127 trap: without this
+    # stand-in every nested gate below reds at crontreeselftest, which is how the
+    # first gate of that PR failed (2 of 3 nested cases reported "local gates
+    # failed: crontreeselftest" against a fixture, not against the gate).
+    printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/test-cron-tree"
     chmod +x "$wt/ops/bin/test-local-ci-sweep" \
       "$wt/ops/bin/test-lead-sweep" "$wt/ops/bin/test-hosted-ci-gate" \
       "$wt/ops/bin/test-shared-checkout-guard" \
       "$wt/ops/bin/test-watchdog-worktrees" "$wt/ops/bin/test-cron-fire-guard" \
-      "$wt/ops/bin/test-watchdog-host"
+      "$wt/ops/bin/test-watchdog-host" "$wt/ops/bin/test-evening-section" \
+      "$wt/ops/bin/test-cron-tree"
     : > "$GH_LOG"; : > "$UV_LOG"; : > "$FIRE_LOG"
     HOME="$S/home" FAKE_GH_LOG="$GH_LOG" FAKE_UV_LOG="$UV_LOG" \
       FAKE_FIRE_LOG="$FIRE_LOG" FAKE_PR_JSON="$S/pr-$pr.json" \
@@ -2530,7 +2566,7 @@ GHSTUB30
   # misses it dies at 127 -- the exact trap this file exists to keep out.
   for suite in test-local-ci-sweep test-lead-sweep test-hosted-ci-gate \
       test-watchdog-worktrees test-shared-checkout-guard test-cron-fire-guard \
-      test-watchdog-host test-evening-section test-landing-pass; do
+      test-watchdog-host test-evening-section test-landing-pass test-cron-tree; do
     printf '#!/bin/sh\nexit 0\n' > "$wt/ops/bin/$suite"
   done
 
@@ -2605,6 +2641,21 @@ else
   EVEN_ORDER=no
 fi
 check gate-eveningselftest-between-host-and-pytest yes "$EVEN_ORDER"
+
+# The same cheap pin for the pinned-cron-tree suite (t_6941e56d), which the gate
+# runs between hostselftest and eveningselftest. Its arms are anchored like the
+# others, so a deleted or commented-out `run_gate` line reds here rather than
+# letting a suite nobody runs look wired.
+echo "32b) the gate script runs the pinned-cron-tree suite between hostselftest and pytest"
+check_has gate-runs-crontreeselftest 'run_gate "crontreeselftest"' "$GATE_CODE"
+check_has gate-crontreeselftest-suite 'bash ops/bin/test-cron-tree' "$GATE_CODE"
+CRON_LINE=$(arm_line crontreeselftest)
+CRON_ORDER=no
+if [ -n "$CRON_LINE" ] && [ -n "$HOST_LINE" ] && [ -n "$PY_LINE2" ] &&
+   [ "$CRON_LINE" -gt "$HOST_LINE" ] && [ "$CRON_LINE" -lt "$PY_LINE2" ]; then
+  CRON_ORDER=yes
+fi
+check gate-crontreeselftest-between-host-and-pytest yes "$CRON_ORDER"
 
 # ---------------------------------------------------------------------------
 # 33) test-review-comment-does-not-demote

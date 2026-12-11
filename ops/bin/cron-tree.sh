@@ -22,11 +22,15 @@
 # distinct failure — silence about running old code is the bug, not the noise.
 #
 # Usage:
-#   ops/bin/cron-tree.sh [--tree DIR] [--ref REF] [--dry-run] -- <script> [args...]
+#   ops/bin/cron-tree.sh [--tree DIR] [--dry-run] -- <script> [args...]
 #   ops/bin/cron-tree.sh --tree DIR --dry-run -- watchdog.sh     # resolve only
 #
 #   <script> is a bare file name under the tree's ops/bin/ (no path separators).
-#   The script's own exit status is this invocation's status.
+#   The script's own exit status is this invocation's status. The pinned ref is
+#   master and nothing else: there is deliberately no knob to fetch another
+#   branch, because a tree that runs an arbitrary branch would be the same trust
+#   hole one level down (t_6941e56d review R3 measured `--ref refs/heads/feature`
+#   running that branch's code from a "pinned" tree).
 #
 # Exit: the script's status, or 2 usage, 3 the tree is missing/unusable (then
 #       nothing ran and the message says what to do about it).
@@ -34,14 +38,13 @@
 # Knobs (env):
 #   CRON_TREE_ROOT    pinned tree          (default /c/Users/hkhan/evalops-cron)
 #   CRON_TREE_REMOTE  remote to refresh    (default origin)
-#   CRON_TREE_REF     branch to pin        (default refs/heads/master)
 #   CRON_TREE_STATE   one-line ledger      (default: hermes cache, see below)
 #   CRON_TREE_DEPTH   re-exec guard; set by this script for the child
 set -uo pipefail
 
 ROOT="${CRON_TREE_ROOT:-/c/Users/hkhan/evalops-cron}"
 REMOTE="${CRON_TREE_REMOTE:-origin}"
-BRANCH="${CRON_TREE_REF:-refs/heads/master}"
+BRANCH="refs/heads/master"
 PIN_REF="refs/remotes/$REMOTE/master"
 STATE="${CRON_TREE_STATE:-C:/Users/hkhan/AppData/Local/hermes/cache/benchy-cron-tree.state}"
 DRY=0
@@ -56,7 +59,6 @@ usage() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --tree) [ "$#" -ge 2 ] || usage; ROOT="$2"; shift 2 ;;
-    --ref)  [ "$#" -ge 2 ] || usage; BRANCH="$2"; PIN_REF="refs/remotes/$REMOTE/master"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     --) shift; [ "$#" -ge 1 ] || usage; SCRIPT="$1"; shift; break ;;
     -h|--help) usage ;;
