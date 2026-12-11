@@ -108,6 +108,32 @@ chmod +x "$T/home/.local/bin/gh" "$T/bin/gh" "$T/home/.local/bin/git"
 export FAKE_GH_LOG="$T/gh.calls" FAKE_GH_SLEEP=0 FAKE_GIT_LOG="$T/git.calls"
 : > "$FAKE_GH_LOG"; : > "$FAKE_GIT_LOG"
 
+# Every `gh pr view` stub in this file serves a fixture (`$FAKE_STATE/view.json`
+# or `$FAKE_PR_JSON`). Since t_fa41aa62 the sweep also asks that call for
+# `reviews` -- POLICY merge rules 2/3 are enforced, not prose -- so this filter
+# attaches a verdict comment naming the head it serves. A case that wants the
+# refusal seeds its own `"reviews": []`, which the filter leaves alone. One
+# implementation: a stub that forgot the gate cannot pass by accident.
+cat > "$T/prview.py" <<'PRVIEW'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(1)
+d.setdefault("title", "[t_0f0f0f0f] sweep stub PR")
+d.setdefault("body", "")
+d.setdefault("files", [])
+if "reviews" not in d:
+    d["reviews"] = [{
+        "state": "COMMENTED",
+        "author": {"login": "KhandelwalChirag"},
+        "body": "review-verdict: reviewer=qa verdict=approve head=%s"
+                % (d.get("headRefOid") or ""),
+    }]
+print(json.dumps(d))
+PRVIEW
+export FAKE_PR_VIEW_PY="$T/prview.py"
+
 probe() {  # probe <lock-dir>
   HOME="$T/home" LOCAL_CI_ROOT="$T/root" LOCAL_CI_SWEEP_LOG="$T/log/sweep.log" \
     LOCAL_CI_LOCK="$1" bash "$SWEEP" --probe
@@ -393,7 +419,7 @@ printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 cmd="${1:-} ${2:-}"
 case "$cmd" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "pr update-branch")
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
     # The nth update of a pass may produce its own new head, so one case can
@@ -472,6 +498,7 @@ GATESTUB
   sweep2() {
     HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_BOARD_DB="$S/board.db" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" \
       FAKE_LOCK_LOG="$S/lock.state" bash "$SWEEP"
@@ -650,6 +677,29 @@ GATESTUB
   check red-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls")"
   [ -d "$S/lock" ] && rlk=present || rlk=gone
   check red-lock-released gone "$rlk"
+
+  echo "  i) a head with no review of record is neither gated nor merged"
+  # t_fa41aa62: rules 2/3 are enforced at the merge path, not prose. The head
+  # here is mergeable and carries NO `local-ci` status, so the pass has to decide
+  # about the gate itself: the refusal must come before a suite is spent and
+  # before any merge. The stub attaches a verdict comment by default, so seeding
+  # `"reviews": []` is the negative control -- without the fix this case spends
+  # the gate and merges.
+  #
+  # The green status this case used to seed made it vacuous (t_f8165e23): the
+  # sweep reused the green, never asked the gate, and `review-refused-no-gate`
+  # then passed on the pre-fix tree for the wrong reason -- it pinned "this pass
+  # did not gate", not "the review refused the gate". Leaving the head ungated
+  # is what makes the pre-gate refusal the thing under test.
+  reset2
+  printf '[{"number":110,"updatedAt":"2026-12-03T01:00:00Z","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"labels":[]}]\n' > "$ST/prs.json"
+  printf '{"headRefOid":"%s","mergeStateStatus":"CLEAN","title":"[t_0f0f0f11] x","body":"","files":[],"reviews":[]}\n' "$H_GREEN" > "$ST/view.json"
+  out=$(sweep2); rc=$?
+  check review-refused-exit 0 "$rc"
+  check_has review-refused-log "review missing: PR #110 at ${H_GREEN:0:12}" \
+    "$(cat "$S/sweep.log" 2>/dev/null)"
+  check review-refused-no-gate 0 "$(grep -c . "$S/gate.calls" 2>/dev/null || true)"
+  check review-refused-no-merge 0 "$(grep -c 'pr merge' "$S/gh.calls" 2>/dev/null || true)"
 }
 
 test_behind_head_is_updated_before_gating
@@ -706,7 +756,7 @@ case "${1:-} ${2:-}" in
   "pr view")
     case "$*" in
       *"--json comments"*) printf '{"comments":[]}\n' ;;
-      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+      *) python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
     esac ;;
   "pr update-branch")
     [ -f "$FAKE_STATE/update-branch.fail" ] && exit 1
@@ -747,6 +797,7 @@ GATEANC
   sweeper() {
     HOME="$S/home" LOCAL_CI_ROOT="$REPO" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_BOARD_DB="$S/board.db" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" bash "$SWEEP"
   }
@@ -829,7 +880,7 @@ test_gate_bound_and_signals() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHSTUB3
@@ -993,7 +1044,7 @@ GITSTUB3
 #!/bin/sh
 case "${1:-} ${2:-}" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "api repos/"*|"pr merge") exit 0 ;;
   *) exit 1 ;;
 esac
@@ -1434,8 +1485,198 @@ Acceptance criteria checked; the conflict is the only change I need."
   check_missing helper-note-still-governs
 }
 
+# ---------------------------------------------------------------------------
+# 21b) test_review_policy_plumbing
+# ---------------------------------------------------------------------------
+# Two things the rule 2/3 wiring leans on that no case above could see
+# (t_f8165e23):
+#
+#   a) `review-gate.sh`'s DEFAULT board DB resolves to a path that exists on the
+#      host that merges. Every case that reaches a merge passes
+#      LOCAL_CI_BOARD_DB, so a default of `C:/...` on a WSL host -- where that
+#      path does not exist -- read no board, produced no card-note evidence, and
+#      refused five of 28 open PRs for a review they carried (#216 #190 #188
+#      #181 #153), with a log line reading "no approving verdict on card t_...".
+#      Green suite, broken default. The cases here run with BOTH board knobs
+#      unset and a board installed at the resolved default; the unset knob is
+#      the whole point, so `askdb` unsets them itself.
+#   b) `review-sign` exits non-zero when the head moved while it was posting
+#      (t_829d370c): the marker names the revision the reviewer saw, so a push
+#      during the post must not be reported as a record.
+test_review_policy_plumbing() {
+  local D="$T/review-plumbing"
+  local LIB="$HERE/review-gate.sh" SIGN="$HERE/review-sign"
+  local H=cccccccccccccccccccccccccccccccccccccccc
+  local H2=dddddddddddddddddddddddddddddddddddddddd
+  rm -rf "$D"; mkdir -p "$D/mnt/c/rg"
+  if [ ! -f "$LIB" ] || [ ! -f "$SIGN" ]; then
+    echo "FAIL: missing $LIB or $SIGN"; fail=$((fail+1)); return
+  fi
+
+  # A board with an approving verdict note for the card the PR title links, and
+  # a board with nothing. The empty one is the control: every "ok" below has to
+  # come from the board the default resolved to, not from anywhere else.
+  mkbdb() {  # mkbdb <db-file> [<task> <author> <body>]
+    python3 - "$@" <<'PY'
+import sqlite3, sys
+path, rest = sys.argv[1], sys.argv[2:]
+con = sqlite3.connect(path)
+con.execute("create table task_comments (id integer primary key autoincrement,"
+            " task_id text, author text, body text, created_at integer)")
+if len(rest) >= 3:
+    con.execute("insert into task_comments (task_id, author, body, created_at)"
+                " values (?,?,?,1796317206)", (rest[0], rest[1], rest[2]))
+con.commit(); con.close()
+PY
+  }
+  mkbdb "$D/board.db" t_f8161001 lead "Review — round 1 (artifact lens): APPROVED.
+Acceptance criteria checked one by one.
+Verdict: approve."
+  mkbdb "$D/empty.db"
+  cp "$D/board.db" "$D/mnt/c/rg/kanban.db"
+  printf '{"title":"[t_f8161001] x","body":"","files":[],"reviews":[]}' > "$D/pr.json"
+
+  # gh stub: one PR record, no review of its own, so the card note is the only
+  # evidence that can authorise it.
+  cat > "$D/gh" <<'GHPLUMB'
+#!/bin/sh
+case "${1:-} ${2:-}" in
+  "pr view") cat "$FAKE_PR_JSON" ;;
+  *) exit 1 ;;
+esac
+GHPLUMB
+  # Driver: source the library exactly the way a merge path does, then print the
+  # decision, the reason, AND the board path it decided from.
+  cat > "$D/gate.sh" <<'DRVGATE'
+#!/bin/sh
+. "$RG_LIB" || exit 9
+review_verdict "$1" "$2"; rc=$?
+printf 'rc=%s\tdb=%s\twhy=%s\n' "$rc" "$RG_BOARD_DB" "$review_why"
+DRVGATE
+  chmod +x "$D/gh" "$D/gate.sh"
+
+  local OUT= RC= DB=
+  askdb() {  # askdb [VAR=value ...] -- every board knob unset unless named here
+    OUT=$( ( unset RG_BOARD_DB HERMES_KANBAN_DB LOCAL_CI_BOARD_DB \
+                     LEAD_SWEEP_BOARD_DB LANDING_BOARD_DB RG_BOARD_DB_DEFAULT \
+                     RG_BOARD_DB_MNT
+             env "$@" RG_LIB="$LIB" RG_GH="$D/gh" RG_PY=python3 \
+               FAKE_PR_JSON="$D/pr.json" bash "$D/gate.sh" 42 "$H" ) )
+    RC=${OUT#rc=}; RC=${RC%%$'\t'*}
+    DB=${OUT#*db=}; DB=${DB%%$'\t'*}
+  }
+
+  echo "  a) the default board DB, both knobs unset, carries the card note"
+  askdb RG_BOARD_DB_DEFAULT="$D/board.db"
+  check plumbing-default-rc 0 "$RC"
+  check plumbing-default-db "$D/board.db" "$DB"
+  check_has plumbing-default-evidence "card note t_f8161001/1 by lead" "$OUT"
+
+  echo "  b) the same default pointing at a board with no such note is a refusal"
+  # Anti-vacuity: without this, an "ok" from some other source would pass (a).
+  askdb RG_BOARD_DB_DEFAULT="$D/empty.db"
+  check plumbing-empty-rc 1 "$RC"
+  check_has plumbing-empty-why "no approving PR review on this head" "$OUT"
+
+  echo "  c) an explicit RG_BOARD_DB wins over the default, whatever it holds"
+  askdb RG_BOARD_DB="$D/empty.db" RG_BOARD_DB_DEFAULT="$D/board.db"
+  check plumbing-knob-rc 1 "$RC"
+  check plumbing-knob-db "$D/empty.db" "$DB"
+
+  echo "  c2) a knob naming a path that does not exist means no board"
+  # The property the other suites rely on when they point the knob at nothing:
+  # never fall back to the live board behind an explicit knob.
+  askdb RG_BOARD_DB="$D/no-such-board.db" RG_BOARD_DB_DEFAULT="$D/board.db"
+  check plumbing-missing-knob-rc 1 "$RC"
+  check plumbing-missing-knob-db "$D/no-such-board.db" "$DB"
+  check_has plumbing-missing-knob-why "no approving verdict on card t_f8161001" "$OUT"
+
+  echo "  d) HERMES_KANBAN_DB is used when nothing names the board explicitly"
+  askdb HERMES_KANBAN_DB="$D/board.db" RG_BOARD_DB_DEFAULT="$D/empty.db"
+  check plumbing-hermes-rc 0 "$RC"
+  check_has plumbing-hermes-evidence "card note t_f8161001/" "$OUT"
+
+  echo "  e) a Windows-spelled default is read at its POSIX spelling"
+  # The measured failure itself: `C:/...` is not a path on the host that merges.
+  askdb RG_BOARD_DB_DEFAULT="C:/rg/kanban.db" RG_BOARD_DB_MNT="$D/mnt"
+  check plumbing-drive-rc 0 "$RC"
+  check plumbing-drive-db "$D/mnt/c/rg/kanban.db" "$DB"
+
+  echo "  f) the live default resolves to a spelling that exists on this host"
+  # No fixtures: this is the compiled-in default, resolved on whatever host the
+  # gate runs on. On the WSL merge host the `C:/` form does not exist and the
+  # `/mnt/c` one does, so an unresolved default fails here.
+  if [ -e /mnt/c/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/kanban.db ]; then
+    local want=/mnt/c/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/kanban.db
+  else
+    local want=C:/Users/hkhan/AppData/Local/hermes/kanban/boards/benchy/kanban.db
+  fi
+  askdb
+  check plumbing-live-default "$want" "$DB"
+
+  # --- b) review-sign: the head re-read after the post ---------------------
+  printf '%s\n%s\n' "$H" "$H" > "$D/heads.same"
+  printf '%s\n%s\n' "$H" "$H2" > "$D/heads.moved"
+  cat > "$D/gh-sign" <<'GHSIGN'
+#!/bin/sh
+# headRefOid is served one line per read, so the second read can see a head the
+# first never saw. Everything else is the minimum review-sign needs.
+case "${1:-} ${2:-}" in
+  "pr view")
+    case "$*" in
+      *headRefOid*)
+        n=$(cat "$FAKE_HEAD_N" 2>/dev/null || echo 0); n=$((n + 1))
+        printf '%s' "$n" > "$FAKE_HEAD_N"
+        if [ "$n" -le 1 ]; then sed -n 1p "$FAKE_HEADS"; else sed -n 2p "$FAKE_HEADS"; fi ;;
+      *state*) printf 'OPEN\n' ;;
+      *reviews*)
+        printf '{"reviews":[{"state":"COMMENTED","body":"review-verdict: reviewer=lead verdict=approve head=%s"}]}\n' \
+          "$(sed -n 1p "$FAKE_HEADS")" ;;
+      *) exit 1 ;;
+    esac ;;
+  "pr review")
+    prev=""
+    for a in "$@"; do
+      [ "$prev" = "--body-file" ] && cat "$a" > "$FAKE_POSTED"
+      prev="$a"
+    done
+    exit 0 ;;
+  *) exit 1 ;;
+esac
+GHSIGN
+  chmod +x "$D/gh-sign"
+  printf 'Reviewed the diff; see the marker.\n' > "$D/body.md"
+  signrun() {  # signrun <heads-file>
+    rm -f "$D/head.n" "$D/posted.md"
+    FAKE_HEADS="$1" FAKE_HEAD_N="$D/head.n" FAKE_POSTED="$D/posted.md" \
+      REVIEW_SIGN_GH="$D/gh-sign" \
+      bash "$SIGN" 42 --reviewer lead --verdict approve --body-file "$D/body.md"
+  }
+
+  echo "  g) a head that moved while the review was posting is refused"
+  OUT=$(signrun "$D/heads.moved" 2>&1); RC=$?
+  check plumbing-sign-moved-rc 1 "$RC"
+  check_has plumbing-sign-moved-words "moved while the review was posting" "$OUT"
+  check_has plumbing-sign-moved-names-new "${H2:0:12}" "$OUT"
+  # The marker it did post names the head the reviewer saw, never the new one.
+  check_has plumbing-sign-moved-marker "head=$H" "$(cat "$D/posted.md" 2>/dev/null)"
+  if grep -qF "head=$H2" "$D/posted.md" 2>/dev/null; then
+    echo "  FAIL plumbing-sign-moved-marker-new -> the marker claims the new head"
+    fail=$((fail+1))
+  else
+    echo "  ok   plumbing-sign-moved-marker-new -> the marker never claims the new head"
+    pass=$((pass+1))
+  fi
+
+  echo "  h) a head that stood still still records, exit 0"
+  OUT=$(signrun "$D/heads.same" 2>&1); RC=$?
+  check plumbing-sign-still-rc 0 "$RC"
+  check_has plumbing-sign-still-recorded "review recorded: PR #42 at ${H:0:12}" "$OUT"
+}
+
 test_gate_bound_and_signals
 test_review_evidence_helper
+test_review_policy_plumbing
 
 # ---------------------------------------------------------------------------
 # 22) test_gate_runs_the_sweep_suite
@@ -1456,7 +1697,7 @@ test_gate_runs_the_sweep_suite() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHSWEEP
@@ -1587,7 +1828,7 @@ test_interrupted_gate_is_not_terminal() {
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "api repos/"*)
     sha=$(printf '%s' "$2" | sed 's#.*/commits/##; s#/statuses.*##')
     if [ -f "$FAKE_STATE/statuses.$sha.json" ]; then cat "$FAKE_STATE/statuses.$sha.json"; exit 0; fi
@@ -1607,6 +1848,7 @@ GATESTUB5
   sweep3() {
     HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_BOARD_DB="$S/board.db" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" \
       FAKE_GATE_LOG="$S/gate.calls" FAKE_GATE_SHA_LOG="$S/gate.sha" bash "$SWEEP"
   }
@@ -1665,7 +1907,7 @@ GATESTUB5
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHSTUB6
@@ -1756,7 +1998,7 @@ case "$cmd" in
       *"--json comments"*)
         if [ -f "$FAKE_STATE/comments.json" ]; then cat "$FAKE_STATE/comments.json";
         else printf '{"comments":[]}\n'; fi ;;
-      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+      *) python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
     esac ;;
   "pr merge") exit 0 ;;
   "pr comment")
@@ -1862,7 +2104,7 @@ test_gate_runs_the_guard_suite() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHGUARD
@@ -1987,7 +2229,7 @@ test_gate_runs_the_watchdog_worktree_suite() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHWD
@@ -2173,7 +2415,7 @@ test_gate_reds_on_a_cron_fire_failure() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
   *) exit 0 ;;
 esac
 GHFIRE
@@ -2292,7 +2534,7 @@ case "$cmd" in
       *"--json comments"*)
         if [ -f "$FAKE_STATE/comments.json" ]; then cat "$FAKE_STATE/comments.json";
         else printf '{"comments":[]}\n'; fi ;;
-      *) cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+      *) python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
     esac ;;
   "pr merge") exit 0 ;;
   "pr comment")
@@ -2412,7 +2654,7 @@ test_lock_does_not_cover_hosted_wait() {
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "pr merge")
     printf 'merge lock=%s %s\n' "$([ -d "$FAKE_LOCK" ] && echo present || echo no-lock)" "$*" >> "$FAKE_TRACE"
     exit 0 ;;
@@ -2436,6 +2678,13 @@ hcg_excused() { :; }
 hcg_unexcused() { :; }
 hcg_comment_refusal() { :; }
 HOSTLAND
+  # POLICY rules 2/3 (t_fa41aa62): this case is about the lock order and the
+  # hosted wait, so the head carries a review of record. ops/bin/test-landing-pass
+  # case 2 pins the refusal itself.
+  cat > "$S/bin/review-stub.sh" <<'REVIEWLAND'
+review_why="review verdict comment by qa at stub"
+review_verdict() { review_why="review verdict comment by qa at stub"; return 0; }
+REVIEWLAND
   # Gate stub: records that it ran and whether the pass held the lock for it.
   cat > "$S/bin/gate" <<'GATELAND'
 #!/bin/sh
@@ -2452,6 +2701,7 @@ GATELAND
       FAKE_LOCK="$S/lock" FAKE_HOSTED_STATE="$2" FAKE_HOSTED_SLEEP="$3" \
       LANDING_ROOT="$S/root" LANDING_LOCK="$S/lock" LANDING_GATE="$S/bin/gate" \
       LANDING_HOSTED_LIB="$S/bin/hosted-stub.sh" LANDING_HOSTED_POLL=1 \
+      LANDING_REVIEW_LIB="$S/bin/review-stub.sh" LANDING_BOARD_DB="$S/board.db" \
       LANDING_LOG="$S/landing.log" LANDING_GH="$S/home/.local/bin/gh"
   }
 
@@ -2518,7 +2768,7 @@ test_consecutive_skip_alarm() {
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
   "pr list") cat "$FAKE_STATE/prs.json" 2>/dev/null || exit 1 ;;
-  "pr view") cat "$FAKE_STATE/view.json" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.json" || exit 1 ;;
   "pr merge") exit 0 ;;
   "api repos/"*) printf '[]\n' ;;
   *) exit 0 ;;
@@ -2857,7 +3107,7 @@ UVSTUB30
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
 case "${1:-} ${2:-}" in
-  "pr view") cat "$FAKE_PR_JSON" 2>/dev/null || exit 1 ;;
+  "pr view") python3 "$FAKE_PR_VIEW_PY" "$FAKE_PR_JSON" || exit 1 ;;
 esac
 exit 0
 GHSTUB30
@@ -3100,7 +3350,10 @@ case "${1:-} ${2:-}" in
   "pr view")
     case "$*" in
       *"--json headRefOid,mergeStateStatus"*) cat "$FAKE_STATE/view.$3.json" 2>/dev/null || exit 1 ;;
-      *) exit 1 ;;
+      # POLICY rules 2/3 (t_fa41aa62): the review gate reads the record for the
+      # head it is about to gate, and this case only cares about the pick. The
+      # filter attaches a verdict comment naming the head it serves.
+      *) python3 "$FAKE_PR_VIEW_PY" "$FAKE_STATE/view.$3.json" 2>/dev/null || exit 1 ;;
     esac ;;
   "pr merge") exit 0 ;;
   "pr comment") exit 0 ;;
@@ -3159,6 +3412,7 @@ GATE30
     rm -rf "$S/lock"; : > "$S/gh.calls"; : > "$S/sweep.log"; : > "$S/gate.calls"
     HOME="$S/home" LOCAL_CI_ROOT="$S/root" LOCAL_CI_SWEEP_LOG="$S/sweep.log" \
       LOCAL_CI_LOCK="$S/lock" LOCAL_CI_GATE="$S/bin/gate" \
+      LOCAL_CI_BOARD_DB="$S/board.db" \
       FAKE_GH_LOG="$S/gh.calls" FAKE_STATE="$ST" FAKE_GATE_LOG="$S/gate.calls" \
       bash "$SWEEP"
   }

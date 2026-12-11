@@ -43,6 +43,10 @@
 #                                     (default: KhandelwalChirag/evalops)
 #   LEAD_SWEEP_PENDING_STALE_MINUTES  a `pending` with no live run behind it is
 #                                     absent after this many minutes (default: 20)
+#   LEAD_SWEEP_BOARD_DB               board DB read for card-note review evidence
+#                                     (default HERMES_KANBAN_DB, then the benchy
+#                                     board at the spelling that exists on this
+#                                     host -- see review-gate.sh)
 #
 # Exit codes: 0 when the sweep ran, when the lock was held by someone else
 # (that is a normal no-op, not an error), when --probe reported state, or when
@@ -125,6 +129,19 @@ HCG_EXCEPTIONS="${LEAD_SWEEP_HOSTED_EXCEPTIONS:-$REPO/ops/ci/hosted-gate-excepti
   echo "lead-sweep: cannot load $HCG_LIB" >&2
   exit 2
 }
+
+# POLICY rules 2/3, shared with the other merge paths (t_fa41aa62). A head with
+# no review of record is not mergeable, and the record is a verdict comment
+# (`ops/bin/review-sign`) because GitHub refuses a formal approval on the
+# author's own PR -- `reviewDecision` is empty forever and is never read.
+REVIEW_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/review-gate.sh"
+# shellcheck source=review-gate.sh
+. "$REVIEW_LIB" 2>/dev/null || {
+  echo "lead-sweep: cannot load $REVIEW_LIB" >&2
+  exit 2
+}
+RG_GH="$GH_BIN"
+RG_BOARD_DB="${LEAD_SWEEP_BOARD_DB:-${RG_BOARD_DB:-}}"
 
 ACQUIRED=0
 HB_PID=""
@@ -547,6 +564,15 @@ print("%s\t%s\t%s\t%s" % (d.get("headRefOid") or "", d.get("state") or "",
     echo "refused PR #$n: state is ${state:-unknown}"
     exit 1
   fi
+  # POLICY rules 2/3 (t_fa41aa62). The head must carry a review of record --
+  # a verdict comment posted by `ops/bin/review-sign`, or an approving card
+  # note; a formal APPROVED review cannot exist here. `reviewDecision` is not
+  # read: it is permanently empty, so trusting it refuses every real review.
+  if ! review_verdict "$n" "$sha"; then
+    echo "refused PR #$n: no review of record on ${sha:0:12} ($review_why); record one with: ops/bin/review-sign $n --reviewer <lead|qa> --verdict approve --body-file <file>"
+    exit 1
+  fi
+  echo "review ok: $review_why"
   # POLICY rule 1's second gate, on the same head SHA (t_cb33cb6e). The gate
   # sweep reads the same library, so the two merge paths cannot disagree about
   # what "green" means.

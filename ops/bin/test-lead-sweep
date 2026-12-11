@@ -423,8 +423,10 @@ SH
 
   # 3. A head carrying `local-ci: success` is merged by the pass — and only
   #    while the sweep lock is held, so the pass merges under single flight.
-  printf '[{"number": 44, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN"}]' \
-    "$sha_b" >"$dir/green.json"
+  #    It also carries a review of record (t_fa41aa62): a verdict comment naming
+  #    this head, which is the only kind of approval GitHub will hold here.
+  printf '[{"number": 44, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN", "title": "[t_7f0cf32d] x", "body": "", "files": [], "reviews": [{"state": "COMMENTED", "author": {"login": "KhandelwalChirag"}, "body": "review-verdict: reviewer=qa verdict=approve head=%s"}]}]' \
+    "$sha_b" "$sha_b" >"$dir/green.json"
   printf '[{"context": "local-ci", "state": "success", "created_at": "2026-12-04T18:00:00Z"}]' \
     >"$dir/statuses/$sha_b.json"
   LEAD_SWEEP_STATE="$state" LEAD_SWEEP_HOLD=8 "$SWEEP" --noop >"$dir/holder.out" 2>&1 &
@@ -434,7 +436,8 @@ SH
   PATH="$dir/bin:$PATH" \
     FAKE_GH_PRS="$dir/green.json" FAKE_GH_LOG="$dir/gh-merge.log" \
     FAKE_GH_STATUS_DIR="$dir/statuses" FAKE_GATE_LOG="$dir/gate-merge.log" \
-    LEAD_SWEEP_STATE="$state" "$SWEEP" --merge 44 >"$dir/merge.out" 2>&1
+    LEAD_SWEEP_STATE="$state" LEAD_SWEEP_BOARD_DB="$dir/board.db" \
+    "$SWEEP" --merge 44 >"$dir/merge.out" 2>&1
   local rc=$?
 
   # 3b. The merge criteria are unchanged: the same pass refuses a head whose
@@ -446,8 +449,23 @@ SH
   PATH="$dir/bin:$PATH" \
     FAKE_GH_PRS="$dir/red.json" FAKE_GH_LOG="$dir/gh-red.log" \
     FAKE_GH_STATUS_DIR="$dir/statuses" FAKE_GATE_LOG="$dir/gate-red.log" \
-    LEAD_SWEEP_STATE="$state" "$SWEEP" --merge 45 >"$dir/red.out" 2>&1
+    LEAD_SWEEP_STATE="$state" LEAD_SWEEP_BOARD_DB="$dir/board.db" \
+    "$SWEEP" --merge 45 >"$dir/red.out" 2>&1
   local rc_red=$?
+
+  # 3c. POLICY rules 2/3 (t_fa41aa62): the same green head with NO review of
+  #     record is refused, and nothing is merged. `reviewDecision` is not the
+  #     test -- it is empty for every PR here -- the verdict comment is.
+  printf '[{"number": 46, "headRefOid": "%s", "mergeStateStatus": "CLEAN", "isDraft": false, "state": "OPEN", "title": "[t_7f0cf32e] x", "body": "", "files": [], "reviews": []}]' \
+    "$sha_d" >"$dir/noreview.json"
+  printf '[{"context": "local-ci", "state": "success", "created_at": "2026-12-04T18:00:00Z"}]' \
+    >"$dir/statuses/$sha_d.json"
+  PATH="$dir/bin:$PATH" \
+    FAKE_GH_PRS="$dir/noreview.json" FAKE_GH_LOG="$dir/gh-noreview.log" \
+    FAKE_GH_STATUS_DIR="$dir/statuses" FAKE_GATE_LOG="$dir/gate-noreview.log" \
+    LEAD_SWEEP_STATE="$state" LEAD_SWEEP_BOARD_DB="$dir/board.db" \
+    "$SWEEP" --merge 46 >"$dir/noreview.out" 2>&1
+  local rc_noreview=$?
   kill "$holder" 2>/dev/null
   wait "$holder" 2>/dev/null
 
@@ -461,6 +479,14 @@ SH
     || { bad "$name" "red head not refused: $(cat "$dir/red.out")"; return; }
   if [ -f "$dir/gh-red.log" ] && grep -q '^pr merge ' "$dir/gh-red.log"; then
     bad "$name" "merged a head with a red gate: $(cat "$dir/gh-red.log")"; return
+  fi
+  grep -q 'review ok: review verdict comment by qa' "$dir/merge.out" \
+    || { bad "$name" "merge did not read the review of record: $(cat "$dir/merge.out")"; return; }
+  [ "$rc_noreview" = 1 ] || { bad "$name" "unreviewed merge exited $rc_noreview: $(cat "$dir/noreview.out")"; return; }
+  grep -q 'refused PR #46: no review of record' "$dir/noreview.out" \
+    || { bad "$name" "green head with no review was not refused: $(cat "$dir/noreview.out")"; return; }
+  if [ -f "$dir/gh-noreview.log" ] && grep -q '^pr merge ' "$dir/gh-noreview.log"; then
+    bad "$name" "merged a head with no review of record: $(cat "$dir/gh-noreview.log")"; return
   fi
 
   # 4. A pass over four merge-eligible PRs stops after three and prints the

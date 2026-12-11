@@ -83,6 +83,14 @@ printf 'gate lock=%s pr=%s\n' \
   "$([ -d "$LOCAL_CI_LOCK" ] && echo present || echo no-lock)" "$1" >> "$FAKE_TRACE"
 exit 0
 GATELAND
+# POLICY rules 2/3 stub (t_fa41aa62): by default the head carries a review of
+# record, so the pending-staleness cases stay about the status rule. Case 2
+# swaps in a refusal to prove the pass reads the gate and refuses before the
+# wait, the suite and the merge.
+cat > "$S/bin/review-stub.sh" <<'REVIEWLAND'
+review_why="review verdict comment by qa at stub"
+review_verdict() { review_why="review verdict comment by qa at stub"; return 0; }
+REVIEWLAND
 chmod +x "$S/home/.local/bin/gh" "$S/bin/gate"
 
 : > "$S/gh.calls"; : > "$S/trace"; : > "$S/landing.log"
@@ -114,6 +122,7 @@ land() {
     FAKE_GH_LOG="$S/gh.calls" FAKE_LOCK="$S/lock" \
     LANDING_ROOT="$S/root" LANDING_LOCK="$S/lock" LANDING_GATE="$S/bin/gate" \
     LANDING_HOSTED_LIB="$S/bin/hosted-stub.sh" LANDING_HOSTED_POLL=1 \
+    LANDING_REVIEW_LIB="$S/bin/review-stub.sh" LANDING_BOARD_DB="$S/board.db" \
     LANDING_LOG="$S/landing.log" LANDING_GH="$S/home/.local/bin/gh" \
     "$@" bash "$LP" 901 > "$S/out" 2>&1
 }
@@ -194,6 +203,61 @@ test_pending_staleness() {
   check_has error2-log "gate-error-loop" "$(cat "$S/landing.log")"
 }
 test_pending_staleness
+
+# ---------------------------------------------------------------------------
+# 2) test-review-gate
+# ---------------------------------------------------------------------------
+# t_fa41aa62. A formal APPROVED review cannot exist in this repo -- every PR is
+# authored by the one account the fleet authenticates as, so GitHub refuses
+# `gh pr review --approve` -- and `reviewDecision` is empty forever. The review
+# of record is a verdict comment. The pass must read it and refuse a head with
+# none BEFORE the hosted wait and before the suite: an unreviewed head should
+# cost neither 45 minutes of waiting nor 16 of gating, and it must never merge.
+test_review_gate() {
+  local rc
+
+  cat > "$S/bin/review-refuse.sh" <<'REVIEWNO'
+review_why="no approving review on this head"
+review_verdict() { review_why="no approving review on this head"; return 1; }
+REVIEWNO
+  cat > "$S/bin/review-needqa.sh" <<'REVIEWQA'
+review_why="benchy/verification.py"
+review_verdict() { review_why="benchy/verification.py"; return 2; }
+REVIEWQA
+
+  echo "  a) no review of record: refused before the wait, the gate and the merge"
+  reset_case
+  statuses pending 45
+  land LANDING_REVIEW_LIB="$S/bin/review-refuse.sh"; rc=$?
+  check review-exit 1 "$rc"
+  check review-no-gate 0 "$(gates)"
+  check review-no-merge 0 "$(merges)"
+  check_has review-log "review missing -- no approving review on this head" "$(cat "$S/landing.log")"
+  check_has review-remedy "review-sign 901" "$(cat "$S/landing.log")"
+  # Refused before the status was consulted: the refusal is about the review,
+  # not about a pending suite.
+  check_lacks review-not-a-status-refusal "local-ci is" "$(cat "$S/landing.log")"
+
+  echo "  b) rule 3's missing qa sign-off refuses too, and names the path"
+  reset_case
+  statuses pending 45
+  land LANDING_REVIEW_LIB="$S/bin/review-needqa.sh"; rc=$?
+  check review-qa-exit 1 "$rc"
+  check review-qa-no-gate 0 "$(gates)"
+  check review-qa-no-merge 0 "$(merges)"
+  check_has review-qa-log "benchy/verification.py" "$(cat "$S/landing.log")"
+
+  echo "  c) a head with a review of record still gates and merges"
+  reset_case
+  statuses pending 45
+  land; rc=$?
+  check review-ok-exit 0 "$rc"
+  check review-ok-gate 1 "$(gates)"
+  check review-ok-merge 1 "$(merges)"
+  check_has review-ok-log "review ok -- review verdict comment by qa" "$(cat "$S/landing.log")"
+  check review-ok-match-head 1 "$(grep -c -- "--match-head-commit $H" "$S/trace" || true)"
+}
+test_review_gate
 
 echo "== pass=$pass fail=$fail"
 [ "$fail" = 0 ]
