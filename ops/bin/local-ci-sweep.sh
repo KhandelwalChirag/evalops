@@ -12,8 +12,10 @@
 # One pass is one atomic step:
 #   1. pick one candidate: oldest updatedAt, not draft, DIRTY, `needs-human`,
 #      or from a fork;
-#   2. if its head is BEHIND, `gh pr update-branch` and treat the NEW head as
-#      the candidate -- never gate a head that is already BEHIND;
+#   2. if its head is BEHIND -- decided by `git merge-base --is-ancestor
+#      origin/master <head>`, never by the asynchronous `mergeStateStatus` enum
+#      (t_96bf89e5) -- `gh pr update-branch` and treat the NEW head as the
+#      candidate: never gate a head that is already BEHIND;
 #   3. gate that head while this pass holds the lock;
 #   4. on green, merge immediately and end the pass: a second gate in the same
 #      pass would be staled by the first green's own merge;
@@ -147,6 +149,54 @@ d = json.load(sys.stdin)
 print(d["headRefOid"], d.get("mergeStateStatus") or "UNKNOWN")' 2>/dev/null
 }
 
+# refresh_base: bring origin/master up to date once per pass, before any head is
+# judged against it. Best-effort on purpose: a failed fetch leaves the previous
+# ref, and a stale base can only make a head look MORE current than it is -- the
+# direction that does not update-branch, i.e. it costs a pass, never a wrong
+# update.
+refresh_base() {
+  # Explicit source:destination, not a bare `fetch origin master`, so the
+  # tracking ref is updated on every git version and whatever refspec the
+  # checkout's config carries (the same explicit form local-ci.sh uses for a PR
+  # head). A bare refspec only guarantees FETCH_HEAD on some versions.
+  git fetch -q origin "+refs/heads/master:refs/remotes/origin/master" \
+    >/dev/null 2>&1 || true
+}
+
+# behind_by_ancestry <pr> <sha>: does this head contain master?
+#   0 = behind (the head does not contain origin/master) -> update-branch first
+#   1 = current (the head contains master)               -> never update-branch
+#   2 = cannot tell (no origin/master, head unfetchable, git error) -> fall back
+#
+# Asked of the object graph, never of `mergeStateStatus`. GitHub's enum is a
+# cache and it is asynchronous: on 2026-12-09 PRs #127 #119 #116 #115 #113 sat at
+# UNKNOWN while every head was several commits behind master, so the BEHIND arm
+# below never fired. Their `local-ci: failure` is terminal by design (a red head
+# is waiting on its author), so nothing could move them for nine hours even
+# though master had already fixed that red in 1e3de35 (t_96bf89e5).
+#
+# git's exit codes must not collapse: 1 is the answer "no", 128 is "I do not
+# know". Reading the latter as behind would update-branch every PR in a checkout
+# that cannot answer -- a host-time sink, not a gate.
+behind_by_ancestry() {
+  local pr="$1" sha="$2" rc
+  git rev-parse --verify --quiet "origin/master^{commit}" >/dev/null 2>&1 || return 2
+  if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    # A head this checkout has never fetched (this pass fetches a PR head only
+    # when it gates one). The PR namespace is the cheapest way to get exactly it.
+    git fetch -q origin "+refs/pull/${pr}/head:refs/remotes/origin/pr/${pr}" \
+      >/dev/null 2>&1 || true
+    git cat-file -e "${sha}^{commit}" 2>/dev/null || return 2
+  fi
+  git merge-base --is-ancestor origin/master "$sha" 2>/dev/null
+  rc=$?
+  case "$rc" in
+    0) return 1 ;;
+    1) return 0 ;;
+  esac
+  return 2
+}
+
 # status_of <sha>: the `local-ci` verdict on that commit, or "none" when the
 # head is re-gateable. A `pending` older than PENDING_STALE_MIN is an abandoned
 # run (killed cron, timeout) and counts as none -- treating it as "already
@@ -223,7 +273,7 @@ else:
 # (the hosted gate refused). The caller re-updates and re-gates on 1 or 5, so a
 # green that cannot merge is not a dead end (t_00d8fef7).
 merge_pr() {
-  local pr="$1" sha="$2" view got gstate
+  local pr="$1" sha="$2" view got gstate err
   view=$(view_pr "$pr"); got=${view%% *}; gstate=${view#* }
   if [ "$got" != "$sha" ]; then
     log "stale-green discarded $sha"
@@ -238,13 +288,24 @@ merge_pr() {
     return 2
   fi
   if ! hosted_authorises "$pr" "$sha"; then return 4; fi
-  if gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then
+  # gh's own words decide what a refusal means. Exit 1 is also what a review
+  # requirement, a protection race, a secondary rate limit and a network blip
+  # return; retrying those spends a second full gate on a cause that is not the
+  # base and logs the opposite of what happened (t_00d8fef7, lead review of #172).
+  err=$(gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha" 2>&1 >/dev/null)
+  if [ -z "$err" ]; then
     log "merged PR #$pr at ${sha:0:12} -- authorised by $HOSTED_WHY"
     return 0
-  else
-    log "merge failed for PR #$pr at ${sha:0:12}; the base moved under the green, retrying"
-    return 1
   fi
+  err=$(printf '%s' "$err" | tr '\n' ' ')
+  case "$err" in
+    *"Base branch was modified"*|*"out of date"*)
+      log "merge refused for PR #$pr at ${sha:0:12} (the base moved: $err); retrying under the base update"
+      return 1 ;;
+    *)
+      log "merge refused for PR #$pr at ${sha:0:12}; not the base, not retrying: $err"
+      return 2 ;;
+  esac
 }
 
 # hosted_refusal <pr> <sha> <jobs> <verb>: the refusal POLICY rule 1 owes, and
@@ -322,6 +383,12 @@ hosted_red_refusal() {
   return 0
 }
 
+# One fetch before the candidate list, and one at the top of every attempt
+# (`attempt_pr`), so an "is this head behind" answer is made against the base
+# the head is about to be judged on -- a pass can be two attempts long, and a
+# merge can land on master between them.
+refresh_base
+
 CANDIDATES=$(gh pr list --state open --limit 100 \
   --json number,updatedAt,mergeStateStatus,isDraft,isCrossRepository,labels 2>/dev/null) || exit 0
 PICKS=$(printf '%s' "$CANDIDATES" | python3 -c '
@@ -364,25 +431,36 @@ esac
 attempt_pr() {
   local PR="$1" attempt="$2"
   local VIEW SHA MSTATE STATE out rc NEW NEWSHA GOT GSTATE mrc forced=0
+  local ANC_RC BEHIND_WHY
   VIEW=$(view_pr "$PR"); SHA=${VIEW%% *}; MSTATE=${VIEW#* }
   # Empty or malformed answer: do not guess a SHA.
   if [ -z "$SHA" ] || [ "$SHA" = "$VIEW" ]; then return 4; fi
 
-  # Step 2: never gate a BEHIND head -- its green dies the moment anything
-  # merges. Update first, then gate the head GitHub made.
-  #
-  # A retry (attempt >= 2) forces that update whatever the enum says. The first
-  # attempt ended on a head that could not merge after a full gate, and the enum
-  # is a cache: it has been observed UNKNOWN and BLOCKED on heads that were
-  # several commits behind (t_96bf89e5, and #166 read BLOCKED while its green
-  # could not merge). Re-reading a stale enum and doing nothing is how a green
-  # head with a stale base stayed a dead end.
-  [ "$attempt" -gt 1 ] && forced=1
-  if [ "$MSTATE" = BEHIND ] || [ "$forced" = 1 ]; then
+  refresh_base
+  # Step 2: never gate a head that does not contain master -- its green dies the
+  # moment anything merges. Update first, then gate the head GitHub made.
+  # Ancestry decides; `mergeStateStatus` only answers when the object graph
+  # cannot (t_96bf89e5: five heads cached as UNKNOWN while several commits
+  # behind, which is the direction that deadlocks the queue, not the safe one).
+  BEHIND_WHY=""
+  behind_by_ancestry "$PR" "$SHA"; ANC_RC=$?
+  if [ "$ANC_RC" = 0 ]; then
+    BEHIND_WHY="ancestry: head does not contain origin/master"
+  elif [ "$ANC_RC" = 2 ] && [ "$MSTATE" = BEHIND ]; then
+    BEHIND_WHY="mergeStateStatus BEHIND (ancestry unavailable)"
+  fi
+  # A retry forces that update whenever the object graph will not vouch for the
+  # head being current: the first attempt ended on a green that could not merge,
+  # and the enum that produced the dead end is a cache, so it is not asked again.
+  # refresh_base above is per attempt for the same reason -- between two attempts
+  # a merge can land on master, and the retry must be judged against the base it
+  # is about to land on, not the one the pass started with.
+  if [ "$attempt" -gt 1 ] && [ "$ANC_RC" != 1 ]; then forced=1; fi
+  if [ -n "$BEHIND_WHY" ] || [ "$forced" = 1 ]; then
     if [ "$forced" = 1 ]; then
-      log "PR #$PR head ${SHA:0:12}: retry $attempt/$MAX_ATTEMPTS forces the base update (enum was $MSTATE)"
+      log "PR #$PR head ${SHA:0:12}: retry $attempt/$MAX_ATTEMPTS forces the base update (${BEHIND_WHY:-ancestry unavailable})"
     else
-      log "PR #$PR head ${SHA:0:12} is BEHIND; update-branch first"
+      log "PR #$PR head ${SHA:0:12} is BEHIND ($BEHIND_WHY); update-branch first"
     fi
     if ! gh pr update-branch "$PR" >/dev/null 2>&1; then
       log "PR #$PR update-branch failed; re-pick next pass"
