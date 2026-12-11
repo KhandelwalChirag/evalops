@@ -260,6 +260,51 @@ prompt.
   both. A single skip is still a normal no-op and still exits 0 — the suite is
   15 minutes and the cron is 10 — but a run of skips must never be quiet again.
 
+## Pinned cron tree
+
+The cron executes from a **pinned tree**, and a dirty human checkout is never in
+the execution path.
+
+Measured 2026-12-11 (`t_6941e56d`): the entry point
+`~/AppData/Local/hermes/scripts/benchy-watchdog.sh` was one line —
+`exec bash /c/Users/hkhan/evalops/ops/bin/watchdog.sh` — pointing at the human
+checkout, which sat **95 commits behind `origin/master` with 49 dirty paths**
+(including `MM ops/bin/watchdog.sh`: another agent's edits on a stale base).
+#199 merged at 19:58 and the false "shared .venv is broken" alarm kept firing at
+20:01 and 20:16, because the process that runs predated the fix. Every watchdog
+improvement of the preceding days — host availability, the delivery audit, the
+message fixes — was in the same position: correct on `master`, absent from the
+process that runs. The tree was neither pinned nor current, which is worse than
+either, and its own record proved it: some new checks did appear, so something
+had half-updated that checkout at some point.
+
+- The tree is a dedicated clone (`/c/Users/hkhan/evalops-cron`), refreshed from
+  `origin/master` by `ops/bin/cron-tree.sh` on every tick **before** the
+  entrypoint is exec'd. A merge is therefore live on the next tick, with no human
+  moving a checkout.
+- **Cards never edit the pinned tree.** An uncommitted path there is stashed
+  (recoverable, never discarded) and reported; if the stash itself fails the run
+  is **refused** rather than resetting over the edits, and a commit made in the
+  tree is reported and reset (recoverable from the reflog). An edited cron script
+  is exactly the trust hole this tree exists to close, and a reset is only honest
+  when nothing is lost by it.
+- A refresh that fails runs the last known good commit and **says so once per
+  distinct failure, then again when it recovers**. Silence about running old code
+  is the bug, not the noise a report costs.
+- The human checkout keeps its role: `WATCHDOG_ROOT` (the shared `.venv` and the
+  task worktrees) and `HOSTAVAIL_OPS_ROOT` (`ops/reports/daily`) stay there —
+  only the code moves. `git reset --hard` on the human checkout is **not** a fix
+  for this: it holds other agents' uncommitted work.
+- The gate's `evalops-ops-run` checkout is not a valid cron tree either: agents
+  check PR heads out in it, so a PR's copy of a script could run from cron.
+- Every message the watchdog prints names the code that produced it
+  (`(checked HH:MM · ops @<sha7>)`), so "which copy ran" is a fact in the message
+  instead of a question for an operator.
+- `ops/bin/test-cron-tree` is the acceptance suite — a commit on the origin is
+  live on the next run, a dirty human checkout never runs, an edited tree is
+  stashed and never executed, a failed refresh is loud once and then quiet — and
+  it runs inside the gate as `crontreeselftest`.
+
 ## Marketing policy
 
 - Browser only; no paid X API.
