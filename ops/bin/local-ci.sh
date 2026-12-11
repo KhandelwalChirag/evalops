@@ -334,7 +334,14 @@ TIMED_OUT=""
 
 if ! run_gate "venv" uv venv --python 3.12; then
   FAILED="venv"
-elif ! run_gate "install" uv pip install -e ".[dev]"; then
+# Install the `e2e` extra too: with ".[dev]" alone the browser arm skipped as a
+# single `importorskip` entry, so a green local-ci said nothing about it
+# (t_d190e2d2). Playwright's browser and driver are host state (`playwright
+# install --with-deps chromium`, libatomic1 -- see docs/LAUNCH-TEST-GATE.md
+# section 4), so the gate never downloads them itself: a host without the stack
+# records the named skip in this log, which is a recorded gap, never a pass. The
+# hosted `browser-e2e` job remains the independent proof.
+elif ! run_gate "install" uv pip install -e ".[dev,e2e]"; then
   FAILED="install"
 elif ! run_suite "lockselftest" ops/bin/test-local-ci-sweep \
     -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
