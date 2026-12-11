@@ -50,6 +50,8 @@
 #   LOCAL_CI_LOCK_LIB                lock helpers (default: sibling local-ci-lock.sh)
 #   LOCAL_CI_HOSTED_EXCEPTIONS       bootstrap exception file for the hosted gate
 #                                    (default: sibling ../ci/hosted-gate-exceptions)
+#   LOCAL_CI_BOARD_DB                board DB read for card-note review evidence
+#                                    (default: HERMES_KANBAN_DB, then the benchy board)
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 ROOT="${LOCAL_CI_ROOT:-/mnt/c/Users/hkhan/evalops}"
@@ -86,6 +88,17 @@ HOSTED_LIB="$SELF_DIR/hosted-ci-gate.sh"
 . "$HOSTED_LIB" 2>/dev/null || { echo "local-ci-sweep: cannot load $HOSTED_LIB" >&2; exit 2; }
 HCG_REPO="$REPO"
 HCG_EXCEPTIONS="${LOCAL_CI_HOSTED_EXCEPTIONS:-$(cd "$(dirname "$HOSTED_LIB")/.." && pwd)/ci/hosted-gate-exceptions}"
+
+# POLICY rules 2 and 3 (t_fa41aa62), in code and shared with the other merge
+# paths. A green head with no review of record is not a mergeable head; before
+# this the rules were prose and this sweep merged unreviewed greens. The review
+# of record is a verdict comment (`ops/bin/review-sign`), because GitHub refuses
+# a formal approval on the author's own PR -- `reviewDecision` is never read.
+REVIEW_LIB="$SELF_DIR/review-gate.sh"
+[ -f "$REVIEW_LIB" ] || REVIEW_LIB="$ROOT/ops/bin/review-gate.sh"
+# shellcheck source=review-gate.sh
+. "$REVIEW_LIB" 2>/dev/null || { echo "local-ci-sweep: cannot load $REVIEW_LIB" >&2; exit 2; }
+RG_BOARD_DB="${LOCAL_CI_BOARD_DB:-$RG_BOARD_DB}"
 
 # free | held | stale. Staleness is aged from the owner's heartbeat, not from
 # `kill -0`: a run started in another pid namespace is alive there but invisible
@@ -312,13 +325,15 @@ else:
 #
 # Returns 0 merged; 2 the green is stale (the head moved, or the branch is
 # DIRTY: never merged, and not ours to retry); 5 the base moved (the head is
-# still this SHA but BEHIND -- re-update and re-gate); 1 every pre-check passed
+# still this SHA but BEHIND -- re-update and re-gate); 6 no review of record on
+# this head (POLICY rules 2/3: the caller drains to the next candidate instead
+# of merging, and the log says what is missing); 1 every pre-check passed
 # and GitHub still refused the merge -- under `strict` protection the ordinary
 # outcome for a head that was current a moment ago -- and 4 not ours to retry
 # (the hosted gate refused). The caller re-updates and re-gates on 1 or 5, so a
 # green that cannot merge is not a dead end (t_00d8fef7).
 merge_pr() {
-  local pr="$1" sha="$2" view got gstate err
+  local pr="$1" sha="$2" view got gstate err rrc
   view=$(view_pr "$pr"); got=${view%% *}; gstate=${view#* }
   if [ "$got" != "$sha" ]; then
     log "stale-green discarded $sha"
@@ -332,6 +347,16 @@ merge_pr() {
     log "stale-green discarded $sha"
     return 2
   fi
+  # POLICY rules 2/3 (t_fa41aa62). Green is not mergeable on its own: the head
+  # must carry a review of record, and the check is cheap, so it runs before the
+  # hosted read. Neither `reviewDecision` nor an approval of an earlier head can
+  # stand in for it.
+  review_verdict "$pr" "$sha"; rrc=$?
+  if [ "$rrc" != 0 ]; then
+    log "review missing: PR #$pr at ${sha:0:12}: $review_why; not merging"
+    return 6
+  fi
+  log "review ok: PR #$pr at ${sha:0:12}; authorised by $review_why"
   if ! hosted_authorises "$pr" "$sha"; then return 4; fi
   # gh's own words decide what a refusal means. Exit 1 is also what a review
   # requirement, a protection race, a secondary rate limit and a network blip
@@ -618,8 +643,18 @@ attempt_pr() {
       # or conflicts is the author's, not the base's: end the pass (#91).
       1|5) log "PR #$PR head ${SHA:0:12}: green unusable (merge rc=$mrc); retrying under the base update"
            return 3 ;;
+      # No review of record: re-gating would not change that, so drain to the
+      # next candidate instead of letting an unreviewed green hold the pass.
+      6) return 4 ;;
       *) return 0 ;;
     esac
+  fi
+
+  # POLICY rules 2/3 are preconditions of the gate, not a postscript to it: a
+  # head nobody reviewed must not spend ~15 minutes of the host (t_fa41aa62).
+  if ! review_verdict "$PR" "$SHA"; then
+    log "review missing: PR #$PR at ${SHA:0:12}: $review_why; not gating"
+    return 4
   fi
 
   # A head whose hosted run is red in a way the exception does not cover cannot
@@ -680,6 +715,9 @@ attempt_pr() {
     0) return 0 ;;
     1|5) log "PR #$PR head ${SHA:0:12}: green unusable (merge rc=$mrc); retrying under the base update"
          return 3 ;;
+    # The head lost its review of record (or never had one): the next candidate
+    # is this pass's business, not another re-gate of this head.
+    6) return 4 ;;
     *) return 0 ;;
   esac
 }

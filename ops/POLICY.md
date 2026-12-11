@@ -94,11 +94,13 @@ review-verdict: reviewer=qa verdict=approve head=<40-hex>
   `changes-requested` is a refusal whatever anyone else posted.
 - `ops/bin/review-sign <pr> --reviewer <role> --verdict <approve|changes-requested>
   --body-file <file>` posts it (`gh pr review --comment`, never `--approve`) and
-  refuses a head that moved while posting. `ops/bin/review-evidence.py <head-sha>
-  <board-db>` reads the marker (plus an `APPROVED` review, if a separate reviewer
-  credential ever exists, and an approving card note) and prints the verdict and
-  the reason, so rules 2 and 3 are a machine-checkable record instead of prose an
-  auditor has to believe.
+  refuses a head that moved while posting. `ops/bin/review-evidence.py` reads the
+  marker (plus an `APPROVED` review, if a separate reviewer credential ever
+  exists, and an approving card note), and every merge path asks it through
+  `ops/bin/review-gate.sh` before merging: `local-ci-sweep.sh` before it spends
+  the gate, `lead-sweep --merge`, and `landing-pass.sh` before the hosted wait.
+  So rules 2 and 3 are machine-checked in code, not prose an auditor has to
+  believe.
 - A **dedicated reviewer credential** (a separate bot account, or a fine-grained
   PAT for one) would make a formal `APPROVED` review possible and would be the
   record's long-term shape. It is a credentials decision, which is the human's

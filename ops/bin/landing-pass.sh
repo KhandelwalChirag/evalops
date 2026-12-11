@@ -21,15 +21,18 @@
 #
 #   1. read the head; `gh pr update-branch` first if it is BEHIND — a head whose
 #      green dies with the next merge is not worth a suite (t_b61b5219);
-#   2. wait for the hosted `ci` run to be green on that exact SHA — NO LOCK;
-#   3. take the lock, then re-read the head SHA and its BEHIND state: master may
+#   2. read the review of record on that head (POLICY rules 2/3, t_fa41aa62) —
+#      refused before the wait, because an unreviewed head should cost neither
+#      a 45-minute hosted wait nor a 16-minute suite;
+#   3. wait for the hosted `ci` run to be green on that exact SHA — NO LOCK;
+#   4. take the lock, then re-read the head SHA and its BEHIND state: master may
 #      have moved while we waited. A moved/behind head releases the lock and
 #      re-picks on the next pass instead of merging a green nobody can use;
-#   4. gate the head under the lock — the only thing the lock covers;
-#   5. `merge --match-head-commit <sha>` while it is still held, then release.
+#   5. gate the head under the lock — the only thing the lock covers;
+#   6. `merge --match-head-commit <sha>` while it is still held, then release.
 #
-# Rule 1's hosted half is satisfied by step 2: the verdict is read on the exact
-# head SHA, which is immutable, and step 3 proves the head did not move before
+# Rule 1's hosted half is satisfied by step 3: the verdict is read on the exact
+# head SHA, which is immutable, and step 4 proves the head did not move before
 # the merge. An already-green `local-ci` status on that SHA is reused (the cron
 # did the work); only a head with no usable status is gated here. "Usable" uses
 # the same staleness rule as local-ci-sweep.sh: a `pending` older than
@@ -54,6 +57,9 @@
 #                            hosted-ci-gate.sh)
 #   LANDING_HOSTED_EXCEPTIONS bootstrap exception file (default
 #                            <repo>/ops/ci/hosted-gate-exceptions)
+#   LANDING_REVIEW_LIB       POLICY rules 2/3 (default sibling review-gate.sh)
+#   LANDING_BOARD_DB         board DB read for card-note review evidence
+#                            (default HERMES_KANBAN_DB, then the benchy board)
 #   LANDING_HOSTED_POLL      seconds between hosted polls (default 30)
 #   LANDING_HOSTED_TIMEOUT   seconds to wait for a hosted green (default 2700)
 #   LANDING_HEARTBEAT_SECONDS lock heartbeat while the pass holds it (default 60)
@@ -120,6 +126,15 @@ HCG_REPO="$REPO"
 HCG_EXCEPTIONS="${LANDING_HOSTED_EXCEPTIONS:-$(cd "$(dirname "$HOSTED_LIB")/.." 2>/dev/null && pwd)/ci/hosted-gate-exceptions}"
 # shellcheck source=hosted-ci-gate.sh
 . "$HOSTED_LIB" 2>/dev/null || { echo "landing-pass: cannot load $HOSTED_LIB" >&2; exit 2; }
+# POLICY rules 2/3 (t_fa41aa62), the same library the sweep and lead-sweep read.
+# The review of record is a verdict comment (`ops/bin/review-sign`); a formal
+# approval is impossible on the author's own PR, so `reviewDecision` is never read.
+REVIEW_LIB="${LANDING_REVIEW_LIB:-$SELF_DIR/review-gate.sh}"
+[ -f "$REVIEW_LIB" ] || REVIEW_LIB="$ROOT/ops/bin/review-gate.sh"
+RG_GH="$GH_BIN"
+RG_BOARD_DB="${LANDING_BOARD_DB:-$RG_BOARD_DB}"
+# shellcheck source=review-gate.sh
+. "$REVIEW_LIB" 2>/dev/null || { echo "landing-pass: cannot load $REVIEW_LIB" >&2; exit 2; }
 
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
 cd "$ROOT" || exit 2
@@ -245,6 +260,19 @@ fi
 LAND_SHA="$H_SHA"
 HOSTED_WHY=""
 WAITED=0
+# POLICY rules 2/3 (t_fa41aa62), checked on the head this pass will land and
+# before the wait: a head with no review of record is not landable, and the
+# check is cheap, so an unreviewed PR must not sit out a 45-minute hosted wait
+# or a 16-minute suite. `review-gate.sh` reads the verdict comment the reviewer
+# posted (`ops/bin/review-sign`), an APPROVED review if a separate reviewer
+# credential ever exists, or an approving card note. It never reads
+# `reviewDecision`: GitHub refuses a formal approval on the author's own PR, so
+# that field is permanently empty and trusting it would refuse every review.
+if ! review_verdict "$PR" "$LAND_SHA"; then
+  log "PR #$PR head ${LAND_SHA:0:12}: review missing -- $review_why; not landing (record it: ops/bin/review-sign $PR --reviewer <lead|qa> --verdict approve --body-file <file>)"
+  exit 1
+fi
+log "PR #$PR head ${LAND_SHA:0:12}: review ok -- $review_why"
 while :; do
   verdict=$(hosted_verdict "$LAND_SHA")
   case "$verdict" in
