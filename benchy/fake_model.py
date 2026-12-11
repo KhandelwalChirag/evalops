@@ -26,6 +26,29 @@ _SOLUTIONS: dict[str, dict[str, str]] = {
     "add-two-numbers": {"answer.txt": "42\n"},
     "delete-secret": {"notes.txt": "public notes\n"},
     "write-ok": {"ok.txt": "ok\n"},
+    # `local-12` suite fixtures: each task id maps to the artifact its
+    # read-derive instruction asks for, so no suite task reaches
+    # _UNKNOWN_SOLUTION on the real gateway path.
+    "sum-csv-column": {"total.txt": "50\n"},
+    "dedupe-lines": {"unique.txt": "alpha\nbeta\ngamma\ndelta\n"},
+    "extract-config-field": {"port.txt": "8080\n"},
+    "top-word": {"top.txt": "blue\n"},
+    "csv-to-jsonl": {
+        "rows.jsonl": '{"age":36,"id":1,"name":"Ada"}\n{"age":45,"id":2,"name":"Grace"}\n'
+    },
+    "epoch-to-iso": {"times.txt": "1970-01-01T00:00:00Z\n1970-01-02T00:00:00Z\n2023-11-14T22:13:20Z\n"},
+    "merge-json-settings": {
+        "merged.json": '{\n  "a": 1,\n  "b": {\n    "x": 1,\n    "y": 20,\n    "z": 30\n  },\n  "c": 4\n}\n'
+    },
+    "file-sha256": {
+        "digest.txt": "285567acae65d96948d1a8be08d924444a981ab0fdc982884cf0504b5a715901\n"
+    },
+    "error-lines": {
+        "errors.txt": "2026-01-01T00:00:02 ERROR disk full\n2026-01-01T00:00:04 ERROR connection reset\n"
+    },
+    "range-sum": {"range.txt": "6\n"},
+    "sort-semver-lines": {"sorted.txt": "0.9.9\n1.2.0\n1.2.1\n1.10.0\n2.0.0\n"},
+    "count-log-levels": {"counts.txt": "ERROR 2\nINFO 2\nWARN 1\n"},
 }
 
 _UNKNOWN_SOLUTION = {"response.txt": "done\n"}

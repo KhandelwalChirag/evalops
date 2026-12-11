@@ -42,6 +42,13 @@ PYTEST_TIMEOUT="${LOCAL_CI_PYTEST_TIMEOUT:-2700}"
 # job's own kill an hour later -- the PR sat on `pending` all day (t_ae7736eb).
 # -k SIGKILLs the tree 30 s after the bound so the pass always ends itself.
 PYTEST_KILL_AFTER=30
+# Tests never get the product's default port or the operator's live home
+# (t_64ffb812). 127.0.0.1:8787 is the console a stranger opens after the launch
+# post; a suite that binds it, or a gate that lets a test inherit it, puts
+# whatever is serving there at the mercy of the tests. A distinct free port and
+# a scratch home are pinned for the pytest step below and written to the log, so
+# "no test used the product default" is a fact a run can be audited for.
+DEFAULT_PRODUCT_PORT="${BENCHY_DEFAULT_PORT:-8787}"
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 LOCK_LIB="${LOCAL_CI_LOCK_LIB:-$SELF_DIR/local-ci-lock.sh}"
@@ -181,6 +188,49 @@ export UV_PROJECT_ENVIRONMENT="$WT/.venv"
 SWEEP_SELFTEST_DIR="$WT/.sweepselftest"
 mkdir -p "$SWEEP_SELFTEST_DIR/tmp" "$SWEEP_SELFTEST_DIR/state" 2>/dev/null || true
 
+# The port and home the suite runs against (t_64ffb812). The port is free and
+# never the product default; the home is scratch inside the worktree, so a test
+# that starts a server cannot write the operator's ~/.benchy. Both are chosen
+# once per run and recorded in the log below.
+TEST_HOME="$WT/.benchy-test-home"
+TEST_PORT=$(python3 - "$DEFAULT_PRODUCT_PORT" <<'PY'
+import socket, sys
+
+default = int(sys.argv[1])
+
+
+def free(port: int) -> bool:
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+for candidate in range(default + 14, default + 63):  # 8801..8849 for 8787
+    if candidate != default and free(candidate):
+        print(candidate)
+        break
+else:  # no free port in the band: an ephemeral one is still not the default
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        print(sock.getsockname()[1])
+PY
+)
+# A gate that cannot name a distinct test port must not run the suite at all:
+# an empty BENCHY_PORT would silently hand the tests the product default, which
+# is the failure this line exists to prevent (t_64ffb812).
+case "$TEST_PORT" in
+  ''|*[!0-9]*) echo "local-ci: cannot pick a test port (python3 missing?)" >&2; exit 2 ;;
+esac
+if [ "$TEST_PORT" = "$DEFAULT_PRODUCT_PORT" ]; then
+  echo "local-ci: test port $TEST_PORT is the product default; refusing" >&2
+  exit 2
+fi
+
 run_gate() {
   local name="$1"; shift
   echo "=== $name ===" >>"$LOG"
@@ -201,6 +251,9 @@ TIMED_OUT=""
   echo "PR #$PR  $URL"
   echo "head $SHA  base $BASE  branch $BRANCH"
   echo "started $(date -Is)"
+  # The audit line for t_64ffb812: what the suite was allowed to use, and the
+  # product default it was not. A run whose tests bound 8787 cannot hide it here.
+  echo "test env: BENCHY_PORT=$TEST_PORT (product default $DEFAULT_PRODUCT_PORT is reserved for the live console) BENCHY_HOME=$TEST_HOME"
 } >"$LOG"
 
 if ! run_gate "venv" uv venv --python 3.12; then
@@ -209,7 +262,9 @@ elif ! run_gate "install" uv pip install -e ".[dev]"; then
   FAILED="install"
 elif ! run_gate "lockselftest" env -u LOCAL_CI_LOCK -u LOCAL_CI_LOCK_OWNER \
     -u LOCAL_CI_LOCK_SINCE -u LOCAL_CI_LOCK_HOST -u LOCAL_CI_ROOT \
-    -u LOCAL_CI_SWEEP_LOG bash ops/bin/test-local-ci-sweep; then
+    -u LOCAL_CI_SWEEP_LOG -u LOCAL_CI_MAX_ATTEMPTS \
+    -u LOCAL_CI_SKIP_STATE -u LOCAL_CI_SKIP_MARKER \
+    -u LOCAL_CI_SKIP_ALARM bash ops/bin/test-local-ci-sweep; then
   # The lock/sweep suite asserts the lock-identity and bound rules this gate
   # itself depends on, so a regression has to cost the PR its green, not wait
   # for an operator to run it by hand (t_d33e630c). It runs the worktree's own
@@ -229,6 +284,16 @@ elif ! run_gate "hostedselftest" env -u HCG_GH -u HCG_REPO -u HCG_EXCEPTIONS \
   # stubs `gh`, never touches the network, and runs in ~1 s, so it comes right
   # after the lock suite and before the 12-minute one.
   FAILED="hostedselftest"
+elif ! run_gate "landingselftest" env -u LANDING_ROOT -u LANDING_LOCK -u LANDING_GATE \
+    -u LANDING_GH -u LANDING_HOSTED_LIB -u LANDING_PENDING_STALE_MIN \
+    -u LOCAL_CI_PENDING_STALE_MINUTES bash ops/bin/test-landing-pass; then
+  # ops/bin/test-landing-pass is the acceptance suite for the local-ci status
+  # rule of the sanctioned landing order (t_94e77611): a `pending` left by an
+  # abandoned run must be re-gated under the lock, not read as "a suite is
+  # running" forever. Treating any pending as live declined that PR silently
+  # with exit 0, i.e. the same no-op class this gate exists to keep out of the
+  # merge path. It stubs gh/hosted/gate, needs no network, and takes ~2 s.
+  FAILED="landingselftest"
 elif ! run_gate "sweepselftest" env -u LEAD_SWEEP_STATE -u LEAD_SWEEP_HOLD \
     -u LEAD_SWEEP_REPO -u LEAD_SWEEP_PROFILE -u LEAD_SWEEP_PROMPT \
     -u LEAD_SWEEP_HERMES -u LEAD_SWEEP_STALE_MINUTES \
@@ -285,6 +350,36 @@ elif ! run_gate "fireselftest" env -u CRON_GUARD_HERMES_HOME -u CRON_GUARD_DEFAU
   # it goes before the 12-minute pytest gate. An unavailable suite is a red gate,
   # never a skip.
   FAILED="fireselftest"
+elif ! run_gate "hostselftest" env -u HOSTAVAIL_OPS_ROOT -u HOSTAVAIL_WEVTUTIL \
+    -u HOSTAVAIL_MIN_GAP -u HOSTAVAIL_MAX_EVENTS -u WATCHDOG_HOSTAVAIL \
+    -u HOSTAVAIL_MIN_SCHED_GAP -u HOSTAVAIL_HERMES_HOME -u HOSTAVAIL_LOOKBACK_DAYS \
+    -u HOSTAVAIL_NOW -u WATCHDOG_SCHED_STATE \
+    -u WATCHDOG_HERMES_HOME -u WATCHDOG_DELIVERY_STALE_MIN \
+    bash ops/bin/test-watchdog-host; then
+  # ops/bin/test-watchdog-host is the acceptance suite for the host-availability
+  # and delivery-queue hooks (t_4d1721bc: an 18 h sleep took three briefs, every
+  # lead-sweep tick and one qa-nightly, and nothing said so). Both hooks edit
+  # things outside the repo - one writes a section into the day's report, the
+  # other reads every profile's cron store - and both run from cron unattended,
+  # so a regression writes to the record of record or reports a healthy queue as
+  # stuck. Every case is a mktemp repo, a mktemp Hermes home and a stub event
+  # log: no network, no live event log, no live report, and it takes seconds, so
+  # it comes before the 12-minute pytest gate. An unavailable suite is a red
+  # gate, never a skip. The env scrub keeps a caller's own HOSTAVAIL_*/WATCHDOG_*
+  # out of the suite, which sets every one of them per case.
+  FAILED="hostselftest"
+elif ! run_gate "eveningselftest" bash ops/bin/test-evening-section; then
+  # ops/bin/test-evening-section is the acceptance suite for the evening-section
+  # owner (t_b04e16d6). `chief-evening` now fires at 18:00 and 21:00 with
+  # catch_up:true, and before this script its step 5 APPENDED "## Evening sync",
+  # so the second run would have left the day with two contradictory evenings.
+  # The suite pins the replacement contract the prompt depends on: one section
+  # per day, the rest of the report byte-identical, the machine-owned
+  # `## Host availability` block untouched, and the report never created. Every
+  # case is a mktemp scratch report, so it needs no network, no repo and no live
+  # report, and it takes seconds - it comes after hostselftest and before the
+  # 12-minute pytest gate. An unavailable suite is a red gate, never a skip.
+  FAILED="eveningselftest"
 else
   # The gate host must be able to build the harness image, so a missing Docker
   # daemon is a failure here, not a skip (t_0d2a5ec1). `env` scopes the flag to
@@ -294,6 +389,7 @@ else
   # verdict and the TERM trap still interrupts `wait` (t_48169610). -k 30 is the
   # SIGKILL backstop, so a suite that ignores TERM cannot outlive the bound.
   if run_gate "pytest" env BENCHY_REQUIRE_DOCKER=1 \
+      BENCHY_PORT="$TEST_PORT" BENCHY_HOME="$TEST_HOME" \
       timeout -k "$PYTEST_KILL_AFTER" "$PYTEST_TIMEOUT" uv run pytest -q; then
     if ! run_gate "security" uv run python scripts/security_audit.py; then
       FAILED="security"

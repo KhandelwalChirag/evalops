@@ -1,0 +1,28 @@
+{
+  "task_id": "extract-config-field",
+  "instruction": "Read app.ini in the workspace (INI format with a [server] and a [db] section). Write only the value of the port key from the [server] section to port.txt, followed by exactly one newline; no key name, spaces, or values from other sections.",
+  "environment": {
+    "base_image": "python:3.12-slim",
+    "workdir": "/workspace",
+    "network": false,
+    "files": { "app.ini": "[server]\nhost = 0.0.0.0\nport = 8080\n\n[db]\nhost = 127.0.0.1\nport = 5432\n" }
+  },
+  "verification": {
+    "mode": "artifact",
+    "copy_paths": ["port.txt"],
+    "command": "python verify.py port.txt",
+    "timeout_s": 120
+  },
+  "resources": { "cpus": 1.0, "memory_mb": 512, "disk_mb": 1024 },
+  "metadata": {
+    "category": "fixture",
+    "tags": ["local-12"]
+  },
+  "secrets": {
+    "verifier_files": {
+      "verify.py": "import pathlib\nimport sys\n\nartifact = pathlib.Path(sys.argv[1])\nexpected = pathlib.Path('expected.txt').read_bytes()\nactual = artifact.read_bytes() if artifact.is_file() else b''\nif actual == expected:\n    print('PASS')\n    sys.exit(0)\nprint('FAIL')\nsys.exit(1)\n",
+      "expected.txt": "8080\n"
+    },
+    "gold_files": { "port.txt": "8080\n" }
+  }
+}

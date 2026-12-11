@@ -18,9 +18,17 @@
    - comment exact next action on stuck cards;
    - create at most 3 cards for missing work.
 6. Pick today's top three outcomes and make sure each has a card.
-7. Write `ops/reports/daily/$(date +%F).md` with sections: Top 3, Shipped, Red,
+7. Name the host's blackout if there was one: run
+   `bash ops/bin/host-availability.sh --print $(date +%F)`. If it prints a line,
+   quote it as the first item under **Red** and in your reply: a sleep — or a
+   reboot nobody logged into, which is the same loss by another route — that
+   swallowed the schedule is a fact about the day, and this is how it reaches the
+   record without anyone reading the event log. Do not delete the
+   `## Host availability` section the watchdog keeps in the report — it is
+   machine-written and is the audit trail for that line.
+8. Write `ops/reports/daily/$(date +%F).md` with sections: Top 3, Shipped, Red,
    Blocked, Queue, Quota. Commit and push if it changed.
-8. Reply with a digest of at most 12 lines: date, top 3, what is red, what is
+9. Reply with a digest of at most 12 lines: date, top 3, what is red, what is
    blocked, what is queued. No invented metrics; write `unknown` when unknown.
 
 Never merge code. Never approve a PR. Escalate only credentials, money, legal,
